@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -37,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionlist"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // nodeOutdated recognizes the prefix also returned by an old manager that lacks
@@ -55,6 +57,7 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", h.health)
 	h.passwordLoginRoutes(mux)
 	h.browserLoginRoutes(mux)
+	h.extensionLoopbackAuthRoutes(mux)
 	api := http.NewServeMux()
 	h.apiMux = api
 	if h.upd != nil {
@@ -82,6 +85,9 @@ func (h *Hub) routes() http.Handler {
 	h.nodeUpdateRelayRoutes(api)
 	api.HandleFunc("GET /api/v1/interactions", func(w http.ResponseWriter, r *http.Request) {
 		ixs := visibleInteractions(h.pendingInteractions(), h.requestHasElicitation(r))
+		if !h.requestHasApprovalMirrors(r) {
+			ixs = slices.DeleteFunc(ixs, func(ix proto.Interaction) bool { return ix.MirrorOf != "" })
+		}
 		if restrictedAgentData(r) {
 			em := extensionManager(r)
 			ro := principalOf(r.Context()).Role == roleReadOnly
@@ -139,7 +145,7 @@ func (h *Hub) routes() http.Handler {
 	h.managerInstallRoutes(mux) // GET /i/<code>: the install script (managers_install.go)
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, webApp(filepath.Join(h.cfg.dir, "web"))))
-	return h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(jsonRouteErrors(mux)))))
+	return h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(h.sharingDispatcher(h.plaintextLoopbackOnly(jsonRouteErrors(mux))))))
 }
 
 // outerLayers are what every request goes through around the routes, outermost first: the auth layer's marks
@@ -426,6 +432,7 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		if !compat.HeaderConflict(r.Header, "X-Persona-Client") {
 			client = parseRequestClient(compat.Header(r.Header, "X-Persona-Client"))
 		}
+		client.Instance = parseRequestClientInstance(r.Header.Get("X-Persona-Client-Instance"))
 		r = r.WithContext(context.WithValue(r.Context(), requestClientKey{}, client))
 		id := requestID(r.Header.Get("X-Client-Request-Id"))
 		w.Header().Set("X-Request-Id", id)
@@ -997,6 +1004,17 @@ type sessionStartRequest struct {
 	Async    bool   `json:"async,omitempty"`
 	NameHint string `json:"name_hint,omitempty"`
 	TodoID   string `json:"todo_id,omitempty"`
+	// Pool optionally names an Execution Pool (id or alias) so Core picks the best ready machine, runtime/launcher,
+	// model, effort, and per-machine cwd (MachineDirs) automatically; MachineID may be omitted when Pool is set.
+	Pool            string            `json:"pool,omitempty"`
+	AllowedMachines []string          `json:"allowed_machines,omitempty"`
+	MachineDirs     map[string]string `json:"machine_dirs,omitempty"`
+	StickyMachine   string            `json:"sticky_machine,omitempty"`
+	// Parent optionally names any peer EntityRef (session:<mid>/<sid>, resource:<id>, ext:<ns>/<id>) that owns this
+	// new session as its child (creates a parent -> new_session link once started).
+	Parent proto.EntityRef `json:"parent,omitempty"`
+	// Links optionally attaches additional Core peer EntityLinks once the session starts.
+	Links []proto.EntityLinkInput `json:"links,omitempty"`
 }
 
 func (h *Hub) startSession(w http.ResponseWriter, r *http.Request) {
@@ -1052,6 +1070,91 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		writeErr(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 		return
 	}
+	// A start that attaches links changes the entity graph, which takes the role its own routes take (the manager's
+	// todoWriter): a full device or an extension, never a scoped token that may only start agents.
+	hasLinks := p.Parent != "" || len(p.Links) > 0
+	if hasLinks {
+		if role := principalOf(r.Context()).Role; role != roleFull && role != roleExtension {
+			writeErr(w, http.StatusForbidden, errors.New("this role cannot attach entity links"))
+			return
+		}
+	}
+	requirePoolLauncher := false
+	var poolOwner string
+	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
+	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
+		explicitMachine := strings.TrimSpace(p.MachineID)
+		var allowed []string
+		for _, m := range p.AllowedMachines {
+			if m = strings.TrimSpace(m); m != "" {
+				allowed = append(allowed, m)
+			}
+		}
+		if explicitMachine != "" {
+			if len(allowed) > 0 && !slices.Contains(allowed, explicitMachine) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("machine_id %q is not in allowed_machines", explicitMachine))
+				return
+			}
+			allowed = []string{explicitMachine}
+		}
+		// The pool is the request's manager's, the one whose pools the caller listed: the same name on another manager
+		// is another pool, on other computers.
+		var ok bool
+		poolOwner, ok = h.owner(w, r, h.byRequest)
+		if !ok {
+			return
+		}
+		if !h.requireStartCapability(w, r.Context(), poolOwner, assistantwire.CapabilityExecutionPools) {
+			return
+		}
+		resolved, rerr := h.resolveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
+			Pool:            poolName,
+			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
+			AllowedMachines: allowed,
+			MachineDirs:     p.MachineDirs,
+			SpecOverride: proto.ExecutionSpec{
+				Model:  strings.TrimSpace(p.Model),
+				Effort: strings.TrimSpace(p.Effort),
+			},
+		})
+		if rerr != nil {
+			var refused *startRefused
+			if errors.As(rerr, &refused) {
+				writeErr(w, http.StatusBadRequest, rerr)
+				return
+			}
+			callErr(w, rerr)
+			return
+		}
+		if resolved.Saturated {
+			writeErrCode(w, http.StatusConflict, "pool_saturated", i18n.Err("assistant-execution.err_pool_saturated", i18n.Args{"pool": cmp.Or(resolved.PoolName, poolName)}))
+			return
+		}
+		if resolved.Kind == proto.ExecutionPoolAPI {
+			writeErr(w, http.StatusBadRequest, errors.New("direct API pool cannot start a machine session"))
+			return
+		}
+		if resolved.Machine == "" || resolved.Verdict.Level == proto.CombinationBlocked {
+			msg := "execution pool has no ready machine"
+			if len(resolved.Verdict.Reasons) > 0 && resolved.Verdict.Reasons[0].Text != "" {
+				msg = resolved.Verdict.Reasons[0].Text
+			}
+			writeErr(w, http.StatusBadRequest, errors.New(msg))
+			return
+		}
+		if explicitMachine != "" && resolved.Machine != explicitMachine {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("execution pool resolved to %q, which conflicts with machine_id %q", resolved.Machine, explicitMachine))
+			return
+		}
+		p.MachineID = resolved.Machine
+		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
+		requirePoolLauncher = strings.TrimSpace(p.Launcher) == "" && resolved.Launcher != ""
+		p.Launcher = cmp.Or(strings.TrimSpace(p.Launcher), resolved.Launcher)
+		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
+		p.Effort = cmp.Or(strings.TrimSpace(p.Effort), resolved.Spec.Effort)
+		p.Speed = cmp.Or(strings.TrimSpace(p.Speed), resolved.Speed)
+		p.PermissionMode = cmp.Or(strings.TrimSpace(p.PermissionMode), resolved.PermissionMode)
+	}
 	// An extension's token starts (or resumes) agents on its own manager's machines only (ownership.go).
 	if _, err := h.extensionsOwn(r, h.sessionOwner(p.MachineID, p.ResumeSessionID)); err != nil {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
@@ -1099,6 +1202,17 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("hub-machine.node_no_session_start_speed"))
 		return
 	}
+	if len(p.ModelAliases) != 0 && !m.announces(nodeproto.SessionStartModelAliases) {
+		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("hub-machine.node_no_model_aliases"))
+		return
+	}
+	owner := h.machineOwner(m.cfg.ID)
+	if poolOwner != "" && owner != poolOwner && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityExecutionPools) {
+		return
+	}
+	if hasLinks && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityEntityLinks) {
+		return
+	}
 	opID := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Persona-Op-Id")))
 	if replay != nil {
 		opID = replay.opID
@@ -1143,16 +1257,29 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// Instead: what an engine that runs only its own launchers ran in place of what was asked (#8140, the node's
 		// answer passed on); launcher_note says it.
 		Instead *proto.StartInstead `json:"instead,omitempty"`
+		// LinksError: the session started, but none of the parent and links the start asked for was kept, and why.
+		// The caller attaches them again through /api/v1/entities/links.
+		LinksError string `json:"links_error,omitempty"`
 	}
 	raw, _ := json.Marshal(p)
 	params := map[string]any{}
 	_ = json.Unmarshal(raw, &params)
+	// Strip Hub/Manager-only pool & link routing fields before forwarding session.start to the node.
+	delete(params, "pool")
+	delete(params, "allowed_machines")
+	delete(params, "machine_dirs")
+	delete(params, "sticky_machine")
+	delete(params, "parent")
+	delete(params, "links")
 	name := "" // a local placeholder now; the manager names the returned session in the background
 	if p.TabName == "" && p.ResumeSessionID == "" {
 		name = nameFrom
 	}
 	// The manager says what it runs on (Models › Agents, a model picked for this start) and names its tab
 	// (agents_link.go).
+	if requirePoolLauncher {
+		params["require_launcher"] = true
+	}
 	note, err := h.agentStartParams(ctx, m, params, name)
 	cancel()
 	if err != nil {
@@ -1167,6 +1294,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	// Defaults and fallback launchers are resolved by the manager. Use what will actually run for both the node's
 	// acknowledgement mode and the total start budget, without retaining the shorter resolution deadline.
 	resolvedLauncher, _ := params["launcher"].(string)
+	if requirePoolLauncher && resolvedLauncher != p.Launcher {
+		writeErrCode(w, http.StatusConflict, proto.CodeLauncherMissing, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{"machine": m.name(), "launcher": p.Launcher}))
+		return
+	}
 	resolvedAgent, _ := params["agent_type"].(string)
 	if inferredAgentType && resolvedLauncher != p.Launcher && resolvedAgent == p.AgentType {
 		resolvedAgent = "" // a fallback must not inherit the originally requested launcher's inferred type
@@ -1229,6 +1360,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// even if Models › Agents happens to configure the same launcher.
 			delete(params, "model")
 			delete(params, "model_fingerprint")
+			delete(params, "proc_fingerprint")
 		}
 		if p.Effort == "" {
 			delete(params, "effort")
@@ -1301,6 +1433,20 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 	}
 	res.Session.MachineID = m.cfg.ID
+	if hasLinks && res.Session.SessionID != "" {
+		allLinks := make([]proto.EntityLinkInput, 0, len(p.Links)+1)
+		if strings.TrimSpace(string(p.Parent)) != "" {
+			allLinks = append(allLinks, proto.EntityLinkInput{
+				Peer:      p.Parent,
+				Direction: proto.EntityLinkFrom,
+				Relation:  proto.EntityLinkParent,
+			})
+		}
+		allLinks = append(allLinks, p.Links...)
+		if err := h.attachSessionLinks(parent, owner, m.cfg.ID, res.Session.SessionID, allLinks); err != nil {
+			res.LinksError = err.Error()
+		}
+	}
 	namingSession := res.Session
 	if shown, ok := h.awaitListed(ctx, m, res.Session.SessionID); ok {
 		res.Session.State = shown.State // as the manager works it out (fleet_link.go)
@@ -1337,7 +1483,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		_ = h.notifyBus(h.machineOwner(m.cfg.ID), assistantwire.EventAgentTabNameStarted, assistantwire.AgentTabNameStart{
 			MachineID: assistantwire.AgentMachineID(m.cfg.ID), SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 			TabID:           assistantwire.AgentTabID(cmp.Or(namingSession.SlotID, namingSession.TabID)),
-			ExpectedTabName: cmp.Or(namingSession.HerdrTabName(), requested), NameFrom: nameFrom,
+			ExpectedTabName: cmp.Or(namingSession.RenamableTabName(), requested), NameFrom: nameFrom,
 		})
 	}
 }
@@ -1486,18 +1632,32 @@ func (c *client) sendJSON(v any) {
 	c.queue(b)
 }
 
+// broadcast sends every app v: a typed proto.HubEvent, or a map[string]any with a "type" (the events P7 has not
+// typed yet, #15397).
 func (h *Hub) broadcast(v any) {
-	m, _ := v.(map[string]any)
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	typ, _ := m["type"].(string)
-	var elicitation bool
-	if ix, ok := m["interaction"].(proto.Interaction); ok {
-		elicitation = ix.Kind == proto.IxElicitation
+	var typ string
+	var ix proto.Interaction
+	var carries bool
+	switch e := v.(type) {
+	case proto.HubEvent:
+		typ = string(e.HubEventType())
+		if withCard, ok := e.(interface{ HubEventInteraction() proto.Interaction }); ok {
+			ix, carries = withCard.HubEventInteraction(), true
+		}
+	case map[string]any:
+		typ, _ = e["type"].(string)
+		ix, carries = e["interaction"].(proto.Interaction)
 	}
-	h.broadcastTo(typ, b, elicitation)
+	var elicitation, approvalMirror bool
+	if carries {
+		elicitation = ix.Kind == proto.IxElicitation
+		approvalMirror = ix.MirrorOf != ""
+	}
+	h.broadcastToApprovalMirror(typ, b, elicitation, approvalMirror)
 }
 
 // broadcastRaw sends every app the message b (of type typ).
@@ -1506,6 +1666,10 @@ func (h *Hub) broadcastRaw(typ string, b []byte) { h.broadcastTo(typ, b, false) 
 // broadcastTo sends every app the message b (of type typ); an MCP form or URL request (elicitation) only goes to the
 // apps that said they can answer one.
 func (h *Hub) broadcastTo(typ string, b []byte, elicitation bool) {
+	h.broadcastToApprovalMirror(typ, b, elicitation, false)
+}
+
+func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, approvalMirror bool) {
 	switch typ {
 	case "sessions", "interaction", "interaction_resolved": // what the Fleet activity is made of
 		h.live.changed()
@@ -1518,7 +1682,7 @@ func (h *Hub) broadcastTo(typ string, b []byte, elicitation bool) {
 	if h.events == nil {
 		h.events = newEventLog()
 	}
-	b = h.events.add(b, elicitation, time.Now())
+	b = h.events.addApprovalMirror(b, elicitation, approvalMirror, time.Now())
 	// Each broadcast has one type and localizer; keep its language forms local to this call.
 	localize := i18n.ExtensionEvent
 	if typ == "machines" {
@@ -1530,6 +1694,9 @@ func (h *Hub) broadcastTo(typ string, b []byte, elicitation bool) {
 			continue
 		}
 		if elicitation && !c.has("elicitation") {
+			continue
+		}
+		if approvalMirror && !c.wants(featureApprovalMirrors) {
 			continue
 		}
 		if typ == legacyLarkEvent && c.has(featureLarkViaMessaging) {
@@ -1618,13 +1785,15 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	if items == nil {
 		items = []proto.Item{}
 	}
-	msg := func(items []proto.Item) []byte {
-		out := span.into(map[string]any{"type": "items", "machine_id": machineID, "session_id": sessionID, "items": items})
-		if moreAfter {
-			out["more_after"] = true
-		}
-		b, _ := marshalItems(out)
-		return b
+	buildFrames := func(items []proto.Item) [][]byte {
+		frames, _ := marshalItemsFrames(itemsFrameOpts{
+			machineID: machineID,
+			sessionID: sessionID,
+			items:     items,
+			span:      span,
+			moreAfter: moreAfter,
+		})
+		return frames
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
 	type form struct {
@@ -1634,7 +1803,7 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 		ring             bool // draws ```persona-card rings (card_compat.go)
 		toolViews        bool // draws Item.ToolViews / Fold.ToolViews (proto.FeatureToolViews)
 	}
-	msgs := map[form][]byte{}
+	msgs := map[form][][]byte{}
 	key := [2]string{machineID, sessionID}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1646,16 +1815,20 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 			continue
 		}
 		f := form{lang: c.lang(), lazy: wantsLazy, ring: c.has(featureCardRing), markdownCloseout: c.has(featureMarkdownCloseout), toolViews: c.has(proto.FeatureToolViews)}
-		b, ok := msgs[f]
+		frames, ok := msgs[f]
 		if !ok {
 			its := clientItemsCompat(f.lang, f.ring, f.markdownCloseout, f.toolViews, localizedItems(f.lang, items))
 			if f.lazy {
 				its = proto.WithoutImageData(its)
 			}
-			b = msg(its)
-			msgs[f] = b
+			frames = buildFrames(its)
+			msgs[f] = frames
 		}
-		c.queue(b) // not select/default: a burst's tail dropped here left a page behind with nothing to tell it (#3036)
+		for _, b := range frames {
+			if !c.queue(b) { // not select/default: a burst's tail dropped here left a page behind with nothing to tell it (#3036)
+				break
+			}
+		}
 	}
 }
 
@@ -1808,7 +1981,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}))
 	}()
 
-	c.sendJSON(map[string]any{"type": "machines", "machines": localizedMachines(c.lang(), h.machineList())})
+	c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.machineList())))
 	h.sendCountsViews(c) // the managers' counts views, before the lists they count (counts_view.go)
 	if c.listMode {
 		h.sessionListNotice(c)
@@ -1820,7 +1993,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 				// The kept list, not decorated's copy of every row the manager listed: the archived rows told apart are
 				// never shown (#6836), and stamped copies only when a row lacks the manager.
 				shown := h.shown(m.cfg.ID, stamped(m.keptSessions(), h.machineOwner(m.cfg.ID)))
-				c.sendJSON(map[string]any{"type": "sessions", "machine_id": m.cfg.ID, "sessions": shown})
+				c.sendJSON(proto.NewSessionsEvent(wireids.MachineID(m.cfg.ID), shown))
 			}
 		}
 	}
@@ -2100,23 +2273,34 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		if lazy {
 			res.Items = proto.WithoutImageData(res.Items)
 		}
-		out := res.itemSpan.into(map[string]any{"type": "items", "machine_id": m.cfg.ID, "session_id": sid, "items": res.Items, "backlog": true})
-		if res.Partial {
-			out["partial"] = true
+		opts := itemsFrameOpts{
+			machineID: m.cfg.ID,
+			sessionID: sid,
+			items:     res.Items,
+			span:      res.itemSpan,
+			backlog:   true,
+			partial:   res.Partial,
 		}
 		if since == 0 {
 			// Only a page counted back from the end knows whether older items exist. A catch-up after since_seq does
 			// not: sending false there told the app the history was complete, and scrolling up stopped at its oldest.
-			out["has_more"] = res.HasMore
+			hasMore := res.HasMore
+			opts.hasMore = &hasMore
 		}
 		// A catch-up continues page by page (one page used to be all: whatever came after its 500 items was lost).
 		more := since > 0 && res.MoreAfter && len(res.Items) > 0
 		if more && page+1 >= backlogPages {
-			out["more_after"] = true
+			opts.moreAfter = true
 			more = false
 		}
-		if b, err := marshalItems(out); err == nil {
-			if !m.queueConversationBacklog(sid, func() { c.queue(b) }) {
+		if frames, err := marshalItemsFrames(opts); err == nil {
+			if !m.queueConversationBacklog(sid, func() {
+				for _, b := range frames {
+					if !c.queue(b) {
+						break
+					}
+				}
+			}) {
 				c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
 				return
 			}

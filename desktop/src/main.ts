@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { BrowserWindow, Menu, app, dialog, nativeTheme, protocol, screen, shell, powerMonitor, Notification } from "electron";
-import { parseDeepLink, parseHubAddress, inHub } from "./urls.js";
+import { parseDeepLink, parseHubAddress, inHub, hubMediaPermission } from "./urls.js";
 import { AdminWindow, keepNavigation, openNewWindowLink } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
 import { appPairingURL } from "./pairing.js";
@@ -8,9 +8,10 @@ import { parseConnectInput } from "./connect-input.js";
 import { classifyConnectError } from "./connect-errors.js";
 import { allowPinnedSessionRequest, isValidPin, verifyPinnedCertificate } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
+import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
-import { applyDesktopThemeSource } from "./theme-source.js";
-import { applyMacSurfaceStyle } from "./surface-style.js";
+import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
+import { applyMacSurfaceStyle, liquidGlassVibrancy, seedMacSurfaceState } from "./surface-style.js";
 import { PageRoutes } from "./page-routes.js";
 import { installSetupIPC, installSetupProtocol } from "./setup-ipc.js";
 import type { ConnectResponse } from "./setup-ipc.js";
@@ -26,7 +27,7 @@ import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
 import { installSmokeCapture } from "./smoke.js";
 import { installAutoUpdate } from "./updater.js";
-import { HubWindowLifecycle } from "./hub-window-lifecycle.js";
+import { HubWindowLifecycle, installHubBadgeReset } from "./hub-window-lifecycle.js";
 import { desktopPresence } from "./presence.js";
 import { NotchIsland, installIslandProtocol } from "./island.js";
 import { ISLAND_SCHEME } from "./island-page.js";
@@ -141,11 +142,12 @@ function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => voi
     if (!keepNavigation(hub, url, targets)) event.preventDefault();
   });
   contents.on("will-attach-webview", event => event.preventDefault());
-  contents.session.setPermissionRequestHandler((_contents, permission, callback) => {
+  contents.session.setPermissionRequestHandler((_contents, permission, callback, details) => {
     // The web notification preference still resolves; the OS notification itself comes from Electron.
-    callback(permission === "notifications");
+    callback(permission === "notifications" || (permission === "media" && hubMediaPermission(hub, details.isMainFrame, details.requestingUrl)));
   });
-  contents.session.setPermissionCheckHandler((_contents, permission) => permission === "notifications");
+  contents.session.setPermissionCheckHandler((_contents, permission, _origin, details) =>
+    permission === "notifications" || (permission === "media" && hubMediaPermission(hub, details.isMainFrame, details.requestingUrl)));
 }
 
 /** Hub Admin's window (#16992): the Assistant window's hub session (its sign-in cookies, TLS pin and permission
@@ -222,16 +224,27 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     mainWindow.show();
     return mainWindow;
   }
-  const state = restoreWindow((await store().read<{ window?: unknown }>())?.window, screen.getAllDisplays().map(d => d.workArea));
+  const saved = await store().read<{ window?: unknown; surfaceStyle?: unknown; themeSource?: unknown }>();
+  const state = restoreWindow(saved?.window, screen.getAllDisplays().map(d => d.workArea));
   if (owner !== hub || generation !== hubWindow.generation) return undefined;
+  const savedTheme = parseDesktopThemeSource(saved?.themeSource);
+  if (savedTheme && nativeTheme.themeSource !== savedTheme) nativeTheme.themeSource = savedTheme;
+  const initialStyle: DesktopSurfaceStyle = saved?.surfaceStyle === "liquid-glass" ? "liquid-glass" : "default";
+  const initialVibrancy = liquidGlassVibrancy(nativeTheme.shouldUseDarkColors);
+  const initialBackground = initialStyle === "liquid-glass" ? "#00000000" : windowBackground();
   const current = new BrowserWindow({
     ...DEFAULT_WINDOW,
     ...state,
     show: false,
     title: "Persona",
     autoHideMenuBar: true,
-    backgroundColor: windowBackground(),
-    ...(process.platform === "darwin" ? { transparent: true, titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 14, y: 19 }, visualEffectState: "active" as const } : {}),
+    backgroundColor: initialBackground,
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset" as const,
+      trafficLightPosition: { x: 14, y: 19 },
+      ...(initialStyle === "liquid-glass" ? { vibrancy: initialVibrancy } : {}),
+      visualEffectState: "active" as const,
+    } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       contextIsolation: true,
@@ -249,7 +262,14 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     },
   });
   mainWindow = current;
-  let surfaceStyle: DesktopSurfaceStyle = "default";
+  installHubBadgeReset(current, () => mainWindow, setBadge);
+  let surfaceStyle: DesktopSurfaceStyle = initialStyle;
+  if (process.platform === "darwin") {
+    seedMacSurfaceState(current, {
+      vibrancy: initialStyle === "liquid-glass" ? initialVibrancy : null,
+      background: initialBackground,
+    });
+  }
   const readWindowChrome = (): DesktopWindowChrome => ({
     unifiedTitlebar: process.platform === "darwin",
     fullScreen: !current.isDestroyed() && current.isFullScreen(),
@@ -260,11 +280,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   };
   current.on("enter-full-screen", publishChrome);
   current.on("leave-full-screen", publishChrome);
-  current.on("focus", publishChrome);
-  current.on("blur", publishChrome);
   const onThemeUpdated = () => {
     if (current.isDestroyed()) return;
-    if (surfaceStyle === "liquid-glass") applySurfaceStyle(current, surfaceStyle);
+    if (process.platform === "darwin") applySurfaceStyle(current, surfaceStyle);
     else current.setBackgroundColor(windowBackground());
   };
   nativeTheme.on("updated", onThemeUpdated);
@@ -318,9 +336,11 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     setSurfaceStyle: style => {
       surfaceStyle = style;
       applySurfaceStyle(current, style);
+      void store().update({ surfaceStyle: style });
     },
     setThemeSource: theme => {
       applyDesktopThemeSource(nativeTheme, theme, () => applySurfaceStyle(current, surfaceStyle));
+      void store().update({ themeSource: theme });
     },
   });
   const save = () => {
@@ -376,8 +396,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
 
 async function showSetup(): Promise<void> {
   if (quitting) return;
-  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isSettings = Boolean(mainWindow && !mainWindow.isDestroyed());
+  if (!isSettings) setBadge(undefined, 0);
+  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isRecovery = !isSettings && connectionFailed && Boolean(hub);
   const bounds = isSettings
     ? { width: 760, height: 560, minWidth: 640, minHeight: 480 }

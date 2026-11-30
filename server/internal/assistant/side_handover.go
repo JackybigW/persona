@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +34,7 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 	away := map[string]bool{}       // each live side conversation is asked after once
 	for _, t := range s.todosOf(ctx, "*") {
 		v := t.Supervision
-		if v == nil || t.DoneAt != nil {
+		if v == nil || t.closedForGood() {
 			continue
 		}
 		side := v.Supervisor
@@ -51,7 +50,7 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 			s.handOverSideTask(ctx, t, side, cfg.Main, status)
 			continue
 		}
-		if v.state(t) != reviewPending || now.Sub(v.UpdatedAt) < sideReviewAfter {
+		if t.DoneAt != nil || v.state(t) != reviewPending || now.Sub(v.UpdatedAt) < sideReviewAfter {
 			continue
 		}
 		if _, asked := away[side]; !asked {
@@ -70,7 +69,7 @@ func (s *Service) handOverArchivedSide(ctx context.Context, id string) {
 		return
 	}
 	for _, t := range s.todosOf(ctx, "*") {
-		if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != id {
+		if t.closedForGood() || t.Supervision == nil || t.Supervision.Supervisor != id {
 			continue
 		}
 		s.handOverSideTask(ctx, t, id, cfg.Main, "archived")
@@ -176,7 +175,7 @@ func sideRuntimeInventoryReady(id string, list []proto.Session) bool {
 func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason string) {
 	s.reviewDismissals.actions.acquire(t.ID)
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		return cur.DoneAt == nil
+		return !cur.closedForGood()
 	}, func(v *Supervision) bool {
 		if v.Supervisor != side {
 			return false
@@ -204,7 +203,7 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 		}
 	}
 	s.sideHandoverNotice(ctx, t, side, to, reason)
-	if cur, ok := s.todoNow(t.ID); ok && v.state(cur) == reviewPending {
+	if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && v.state(cur) == reviewPending {
 		detail := "派出它的对话已不存在，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
 		if reason == "archived" {
 			detail = "派出它的对话已归档，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
@@ -213,7 +212,8 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 	}
 }
 
-// sideHandoverNotice writes a one-time notice into main chat's feed and pushes the owner explaining why the task moved.
+// sideHandoverNotice writes a one-time notice into main chat's feed and records an internal relay
+// so main chat knows why the task moved without pushing internal supervision housekeeping to the owner.
 func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reason string) {
 	cfg := s.settings(ctx)
 	l := s.lang(ctx)
@@ -233,15 +233,16 @@ func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reas
 	if !fresh {
 		return
 	}
-	s.deliver(Notification{
-		ID:        "ntf_side_handover_" + t.ID + "_" + side,
-		Kind:      assistantwire.NotifyPush,
-		Level:     assistantwire.LevelP1,
-		DeviceID:  cfg.MachineID,
-		SessionID: to,
-		Title:     title,
-		Body:      body,
-	})
+	if _, ok := s.keepRelayLater(to, relayMsg{
+		From:      "side_handover",
+		FromTitle: title,
+		Tool:      "side_handover",
+		Text:      body,
+		At:        time.Now().UTC(),
+		Internal:  true,
+	}); ok {
+		s.publish(ctx)
+	}
 }
 
 // handOverReview makes conversation to (the main one) the supervisor of task t, which waited for side conversation
@@ -282,9 +283,7 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 func (s *Service) signalHandedOverReview(todoID, to, key, detail string) {
 	g := superviseSignal{Todo: todoID, Kind: sigReview, Key: key, Recipient: to, Detail: detail}
 	s.supervise.mu.Lock()
-	if s.supervise.sent[g.id()] == g.Key {
-		delete(s.supervise.sent, g.id())
-	}
+	s.supervise.forgetToldLocked(g)
 	s.supervise.mu.Unlock()
 	s.signal(g)
 }

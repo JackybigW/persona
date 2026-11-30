@@ -33,6 +33,13 @@ const admissionSettingsKey = "assistant.admission"
 // the setting, per machine, without naming any machine in code.
 const (
 	admissionLoadPerCore = 4.0
+	// admissionMaxSwapPercent is the swap line (#16757): a computer whose swap is at least this full while less than
+	// admissionSwapFreeShare of its memory is available takes no new Agent. Past physical memory a machine does not slow
+	// down evenly, it falls off a cliff (every build an Agent starts swaps), and the load line only sees that once load1
+	// is far past it. The memory condition keeps a computer whose swap holds stale pages but whose memory is free (a
+	// long-running Linux box) admitting.
+	admissionMaxSwapPercent = 80.0
+	admissionSwapFreeShare  = 4 // the swap line applies while available memory is under total / 4
 	// admissionDirectionCap is the code default every direction falls back to when neither direction_cap_by_direction
 	// nor direction_cap_by_project names it. The counts are taken per supervising conversation, so the default must fit
 	// the busiest charter direction (the main product line's charter is 8); narrower lines are configured per direction.
@@ -61,6 +68,9 @@ type AdmissionSettings struct {
 	Enabled *bool `json:"enabled,omitempty"`
 	// LoadPerCore refuses when load1 exceeds cores times this (4 by default).
 	LoadPerCore *float64 `json:"load_per_core,omitempty"`
+	// MaxSwapPercent refuses when swap is at least this percent used (80 by default) while less than a quarter of the
+	// memory is available. Values outside (0, 100] keep the default; a computer reporting no swap skips the line.
+	MaxSwapPercent *float64 `json:"max_swap_percent,omitempty"`
 	// DirectionCap is the most running execution Agents one direction may have (8 by default). DirectionCapByDirection
 	// overrides it for one supervising conversation id or the direction's displayed name, and DirectionCapByProject for
 	// a knowledge-base project slug; the direction map wins over the project map.
@@ -112,6 +122,7 @@ type MachineAdmission struct {
 	MinMemoryBytes *int64   `json:"min_memory_bytes,omitempty"`
 	MaxClaudeProcs *int     `json:"max_claude_procs,omitempty"`
 	LoadPerCore    *float64 `json:"load_per_core,omitempty"`
+	MaxSwapPercent *float64 `json:"max_swap_percent,omitempty"`
 }
 
 // admissionLimits is the resolved line for one start decision.
@@ -119,6 +130,7 @@ type admissionLimits struct {
 	minMemory    int64
 	maxProcs     int
 	loadPerCore  float64
+	maxSwap      float64 // percent
 	directionCap int
 	// group is the launcher group of the start's launcher; grouped is false when none names it (no launcher line).
 	group   LauncherGroup
@@ -128,6 +140,47 @@ type admissionLimits struct {
 // withLauncher adds the launcher line of the start's launcher (already resolved by startLauncher) to lim.
 func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) admissionLimits {
 	lim.group, lim.grouped = cfg.launcherGroup(launcher)
+	return lim
+}
+
+// withPoolLimit applies an execution pool's max_concurrent_tasks cap as a synthetic launcher group when no explicit
+// admission launcher_group already governs this start, letting pool saturation reuse claimIfAllowed and TaskQueue.
+func (s *Service) withPoolLimit(ctx context.Context, lim admissionLimits, poolID, launcher string) admissionLimits {
+	if lim.grouped || strings.TrimSpace(poolID) == "" {
+		return lim
+	}
+	ep, ok := s.lookupEffectivePool(ctx, poolID)
+	if !ok || ep.config.Kind != proto.ExecutionPoolNode || ep.config.MaxConcurrentTasks <= 0 {
+		return lim
+	}
+	var launchers []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !strings.Contains(name, " ") {
+			for _, existing := range launchers {
+				if existing == name {
+					return
+				}
+			}
+			launchers = append(launchers, name)
+		}
+	}
+	for _, c := range poolCandidates(ep.config) {
+		add(c.Launcher)
+		if c.Launcher == "" {
+			add(c.Spec.Runtime)
+		}
+	}
+	add(launcher)
+	if len(launchers) == 0 {
+		return lim
+	}
+	lim.grouped = true
+	lim.group = LauncherGroup{
+		Name:      "pool:" + ep.config.ID.String(),
+		Launchers: launchers,
+		Cap:       ep.config.MaxConcurrentTasks,
+	}
 	return lim
 }
 
@@ -193,6 +246,14 @@ func positiveOrFloat(v *float64, def float64) float64 {
 	return def
 }
 
+// percentOr is v when it is a percentage in (0, 100], def otherwise.
+func percentOr(v *float64, def float64) float64 {
+	if v != nil && *v > 0 && *v <= 100 {
+		return *v
+	}
+	return def
+}
+
 // limitsFor resolves the lines for machineID and the starting task's direction and project.
 func (s *Service) limitsFor(ctx context.Context, machineID, direction, project string, cfg AdmissionSettings) admissionLimits {
 	hubMachine := s.settings(ctx).MachineID
@@ -208,10 +269,13 @@ func (s *Service) limitsFor(ctx context.Context, machineID, direction, project s
 	}
 	directionCap := s.directionCap(ctx, direction, project, cfg)
 	loadPerCore := positiveOrFloat(cfg.LoadPerCore, admissionLoadPerCore)
+	maxSwap := percentOr(cfg.MaxSwapPercent, admissionMaxSwapPercent)
 	if over, ok := cfg.Machines[machineID]; ok {
 		loadPerCore = positiveOrFloat(over.LoadPerCore, loadPerCore)
+		maxSwap = percentOr(over.MaxSwapPercent, maxSwap)
 	}
-	return admissionLimits{minMemory: minMemory, maxProcs: maxProcs, loadPerCore: loadPerCore, directionCap: directionCap}
+	return admissionLimits{minMemory: minMemory, maxProcs: maxProcs, loadPerCore: loadPerCore, maxSwap: maxSwap,
+		directionCap: directionCap}
 }
 
 // directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
@@ -249,6 +313,10 @@ type admissionMachineFacts struct {
 	cores     int
 	load1     *float64 // nil: the node did not report a load average (e.g. Windows), so the load condition is skipped
 	available int64
+	memTotal  int64
+	// swapUsed and swapTotal are the swap reading; swapTotal 0 means none to judge (no swap configured, a platform
+	// that cannot read it, or a reading out of range), so the swap condition is skipped
+	swapUsed, swapTotal int64
 	// claudeProcs nil: the node did not report a count, so the process condition is skipped; replaced by the fleet's
 	// working-session count when a snapshot exists
 	claudeProcs *int
@@ -279,12 +347,19 @@ func (s *Service) machineFacts(machineID string) (facts admissionMachineFacts, m
 	if sample.MemTotal <= 0 || sample.MemUsed < 0 || sample.MemUsed > sample.MemTotal {
 		return admissionMachineFacts{}, true, admissionMessage("assistant-tasks.admission_memory_ambiguous")
 	}
-	return admissionMachineFacts{
+	facts = admissionMachineFacts{
 		cores:       m.System.Cores,
 		load1:       sample.Load, // nil on nodes without a load average, such as Windows: the load check skips it
 		available:   sample.MemTotal - sample.MemUsed,
+		memTotal:    sample.MemTotal,
 		claudeProcs: sample.ClaudeProcs,
-	}, true, nil
+	}
+	// Unlike memory, swap is optional: a computer without swap, or a reading that makes no sense, skips the swap line
+	// rather than failing admission.
+	if sample.SwapTotal > 0 && sample.SwapUsed >= 0 && sample.SwapUsed <= sample.SwapTotal {
+		facts.swapUsed, facts.swapTotal = sample.SwapUsed, sample.SwapTotal
+	}
+	return facts, true, nil
 }
 
 // workingSessions counts a machine's sessions the fleet last saw working a turn. ok is false only when the fleet has no
@@ -344,6 +419,12 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionMessage("assistant-tasks.admission_memory", i18n.Args{
 			"available": humanBytes(facts.available), "limit": humanBytes(lim.minMemory)}))
 	}
+	if facts.swapTotal > 0 && float64(facts.swapUsed)*100 >= lim.maxSwap*float64(facts.swapTotal) &&
+		facts.available < facts.memTotal/admissionSwapFreeShare {
+		hit(admissionMessage("assistant-tasks.admission_swap", i18n.Args{
+			"percent": int(facts.swapUsed * 100 / facts.swapTotal), "used": humanBytes(facts.swapUsed),
+			"total": humanBytes(facts.swapTotal), "available": humanBytes(facts.available)}))
+	}
 	// The line bounds agents actually working a turn, not OS processes: a session that finished, parks or stays idle
 	// keeps its claude process alive for hours, and counting those fills the machine while nothing runs. The fleet's
 	// last session snapshot says how many sessions are working; only when it has no snapshot for this machine (the
@@ -362,8 +443,20 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	return first
 }
 
+// hasExplicitRecommendMinMemory reports whether machineID has a hub or per-machine minimum memory line that
+// automatic selection must respect instead of raising to the generic 4 GiB recommendation floor.
+func (s *Service) hasExplicitRecommendMinMemory(ctx context.Context, machineID string, cfg AdmissionSettings) bool {
+	if hubMachine := s.settings(ctx).MachineID; hubMachine != "" && machineID == hubMachine {
+		return true
+	}
+	if over, ok := cfg.Machines[machineID]; ok && over.MinMemoryBytes != nil && *over.MinMemoryBytes > 0 {
+		return true
+	}
+	return false
+}
+
 // recommendMachine names the reachable computer best able to take work now: fresh metrics, every machine line
-// passing (including at least 4 GiB available memory), lowest working-to-slot ratio
+// passing (including at least 4 GiB available memory unless the hub or per-machine floor applies), lowest working-to-slot ratio
 // ((working_agents + claims) / (available_memory / 2.5 GiB)), breaking ties toward more available memory and then
 // lower load1-per-core. except and the optional suitable filter narrow the field.
 func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool) (Device, bool) {
@@ -403,7 +496,7 @@ func (s *Service) recommendMachine(ctx context.Context, except string, suitable 
 			continue
 		}
 		lim := s.limitsFor(ctx, d.ID, "", "", cfg)
-		if lim.minMemory < recommendMinMemoryBytes {
+		if !s.hasExplicitRecommendMinMemory(ctx, d.ID, cfg) && lim.minMemory < recommendMinMemoryBytes {
 			lim.minMemory = recommendMinMemoryBytes
 		}
 		s.admission.mu.Lock()
@@ -471,15 +564,18 @@ func (s *Service) rerouteTarget(ctx context.Context, t *PlanTask) (Device, bool)
 		return Device{}, false
 	}
 	return s.recommendMachine(ctx, t.Machine, func(alt Device) bool {
-		if t.Role == roleLeader && s.isWorkMachine(alt.ID) {
-			placementOf(ctx).hit(alt.ID, "leader_work_machine", nil)
-			return false
-		}
 		// A reroute must land where the task's launcher can actually run, or fitTaskLauncher later turns a detour into a
 		// hard failure on a machine the plan never named.
 		if !s.launcherOn(ctx, alt.ID, s.startLauncher(ctx, t.Launcher)) {
 			placementOf(ctx).hit(alt.ID, "launcher_missing", nil)
 			return false
+		}
+		if t.scratchWorkspace() {
+			if !alt.ScratchWorkspace {
+				placementOf(ctx).hit(alt.ID, "scratch_unsupported", nil)
+				return false
+			}
+			return true
 		}
 		return s.taskDirectoryExists(ctx, alt.ID, rehome(t.Cwd, from, alt))
 	})
@@ -499,7 +595,11 @@ func (s *Service) reroutePlanTask(ctx context.Context, t *PlanTask, from, alt De
 	t.Reroute = &reroute
 	t.Reroute.ToMachine = firstNonEmpty(alt.Name, alt.ID)
 	t.Reroute.Reason = note
-	t.Machine, t.Cwd = alt.ID, rehome(t.Cwd, from, alt)
+	if t.scratchWorkspace() {
+		t.Machine, t.Cwd, t.WorkspaceResolved = alt.ID, "", nil
+	} else {
+		t.Machine, t.Cwd = alt.ID, rehome(t.Cwd, from, alt)
+	}
 	t.noteWhy(note)
 }
 
@@ -564,14 +664,22 @@ func (s *Service) admissionRefused(ctx context.Context, machineID, direction str
 // phone confirmation card so the user is never asked to approve a start that will be refused. launcher is the one the
 // start runs (startLauncher already applied).
 func (s *Service) checkAgentStart(ctx context.Context, machineID, launcher string) error {
-	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher}, placementPreflight)
+	return s.checkAgentStartInPool(ctx, machineID, launcher, "")
+}
+
+func (s *Service) checkAgentStartInPool(ctx context.Context, machineID, launcher, pool string) error {
+	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementPreflight)
 	return err
 }
 
 // admitAgentStart re-checks the (possibly rerouted) target and atomically reserves its machine slot. The release runs
 // when the tool call ends, after the start attempt. A full launcher group refuses it at once: a tool call cannot wait in the admission queue.
 func (s *Service) admitAgentStart(ctx context.Context, machineID, launcher string) (func(), error) {
-	return s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher}, placementReserve)
+	return s.admitAgentStartInPool(ctx, machineID, launcher, "")
+}
+
+func (s *Service) admitAgentStartInPool(ctx context.Context, machineID, launcher, pool string) (func(), error) {
+	return s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementReserve)
 }
 
 // claimIfAllowed evaluates every line against the current claims and, only when they all pass, reserves one slot on

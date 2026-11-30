@@ -62,6 +62,26 @@ func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	return newServiceOn(t, f, st), f
 }
 
+func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
+	s := New(Options{Hub: newFakeHub()})
+	ctx := t.Context()
+	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.feedItems(ctx, "conv1", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != earlier.ID || items[1].ID != later.ID {
+		t.Fatalf("feed = %+v, want plan %s before task %s", items, earlier.ID, later.ID)
+	}
+}
+
 func planArgs(readonly bool) json.RawMessage {
 	permission := "bypassPermissions"
 	if readonly {
@@ -166,6 +186,7 @@ func TestTaskReceipt(t *testing.T) {
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
+	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor", "fix/login", "fix/login", "abc", "abc")
 	turn := func(status, text string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text,
 			UpdatedAt: time.Now()})
@@ -1650,9 +1671,10 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	idle := snapshotPlan(proto.Session{Plan: &proto.PlanInfo{Done: 2, Total: 2, At: planAt}})
 	golden(t, "assistant_snapshot.plan", prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "UTC",
-		Unread:  []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
-		Working: []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
-		Tasks:   []prompts.SnapshotTask{planned, older, newer, none}}))
+		// An agent's row carries its plan; finished-unread agents have no rows (#16606), so this one awaits a reply.
+		Awaiting: []prompts.SnapshotAgent{{Label: "整理文档", Machine: "mac-a", Session: "a9b8c7d6", Plan: idle}},
+		Working:  []prompts.SnapshotAgent{{Label: "修横屏崩溃", Plan: planned.Plan}, {Label: "没有计划"}},
+		Tasks:    []prompts.SnapshotTask{planned, older, newer, none}}))
 }
 
 // Don't Start on a card that is no longer open (withdrawn by its conversation, or started meanwhile) answers 200 with

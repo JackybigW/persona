@@ -119,22 +119,31 @@ func (r *Registry) autoConfirmPolicies() []AutoConfirmPolicy {
 // that goes by the status (tools, the inbox, the archive) leaves them alone without knowing about the switch.
 var switchedOff sync.Map
 
+// comparableConnector reports whether c can safely be used as a map key or compared with == without panicking.
+// reflect.Value.Comparable inspects dynamic interface fields as well as static types.
+func comparableConnector(c Connector) bool {
+	return c != nil && reflect.ValueOf(c).Comparable()
+}
+
 // SetEnabled switches a connector on or off. Off, it does not run (its Run and Watch are cancelled), offers no tools
 // and brings nothing into the inbox or the knowledge base, and its status is StateDisabled; on, it starts again.
 // Signing in and out (Login) still work while it is off. The hub keeps the choice (it calls this before Start).
 func (r *Registry) SetEnabled(id string, on bool) error {
-	c := r.Get(id)
+	r.mu.Lock()
+	c := r.currentLocked(id)
 	if c == nil {
+		r.mu.Unlock()
 		return fmt.Errorf("no connector %q", id)
 	}
-	if !reflect.TypeOf(c).Comparable() {
-		return fmt.Errorf("connector %q cannot be switched off (not comparable)", id)
+	if err := CheckSwitch(c); err != nil {
+		r.mu.Unlock()
+		return err
 	}
-	r.mu.Lock()
 	var cancel context.CancelFunc
 	if on {
 		delete(r.off, id)
 		switchedOff.Delete(c)
+		r.startOneLocked(c)
 	} else {
 		r.off[id] = true
 		switchedOff.Store(c, true)
@@ -145,8 +154,13 @@ func (r *Registry) SetEnabled(id string, on bool) error {
 	if cancel != nil {
 		cancel()
 	}
-	if on {
-		r.startOne(c)
+	return nil
+}
+
+// CheckSwitch reports whether the registry can apply a connector's main switch.
+func CheckSwitch(c Connector) error {
+	if !comparableConnector(c) {
+		return fmt.Errorf("connector %q cannot be switched off (not comparable)", c.ID())
 	}
 	return nil
 }
@@ -155,7 +169,15 @@ func (r *Registry) SetEnabled(id string, on bool) error {
 func (r *Registry) StartOff(id string) {
 	r.mu.Lock()
 	r.off[id] = true
+	if c := r.currentLocked(id); comparableConnector(c) {
+		switchedOff.Store(c, true)
+	}
+	cancel := r.stop[id]
+	delete(r.stop, id)
 	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Enabled says whether a connector is switched on (every one is, until SetEnabled says otherwise).
@@ -179,19 +201,15 @@ var feedCaps = map[Feed]Capability{FeedArchive: CapArchive, FeedInbox: CapInbox}
 
 // SetFeed turns one of a connector's feeds on or off. The hub keeps the choice (it calls this before Start).
 func (r *Registry) SetFeed(id string, f Feed, on bool) error {
-	c := r.Get(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.currentLocked(id)
 	if c == nil {
 		return fmt.Errorf("no connector %q", id)
 	}
-	cp, ok := feedCaps[f]
-	if !ok {
-		return fmt.Errorf("no feed %q", f)
+	if err := CheckFeed(c, f); err != nil {
+		return err
 	}
-	if !c.Manifest().Has(cp) && !(f == FeedInbox && c.Manifest().InboxSwitch) {
-		return fmt.Errorf("%s has no %s", c.Name(), cp)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if on {
 		delete(r.feedsOff[id], f)
 	} else {
@@ -203,11 +221,34 @@ func (r *Registry) SetFeed(id string, f Feed, on bool) error {
 	return nil
 }
 
+// CheckFeed reports whether the connector offers the requested feed switch.
+func CheckFeed(c Connector, f Feed) error {
+	cp, ok := feedCaps[f]
+	if !ok {
+		return fmt.Errorf("no feed %q", f)
+	}
+	m := c.Manifest()
+	if !m.Has(cp) && !(f == FeedInbox && m.InboxSwitch) {
+		return fmt.Errorf("%s has no %s", c.Name(), cp)
+	}
+	return nil
+}
+
 // Feeds says whether a connector's feed is on (every one is, until SetFeed says otherwise).
 func (r *Registry) Feeds(id string, f Feed) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return !r.feedsOff[id][f]
+}
+
+// currentLocked is the connector currently registered under id, or nil. Callers hold r.mu.
+func (r *Registry) currentLocked(id string) Connector {
+	for _, c := range r.list {
+		if c.ID() == id {
+			return c
+		}
+	}
+	return nil
 }
 
 // Add registers a connector; its ID must be new and look like one, its manifest pass Check.
@@ -220,13 +261,16 @@ func (r *Registry) Add(c Connector) error {
 		return err
 	}
 	r.mu.Lock()
-	if slices.ContainsFunc(r.list, func(o Connector) bool { return o.ID() == id }) {
+	if r.currentLocked(id) != nil {
 		r.mu.Unlock()
 		return fmt.Errorf("connector %q is registered twice", id)
 	}
 	r.list = append(r.list, c)
+	if r.off[id] && comparableConnector(c) {
+		switchedOff.Store(c, true)
+	}
+	r.startOneLocked(c) // added after Start (a plugin installed or switched on): it runs at once, unless switched off
 	r.mu.Unlock()
-	r.startOne(c) // added after Start (a plugin installed or switched on): it runs at once, unless switched off
 	return nil
 }
 
@@ -241,12 +285,12 @@ func (r *Registry) Remove(id string) {
 	}
 	c := r.list[i]
 	r.list = slices.Delete(r.list, i, i+1)
+	if comparableConnector(c) {
+		switchedOff.Delete(c)
+	}
 	cancel := r.stop[id]
 	delete(r.stop, id)
 	r.mu.Unlock()
-	if reflect.TypeOf(c).Comparable() {
-		switchedOff.Delete(c)
-	}
 	if cancel != nil {
 		cancel()
 	}
@@ -332,7 +376,7 @@ func (r *Registry) ForAgents(name string) bool {
 
 // StatusOf is a connector's status: StateDisabled when the user switched it off; one without a status is always ok.
 func StatusOf(ctx context.Context, c Connector) Status {
-	if c != nil && reflect.TypeOf(c).Comparable() {
+	if comparableConnector(c) {
 		if _, off := switchedOff.Load(c); off {
 			return Status{State: StateDisabled}
 		}
@@ -470,6 +514,22 @@ func result(text string, err error) proto.ToolResult {
 	return proto.TextResult(err.Error(), true)
 }
 
+// Connector configuration sources reported on Info.ConfigSource (GET /api/v1/connectors).
+const (
+	// ConfigSourceHubConfig is a hub-side connector configured in manager.json.
+	ConfigSourceHubConfig = "hub_config"
+	// ConfigSourceExtension is a connector managed through an extension's own settings UI.
+	ConfigSourceExtension = "extension"
+)
+
+// Connector authentication modes reported on Info.AuthMode (GET /api/v1/connectors).
+const (
+	// AuthModeAccount indicates the connector has an account/sign-in authentication model.
+	AuthModeAccount = "account"
+	// AuthModeNone indicates the connector runs without account sign-in (for example public/read-only tools).
+	AuthModeNone = "none"
+)
+
 // Info is one connector as GET /api/v1/connectors lists it.
 type Info struct {
 	ID            string     `json:"id"`
@@ -492,6 +552,10 @@ type Info struct {
 	Inbox   *bool `json:"inbox,omitempty"`
 	// Options are its own settings (Options), as it gives them.
 	Options json.RawMessage `json:"options,omitempty"`
+	// ConfigSource reports where this connector is configured ("hub_config" or "extension"). Omitted by older hubs.
+	ConfigSource string `json:"config_source,omitempty"`
+	// AuthMode reports whether this connector uses account sign-in ("account") or runs accountless ("none"). Omitted by older hubs.
+	AuthMode string `json:"auth_mode,omitempty"`
 }
 
 // MachineOnline tells every connector that depends on a computer that machine id just connected.
@@ -508,8 +572,10 @@ func (r *Registry) Infos(ctx context.Context) []Info {
 	out := []Info{}
 	for _, c := range r.All() {
 		st := StatusOf(ctx, c)
+		configSource, authMode := connectorMetadata(c, st)
 		info := Info{ID: c.ID(), Name: DisplayName(ctx, c), Status: st.State, Account: st.Account, Via: st.Via, Error: st.Error, Guide: st.Guide, GuideURL: st.GuideURL, MissingScopes: st.MissingScopes,
-			LastSync: when(st.LastSync), LastEvent: when(st.LastEvent), Capabilities: Capabilities(c), Enabled: r.Enabled(c.ID())}
+			LastSync: when(st.LastSync), LastEvent: when(st.LastEvent), Capabilities: Capabilities(c), Enabled: r.Enabled(c.ID()),
+			ConfigSource: configSource, AuthMode: authMode}
 		if hosts := c.Manifest().Hosts; len(hosts) > 0 {
 			info.Hosts = hosts
 		}
@@ -525,6 +591,30 @@ func (r *Registry) Infos(ctx context.Context) []Info {
 		out = append(out, info)
 	}
 	return out
+}
+
+// connectorMetadata derives baseline config_source and auth_mode for GET /api/v1/connectors.
+// Callers with extension registry metadata (extmgr) refine these using the extension manifest.
+func connectorMetadata(c Connector, st Status) (configSource, authMode string) {
+	if ic, ok := c.(IdentifiedConnector); ok {
+		if ident, has := ic.ExtensionIdentity(); has {
+			if ident.Source == "hub.json" {
+				configSource = ConfigSourceHubConfig
+			} else {
+				configSource = ConfigSourceExtension
+			}
+			if c.Manifest().Has(CapLogin) || strings.TrimSpace(st.Account) != "" || st.State == StateNotSignedIn {
+				authMode = AuthModeAccount
+			} else {
+				authMode = AuthModeNone
+			}
+			return configSource, authMode
+		}
+	}
+	if c.ID() == "imessage" {
+		return ConfigSourceExtension, AuthModeNone
+	}
+	return ConfigSourceHubConfig, AuthModeAccount
 }
 
 func when(t time.Time) *time.Time {

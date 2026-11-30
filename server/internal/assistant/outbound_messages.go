@@ -181,9 +181,9 @@ func (s *Service) auditedMessage(ctx context.Context, source, target, text, send
 	if saveErr := st.SetSentAsUserOutcome(saveCtx, id, outcome); saveErr != nil {
 		return false, fmt.Errorf("delivery may have occurred; audit %d is pending; inspect before retrying: %w", id, saveErr)
 	}
-	state = "delivered"
+	state = db.SendStateDelivered
 	if err != nil {
-		state = "unknown" // even a known failure needs a deliberate, manual retry
+		state = db.SendStateUnknown // even a known failure needs a deliberate, manual retry
 	}
 	if settleErr := st.SettleSend(saveCtx, attempt, state); settleErr != nil {
 		return false, fmt.Errorf("delivery may have occurred; inspect audit %d before retrying: %w", id, settleErr)
@@ -284,7 +284,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		now := time.Now().UTC()
 		a.ID, a.Kind = "ix_"+randomHex(6), "card"
 		res, err := s.ask(ctx, proto.Interaction{ID: a.ID, MachineID: machine, SessionID: session,
-			Kind: proto.IxPermission, ToolName: "message_send", Summary: i18n.T(s.lang(ctx), "assistant-outbound.send_confirm",
+			Kind: proto.IxPermission, ToolName: "message_send", SessionTitle: "Persona",
+			OutwardWrite: true, DecisionClass: proto.DecisionOutward,
+			Summary: i18n.T(s.lang(ctx), "assistant-outbound.send_confirm",
 				i18n.Args{"channel": in.Channel, "target": in.Target, "identity": i18n.T(s.lang(ctx), "assistant-outbound."+identity), "text": in.Text}),
 			CreatedAt: now, ExpiresAt: now.Add(settingCardWait)})
 		if err != nil {

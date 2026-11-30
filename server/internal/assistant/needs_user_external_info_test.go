@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -182,10 +183,12 @@ func TestPRStatusChangesDuringNeedsUserWakeWithoutMutatingCard(t *testing.T) {
 func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	ctx := t.Context()
 	st := &feedbackTestFaultStore{
-		Store: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}},
-		key:   relayKey,
+		feedbackTestBackend: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}},
+		key:                 relayKey,
 	}
 	s, hub, task, posts, updates := setupNeedsUserTaskWithLark(t, st)
+	// The setup turn queued its own Lark report. Drain it before taking the card snapshot for PR feedback.
+	s.sendReports()
 	holdDigest(s)
 	turnPREventsRouteOn(t, s)
 	feedbackTestSendReceipt(hub, agentSendReply{OK: true})
@@ -234,8 +237,8 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 			signals = append(signals, g)
 		}
 	}
-	if len(signals) != 4 {
-		t.Fatalf("want four distinct feedback wakes, got %+v", signals)
+	if len(signals) != 1 {
+		t.Fatalf("want one feedback batch, got %+v", signals)
 	}
 	if len(sentToAgent(hub)) != beforeSends {
 		t.Fatal("PR feedback bypassed the supervisor during an owner decision")
@@ -258,6 +261,10 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 			t.Fatalf("busy supervisor lost the pending feedback %s", g.PREventID)
 		}
 	}
+	source.mu.Lock()
+	source.head = "head-two"
+	source.mu.Unlock()
+	s.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
 
 	supervisor.Status = proto.StatusIdle
 	hub.setSessions("server", supervisor)
@@ -265,6 +272,7 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	s.supervise.last = time.Time{}
 	s.supervise.mu.Unlock()
 	s.sendDigest(ctx)
+	waitForTodoRelayDrain(t, s)
 	var digest string
 	for _, notice := range hub.noticesTo("conv1") {
 		if strings.Contains(notice, "#issuecomment-81") {
@@ -281,12 +289,14 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 			t.Errorf("supervisor digest lost %q: %s", want, digest)
 		}
 	}
-	if n := strings.Count(digest, "signal=needs_user_external_info"); n != 4 {
-		t.Errorf("digest rendered %d external-info events, want 4", n)
+	if n := strings.Count(digest, "signal=needs_user_external_info"); n != 1 {
+		t.Errorf("digest rendered %d external-info events, want 1", n)
 	}
-	if after := todoNow(s, task.ID); !reflect.DeepEqual(after.Supervision, before.Supervision) ||
-		!reflect.DeepEqual(askOf(s, task.ID), beforeAsk) || !reflect.DeepEqual(posts(), beforePosts) || !reflect.DeepEqual(updates(), beforeUpdates) {
-		t.Fatal("PR feedback changed the owner's decision card or supervision round")
+	if after := todoNow(s, task.ID); !reflect.DeepEqual(after.Supervision, before.Supervision) || !reflect.DeepEqual(askOf(s, task.ID), beforeAsk) {
+		t.Fatal("PR feedback changed the owner's decision or supervision round")
+	}
+	if afterPosts, afterUpdates := posts(), updates(); !reflect.DeepEqual(afterPosts, beforePosts) || !reflect.DeepEqual(afterUpdates, beforeUpdates) {
+		t.Fatalf("PR feedback changed Lark cards: posts %d to %d, updates %d to %d", len(beforePosts), len(afterPosts), len(beforeUpdates), len(afterUpdates))
 	}
 	if _, ok := s.todoAsks(ctx)[task.ID]; !ok {
 		t.Fatal("the original decision card is missing from Needs you")
@@ -623,6 +633,15 @@ func TestNeedsUserExternalInfoIdempotentDedupeAcrossSweepsAndRestart(t *testing.
 		return false
 	})
 	countAfterFirst := len(f.notices())
+	signal, ok := s.needsUserExternalInfoSignal(ctx, todoNow(s, todo.ID), superviseSignal{
+		Key: "pr:" + triageNormalizePRURL(url) + ":approved@sha-a", Detail: "PR approved", ExternalSource: url, PRURL: url,
+	}, s.needsUserRoundKey(todoNow(s, todo.ID)))
+	if !ok {
+		t.Fatal("missing approval wake")
+	}
+	waitFor(t, "acknowledged approval wake", func() bool {
+		return todoDeliveryState(t, s, wakeDeliveryKey(signal)) == todoruntime.Acked()
+	})
 
 	// Repeated sweep past deployRecheck with the exact same PR state must NOT emit another wake.
 	s.sweepPRStatuses(ctx, now.Add(deployRecheck+time.Minute))
@@ -643,7 +662,9 @@ func TestNeedsUserExternalInfoIdempotentDedupeAcrossSweepsAndRestart(t *testing.
 		t.Fatal(err)
 	}
 	reloadedTodo := todoNow(reloaded, todo.ID)
-	reloaded.emitNeedsUserExternalInfo(ctx, reloadedTodo, url, "PR "+url+" was approved (checks: success).", "pr:"+triageNormalizePRURL(url)+":approved@sha-a")
+	if err := reloaded.enqueueTodoWake(ctx, signal); err != nil {
+		t.Fatal(err)
+	}
 	reloaded.sendDigest(ctx)
 	if len(nextHub.notices()) != 0 {
 		t.Fatalf("restarted service emitted duplicate wake for already-delivered signal key: %q", nextHub.notices())

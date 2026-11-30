@@ -194,7 +194,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	h := l.h
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true}
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -203,11 +203,6 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	}
 	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember()}
 	out.Assistant.Machines = h.machineIDs()
-	for _, id := range out.Assistant.Machines {
-		if h.machineIsWork(id) {
-			out.Assistant.WorkMachines = append(out.Assistant.WorkMachines, id)
-		}
-	}
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
 	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
@@ -260,6 +255,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version,
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
 					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
+					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory)})
 			}
 			d := &h.devices
@@ -275,7 +271,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
 			for _, ix := range h.pendingInteractions() {
-				if cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
+				// A manager reconnects authoritative operations; display copies belong only in app snapshots.
+				if ix.MirrorOf == "" && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 					list = append(list, ix)
 				}
 			}
@@ -299,7 +296,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		}
 		list := []proto.Interaction{}
 		for _, ix := range h.pendingInteractions() {
-			if (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
+			// A manager reconnects authoritative operations; display copies belong only in app snapshots.
+			if ix.MirrorOf == "" && (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 				list = append(list, ix)
 			}
 		}
@@ -422,9 +420,10 @@ func (h *Hub) appTool(ctx context.Context, from, app string, params json.RawMess
 	return json.Marshal(proto.TextResult(res, false))
 }
 
-// snapshotFrom keeps what manager from reported (manager.snapshot) for the hub's own features.
-func (l assistantLink) snapshotFrom(_ context.Context, from string, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
+// keepSnapshot keeps what a manager reported (manager.snapshot) for the hub's own features.
+func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
 	h := l.h
+	from := c.managerID()
 	a := h.assistantOf(from)
 	views := make(map[string]assistantwire.SessionView, len(s.Sessions))
 	for _, v := range s.Sessions {
@@ -440,6 +439,7 @@ func (l assistantLink) snapshotFrom(_ context.Context, from string, s assistantw
 	if s.Profile != nil {
 		a.profile = s.Profile
 	}
+	c.extensionOwnerProfile.Store(s.Profile)
 	a.mu.Unlock()
 	// The hub keeps one profile as its own (assistant_profile.go): the assistant it starts.
 	if s.Profile != nil && !jsonSame(oldProfile, s.Profile) && from == assistantwire.AssistantID {
@@ -455,28 +455,22 @@ func (l assistantLink) snapshotFrom(_ context.Context, from string, s assistantw
 // ---- on the bus: what the assistant calls ----
 
 func init() {
-	for _, method := range []string{assistantwire.MethodDevice, assistantwire.MethodDeviceRetire} {
-		handleBus(method, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-			var p assistantwire.DeviceCall
-			if err := json.Unmarshal(params, &p); err != nil {
-				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: method + ": " + err.Error()}
-			}
-			if method == assistantwire.MethodDeviceRetire && p.Method != nodeproto.StopIfIdle {
-				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "device.retire requires session.stop_if_idle"}
-			}
-			// A manager acts only on its own machines (ownership.go deviceCallAllowed); the list of them is its own too.
-			if err := h.deviceCallAllowed(c.managerID(), p); err != nil {
-				return nil, err
-			}
-			out, err := assistantLink{h}.deviceCallFrom(ctx, c.managerID(), p)
-			return out, busCodedError(err)
-		})
-	}
-	handleBus(assistantwire.MethodApp, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var p assistantwire.AppCall
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: assistantwire.MethodApp + ": " + err.Error()}
+	deviceCall := func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
+		// A manager acts only on its own machines (ownership.go deviceCallAllowed); the list of them is its own too.
+		if err := h.deviceCallAllowed(c.managerID(), p); err != nil {
+			return nil, err
 		}
+		out, err := assistantLink{h}.deviceCallFrom(ctx, c.managerID(), p)
+		return out, busCodedError(err)
+	}
+	handleTypedBus(assistantwire.DeviceMethod, assistantwire.MethodDevice+": ", deviceCall)
+	handleTypedBus(assistantwire.DeviceRetireMethod, assistantwire.MethodDeviceRetire+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
+		if p.Method != nodeproto.StopIfIdle {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "device.retire requires session.stop_if_idle"}
+		}
+		return deviceCall(h, ctx, c, p)
+	})
+	handleTypedBus(assistantwire.AppMethod, assistantwire.MethodApp+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.AppCall) (json.RawMessage, error) {
 		if p.TimeoutMS > 0 { // the assistant stops waiting then: so does the hub (a model call)
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
@@ -511,12 +505,8 @@ func init() {
 		}
 		return notifyAnswer(out), nil
 	})
-	handleBus(assistantwire.MethodSnapshot, func(h *Hub, ctx context.Context, c *busConn, params json.RawMessage) (any, error) {
-		var s assistantwire.Snapshot
-		if err := json.Unmarshal(params, &s); err != nil {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: assistantwire.MethodSnapshot + ": " + err.Error()}
-		}
-		res, err := assistantLink{h}.snapshotFrom(ctx, c.managerID(), s)
+	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, _ context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
+		res, err := assistantLink{h}.keepSnapshot(c, s)
 		return res, busCodedError(err)
 	})
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
@@ -597,20 +587,19 @@ func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hell
 		}
 	}
 	hello.Assistant.Machines = own
-	hello.Assistant.WorkMachines = slices.DeleteFunc(slices.Clone(hello.Assistant.WorkMachines), func(mid string) bool { return !slices.Contains(own, mid) })
-	eligible := slices.DeleteFunc(slices.Clone(own), func(mid string) bool { return h.machineIsWork(mid) })
-	if !slices.Contains(eligible, hello.Assistant.MachineID) {
+	hello.Assistant.WorkMachines = nil
+	if !slices.Contains(own, hello.Assistant.MachineID) {
 		hello.Assistant.MachineID = ""
 		for _, m := range h.machinesNow() {
-			if slices.Contains(eligible, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
+			if slices.Contains(own, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
 				hello.Assistant.MachineID = m.cfg.ID
 				if m.cfg.Kind == "local" {
 					break
 				}
 			}
 		}
-		if hello.Assistant.MachineID == "" && len(eligible) > 0 {
-			hello.Assistant.MachineID = eligible[0]
+		if hello.Assistant.MachineID == "" && len(own) > 0 {
+			hello.Assistant.MachineID = own[0]
 		}
 	}
 	if hello.Models.Launchers != nil {
@@ -693,12 +682,10 @@ func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 func (h *Hub) assistantConnected() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var res struct {
-		Tools []proto.Tool `json:"tools"`
-	}
 	h.managerConnected()    // agents_link.go
 	h.fleetClientsRefresh() // what of the apps it needs (fleet_link.go)
-	if err := h.callBus(ctx, assistantwire.AssistantID, assistantwire.MethodTools, nil, &res); err != nil {
+	res, err := buswire.Call(ctx, h.managerCaller(assistantwire.AssistantID), assistantwire.ToolsMethod, assistantwire.SessionRef{})
+	if err != nil {
 		h.logf("assistant: tools: %v", err)
 		return
 	}
@@ -795,23 +782,19 @@ func (h *Hub) assistantToolsNow() []proto.Tool {
 func (a assistantRemote) Tool(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
 	ctx, cancel := context.WithTimeout(ctx, time.Hour)
 	defer cancel()
-	var res proto.ToolResult
-	if err := a.call(ctx, assistantwire.MethodTool, call, &res); err != nil {
+	res, err := callAssistant(ctx, a, assistantwire.ToolMethod, call)
+	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
 	return res
 }
 
 func (a assistantRemote) Context(ctx context.Context, p assistantwire.ContextParams) (assistantwire.ContextResult, error) {
-	var res assistantwire.ContextResult
-	err := a.call(ctx, assistantwire.MethodContext, p, &res)
-	return res, err
+	return callAssistant(ctx, a, assistantwire.ContextMethod, p)
 }
 
 func (a assistantRemote) Action(ctx context.Context, act assistantwire.Action) (assistantwire.ActionResult, error) {
-	var res assistantwire.ActionResult
-	err := a.call(ctx, assistantwire.MethodAction, act, &res)
-	return res, err
+	return callAssistant(ctx, a, assistantwire.ActionMethod, act)
 }
 
 func (a assistantRemote) UserSpoke(ctx context.Context, r assistantwire.SessionRef) {

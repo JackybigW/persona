@@ -403,6 +403,7 @@ func earliest(a, b time.Time) time.Time {
 // session (docs/assistant/todo-status-sop.md "Principle: real signals only").
 func lastActivity(f *Facts, now time.Time) time.Time {
 	last := later(f.UpdatedAt, &f.CreatedAt)
+	last = later(last, &f.RuntimeAt)
 	last = later(last, f.ReopenedAt)
 	last = later(last, f.DoneAt)
 	if v := f.Supervision; v != nil {
@@ -419,6 +420,9 @@ func lastActivity(f *Facts, now time.Time) time.Time {
 	}
 	if f.Ask != nil {
 		last = later(last, &f.Ask.AskedAt)
+	}
+	if f.TodosV2 && f.ExternalRun != nil {
+		last = later(last, &f.ExternalRun.UpdatedAt)
 	}
 	last = later(last, f.RestoredAt)
 	if u := f.SomedayUntil; u != nil && !now.Before(*u) {

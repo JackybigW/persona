@@ -140,6 +140,16 @@ func codexSourceID(home, raw, legacy string) string {
 	return "c0de-" + hex.EncodeToString(h[:16])
 }
 
+// matchesSourceID reports whether id is the source's registry key: the raw thread ID in the legacy home or an opaque key in other homes.
+func (r *codexRegistry) matchesSourceID(id string, src codexSource) bool {
+	if r == nil || src.thread == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return codexSourceID(src.home, src.thread, r.config.LegacyHome) == id
+}
+
 func (n *Node) configureCodex(c proto.CodexConfig) {
 	if n.sessionScope != nil {
 		discovery := false
@@ -1049,6 +1059,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 			s.Capabilities.Send, s.Capabilities.Attach = t.parent == "", t.parent == ""
 			s.Capabilities.Approve, s.Capabilities.Interrupt = t.joined, t.turn != "" && t.parent == ""
+			if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
+				s.SetExternalTurn(true)
+			}
 			s.ReadOnlyReason = ""
 			if t.parent != "" {
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
@@ -1061,6 +1074,28 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexRewindRow(id, &s)
 		} else if err != errCodexNoOwner {
 			ownerAmbiguous = true
+			if err == errCodexMultipleOwners {
+				if summary, ok := n.codexLoadedSummary(id); ok {
+					if summary.status != "" && summary.status != proto.StatusOffline {
+						s.Status = summary.status
+					}
+					if summary.title != "" {
+						s.Title = summary.title
+					}
+					if summary.cwd != "" {
+						s.Cwd = summary.cwd
+					}
+					if summary.model != "" {
+						s.Model = summary.model
+					}
+					if summary.parent != "" && s.ParentThreadID == "" {
+						s.ParentThreadID = summary.parent
+					}
+					if (summary.status == proto.StatusWorking || summary.status == proto.StatusBlocked) && summary.externalTurn {
+						s.SetExternalTurn(true)
+					}
+				}
+			}
 			s.ReadOnlyReason = err.Error()
 		} else if codexDesktopChatIn(src, pass) {
 			// Retain App identity and grouping when an update removes its bus, including database-only chats.
@@ -1114,7 +1149,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 		}
 		if s.SourceKind == "codex_history" && !s.Capabilities.Send && !s.IsSubagent && !n.codexBlocked(id) && !ownerAmbiguous {
-			if codexAppOrigin(src) {
+			// A shared stamp corroborated by the App sidebar uses the same takeover safeguards.
+			if codexAppOrigin(src) || desktopViewOnly && codexThreadOrigin(src).sharedAppStamp() && pass.appState(src.home).listed(src.thread) {
 				liveWriter := liveRollouts[id] != "" || s.Status == proto.StatusWorking || n.codexRemoteConnecting(src.home)
 				if !liveWriter && !pass.desktopAvailable(src.home) {
 					resumable := n.codexResumableIn(context.Background(), id, pass)

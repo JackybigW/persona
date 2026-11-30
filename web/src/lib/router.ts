@@ -7,6 +7,7 @@ import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
 import { healthReadOnlyRoute } from "./health-archive";
+import { resetSeenVisit } from "./seen-rows";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -21,7 +22,7 @@ export type Route =
   | { name: "persona-new" }
   // `view` is the page's `?view=chat|term`; without it the page shows what it showed last (lib/session-view.ts)
   // `at`: the message to land on (?at=<item id>, the hub's links to one message, docs/protocol/deep-links.md)
-  // `standalone`: explicit full-page open for a subagent ("Open as page", prevents redirecting back to parent panel)
+  // `standalone`: explicit full-page open for a subagent or a blocked terminal, even when the chat normally redirects
   | { name: "session"; mid: string; sid: string; view?: SessionView; work?: true; at?: string; standalone?: true }
   // one herdr tab (a slot) of a workspace; `sid` picks its pane (lib/herdr-tree.ts resolveTab)
   | { name: "tab"; mid: string; space: string; slot: string; sid?: string; view?: SessionView; work?: true; at?: string }
@@ -46,6 +47,8 @@ export type Route =
   // `manager`: whose item it is when that is another manager than the default (`?manager=`, docs/assistant/managers.md
   // "Clients"): two managers may list the same id
   | { name: "inbox"; id?: string; manager?: string }
+  // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
+  | { name: "messages"; path: string[] }
   | { name: "starred" }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
@@ -67,7 +70,7 @@ export type Route =
   | { name: "compare"; id: string }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
-  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
+  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month"; date?: string }
   | { name: "extension"; extension: string; ui: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
@@ -133,6 +136,7 @@ export function parse(path: string, search = ""): Route {
     const manager = p[1] ? new URLSearchParams(search).get("manager") : null;
     return manager ? { name: "inbox", id: p[1], manager } : { name: "inbox", id: p[1] };
   }
+  if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
@@ -170,8 +174,9 @@ export function parse(path: string, search = ""): Route {
     const direction = q.get("direction");
     if (!id && direction) return { name: "todos", direction, ...(manager && { manager }) };
     const r: Route = { name: "todos", id, ...(id && manager && { manager }) };
-    if (q.get("view") === "board") return { ...r, view: "board" };
-    if (q.get("view") === "calendar") {
+    const view = q.get("view");
+    if (view === "board" || view === "list") return { ...r, view };
+    if (view === "calendar") {
       const mode = q.get("mode");
       const date = q.get("date");
       return {
@@ -240,6 +245,8 @@ export function routePath(r: Route): string {
       return "/assistant";
     case "inbox":
       return r.id ? `/inbox/${encodeURIComponent(r.id)}${r.manager ? `?manager=${encodeURIComponent(r.manager)}` : ""}` : "/inbox";
+    case "messages":
+      return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
     case "routines":
@@ -270,10 +277,8 @@ export function routePath(r: Route): string {
       return `/compare/${encodeURIComponent(r.id)}`;
     case "todos": {
       const q = new URLSearchParams();
-      if (r.view === "board") {
-        q.set("view", "board");
-      } else if (r.view === "calendar") {
-        q.set("view", "calendar");
+      if (r.view) q.set("view", r.view);
+      if (r.view === "calendar") {
         if (r.mode) q.set("mode", r.mode);
         if (r.date) q.set("date", r.date);
       }
@@ -313,15 +318,43 @@ export function withWorkView(r: Route, work: boolean): Route {
 const listeners = new Set<() => void>();
 // A replace can change a page's history state without changing its address (#12055): route readers still draw again.
 let revision = 0;
+function visitPage(): string {
+  if (typeof location === "undefined") return "";
+  const path = stripBase(location.pathname);
+  if (!path.startsWith("/s/") && !path.startsWith("/t/")) return path;
+  const route = parse(path);
+  // A sidebar session opens at /s and can resolve to a pane at /t. Both show the same Agent.
+  return (route.name === "session" || route.name === "tab") && route.sid
+    ? routePath({ name: "session", mid: route.mid, sid: route.sid })
+    : path;
+}
+let lastVisitPage = visitPage();
+
+function routeChanged() {
+  // Opening a panel or changing a view within a page keeps the reading order.
+  const page = visitPage();
+  if (page !== lastVisitPage) {
+    lastVisitPage = page;
+    resetSeenVisit(true);
+  }
+  revision++;
+  listeners.forEach((l) => l());
+}
+
 // The address Back / Forward last landed on, until a page takes it (takeReturn) or the app navigates on: a page that
 // remembers where it was scrolled puts it back only on a return, and a fresh visit starts at the top (#5133).
 let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
-    revision++;
-    listeners.forEach((l) => l());
+    routeChanged();
   });
+}
+
+/** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
+export function replaceReturnedEntry(url: string, state: unknown) {
+  history.replaceState(state, "", url);
+  returnedTo = location.pathname + location.search;
 }
 
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */
@@ -346,8 +379,7 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   if (replace) history.replaceState(state ?? history.state, "", to);
   else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
-  revision++;
-  listeners.forEach((l) => l());
+  routeChanged();
 }
 
 /** The route shows this agent's chat: its own address (/s/…) or its tab's (/t/…/<sid>). */
