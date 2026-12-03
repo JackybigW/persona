@@ -65,7 +65,6 @@ var startOptOuts = map[string]string{
 	"request":                   "the hub bus's assistant.start: an app opening a conversation for the user",
 	"startRoutes":               "the apps' POST /api/v1/sessions: the user started it by hand (assistant.agent_tasks makes it a task when on)",
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
-	"sendHandoff":               "the inbox's hand-off into the main conversation: the main conversation is the supervisor",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
