@@ -1207,10 +1207,10 @@ agy keeps only about the newest 500 conversations in a data directory and delete
 `conversations/<id>.db` and `brain/<id>`, as new conversations are created. agy does not document this; it is what agy
 1.5.12 was seen doing: the count stays near 500 while new conversations keep coming, and a mirror of the directory shows
 as many removed as added. `conversation_summaries.db` and its search index keep rows for the deleted conversations. Each
-one-shot `agy -p` run is a conversation of its own, so a batch job calling `agy -p` in a loop on the same account and
-data directory deletes Persona's long-lived conversations first, because they are the oldest: the main chat, direction
-leads and the background supervisor. Run batch `agy -p` work under a separate agy account or `HOME` (its own
-`ANTIGRAVITY_CLI_CONFIG_DIR`), never the one Persona's Antigravity launcher uses.
+one-shot `agy -p` run is a conversation of its own, so batch work on the same account (workers running `agy -p` in a
+loop, thousands of one-shot runs) quickly pushes out the oldest conversations, and Persona's long-lived ones are the
+oldest: the main chat, direction leads and the background supervisor. That is a normal way to use agy, so Persona keeps
+its own copy of these conversations and brings them back, as below.
 
 The companion keeps a copy of every assistant conversation it runs (`integrations/antigravity/src/conversation-backup.ts`).
 After each turn ends it copies `conversations/<id>.db`, with `-wal` and `-shm` when present, into
