@@ -858,8 +858,11 @@ func undeliveredGone(err error) bool {
 }
 
 func undeliveredGoneMessage(lang i18n.Lang, err error) string {
-	if keptErrReason(err) == proto.NotFoundSessionUnreadable {
+	switch keptErrReason(err) {
+	case proto.NotFoundSessionUnreadable:
 		return i18n.T(lang, "assistant-undelivered.unreadable")
+	case proto.NotFoundConversationMissing:
+		return i18n.T(lang, "assistant-undelivered.history_gone")
 	}
 	return i18n.T(lang, "assistant-undelivered.gone")
 }
