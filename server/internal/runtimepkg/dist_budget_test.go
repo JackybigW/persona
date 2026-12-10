@@ -470,7 +470,11 @@ func TestDistBudget(t *testing.T) {
 	// adds 254 B packed (498,339 B -> 498,593 B).
 	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
 	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
-	const budget = 498_819
+	// Embedding persona-kiro-runtime so the node can supervise the Kiro CLI companion when kiro-cli is installed
+	// (#28619: kiro/package.json, companion.mjs and lib/*.js, about 51 kB raw without tests or the README; the shared
+	// runtime-sdk blob is reused) adds 15,192 B packed. Without it the packages measured 498,837 B at 9d4a76ff91, so
+	// the total is 514,029 B. The node starts this companion itself, as it does opencode's, so its code has to ship.
+	const budget = 514_029
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
