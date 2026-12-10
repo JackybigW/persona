@@ -476,8 +476,10 @@ func TestDistBudget(t *testing.T) {
 	// (#28619: kiro/package.json, companion.mjs and lib/*.js, about 51 kB raw without tests or the README; the shared
 	// runtime-sdk blob is reused) adds 15,210 B packed, measured on main 86f1d0c96b: 15,192 B for the Kiro part and
 	// 18 B for its entry in runtime-sdk's package list (498,853 B -> 514,063 B). The node starts this companion itself,
-	// as it does opencode's, so its code has to ship.
-	const budget = 514_063
+	// as it does opencode's, so its code has to ship. Counting only user text when indexing later failures in
+	// `integrations/kiro/lib/runtime.js` (#28727) then adds 73 B packed to the Kiro part (514,063 B -> 514,136 B,
+	// measured at 9fa100631e).
+	const budget = 514_136
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
