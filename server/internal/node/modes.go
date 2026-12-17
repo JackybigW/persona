@@ -963,6 +963,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 	if effort != "" {
 		if c, ok := n.outsideClaude(id); ok && (c.Status == "busy" || c.Status == "waiting") {
 			err := refusal("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", map[string]any{"delivered": "none"})
+			if c.Status == "waiting" { // a dialog holds it, not a turn (as a send to it is refused)
+				err = refusal(screen.DialogOpen, dialogMessage, map[string]any{"delivered": "none"})
+			}
 			if applied {
 				return partialModesErr(err)
 			}
@@ -1425,8 +1428,13 @@ func clipDraft(text string) string {
 	return text
 }
 
-// tuiSetEffort opens /effort, moves to the requested level and follows the picker's confirmation hints.
-func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
+// tuiSetEffort opens /effort, moves to the requested level and follows the picker's confirmation hints. A picker left
+// open on the screen (an earlier change, or one opened at the computer) is closed first; once /effort is typed, every
+// way out that leaves the picker on the screen closes it (closeEffortPicker), so it never holds the terminal.
+func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) (err error) {
+	if _, err := n.strayEffortPicker(ctx, pane); err != nil {
+		return err
+	}
 	box, err := n.claudeBox(ctx, pane, true)
 	if err != nil {
 		return err
@@ -1450,6 +1458,15 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
 			return err
 		}
 	}
+	// From here the picker may be on the screen, or come up late: whatever went wrong, it is not left there.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if cerr := n.closeEffortPicker(ctx, pane); cerr != nil {
+			n.logf("pane %s: the /effort picker may still be open after %v: %v", pane, err, cerr)
+		}
+	}()
 	var picker string
 	var refreshConfirmKey bool
 	for range 15 {
@@ -1462,12 +1479,10 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
 		}
 	}
 	if picker == "" {
-		_ = n.sendKeys(ctx, pane, "esc")
 		return errEffortPickerNotOpen
 	}
 	if effort == effortAuto {
 		if err := n.tuiPickDefaultEffort(ctx, pane); err != nil {
-			_ = n.sendKeys(ctx, pane, "esc")
 			return err
 		}
 	} else if err := n.sendKeys(ctx, pane, effortPickerKeys(effort)...); err != nil {
@@ -1499,8 +1514,7 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
 			return effortOutcome(s, effort)
 		}
 	}
-	_ = n.sendKeys(ctx, pane, "esc")
-	return fmt.Errorf("思考强度的选择器没有关闭，已取消")
+	return errEffortPickerStuck
 }
 
 // effortPickerKeys moves the /effort picker from wherever it opened to a level: all the way left, then right.

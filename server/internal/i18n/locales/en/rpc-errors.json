@@ -14,6 +14,7 @@
   "dialog_open_notice": "The terminal is showing a notice that Enter dismisses. Dismiss it there, or allow sending to dismiss it first.",
   "steer_interrupt_failed": "Couldn’t interrupt the current reply. Your message wasn’t sent. Try again when the reply ends.",
   "steer_timeout": "The current reply didn’t stop in time. Your message wasn’t sent. Try again when the reply ends.",
+  "dialog_open_effort_picker": "The terminal is showing Claude Code's effort picker. Esc closes it without changing any setting: close it there, or allow sending to close it first.",
   "not_delivered": "The terminal on the computer didn’t accept this message, and nothing was typed. Try again shortly.",
   "not_delivered_finished": "This agent’s terminal has already ended, so nothing was typed. Reopen or resume it on the computer before sending again.",
   "not_delivered_botmux_owner_unresolved": "BotMux couldn’t tell who owns this bot, so it refused the message as the owner and nothing was sent. Set ownerUnionId for the bot in BotMux, or keep its allowedUsers to just you, then send again.",
