@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -288,7 +289,8 @@ func TestSendClosesAnEffortPickerWithDismissNotice(t *testing.T) {
 
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "go on"})
 	code, data := refusalOf(t, err)
-	if code != screen.DialogOpen || data["notice"] != true || data["picker"] != "effort" || !strings.Contains(err.Error(), effortPickerNotice) {
+	words := i18n.T(i18n.Default, "rpc-errors.dialog_open_agent_effort_picker", i18n.Args{"agent": sidA, "dialog": "Effort"})
+	if code != screen.DialogOpen || data["notice"] != true || data["picker"] != "effort" || !strings.Contains(err.Error(), words) {
 		t.Fatalf("send = %v (%v), want dialog_open saying the picker closes with Esc", err, data)
 	}
 	if open, keys := p.state(); !open || len(keys) != 0 {
