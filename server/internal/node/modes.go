@@ -1349,6 +1349,7 @@ func tuiPromptText(screen string) (string, bool) {
 type boxState struct {
 	text  string // the box's text as shown ("" for none)
 	draft bool   // nothing may be typed into the box: its text is typed, or may be
+	seen  bool   // the box was found on a read with colors (nothing hides it)
 	// How a draft was judged: plain, read without colors and not probed (any text counts, Claude's grey suggestion
 	// too, and the refusal says so); unclear, the probe could not tell. Neither: seen typed (colors, or the probe).
 	plain, unclear bool
@@ -1362,7 +1363,7 @@ func (n *Node) claudeBox(ctx context.Context, pane string, probe bool) (boxState
 	if !n.plainScreen(pane) {
 		if s, err := n.readPaneANSI(ctx, pane, "visible", 60); err == nil {
 			if in := screen.ClaudeInput(s); in.Box {
-				return boxState{text: in.Text, draft: in.Draft}, nil
+				return boxState{text: in.Text, draft: in.Draft, seen: true}, nil
 			}
 		}
 	}
@@ -1432,10 +1433,15 @@ func clipDraft(text string) string {
 // open on the screen (an earlier change, or one opened at the computer) is closed first; once /effort is typed, every
 // way out that leaves the picker on the screen closes it (closeEffortPicker), so it never holds the terminal.
 func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) (err error) {
-	if _, err := n.strayEffortPicker(ctx, pane); err != nil {
-		return err
-	}
 	box, err := n.claudeBox(ctx, pane, true)
+	if err != nil || box.draft && !box.seen {
+		// No box seen with colors: a picker left open may hide it. Closed, the box is read again.
+		if closed, cerr := n.strayEffortPicker(ctx, pane); cerr != nil {
+			return cerr
+		} else if closed {
+			box, err = n.claudeBox(ctx, pane, true)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1459,8 +1465,9 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) (err error
 		}
 	}
 	// From here the picker may be on the screen, or come up late: whatever went wrong, it is not left there.
+	pickerGone := false // seen closed after the confirm: what went wrong came after it
 	defer func() {
-		if err == nil {
+		if err == nil || pickerGone {
 			return
 		}
 		if cerr := n.closeEffortPicker(ctx, pane); cerr != nil {
@@ -1479,6 +1486,7 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) (err error
 		}
 	}
 	if picker == "" {
+		_ = n.sendKeys(ctx, pane, "esc") // as before; the picker may still come up, and is watched for below
 		return errEffortPickerNotOpen
 	}
 	if effort == effortAuto {
@@ -1511,6 +1519,7 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) (err error
 		time.Sleep(200 * time.Millisecond)
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if err == nil && effortPicker(s) == "" {
+			pickerGone = true
 			return effortOutcome(s, effort)
 		}
 	}
