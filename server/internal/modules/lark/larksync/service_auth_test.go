@@ -228,6 +228,114 @@ func TestLarkSyncAuthorizationFallsBack(t *testing.T) {
 	}
 }
 
+// When ConfigureRedirect falls back to device flow (MissingPatch -> ApprovalDegraded) and device login
+// completes with a token whose GrantedScopes satisfy the tier, adopt() clears ApprovalDegraded to
+// ApprovalReady so the UI does not permanently display "Some permissions missing". Incomplete tokens keep
+// ApprovalDegraded alongside exact missing_scopes, and stale persisted ApprovalDegraded on an existing hub
+// is normalized to ApprovalReady in GET /sync once bindings prove complete scopes.
+func TestLarkSyncDeviceFlowClearsApprovalDegradedWhenScopesSatisfied(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+	w.ua.configure = larksyncwire.RedirectReport{MissingPatch: true, ConsoleURL: "https://open.example.com/app/cli_primary/safe"}
+
+	// 1. Device flow on primary bot with complete fine-grained docs_standard scopes clears ApprovalDegraded.
+	code, out := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/authorize", `{"redirect_uri":"`+testRedirect+`","tier":"docs_standard"}`)
+	if code != 200 || out["mode"] != modeDevice {
+		t.Fatalf("primary device authorize: %d %v", code, out)
+	}
+	// Before device poll completes, ApprovalDegraded is recorded while no authorized binding proves scopes.
+	_, view := w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	if bot := view["bots"].([]any)[0].(map[string]any); bot["approval"] != larksyncwire.ApprovalDegraded {
+		t.Fatalf("before device poll: approval = %v, want degraded", bot["approval"])
+	}
+	w.ua.devicePoll = []larksyncwire.DevicePoll{{
+		Status: larksyncwire.DeviceDone,
+		Token: larksyncwire.Token{
+			AccessToken: "dev-ok-acc", RefreshToken: "dev-ok-ref", ExpiresAt: w.now().Add(2 * time.Hour),
+			OpenID: "ou_dev_ok", TenantKey: "tk_ok", Name: "Dev OK",
+			Scopes: larksyncwire.ScopesFor(larksyncwire.TierDocs),
+		},
+	}}
+	if code, p := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/authorize/poll", ""); code != 200 || p["done"] != true {
+		t.Fatalf("device poll done: %d %v", code, p)
+	}
+	if st, err := w.svc.load(ctx); err != nil || st.prefs.PrimaryApproval != larksyncwire.ApprovalReady {
+		t.Fatalf("persisted primary approval = %q (err=%v), want ready", st.prefs.PrimaryApproval, err)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	primaryBot := view["bots"].([]any)[0].(map[string]any)
+	if primaryBot["approval"] != larksyncwire.ApprovalReady {
+		t.Fatalf("primary bot view after complete device login: %v, want approval=ready", primaryBot)
+	}
+	if _, has := primaryBot["missing_scopes"]; has {
+		t.Fatalf("primary bot view should omit missing_scopes: %v", primaryBot)
+	}
+
+	// 2. Device flow on a sync bot with incomplete scopes retains ApprovalDegraded and reports exact missing_scopes.
+	w.addSyncBot(t, "bsync", "cli_sync", larksyncwire.TierDocs)
+	code, out = w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/bsync/authorize", `{"redirect_uri":"`+testRedirect+`","tier":"docs_standard"}`)
+	if code != 200 || out["mode"] != modeDevice {
+		t.Fatalf("bsync device authorize: %d %v", code, out)
+	}
+	partialDocs := slices.DeleteFunc(larksyncwire.ScopesFor(larksyncwire.TierDocs), func(s string) bool {
+		return s == "wiki:node:read"
+	})
+	w.ua.devicePoll = []larksyncwire.DevicePoll{{
+		Status: larksyncwire.DeviceDone,
+		Token: larksyncwire.Token{
+			AccessToken: "dev-part-acc", RefreshToken: "dev-part-ref", ExpiresAt: w.now().Add(2 * time.Hour),
+			OpenID: "ou_dev_part", TenantKey: "tk_part", Name: "Dev Partial",
+			Scopes: partialDocs,
+		},
+	}}
+	if code, p := w.do(t, "POST", "/api/v1/bots/feishu/sync/bots/bsync/authorize/poll", ""); code != 200 || p["done"] != true {
+		t.Fatalf("bsync device poll done: %d %v", code, p)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	syncBot := view["bots"].([]any)[1].(map[string]any)
+	if syncBot["approval"] != larksyncwire.ApprovalDegraded {
+		t.Fatalf("incomplete device login should keep approval=degraded: %v", syncBot)
+	}
+	if got, ok := stringSliceField(t, syncBot, "missing_scopes"); !ok || !slices.Equal(got, []string{"wiki:node:read"}) {
+		t.Fatalf("incomplete device login missing_scopes = %v (present=%v), want [wiki:node:read]", got, ok)
+	}
+
+	// 3. Stale persisted ApprovalDegraded on an already-authorized binding (e.g. upgraded hub with legacy coarse
+	// scopes) is normalized to ApprovalReady in GET /sync without requiring re-authorization, while ApprovalAwaiting
+	// is never cleared.
+	legacyCoarseDocs := []string{
+		"offline_access", "search:message", "drive:drive:readonly", "drive:drive.metadata:readonly",
+		"docx:document:readonly", "docs:document.content:read", "bitable:app:readonly", "wiki:wiki:readonly",
+		"minutes:minutes:readonly", "minutes:minutes.transcript:export", "search:docs:read", "minutes:minutes.search:read",
+	}
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		st.prefs.PrimaryApproval = larksyncwire.ApprovalDegraded
+		for i := range st.bindings {
+			if st.bindings[i].BotID == larksyncwire.PrimaryBot {
+				st.bindings[i].GrantedScopes = legacyCoarseDocs
+			}
+		}
+		if b := st.bot("bsync"); b != nil {
+			b.Approval = larksyncwire.ApprovalAwaiting
+		}
+		for i := range st.bindings {
+			if st.bindings[i].BotID == "bsync" {
+				st.bindings[i].GrantedScopes = larksyncwire.ScopesFor(larksyncwire.TierDocs)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, view = w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
+	if bot := view["bots"].([]any)[0].(map[string]any); bot["approval"] != larksyncwire.ApprovalReady {
+		t.Fatalf("stale degraded primary with legacy coarse scopes: got %v, want approval=ready", bot)
+	}
+	if bot := view["bots"].([]any)[1].(map[string]any); bot["approval"] != larksyncwire.ApprovalAwaiting {
+		t.Fatalf("awaiting approval must stay awaiting: got %v", bot)
+	}
+}
+
 // End-to-end through the real larkauth -> feishubot client: when the platform answers 99991672 (missing
 // application:application:patch) or 99991676 (token no permission) on PATCH .../config, authorization tries the
 // device flow first instead of jumping straight to manual redirect pasting, and falls back to manual only when
@@ -571,4 +679,66 @@ func TestLarkSyncReauthorizationReconfiguresMissingScopesWithSameRedirect(t *tes
 	if !slices.Equal(w.ua.authorized[0].Scopes, larksyncwire.ScopesFor(larksyncwire.TierFull)) {
 		t.Fatal("reauthorization did not request the expanded full scope pack")
 	}
+}
+
+// Exercise the real OAuth adapter on a binding created before it was installed.
+// A shared refresh must rotate that same sealed grant, and a refusal must retire it.
+func TestLarkSyncOAuthInheritsAndRevokesGrant(t *testing.T) {
+	w := newServiceWorld(t)
+	w.clock = time.Now()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "old-access", "old-refresh", -time.Minute)
+	var requests atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /open-apis/authen/v2/oauth/token", func(rw http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if body["grant_type"] != "refresh_token" || body["client_id"] != "cli_primary" {
+			t.Error("refresh used the wrong binding")
+		}
+		switch requests.Add(1) {
+		case 1:
+			if body["refresh_token"] != "old-refresh" {
+				t.Error("lost the saved refresh token")
+			}
+			_, _ = rw.Write([]byte(`{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":7200}`))
+		case 2:
+			if body["refresh_token"] != "rotated-refresh" {
+				t.Error("reused a spent refresh token")
+			}
+			_, _ = rw.Write([]byte(`{"code":20064,"msg":"revoked rotated-refresh"}`))
+		default:
+			t.Error("retried a revoked grant")
+		}
+	})
+	mux.HandleFunc("GET /open-apis/authen/v1/user_info", func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = rw.Write([]byte(`{"data":{"open_id":"ou_a","tenant_key":"t1"}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	w.svc.userAuth = larkauth.NewUserAuth(srv.URL, srv.URL, srv.Client())
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			if got, err := w.svc.accessToken(ctx, key, ""); err != nil || got != "rotated-access" {
+				t.Errorf("shared refresh failed: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if requests.Load() != 1 {
+		t.Fatalf("refresh requests = %d, want 1", requests.Load())
+	}
+	for _, refused := range []string{"rotated-access", ""} {
+		if got, err := w.svc.accessToken(ctx, key, refused); got != "" || errorKindOf(err) != larksyncwire.ErrKindInvalidGrant {
+			t.Fatalf("revoked grant remained usable: %v", err)
+		}
+	}
+	if requests.Load() != 2 || w.binding(t, key).Health != larksyncwire.HealthNeedsReauth {
+		t.Fatal("revocation did not stop refreshes")
+	}
+	noSecretIn(t, "saved binding", w.store.raw(bindingsKey), "old-access", "old-refresh", "rotated-access", "rotated-refresh")
 }

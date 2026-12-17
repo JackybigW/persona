@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,6 +26,9 @@ var ErrNotEmpty = errors.New("its own database already has data")
 
 // ErrSameDatabase: the two are one database.
 var ErrSameDatabase = errors.New("the two are one database")
+
+// ErrManagerGenerationCopy means a controlled manager migration has changed the layout this copy understands.
+var ErrManagerGenerationCopy = errors.New("manager data has moved beyond the database copy's supported generation")
 
 // CopyTables copies the manager set's tables from from into to: the move of the default manager's data out of the
 // database it shared with the hub into its own (docs/server/server.md "The default manager's own database"). Both are open
@@ -46,7 +50,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	if err != nil {
 		return rep, err
 	}
-	if fromID == toID {
+	if SamePhysicalDatabase(fromID, toID) {
 		return rep, ErrSameDatabase
 	}
 	order, err := to.copyOrder(ctx)
@@ -72,6 +76,13 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		return rep, err
 	}
 	defer srcTx.Rollback(context.WithoutCancel(ctx))
+	// Large table COPY streams can legitimately exceed the pool's statement_timeout; SET LOCAL scopes the exemption to this transaction.
+	if _, err := srcTx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
+		return rep, err
+	}
+	if err := requireBaselineManagerData(ctx, srcTx); err != nil {
+		return rep, fmt.Errorf("source: %w", err)
+	}
 	if err := dumpFormats(ctx, srcTx); err != nil {
 		return rep, err
 	}
@@ -93,7 +104,17 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	if err := rows.Err(); err != nil {
 		return rep, err
 	}
-	err = pgx.BeginFunc(ctx, to.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, to.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Exempt the COPY load transaction from the pool's statement_timeout without affecting pooled reuse after commit/rollback.
+		if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
+			return err
+		}
+		if err := lockMigrationTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := requireBaselineManagerData(ctx, tx); err != nil {
+			return fmt.Errorf("destination: %w", err)
+		}
 		if err := dumpFormats(ctx, tx); err != nil {
 			return err
 		}
@@ -152,6 +173,19 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	return rep, err
 }
 
+// The copy knows the additive table set. A controlled cutover can change which tables hold manager data.
+func requireBaselineManagerData(ctx context.Context, tx pgx.Tx) error {
+	var changed bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM schema_migrations WHERE part = $1)`,
+		upgradePrefix+ManagerMigrationTrack().part).Scan(&changed); err != nil {
+		return err
+	}
+	if changed {
+		return ErrManagerGenerationCopy
+	}
+	return nil
+}
+
 // dumpFormats sets tx's text formats to pg_dump's, so COPY text means the same on both sides whatever each server's
 // defaults are (DateStyle above all).
 func dumpFormats(ctx context.Context, tx pgx.Tx) error {
@@ -164,14 +198,49 @@ func dumpFormats(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// Identity names d's database for comparing: its server's system identifier and the database's name (no credentials).
+// Identity binds a database to the schema the migration runner will actually use.
+// Public keeps the historical system/database form. Non-public targets append
+// /schema. Escaping the name components keeps embedded slashes unambiguous.
 func (d *DB) Identity(ctx context.Context) (string, error) {
-	var sys int64
-	var name string
-	if err := d.pool.QueryRow(ctx, `SELECT system_identifier, current_database() FROM pg_control_system()`).Scan(&sys, &name); err != nil {
+	var id string
+	err := ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var err error
+		id, err = SnapshotIdentity(ctx, tx)
+		return err
+	})
+	return id, err
+}
+
+// SamePhysicalDatabase compares Identity results for operations that require
+// separate databases even when their migration targets are different schemas.
+func SamePhysicalDatabase(a, b string) bool {
+	systemA, targetA, _ := strings.Cut(a, "/")
+	systemB, targetB, _ := strings.Cut(b, "/")
+	nameA, _, _ := strings.Cut(targetA, "/")
+	nameB, _, _ := strings.Cut(targetB, "/")
+	return systemA == systemB && nameA == nameB
+}
+
+// SnapshotIdentity uses the ledger resolution of the exporting connection.
+func SnapshotIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
+	layout, err := readMigrationLayout(ctx, tx)
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d/%s", sys, name), nil
+	return layout.identity(ctx, tx)
+}
+
+func (l migrationLayout) identity(ctx context.Context, tx pgx.Tx) (string, error) {
+	var sys int64
+	var name string
+	if err := tx.QueryRow(ctx, `SELECT system_identifier, pg_catalog.current_database() FROM pg_catalog.pg_control_system()`).Scan(&sys, &name); err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("%d/%s", sys, url.PathEscape(name))
+	if l.schema != "public" {
+		id += "/" + url.PathEscape(l.schema)
+	}
+	return id, nil
 }
 
 // MovedIn: d is the default manager's own database and the copy that filled it went through (CopyTables), at.
@@ -191,6 +260,20 @@ func (d *DB) moved(ctx context.Context, direction string) (time.Time, bool, erro
 		return time.Time{}, false, nil
 	}
 	return at, err == nil, err
+}
+
+// ManagerMovePeers reads the MovedIn and MovedOut peers without applying migrations. A Hub that never
+// hosted Manager tables has neither record. A fresh Manager has the declared peer "fresh install".
+func (d *DB) ManagerMovePeers(ctx context.Context) (in, out string, err error) {
+	err = ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('manager_moved') IS NOT NULL`).Scan(&exists); err != nil || !exists {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT coalesce((SELECT peer FROM manager_moved WHERE direction = 'in'), ''),
+			coalesce((SELECT peer FROM manager_moved WHERE direction = 'out'), '')`).Scan(&in, &out)
+	})
+	return in, out, err
 }
 
 // MarkMovedIn records in d, the default manager's own database, that it is its data's (a fresh install: nothing to
@@ -435,15 +518,28 @@ func (d *DB) Tables(ctx context.Context) ([]string, error) {
 	return tables, nil
 }
 
-// DropTables drops tables from d, in one transaction (with what depends on them).
-func (d *DB) DropTables(ctx context.Context, tables []string) error {
+// DropLegacySharedTables drops old shared tables and their dependencies. Check the generation under
+// the migration lock so a concurrent controlled migration cannot make the reviewed names active.
+func (d *DB) DropLegacySharedTables(ctx context.Context, tables []string) error {
 	if len(tables) == 0 {
 		return nil
 	}
-	quoted := make([]string, len(tables))
-	for i, t := range tables {
-		quoted[i] = pgx.Identifier{t}.Sanitize()
-	}
-	_, err := d.pool.Exec(ctx, `DROP TABLE IF EXISTS `+strings.Join(quoted, ", ")+` CASCADE`)
-	return err
+	return d.pool.txFunc(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(ctx context.Context, tx pgx.Tx) error {
+		if err := lockMigrationTx(ctx, tx); err != nil {
+			return err
+		}
+		ledger, err := readMigrationLedger(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := ledger.RequireBaseline(HubMigrationTrack(), ManagerMigrationTrack()); err != nil {
+			return err
+		}
+		quoted := make([]string, len(tables))
+		for i, t := range tables {
+			quoted[i] = pgx.Identifier{ledger.schema, t}.Sanitize()
+		}
+		_, err = tx.Exec(ctx, `DROP TABLE IF EXISTS `+strings.Join(quoted, ", ")+` CASCADE`)
+		return err
+	})
 }

@@ -123,11 +123,11 @@ describe("a waiting to-do's reason (#11090)", () => {
 describe("its words and color", () => {
   it("Waiting on you in the attention color; every other wait in the neutral one", () => {
     const words: Record<LegacyWaitReason, string> = {
-      owner: "等你", prerequisite: "等前置任务", delivery: "等合入 / 部署", external: "等外部", background: "等后台任务", retry: "等自动重试", unknown: "暂停中（不需要你）",
+      owner: "需要你", prerequisite: "等前置任务", delivery: "等合入 / 部署", external: "等外部", background: "等后台任务", retry: "等自动重试", unknown: "暂停中（不需要你）",
     };
     for (const [r, word] of Object.entries(words) as [LegacyWaitReason, string][]) {
       expect(todoLook({} as Todo, "waiting", r).label, r).toBe(word);
-      expect(tone(r), r).toBe(r === "owner" ? "text-attention" : "text-ink-3");
+      expect(tone(r), r).toBe(r === "owner" ? "text-status-needs-ink" : "text-ink-3");
       expect(waitTone(r), r).toBe(r === "owner" ? "attention" : "idle");
     }
   });
@@ -135,7 +135,7 @@ describe("its words and color", () => {
   it("only Waiting changes: other statuses keep their words and tones", () => {
     const td = todo("run", "run");
     expect(todoLook(td, "working")).toEqual({ label: stateName("working"), tone: "amber" });
-    expect(todoLook(td, "needs_you")).toEqual({ label: stateName("needs_you"), tone: "amber" });
+    expect(todoLook(td, "needs_you")).toEqual({ label: stateName("needs_you"), tone: "attention" });
     expect(todoLook(td, "follow_up")).toEqual({ label: stateName("follow_up"), tone: "idle" });
     expect(waitOf(td, "working", lookup)).toBeUndefined();
     expect(statusWord("working")).toBe(stateName("working"));
@@ -144,14 +144,14 @@ describe("its words and color", () => {
   it("Waiting with nothing at hand is the neutral fallback wherever TODO_STATUS_INFO is read", () => {
     expect(TODO_STATUS_INFO.waiting).toEqual({ label: waitName("unknown"), tone: "idle" });
     expect(statusWord("waiting")).toBe("暂停中（不需要你）");
-    expect(statusWord("waiting", "owner")).toBe("等你");
+    expect(statusWord("waiting", "owner")).toBe("需要你");
   });
 
   it("the tray's status column says the same, Waiting on you in attention", () => {
-    expect([agentRowLabel("waiting", "owner"), agentRowTone("waiting", "owner")]).toEqual(["等你", "text-attention"]);
+    expect([agentRowLabel("waiting", "owner"), agentRowTone("waiting", "owner")]).toEqual(["需要你", "text-status-needs-ink"]);
     expect([agentRowLabel("waiting", "delivery"), agentRowTone("waiting", "delivery")]).toEqual(["等合入 / 部署", "text-ink-2"]);
     expect([agentRowLabel("waiting"), agentRowTone("waiting")]).toEqual(["暂停中（不需要你）", "text-ink-2"]);
-    expect(agentRowTone("needs_you")).toBe("text-attention");
+    expect(agentRowTone("needs_you")).toBe("text-status-needs-ink");
   });
 });
 
@@ -159,7 +159,7 @@ describe("the calendar's entries (#2029)", () => {
   it("a waiting to-do's entry is named and colored by what it waits on", () => {
     const due = { due_date: "2026-11-10" };
     expect(todoEntry(todo("pr", "ci", { ...due, delivery: { state: "pr", unblock: "other" } }), lookup, NOW)).toMatchObject({ statusLabel: "等合入 / 部署", tone: "idle" });
-    expect(todoEntry(todo("held", "ci", { ...due, delivery: { state: "merged", unblock: "user" } }), lookup, NOW)).toMatchObject({ statusLabel: "等你", tone: "attention" });
+    expect(todoEntry(todo("held", "ci", { ...due, delivery: { state: "merged", unblock: "user" } }), lookup, NOW)).toMatchObject({ statusLabel: "需要你", tone: "attention" });
     expect(todoEntry(todo("run", "run", due), lookup, NOW)).toMatchObject({ statusLabel: stateName("working"), tone: "amber" });
   });
 });
@@ -190,11 +190,13 @@ describe("todoLook for open PRs and concerns without active agents", () => {
       id: "pr-wait", title: "PR wait", created_at: fresh, updated_at: fresh,
       wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["conflicts", "checks_failing"] },
     };
-    expect(todoLook(prWait, "not_started", undefined, undefined, NOW)).toEqual({ label: "存在合并冲突", tone: "red" });
+    expect(todoLook(prWait, "not_started", undefined, undefined, NOW)).toEqual({ label: "检查未通过", tone: "red" });
+    expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["conflicts", "changes_requested"] } }, "not_started", undefined, undefined, NOW))
+      .toEqual({ label: "存在合并冲突", tone: "red" });
     expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55", pr_blockers: ["changes_requested"] } }, "not_started", undefined, undefined, NOW))
       .toEqual({ label: "需要修改", tone: "amber" });
     expect(todoLook({ ...prWait, wait: { kind: "pr_merge", waiting_on: "PR #55" } }, "not_started", undefined, undefined, NOW))
-      .toEqual({ label: "等合入", tone: "idle" });
+      .toEqual({ label: "待合入", tone: "idle" });
     const concern: Todo = { id: "c1", title: "Concern", kind: "concern", created_at: fresh, updated_at: fresh };
     expect(todoLook(concern, "not_started", undefined, undefined, NOW)).toEqual({ label: "跟进中", tone: "idle" });
   });

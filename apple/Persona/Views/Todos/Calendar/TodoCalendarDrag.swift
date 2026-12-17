@@ -31,8 +31,9 @@ struct CalendarMoves {
 }
 
 /// Where on a day or week's time axis a dragged to-do would land, from the parts' frames in the timeline's coordinate
-/// space: on the axis its top edge `grab` above the finger, in the day's column under the finger; on a day's All Day
-/// row, all day; nowhere above the row or below the axis.
+/// space: on the axis its top edge `grab` above the finger, in the day's column under the finger, at the time the axis's
+/// layout has there (#27122: through the hours as tall as their lines and the bands); on a day's All Day row, all day;
+/// nowhere above the row or below the axis.
 nonisolated struct TimelineDropMap: Equatable {
     /// The timeline's width, the hours' column at its left, how many days.
     var width: CGFloat = 0
@@ -42,8 +43,8 @@ nonisolated struct TimelineDropMap: Equatable {
     var allDay = CGRect.zero
     var axis = CGRect.zero
     var scrolled: CGFloat = 0
-    /// An hour's height on the axis.
-    var hour: CGFloat = 1
+    /// Where the hours and the bands are on the axis.
+    var layout = CalendarAxis()
 
     nonisolated enum Spot: Equatable {
         case allDay(day: Int)
@@ -61,12 +62,21 @@ nonisolated struct TimelineDropMap: Equatable {
     func spot(_ p: CGPoint, grab: CGFloat) -> Spot? {
         if p.y > axis.maxY { return nil }
         if p.y >= axis.minY {
-            let top = p.y - grab - axis.minY + scrolled
-            return .axis(day: day(p.x), minutes: Double(top / hour) * 60)
+            return .axis(day: day(p.x), minutes: layout.minutes(Double(top(p, grab: grab))))
         }
         if p.y >= allDay.minY { return .allDay(day: day(p.x)) }
         return nil
     }
+
+    /// The band under the top edge of what is held at `p` (a dragged to-do's, `grab` above the finger; a new one's
+    /// place): its first hour, nil off the axis or over an hour.
+    func band(_ p: CGPoint, grab: CGFloat) -> Int? {
+        guard p.y >= axis.minY, p.y <= axis.maxY, let part = layout.part(at: Double(top(p, grab: grab))), part.band else { return nil }
+        return part.id
+    }
+
+    /// How far down the axis the top edge held `grab` above `p` is.
+    private func top(_ p: CGPoint, grab: CGFloat) -> CGFloat { p.y - grab - axis.minY + scrolled }
 
     /// Which way the axis scrolls while a finger is near its top or bottom edge (within `edge`): -1 up, 1 down, 0 not.
     /// Below the axis it keeps going down; over the All Day row it stays.
@@ -78,51 +88,90 @@ nonisolated struct TimelineDropMap: Equatable {
     }
 }
 
-/// Where on a month a dragged to-do would land: the day under the finger, from the grid's part in sight (the scroll
-/// view, in the month's coordinate space), how far it is scrolled and a day's height.
+/// Where on the months a dragged to-do would land (#18857, months scrolling up and down): the day under the finger, from
+/// each month's grid as laid out in the scroll's content (`blocks`, which scrolling does not move), the part of it in
+/// sight (`viewport`, in the month's coordinate space) and how far it is scrolled.
 nonisolated struct MonthDropMap: Equatable {
-    var grid = CGRect.zero
-    var scrolled: CGFloat = 0
-    var cell: CGFloat = 1
-    var rows = 1
-
-    /// The index of the day under `p` (0 is the first day shown), nil off the grid.
-    func day(_ p: CGPoint) -> Int? {
-        guard grid.contains(p), grid.width > 0, cell > 0 else { return nil }
-        let column = min(Int(((p.x - grid.minX) / (grid.width / 7)).rounded(.down)), 6)
-        let row = Int(((p.y - grid.minY + scrolled) / cell).rounded(.down))
-        guard row >= 0, row < rows, column >= 0 else { return nil }
-        return row * 7 + column
+    /// A month's grid in the content: its frame, the empty places before its 1st, its days and a week's height.
+    nonisolated struct Block: Equatable {
+        var grid: CGRect
+        var lead: Int
+        var days: [Date]
+        var cell: CGFloat
     }
 
-    /// How far the grid scrolls: its weeks' height past the part in sight.
-    var scrollRange: CGFloat { max(0, cell * CGFloat(rows) - grid.height) }
+    var viewport = CGRect.zero
+    var scrolled: CGFloat = 0
+    /// The content's height: how far it can scroll.
+    var content: CGFloat = 0
+    var blocks: [Date: Block] = [:]
 
-    /// Which way the grid scrolls while a finger is near its top or bottom edge (within `edge`), or past it: -1 up,
-    /// 1 down, 0 not, nor when the weeks all fit.
+    /// The day under `p`, nil off the months' days (an empty place, a title, out of sight).
+    func day(_ p: CGPoint) -> Date? {
+        guard viewport.contains(p) else { return nil }
+        let at = CGPoint(x: p.x - viewport.minX, y: p.y - viewport.minY + scrolled)
+        guard let block = blocks.values.first(where: { $0.grid.contains(at) }), block.grid.width > 0, block.cell > 0 else { return nil }
+        let column = min(Int(((at.x - block.grid.minX) / (block.grid.width / 7)).rounded(.down)), 6)
+        let row = Int(((at.y - block.grid.minY) / block.cell).rounded(.down))
+        let i = row * 7 + column - block.lead
+        return block.days.indices.contains(i) ? block.days[i] : nil
+    }
+
+    /// How far the months scroll: their height past the part in sight.
+    var scrollRange: CGFloat { max(0, content - viewport.height) }
+
+    /// Which way the months scroll while a finger is near the top or bottom of the part in sight (within `edge`), or
+    /// past it: -1 up, 1 down, 0 not, nor when they all fit.
     func autoscroll(_ p: CGPoint, edge: CGFloat) -> Int {
-        guard scrollRange > 0, grid.height > edge * 2 else { return 0 }
-        if p.y > grid.maxY - edge { return 1 }
-        if p.y < grid.minY + edge { return -1 }
+        guard scrollRange > 0, viewport.height > edge * 2 else { return 0 }
+        if p.y > viewport.maxY - edge { return 1 }
+        if p.y < viewport.minY + edge { return -1 }
         return 0
     }
 }
+
+/// The months' geometry, kept out of SwiftUI's sight: it changes on every frame of a scroll, and only a drag reads it;
+/// and the months' frame, which a tapped day's zoom starts from (#18857). Lazy, so making the holder (a view's
+/// `@State`) costs nothing (P3).
+@MainActor final class MonthDropHolder {
+    lazy var map = MonthDropMap()
+    var size = CGSize.zero
+    /// The months' frame's top in the window: where a day's card covers them from (#21698).
+    var top: CGFloat = 0
+}
+
+/// A page's own way of saving a to-do's new due date, for to-dos that are not the to-dos store's (Personal To-dos'
+/// calendar, #24892): drawn there at once by the page, and whether it saved, a failed save put back by the page.
+typealias TodoCalendarWrite = (TodoItem, APIClient.TodoPlanChange.Due) -> Task<Bool, Never>
 
 /// Saving a moved to-do: drawn there at once (the store), a toast that says where it went with Undo, and a failed save
 /// put back with its error.
 @MainActor enum TodoCalendarMove {
     static func save(_ id: String, to due: APIClient.TodoPlanChange.Due, store: TodoStore = .shared) {
         guard let todo = store.todo(id: id) else { return }
+        save(todo, to: due) { store.reschedule($0.id, to: $1) }
+    }
+
+    /// `todo` saved due as `due` says through `write`, the store's or a page's own (`TodoCalendarWrite`); Undo writes
+    /// the date it had back the same way.
+    static func save(_ todo: TodoItem, to due: APIClient.TodoPlanChange.Due, write: @escaping TodoCalendarWrite) {
         let back = TodoCalendar.due(of: todo)
         guard back != due else { return }
         let words = TodoPlanText.due(TodoCalendar.moved(todo, to: due)) ?? ""
-        let saving = store.reschedule(id, to: due)
+        let saving = write(todo, due)
         Task {
             guard await saving.value else { return }
             Haptics.success()
             AppModel.shared.toast = Toast(String(localized: "Moved to \(words)"), style: .success,
-                                          action: Toast.Action(title: String(localized: "Undo")) { _ = store.reschedule(id, to: back) })
+                                          action: Toast.Action(title: String(localized: "Undo")) {
+                                              _ = write(TodoCalendar.moved(todo, to: due), back)
+                                          })
         }
+    }
+
+    /// A move from the calendar: through the page's `write` when it gave one, else the to-dos store.
+    static func save(_ todo: TodoItem, to due: APIClient.TodoPlanChange.Due, write: TodoCalendarWrite?) {
+        if let write { save(todo, to: due, write: write) } else { save(todo.id, to: due) }
     }
 }
 
@@ -220,6 +269,9 @@ extension View {
 /// Picks a to-do up (#2045): a finger once it has been held still `hold` seconds (moving first is a swipe, the page's:
 /// it scrolls the axis or turns the page), a pointer (an iPad's trackpad or mouse) once it has moved a few points (a
 /// click still opens the to-do). Then it follows the finger or pointer until it is let go.
+///
+/// With `forNew`, a new to-do's place on the empty axis (#18857, the system Calendar's long press): held still by a
+/// finger or a pointer alike, and only where no to-do's own hold takes the touch (a hold on a to-do picks it up).
 final class CalendarHoldRecognizer: UIGestureRecognizer {
     /// As the web's touch (`HOLD_MS`) and the chat's long press.
     static let hold: TimeInterval = 0.35
@@ -232,6 +284,10 @@ final class CalendarHoldRecognizer: UIGestureRecognizer {
     var taps = false
     /// The touch that ended was a tap, not a drag (for the action, before `reset`).
     private(set) var tapped = false
+    /// A new to-do's hold, not a to-do's.
+    var forNew = false
+    /// The hold began where it means nothing (a new to-do's, over a to-do's tick): what follows is ignored, until `reset`.
+    var refused = false
 
     private var start: CGPoint?
     private var pointer = false
@@ -249,7 +305,8 @@ final class CalendarHoldRecognizer: UIGestureRecognizer {
             return
         }
         start = touch.location(in: nil)
-        pointer = touch.type == .indirectPointer
+        // a new to-do's place is held, by a pointer too (moving it first is the page's)
+        pointer = touch.type == .indirectPointer && !forNew
         trace(pointer ? "down pointer" : "down finger") // i18n-ignore: DEBUG trace
         guard !pointer else { return }
         // in the common modes: it fires while the run loop tracks a scroll too
@@ -318,6 +375,11 @@ final class CalendarHoldRecognizer: UIGestureRecognizer {
         other is UIPanGestureRecognizer && other.view is UIScrollView
     }
 
+    /// A new to-do's hold waits for the to-dos' under the same touch: held on a to-do, it is that to-do that moves.
+    override func shouldRequireFailure(of other: UIGestureRecognizer) -> Bool {
+        forNew && (other as? CalendarHoldRecognizer)?.forNew == false
+    }
+
     override func reset() {
         super.reset()
         timer?.invalidate()
@@ -325,13 +387,17 @@ final class CalendarHoldRecognizer: UIGestureRecognizer {
         start = nil
         pointer = false
         tapped = false
+        refused = false
     }
 }
 
 /// The pick-up as SwiftUI sees it: where it began in `space` and how far below the view's top edge, where it moves,
-/// and whether it ended let go (true) or cancelled; and a tap, when it is a button's (`tapped`).
+/// and whether it ended let go (true) or cancelled; and a tap, when it is a button's (`tapped`). A new to-do's hold
+/// (`forNew`) began where `refuses` says, in the view's own coordinates, is ignored to its end.
 struct CalendarHold: UIGestureRecognizerRepresentable {
     var space: String
+    var forNew = false
+    var refuses: ((CGPoint) -> Bool)? = nil
     var began: (CGPoint, CGFloat) -> Void
     var moved: (CGPoint) -> Void
     var ended: (Bool) -> Void
@@ -340,17 +406,24 @@ struct CalendarHold: UIGestureRecognizerRepresentable {
     func makeUIGestureRecognizer(context: Context) -> CalendarHoldRecognizer {
         let recognizer = CalendarHoldRecognizer()
         recognizer.taps = tapped != nil
+        recognizer.forNew = forNew
         return recognizer
     }
 
     func updateUIGestureRecognizer(_ recognizer: CalendarHoldRecognizer, context: Context) {
         recognizer.taps = tapped != nil
+        recognizer.forNew = forNew
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: CalendarHoldRecognizer, context: Context) {
         let point = context.converter.location(in: .named(space))
+        if recognizer.refused { return }
         switch recognizer.state {
         case .began:
+            if let refuses, refuses(context.converter.localLocation) {
+                recognizer.refused = true
+                return
+            }
             began(point, context.converter.localLocation.y - recognizer.travel)
         case .changed:
             moved(point)
@@ -387,11 +460,14 @@ struct CalendarCarryStyle: PrimitiveButtonStyle {
 struct TodoRescheduleSheet: View {
     @Environment(\.dismiss) private var dismiss
     var todo: TodoItem
+    /// The page's own save (`TodoCalendarWrite`); nil saves through the to-dos store.
+    var write: TodoCalendarWrite? = nil
     @State private var allDay: Bool
     @State private var due: Date
 
-    init(todo: TodoItem) {
+    init(todo: TodoItem, write: TodoCalendarWrite? = nil) {
         self.todo = todo
+        self.write = write
         // As the to-do's page starts its due date: an all-day one at 18:00 should it become a moment.
         let draft = TodoPlanDraft(todo)
         _allDay = State(initialValue: draft.allDay)
@@ -419,7 +495,7 @@ struct TodoRescheduleSheet: View {
             .toolbar {
                 SheetClose { dismiss() }
                 SheetConfirm(id: "todo.calendar.rescheduleSave", name: String(localized: "Save")) {
-                    TodoCalendarMove.save(todo.id, to: allDay ? .day(TodosLogic.dayKey(due)) : .at(due))
+                    TodoCalendarMove.save(todo, to: allDay ? .day(TodosLogic.dayKey(due)) : .at(due), write: write)
                     dismiss()
                 }
             }

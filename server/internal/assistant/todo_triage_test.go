@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -53,16 +56,6 @@ func readTriageCases(t *testing.T, file string) []triageFixtureCase {
 		t.Fatalf("%s: %v (version %d, %d cases)", file, err, f.Version, len(f.Cases))
 	}
 	return f.Cases
-}
-
-func lookupOf(list []proto.Session) triageLookup {
-	return func(machine, session string) (proto.Session, bool) {
-		i := slices.IndexFunc(list, func(s proto.Session) bool { return s.MachineID == machine && s.SessionID == session })
-		if i < 0 {
-			return proto.Session{}, false
-		}
-		return list[i], true
-	}
 }
 
 func TestTriageFollowsTheSharedCases(t *testing.T) {
@@ -198,7 +191,7 @@ func TestExplicitParkOutranksStoppedExternalWait(t *testing.T) {
 	session.Work.Phase = proto.WorkWorking
 	check(triageWorking, ruleAgentRunning)
 	session.Work.Phase = proto.WorkBlocked
-	todo.Ask = &todoAsk{Outcome: outcomeDecide, Verdict: "Choose a release track", AskedAt: now}
+	todo.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: "Choose a release track", AskedAt: now}}
 	check(triageWaiting, ruleOwnerDecides)
 	todo.Ask = nil
 	session.State = proto.StateNeedsYou
@@ -279,7 +272,7 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 	decision.Supervision = &Supervision{State: reviewNeedsUser}
 	assertNotPR("owner review", decision, nil)
 	decision = withFacts()
-	decision.Ask = &todoAsk{Outcome: outcomeDecide}
+	decision.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide}}
 	assertNotPR("owner ask", decision, nil)
 }
 
@@ -371,5 +364,100 @@ func TestPRFactsCannotReopenCompletedTasks(t *testing.T) {
 				t.Fatalf("header open count=%d, want open=%v", list.Open, tc.open)
 			}
 		})
+	}
+}
+
+func TestTriageDeferredWorkCardNotInterrupted(t *testing.T) {
+	now := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+	td := Todo{
+		ID:        "t-deferred",
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now,
+		Origin:    "main",
+		Agents:    []TodoAgent{{MachineID: "m4", SessionID: "s1"}},
+	}
+	base := proto.Session{
+		MachineID:     "m4",
+		SessionID:     "s1",
+		State:         proto.StateIdle,
+		Status:        proto.StatusDone,
+		TurnError:     "There's an issue with the selected model (provider/missing-model).",
+		TurnErrorCode: proto.TurnErrorModelRoute,
+		Work: &proto.WorkState{
+			Phase:    proto.WorkBlocked,
+			On:       proto.WaitUser,
+			Deferred: false,
+		},
+	}
+	if !triageInterrupted(base, now) {
+		t.Fatalf("expected non-deferred session to report triageInterrupted=true")
+	}
+	if got := triageStatus(td, lookupOf([]proto.Session{base}), now); got != "interrupted" {
+		t.Fatalf("non-deferred status = %q, want interrupted", got)
+	}
+
+	deferred := base
+	deferred.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Deferred: true}
+	if triageInterrupted(deferred, now) {
+		t.Fatalf("expected deferred session to report triageInterrupted=false")
+	}
+	if got := triageStatus(td, lookupOf([]proto.Session{deferred}), now); got == "interrupted" {
+		t.Fatalf("deferred session kept triageStatus=interrupted")
+	}
+}
+
+func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
+	s, _ := newQuietService(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	failedAt, cancelAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	failedLogin := &Todo{ID: "todo_fail_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	failedDocs := &Todo{ID: "todo_fail_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	activeLogin := &Todo{ID: "todo_active_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: now.Add(-10 * time.Minute)}
+	cancelledDocs := &Todo{ID: "todo_cancel_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, CancelledAt: &cancelAt, DoneBy: db.DoneByCancelled}
+	openConcernDocs := &Todo{ID: "todo_concern_docs", Title: "Update account guide", Kind: db.KindConcern, CreatedAt: cancelAt, UpdatedAt: now.Add(-30 * time.Minute)}
+	failedClosedPlan := &Todo{ID: "todo_fail_closed_plan", Title: "Deploy billing service", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "no launcher"}
+	doneClosedPlan := &Todo{ID: "todo_done_closed_plan", Title: "Verify billing rollout", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, DoneBy: db.DoneByReview}
+
+	somedayUntil := now.Add(24 * time.Hour)
+	somedayDocs := &Todo{
+		ID: "todo_someday_docs", Title: "Update docs", SomedayUntil: &somedayUntil,
+		CreatedAt: now.Add(-20 * time.Minute), UpdatedAt: now,
+	}
+	all := []*Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, somedayDocs, failedClosedPlan, doneClosedPlan}
+	s.todos.mu.Lock()
+	s.todos.loaded = true
+	s.todos.todos = make(map[string]*Todo, len(all))
+	s.todos.childrenByTodo, s.todos.closedByRelation, s.todos.byWorkIdentity = nil, nil, nil
+	for _, td := range all {
+		s.todos.todos[td.ID] = td
+		s.todos.indexTodoLocked(td, true)
+	}
+	s.todos.mu.Unlock()
+
+	rows := make([]listedTodo, len(all))
+	for i, td := range all {
+		rows[i] = listedTodo{Todo: *td}
+	}
+	gotBook := s.todoSupersededFor(rows, now)
+	if target, ok := gotBook[failedLogin.ID]; !ok || target[0] != activeLogin.ID || target[1] != activeLogin.Title {
+		t.Fatalf("todoSupersededFor[failedLogin] = %v (%v), want %s", target, ok, activeLogin.ID)
+	}
+	if target, ok := gotBook[failedDocs.ID]; ok {
+		t.Fatalf("todoSupersededFor[failedDocs] = %v, want unsuperseded", target)
+	}
+	if target, ok := gotBook[failedClosedPlan.ID]; !ok || target[0] != doneClosedPlan.ID {
+		t.Fatalf("todoSupersededFor[failedClosedPlan] = %v (%v), want %s", target, ok, doneClosedPlan.ID)
+	}
+	gotTriage := triageSupersededFailedStarts(rows, now)
+	if !gotTriage[failedLogin.ID] || gotTriage[failedDocs.ID] || !gotTriage[failedClosedPlan.ID] {
+		t.Fatalf("triageSupersededFailedStarts = %v", gotTriage)
+	}
+	s.todos.mu.Lock()
+	s.todos.indexTodoLocked(activeLogin, false)
+	activeLogin.Title = "Completely unrelated follow-up"
+	s.todos.indexTodoLocked(activeLogin, true)
+	s.todos.mu.Unlock()
+	if target, ok := s.todoSupersededFor([]listedTodo{{Todo: *failedLogin}}, now)[failedLogin.ID]; ok {
+		t.Fatalf("after retitling activeLogin, failedLogin should no longer be superseded; got %v", target)
 	}
 }

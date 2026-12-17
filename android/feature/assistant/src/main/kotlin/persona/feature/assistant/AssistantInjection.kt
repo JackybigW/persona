@@ -39,6 +39,12 @@ data class AssistantHostBindings(
     val chatContent: @Composable (SessionKey, AssistantChatOptions) -> Unit,
     /** The selected hub's hello: pages that read on their own (the spaces, #13500) read again on each one. */
     val hello: kotlinx.coroutines.flow.StateFlow<persona.core.contracts.api.SocketHello?>? = null,
+    /** The selected hub's live socket connection, for real-time assistant invalidation events. */
+    val connection: persona.core.contracts.api.HubConnection? = null,
+    /** Authority-bound sharing API provider for Persona conversations. */
+    val agentShares: persona.core.contracts.api.AgentSharesProvider? = null,
+    /** The selected hub's knowledge-base connection, used by conversation-project binding. */
+    val knowledge: persona.core.contracts.api.KnowledgeConnection? = null,
 )
 
 val LocalAssistantHost = staticCompositionLocalOf<AssistantHostBindings?> { null }

@@ -2,6 +2,16 @@
 
 Pitfalls, unusual behavior, and the decisions made at the time (formerly in `CLAUDE.md`; see `docs/lessons/README.md` for the index). Add new lessons to the relevant section, or create one if none fits.
 
+- A desktop file link and a playing video have different context menu targets (#30475). The latter can contain
+  a signed download URL. Rebuild a clean viewer link for the browser, and recheck the local node and file when
+  the person chooses a native action. The file or the active page can change while the menu is open.
+  Exercise the message wrapper too (#30492). Calling `preventDefault` there suppresses the shell's menu
+  even when the same video works in a standalone file panel.
+
+- Keep Loom screen compilation on `MainActor` (#25254). After the XCTest method became `async`, Loom's recursive
+  `Codegen.emit` exhausted a cooperative worker thread's stack and the test exited with `SIGBUS`.
+  Profile and screen source reads belong in `PersonaProfile.load`, which runs on the global executor in the Mac package.
+
 - A profile-free ad-hoc Mac test app still has its sandbox (#2092). `macSnapshot` can exit normally but report failure
   when its output points to an external temporary directory. Keep the sandbox, render into that synthetic app's own
   container temporary directory, then copy the PNG out. Inspect both appearances: an opened audit input under glass
@@ -13,6 +23,16 @@ Pitfalls, unusual behavior, and the decisions made at the time (formerly in `CLA
 - Native page readiness does not mean remote images have decoded, and top/bottom pairs can omit the middle of a long list (2026-11-08, #1149). The first five-style native matrix captured some thumbnail placeholders after its fixed 600 ms settle. Capture mode now observes completion of the actual renderer's image task (no substitute prefetch or injected image), waits at most 30 seconds for the snapshot's HTTPS avatar/thumbnail URLs, and records the decoded URLs. Only the shared fixture's reserved `.invalid` failure image is excluded. For previously omitted overview/home/list content, capture overlapping 75%-viewport tiles through the actual scroll end, bounded to 64 advances. The manifest validator rejects missing images, scroll gaps and incomplete final positions. Preserve original incomplete images; recapture only the affected groups and actually inspect the supplements before calling visual comparison passed.
 
 - Ad-hoc signing alone does not make a Mac test host runnable (2026-11-08, #1124). The hosted Xcode 26.0.1 test host was signed with `CODE_SIGNING_ALLOWED=YES` and `CODE_SIGN_IDENTITY=-`, yet LaunchServices returned Runningboard error 5 / POSIX 162 before any test started. Its signature still claimed profile-authorized push, time-sensitive notification and shared Keychain permissions. A controlled local executable passed `codesign --verify` but was killed before `main` with each permission individually; `amfid` reported `AppleMobileFileIntegrityError -424`, “The file is adhoc signed but contains restricted entitlements”. Removing exactly those permissions while keeping the sandbox and all other permissions made the probe run. Newer local Xcode can reject the same configuration earlier with “requires a provisioning profile”; do not misreport that as a reproduced hosted launch error. Keep shipping entitlements in the unsigned app/extension build and change only disposable snapshot entitlements for profile-free offline tests. Do not disable signing, sandboxing, hardened-runtime settings, assertions or result guards, and do not infer hosted success from a newer local compiler.
+
+- `codesign -d` cannot read a directory without `Contents/Info.plist` (2026-12-12, #29818). An interrupted Persona Link
+  install left only `Contents/Helpers` at `/Applications/Persona Link.app`; `codesign -d` said "bundle format
+  unrecognized, invalid, or unsuitable" (exit 1) and `installed_signature` raised it, so `mac-link.sh install`
+  stopped. With an `Info.plist` but no main executable it says "code object is not signed at all". Neither has a
+  signature to keep: `server/internal/update/macsign.py` treats an incomplete bundle as not installed and still
+  raises any other codesign failure. Signing with a certificate from SSH, or from a terminal started outside the
+  graphical login session, fails with `errSecInternalComponent` even after `security unlock-keychain`: the
+  session cannot reach the login keychain. Sign from Terminal.app in the login session or from a session the
+  resident node runs; `mac-link.sh` prints that with codesign's own message.
 
 - XcodeGen rewrites generated entitlements from `project.yml` (#2556). Prepare profile-free entitlements in the disposable snapshot **after** the last `xcodegen generate`; regenerating afterward restores restricted permissions and the next ad-hoc build fails with “requires a provisioning profile”. Keep the source checkout's shipping entitlements unchanged.
 
@@ -431,3 +451,30 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
   `respondsToSelector:`).
 - A `type: "panel"` window stays non-activating without the titled style: Electron's `ElectronNSPanel` adds
   `NSWindowStyleMaskNonactivatingPanel` to every style mask it reports or is given (0x82 read back after the change).
+
+## Electron transparent: true + vibrancy drops to opaque gray under macOS Stage Manager (2026-11-28)
+
+- Under macOS 26 Stage Manager, an Electron `BrowserWindow` configured with both `transparent: true` and `vibrancy`
+  (`"hud"` / `"popover"`, even with `visualEffectState: "active"`, `backgroundThrottling: false`, and zero web DOM
+  updates) drops out of behind-window vibrancy ~700 ms after Stage Manager brings the window back onto the stage:
+  frosted blue areas snap to opaque dark gray (`#1D1E21`) for ~400 ms (`939–1205 ms` from activate) before
+  recovering. Both `"active"` and `"followWindow"` hit this when `transparent: true` is set.
+- Leaving `transparent` at its default (`false`) while enabling `vibrancy` (`"hud"` dark / `"popover"` light),
+  `visualEffectState: "active"`, and `backgroundColor: "#00000000"` yields identical behind-window frosted tinting
+  with zero gray dropout across Stage Manager switches (`DIPS = 0` in dark, light, and runtime Default -> Glass
+  toggles), while `[data-desktop-glass="1"]` suppresses redundant CSS `backdrop-filter` across the document (`<main>`, split panel `<aside>`, and overlays) so Chromium
+  never needs `transparent: true` to composite cleanly.
+
+- The kernel's process name is not `ps`'s (2026-12-01, #19101). `kern.proc` / `proc_pidinfo` give `p_comm`, the executable's file name cut to 16 bytes;
+  `ps -o comm` prints `argv[0]`. Claude Code's native install runs a file named for its version, so `p_comm` says `2.1.330` where `ps` says `claude`,
+  and Node.js programs that set `process.title` (`npm exec vite …`) differ the same way. Code that matches agents by name needs `argv[0]`
+  (`kern.procargs2`); reading it for every process is what makes `ps -A` cost ~0.19 s of CPU on a busy Mac, so keep it per process (pid + start time +
+  `p_comm`: an exec changes `p_comm` without changing pid or start time). A non-root process cannot read another user's arguments, while `ps` (setuid
+  root) can: compare such tables with `ps` only over the user's own processes. The size query of `kern.procargs2` returns that process's real size
+  (a few KB); a buffer smaller than it returns the wrong bytes, not an error.
+- `kern.procargs2` holds more than the arguments (2026-12-01, #19113): after the executable path, padding and the argc arguments come the environment
+  strings up to the first empty one, then padding and the kernel's own strings (`ptr_munge=`, `executable_file=`, `main_stack=`…). Read the environment
+  up to that empty string, and only for the processes that need it (the node reads it for claude / codex only and never logs it). `ps -E` joins
+  arguments and environment with spaces, so a value parsed out of its line runs into the environment when its option is the last argument
+  (`psMCPConfigs`); argv from `kern.procargs2` has no such edge.
+

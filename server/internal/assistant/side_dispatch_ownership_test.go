@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -10,70 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type sideFeedStore struct {
-	memStore
-	fmu  sync.Mutex
-	feed []db.FeedRow
-}
-
-func (m *sideFeedStore) AppendFeed(_ context.Context, r db.FeedRow) error {
-	m.fmu.Lock()
-	defer m.fmu.Unlock()
-	m.feed = append(m.feed, r)
-	return nil
-}
-
-func (m *sideFeedStore) Feed(_ context.Context, conversation string, since time.Time, limit int) ([]db.FeedRow, error) {
-	m.fmu.Lock()
-	defer m.fmu.Unlock()
-	var out []db.FeedRow
-	for _, r := range m.feed {
-		if r.Conversation == conversation && (since.IsZero() || r.At.After(since)) {
-			out = append(out, r)
-		}
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, nil
-}
-
-func (m *sideFeedStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
-	m.fmu.Lock()
-	defer m.fmu.Unlock()
-	for _, r := range m.feed {
-		if r.ID == id {
-			cp := r
-			return &cp, nil
-		}
-	}
-	return nil, nil
-}
-
-// sideDispatchEnv creates a service with main chat conv1 and a live, titled side conversation side1.
-func sideDispatchEnv(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := newQuietServiceOn(t, &sideFeedStore{})
-	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
-		return FeishuStatus{PublicURL: "https://hub.example.com"}, nil
-	})
-	f.mu.Lock()
-	f.hello.Locale = "en"
-	f.known["side1"] = true
-	f.known["side2"] = true
-	f.mu.Unlock()
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Title: "Billing migration", Status: proto.StatusIdle},
-		proto.Session{SessionID: "side2", MachineID: "server", Assistant: true, Title: "Other project", Status: proto.StatusIdle},
-	)
-	return s, f
-}
 
 // TestSideConversationAgentStartOwnedAndSignalledThere verifies that an agent_start from a live side conversation
 // creates a task supervised by that side conversation and routes its signals back there, falling back to main only
@@ -377,8 +318,8 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 }
 
 // TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice verifies that when a side conversation is archived
-// or gone, its open tasks move to main chat's follow-up exactly once, keep their origin attribution, and notify the
-// owner explaining why.
+// or gone, its open tasks move to main chat's follow-up exactly once, keep their origin attribution, and say why in main
+// chat's feed. Supervision housekeeping does not wake the owner's phone: the handover pushes nothing (#18420).
 func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.T) {
 	for _, mode := range []string{"archived", "gone"} {
 		t.Run(mode, func(t *testing.T) {
@@ -419,17 +360,18 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 				t.Fatalf("task was not handed over to main: supervision=%+v", cur.Supervision)
 			}
 
-			// Notice in main chat feed and push explaining why, once.
-			waitFor(t, "handover push notice", func() bool {
+			// A notice in main chat's feed explaining why, once, and no push about it.
+			handoverPushes := func() int {
 				f.mu.Lock()
 				defer f.mu.Unlock()
+				n := 0
 				for _, p := range f.pushes {
-					if p.SessionID == "conv1" && strings.Contains(p.Body, todo.Title) {
-						return true
+					if strings.Contains(p.Title, todo.Title) || strings.Contains(p.Body, todo.Title) {
+						n++
 					}
 				}
-				return false
-			})
+				return n
+			}
 			countMainNotices := func() int {
 				items, _, _ := s.feed(ctx, "conv1", time.Time{})
 				n := 0
@@ -440,6 +382,7 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 				}
 				return n
 			}
+			waitFor(t, "handover notice in main's feed", func() bool { return countMainNotices() > 0 })
 			if n := countMainNotices(); n != 1 {
 				t.Fatalf("main feed handover notices = %d, want 1", n)
 			}
@@ -462,6 +405,9 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 			}
 			if n := reviewsTold(f, "conv1", todo.ID); n != 1 {
 				t.Fatalf("repeated watches sent %d review signals, want 1", n)
+			}
+			if n := handoverPushes(); n != 0 {
+				t.Fatalf("the handover pushed %d notification(s) to the phone, want none (#18420)", n)
 			}
 
 			// After handover, side1 can no longer review; main can accept and close.

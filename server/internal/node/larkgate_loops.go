@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -14,7 +15,7 @@ import (
 // literalLarkLoopCommands binds each literal for-list value for classification
 // only. It never executes shell code. Validate the whole tree before returning
 // any commands: a later mutation or an opaque outer loop invalidates all bindings.
-func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, bool) {
+func literalLarkLoopCommands(cmd string, gates []proto.CommandGate, safePath func(string) bool) ([]string, bool) {
 	if !strings.Contains(cmd, "for") {
 		return nil, false
 	}
@@ -26,8 +27,9 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 	var commands []string
 	resolved := false
 	loops, steps, size := 0, 0, 0
-	var visit func(*syntax.Stmt, bool) bool
-	visit = func(stmt *syntax.Stmt, top bool) bool {
+	hasControl, onlyReadsAndFilters := false, true
+	var visit func(*syntax.Stmt, bool, bool) bool
+	visit = func(stmt *syntax.Stmt, top, first bool) bool {
 		steps++
 		// Bound Cartesian products of nested lists and duplicated command text.
 		if steps > 256 || stmt.Background || stmt.Coprocess || stmt.Negated {
@@ -58,7 +60,7 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			for _, value := range values {
 				vars[name] = value
 				for _, body := range n.Do {
-					if !visit(body, false) {
+					if !visit(body, false, false) {
 						return false
 					}
 				}
@@ -67,14 +69,15 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			return true
 		case *syntax.BinaryCmd:
 			if n.Op == syntax.AndStmt || n.Op == syntax.OrStmt {
-				// The right arm may be skipped. An assignment there must not replace a binding used by a later loop:
-				// the old value (or no value) remains reachable, so the expansion stays conservative.
-				return visit(n.X, top) && visit(n.Y, false)
+				// The right arm may be skipped. Only a leading `cd /tmp &&` always runs the right arm
+				// (consistent with larkLiteralConstants and walkNormStmt); all other conditional assignments stay conservative.
+				rightTop := top && first && n.Op == syntax.AndStmt && larkAlwaysSucceeds(n.X, true)
+				return visit(n.X, top, first) && visit(n.Y, rightTop, false)
 			}
-			return visit(n.X, false) && visit(n.Y, false) // a pipe's assignments do not reach the parent shell
+			return visit(n.X, false, false) && visit(n.Y, false, false) // a pipe's assignments do not reach the parent shell
 		case *syntax.Block:
 			for _, body := range n.Stmts {
-				if !visit(body, false) {
+				if !visit(body, false, false) {
 					return false
 				}
 			}
@@ -82,30 +85,43 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 		case *syntax.IfClause:
 			for clause := n; clause != nil; clause = clause.Else {
 				for _, body := range append(append([]*syntax.Stmt{}, clause.Cond...), clause.Then...) {
-					if !visit(body, false) {
+					if !visit(body, false, false) {
 						return false
 					}
 				}
 			}
 			return true
+		case *syntax.DeclClause:
+			onlyReadsAndFilters = false
+			if !top || len(stmt.Redirs) != 0 || !larkSafeExportDecl(n, cmd, gates) {
+				return false
+			}
+			for _, a := range n.Args {
+				delete(vars, a.Name.Value)
+				if value, ok := larkLiteralAssignValue(a.Value, cmd); ok && safeLiteralCommand(value) {
+					vars[a.Name.Value] = value
+				}
+			}
+			return true
 		case *syntax.CallExpr:
 			if len(n.Args) == 0 {
+				onlyReadsAndFilters = false
 				if !top || len(stmt.Redirs) != 0 || !bindLiteralLoopAssignments(n.Assigns, vars, cmd) {
 					return false
 				}
 				return true
 			}
+			if top {
+				if unsetNames, ok := larkSafeUnsetCall(n, stmt.Redirs, 1, gates); ok {
+					onlyReadsAndFilters = false
+					for _, u := range unsetNames {
+						delete(vars, u)
+					}
+					return true
+				}
+			}
 			if !literalLoopEnvAssignments(n.Assigns) {
 				return false
-			}
-			words := make([]string, len(n.Args))
-			bound := make([]bool, len(n.Args))
-			for i, word := range n.Args {
-				var ok bool
-				words[i], bound[i], ok = literalLoopWord(word, vars)
-				if !ok || isAssignment(words[i]) {
-					return false
-				}
 			}
 			// Locate the executable before resolving it: a variable must never
 			// become a wrapper, shell, CLI or gate, even if its arguments look safe.
@@ -118,9 +134,25 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 				return false
 			}
 			index := len(original) - len(rest)
+			words := make([]string, len(n.Args))
+			bound := make([]bool, len(n.Args))
+			for i, word := range n.Args {
+				var ok bool
+				words[i], bound[i], ok = literalLoopWord(word, vars)
+				if !ok {
+					return false
+				}
+				if isAssignment(words[i]) {
+					k, _, _ := strings.Cut(words[i], "=")
+					if i <= index || bound[i] || k == "IFS" || larkExecutableEnv[k] {
+						return false
+					}
+				}
+			}
 			name := words[index]
 			base := filepath.Base(name)
-			gated := gateOf(gates, name) >= 0 || isLarkCLI(name)
+			gate := gateOf(gates, name)
+			gated := gate >= 0 || isLarkCLI(name)
 			if bound[index] {
 				_, wrapper := commandWrappers[base]
 				if !safeLiteralCommand(strings.TrimPrefix(name, "~/")) || gated || gateOf(gates, base) >= 0 || wrapper ||
@@ -128,11 +160,14 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 					return false
 				}
 			}
-			// A variable method remains unknown, matching the existing gate policy.
+			// A variable method, lark-cli subcommand word, or sensitive flag remains unknown, matching the gate policy.
 			if gated && index+1 < len(bound) && bound[index+1] {
 				return false
 			}
-			if gateOf(gates, name) >= 0 && (index+1 >= len(words) || !strings.EqualFold(words[index+1], "GET") && !strings.EqualFold(words[index+1], "HEAD")) {
+			if isLarkCLI(name) && larkCLILoopBindingUnsafe(words[index+1:], original[index+1:], bound[index+1:]) {
+				return false
+			}
+			if gate >= 0 && (index+1 >= len(words) || !strings.EqualFold(words[index+1], "GET") && !strings.EqualFold(words[index+1], "HEAD")) {
 				return false // preserve the existing approval/denial path for explicit writes
 			}
 			resolved = resolved || bound[index]
@@ -143,11 +178,27 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			}
 			// These commands cannot mutate a binding in the parent shell. Unknown
 			// builtins/functions and all assignment/declaration forms fall back.
-			ordinary := map[string]bool{"[": true, ":": true, "false": true, "cd": true, "ls": true, "git": true, "go": true, "pwd": true, "sleep": true, "cat": true, "tee": true, "python": true, "python3": true, "sha256sum": true}[name] ||
-				isLarkFilter(words[index:]) && name != "printf" && name != "cd"
+			filter := isLarkFilter(words[index:]) && name != "printf" && name != "cd"
+			plainTest := false
+			if name == "[" && len(n.Args) > index+2 && words[len(words)-1] == "]" {
+				checkArgs := n.Args[index+1 : len(n.Args)-1]
+				plainTest = larkPlainTest(checkArgs) && !slices.ContainsFunc(checkArgs, func(w *syntax.Word) bool { return !larkPlainTestWordSafe(w) })
+			} else if name == "test" && len(n.Args) > index+1 {
+				checkArgs := n.Args[index+1:]
+				plainTest = larkPlainTest(checkArgs) && !slices.ContainsFunc(checkArgs, func(w *syntax.Word) bool { return !larkPlainTestWordSafe(w) })
+			}
+			ordinary := plainTest || map[string]bool{":": true, "false": true, "cd": true, "ls": true, "stat": true, "rm": true, "mkdir": true, "git": true, "go": true, "pwd": true, "sleep": true, "cat": true, "tee": true, "python": true, "python3": true, "sha256sum": true}[name] ||
+				filter || larkgateport.FileProjection(words[index:], nil, safePath)
 			external := (filepath.IsAbs(name) || strings.HasPrefix(name, "~/")) && !commandShells[base] && !indirectLarkCommand(base) && isSafeFilterInvocation(base, words[index+1:])
-			if !gated && !ordinary && !external {
+			control := index == 0 && len(n.Assigns) == 0 && len(stmt.Redirs) == 0 && literalLoopControl(n.Args)
+			if !gated && !ordinary && !external && !control {
 				return false
+			}
+			hasControl = hasControl || control
+			if onlyReadsAndFilters && !control {
+				plain := index == 0 || index == 2 && original[0] == "timeout" && larkDuration.MatchString(original[1])
+				onlyReadsAndFilters = plain && !bound[index] && len(n.Assigns) == 0 && len(stmt.Redirs) == 0 &&
+					(gate >= 0 || filter && !slices.ContainsFunc(n.Args[index+1:], wordExpandsToMany))
 			}
 			type replacement struct {
 				start, end int
@@ -206,12 +257,118 @@ func literalLarkLoopCommands(cmd string, gates []proto.CommandGate) ([]string, b
 			return false
 		}
 	}
-	for _, stmt := range tree.Stmts {
-		if !visit(stmt, true) {
+	for si, stmt := range tree.Stmts {
+		if !visit(stmt, true, si == 0) {
 			return nil, false
 		}
 	}
+	// Expansion loses the context of pipelines and branches. Only admit the
+	// new control-bearing shapes when every other command is a read or a filter.
+	if hasControl && !onlyReadsAndFilters {
+		return nil, false
+	}
 	return commands, loops > 0 && resolved
+}
+
+// larkCLILoopBindingUnsafe rejects loop-variable bindings in lark-cli subcommand words, api HTTP methods, flag names,
+// bare positional arguments after flags, and sensitive flags (--as, --method, -X, --request, --dry-run,
+// --help, --version). Ordinary flag values and api GET/HEAD paths may still be bound from a literal for-list (#16755).
+func larkCLILoopBindingUnsafe(args, origArgs []string, bound []bool) bool {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		key, _, inline := strings.Cut(args[i], "=")
+		if !strings.Contains(" --as --profile --format -q --jq -o --output ", " "+key+" ") {
+			break
+		}
+		origKey, _, _ := strings.Cut(origArgs[i], "=")
+		if bound[i] && (!inline || strings.Contains(origKey, "$") || larkCLISensitiveFlags[key]) {
+			return true
+		}
+		i++
+		if !inline {
+			if i == len(args) {
+				return true
+			}
+			if larkCLISensitiveFlags[key] && bound[i] {
+				return true
+			}
+			i++
+		}
+	}
+	subStart := i
+	for ; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			break
+		}
+	}
+	subWords, subBound := args[subStart:i], bound[subStart:i]
+	if len(subWords) > 0 && subWords[0] == "api" {
+		if subBound[0] || len(subWords) > 1 && subBound[1] {
+			return true
+		}
+	} else {
+		for _, b := range subBound {
+			if b {
+				return true
+			}
+		}
+	}
+	afterDashDash := false
+	for ; i < len(args); i++ {
+		f := args[i]
+		if afterDashDash {
+			if bound[i] {
+				return true
+			}
+			continue
+		}
+		if f == "--" {
+			afterDashDash = true
+			continue
+		}
+		if !strings.HasPrefix(f, "-") {
+			if bound[i] {
+				return true
+			}
+			continue
+		}
+		key, _, inline := strings.Cut(f, "=")
+		origKey, _, _ := strings.Cut(origArgs[i], "=")
+		if bound[i] && (!inline || strings.Contains(origKey, "$") || larkCLISensitiveFlags[key]) {
+			return true
+		}
+		if inline || larkCLIBoolFlags[key] || larkCLIReadBoolFlags[key] {
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
+			if larkCLISensitiveFlags[key] && bound[i] {
+				return true
+			}
+			continue
+		}
+		if larkCLISensitiveFlags[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// These shell controls can change which statements run without changing any loop binding.
+func literalLoopControl(args []*syntax.Word) bool {
+	switch args[0].Lit() {
+	case "set":
+		return len(args) == 3 && args[1].Lit() == "-o" && args[2].Lit() == "pipefail"
+	case "exit":
+		if len(args) == 1 {
+			return true
+		}
+		if len(args) == 2 && len(args[1].Parts) == 1 {
+			status, ok := args[1].Parts[0].(*syntax.ParamExp)
+			return ok && scalarParameter(status) && status.Param.Value == "?"
+		}
+	}
+	return false
 }
 
 // bindLiteralLoopAssignments records only top-level scalar assignments whose value is one literal executable word.
@@ -330,6 +487,8 @@ func larkFileReadLoops(cmd string, risk larkRisk) bool {
 		return false
 	}
 	loops, ok := 0, true
+	loopNodes := map[*syntax.ForClause]bool{}
+	tainted := map[string]bool{}
 	syntax.Walk(tree, func(node syntax.Node) bool {
 		if !ok {
 			return false
@@ -349,11 +508,51 @@ func larkFileReadLoops(cmd string, risk larkRisk) bool {
 			}
 			loops++
 			ok = larkFileReadLoop(n, list, risk)
+			if ok && list.Name != nil {
+				loopNodes[n] = true
+				tainted[list.Name.Value] = true
+			}
 			return false // its body is read whole above
 		}
 		return true
 	})
-	return ok && loops > 0
+	return ok && loops > 0 && !larkFileReadLoopTaintEscapes(tree, loopNodes, tainted)
+}
+
+// larkFileReadLoopTaintEscapes reports whether any loop variable populated by a validated file-read loop is
+// referenced outside those validated loops (e.g. exfiltrated via curl, copied via ${y:=$s}, or fed into another loop).
+func larkFileReadLoopTaintEscapes(tree *syntax.File, loopNodes map[*syntax.ForClause]bool, tainted map[string]bool) bool {
+	if len(tainted) == 0 {
+		return false
+	}
+	escaped := false
+	syntax.Walk(tree, func(node syntax.Node) bool {
+		if escaped {
+			return false
+		}
+		switch n := node.(type) {
+		case *syntax.ForClause:
+			if loopNodes[n] {
+				return false
+			}
+		case *syntax.ParamExp:
+			if n.Param != nil && tainted[n.Param.Value] {
+				escaped = true
+				return false
+			}
+		case *syntax.ArithmExp, *syntax.ArithmCmd:
+			syntax.Walk(node, func(inner syntax.Node) bool {
+				if lit, ok := inner.(*syntax.Lit); ok && tainted[lit.Value] {
+					escaped = true
+					return false
+				}
+				return !escaped
+			})
+			return !escaped
+		}
+		return true
+	})
+	return escaped
 }
 
 // larkShellKeywords open or close a compound command: a segment starting with one is part of it.
@@ -380,7 +579,7 @@ func larkFileReadLoop(n *syntax.ForClause, list *syntax.WordIter, risk larkRisk)
 	if n.Select || list.Name == nil || len(list.Items) != 1 || len(n.Do) == 0 {
 		return false
 	}
-	if name := list.Name.Value; name == "IFS" || name == larkProfileEnvName || larkExecutableEnv[name] {
+	if name := list.Name.Value; name == "IFS" || larkExecutableEnv[name] {
 		return false
 	}
 	item := list.Items[0]
@@ -451,7 +650,7 @@ func larkLiteralFilter(s *syntax.Stmt) ([]string, bool) {
 		}
 		words[i] = value
 	}
-	return words, larkFilters[words[0]] && words[0] != "cd"
+	return words, isLarkFilter(words) && words[0] != "cd"
 }
 
 // larkLoopReadStmt is one statement of a file-read loop's body: a known lark-cli read (larkLoopCLIRead), optionally
@@ -551,28 +750,55 @@ func larkLoopFilter(call *syntax.CallExpr, piped bool) bool {
 		}
 	}
 	switch name := words[0]; {
-	case name == "echo" || name == "printf":
+	case name == "echo":
 		return true
+	case name == "printf":
+		return !larkPrintfAssignsVar(words[1:], call.Args[1:])
 	case dynamic:
 		return false
 	case name == "sed":
-		// `sed [-n|-E|-r…] SCRIPT` or `… -e SCRIPT` and nothing more: another word and sed reads (or, -i, edits) a file.
-		rest := words[1:]
-		for len(rest) > 0 && (rest[0] == "-n" || rest[0] == "-E" || rest[0] == "-r") {
-			rest = rest[1:]
+		if !piped {
+			return false
 		}
-		if len(rest) == 2 && rest[0] == "-e" {
-			rest = rest[1:]
+		scripts, hasFiles, ok := larkgateport.SedScripts(words[1:])
+		if !ok || hasFiles {
+			return false
 		}
-		return piped && len(rest) == 1 && !strings.HasPrefix(rest[0], "-") && sedScriptReadsOnly(rest[0])
+		for _, code := range scripts {
+			if !larkgateport.SedScriptReadsOnly(code) {
+				return false
+			}
+		}
+		return true
 	default:
-		return larkFilters[name] && name != "cd"
+		return isLarkFilter(words) && name != "cd"
 	}
 }
 
-// larkLoopSensitiveFlags never take a loop's word: who the call acts as, its method, its profile, where its output
+// larkPrintfAssignsVar reports whether printf may write a shell variable via -v (including -vNAME or a dynamic
+// leading option word before --), which would let a file-read loop variable escape into another variable (#16755).
+func larkPrintfAssignsVar(words []string, args []*syntax.Word) bool {
+	for i, w := range words {
+		if w == "--" {
+			return false
+		}
+		_, dyn := executionWord(args[i])
+		if dyn {
+			return i == 0 && len(words) > 1
+		}
+		if !strings.HasPrefix(w, "-") {
+			return false
+		}
+		if strings.Contains(w[1:], "v") {
+			return true
+		}
+	}
+	return false
+}
+
+// larkLoopSensitiveFlags never take a loop's word: who the call acts as, its method, where its output
 // goes and the program that formats it.
-var larkLoopSensitiveFlags = map[string]bool{"--as": true, "--method": true, "--request": true, "--profile": true,
+var larkLoopSensitiveFlags = map[string]bool{"--as": true, "--method": true, "--request": true,
 	"--output": true, "--jq": true, "--format": true, "--dry-run": true, "--help": true}
 
 // larkLoopCLIRead: a lark-cli call, alone or under `timeout [options] DURATION`, that only reads (cliRead, larkRead,
@@ -603,7 +829,7 @@ func larkLoopCLIRead(call *syntax.CallExpr, risk larkRisk) bool {
 	if !larkLoopCLIArgs(args) {
 		return false
 	}
-	c, deny, ok := parseLarkCLI(words[at+1:], risk)
+	c, deny, ok := parseLarkCLI(words[at+1:], risk, false)
 	return ok && deny == "" && c.cliRead() && larkRead(c) && larkBypassSafe(c) &&
 		!flagOn(words[at+1:], "--dry-run", "-h", "--help")
 }
@@ -672,7 +898,7 @@ func larkLoopCLIArgs(args []*syntax.Word) bool {
 			continue // a literal argument
 		}
 		name, _, inline := strings.Cut(values[i], "=")
-		if !inline && !larkCLIBoolFlags[name] {
+		if !inline && !larkCLIReadBoolFlags[name] && !larkCLIUnambiguousBoolFlag(name) {
 			valueOf = name
 		}
 	}

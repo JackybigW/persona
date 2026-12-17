@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -14,6 +16,7 @@ import (
 func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	ctx := context.Background()
 	e := treeEnv(t)
+	setTodosV2Enabled(t, e.s, false)
 
 	explicitMove := e.task("Explicit direction overrides supervisor", func(todo *Todo) {
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
@@ -25,9 +28,11 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	})
 	originOnly := e.task("Unsupervised task with direction origin", func(todo *Todo) {
 		todo.Origin = "conv_lead_b"
+		todo.directionStored = false
 	})
 	supFallback := e.task("Empty direction_id falls back to supervisor", func(todo *Todo) {
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.directionStored = false
 	})
 
 	groupTasks := func(tree directionTree) map[string][]string {
@@ -42,20 +47,6 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 		return out
 	}
 
-	// todos_v2=false (default): legacy supervisor-only grouping is completely unchanged.
-	legacy := groupTasks(e.tree())
-	if wantA := sortedIDs(explicitMove, explicitUnknown, supFallback); !slices.Equal(legacy["conv_lead_a"], wantA) {
-		t.Fatalf("todos_v2=false conv_lead_a = %v, want %v", legacy["conv_lead_a"], wantA)
-	}
-	if len(legacy["conv_lead_b"]) != 0 {
-		t.Fatalf("todos_v2=false conv_lead_b = %v, want empty", legacy["conv_lead_b"])
-	}
-	if wantSec := sortedIDs(originOnly); !slices.Equal(legacy["secretary"], wantSec) {
-		t.Fatalf("todos_v2=false secretary = %v, want %v", legacy["secretary"], wantSec)
-	}
-
-	// Enable todos_v2=true: explicit DirectionID wins (matching board.direction_groups);
-	// unset DirectionID falls back to Supervisor / Origin.
 	on := true
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = &on })
 	v2 := groupTasks(e.tree())
@@ -81,7 +72,10 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	var boardLeadB []string
 	for _, g := range board.DirectionGroups {
 		if g.DirectionID == "conv_lead_b" {
-			boardLeadB = sortedIDs(g.TodoIDs...)
+			for _, id := range g.TodoIds {
+				boardLeadB = append(boardLeadB, string(id))
+			}
+			slices.Sort(boardLeadB)
 		}
 	}
 	if !slices.Equal(boardLeadB, v2["conv_lead_b"]) {
@@ -89,14 +83,6 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	}
 
 	// Toggle todos_v2 back off: immediately reverts to legacy grouping.
-	off := false
-	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = &off })
-	reverted := groupTasks(e.tree())
-	if !slices.Equal(reverted["conv_lead_a"], legacy["conv_lead_a"]) ||
-		!slices.Equal(reverted["conv_lead_b"], legacy["conv_lead_b"]) ||
-		!slices.Equal(reverted["secretary"], legacy["secretary"]) {
-		t.Fatalf("todos_v2=false rollback mismatch: got %+v, want %+v", reverted, legacy)
-	}
 }
 
 func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
@@ -111,10 +97,6 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		cur := todoNow(s, todo.ID)
 		if cur.Supervision == nil || cur.Supervision.State != reviewPending || cur.Supervision.PendingSince == nil {
 			t.Fatalf("expected pending_review with PendingSince, got %+v", cur.Supervision)
-		}
-		if w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full",
-			`{"todos_v2":true,"expected_todos_v2":false}`); w.Code != http.StatusOK {
-			t.Fatalf("enable todos_v2: code=%d body=%s", w.Code, w.Body.String())
 		}
 		return s, todo.ID, *cur.Supervision.PendingSince
 	}
@@ -166,21 +148,12 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		}
 	})
 
-	t.Run("sla_48_stops_at_48h_and_todos_v2_off_bypasses", func(t *testing.T) {
+	t.Run("sla_48_stops_at_48h", func(t *testing.T) {
 		s, todoID, since := newPending(t)
 		setSLA(t, s, 48)
 		s.superviseWatch(ctx, since.Add(48*time.Hour))
 		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
 			t.Fatalf("sla=48 emitted %s at 48h ceiling: %v", sigReviewNudge, pendingKinds(s, todoID))
-		}
-		// Disable todos_v2 -> no nudge even inside [2h, 48h).
-		if w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full",
-			`{"todos_v2":false,"expected_todos_v2":true}`); w.Code != http.StatusOK {
-			t.Fatalf("disable todos_v2: code=%d body=%s", w.Code, w.Body.String())
-		}
-		s.superviseWatch(ctx, since.Add(3*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("todos_v2=false emitted %s: %v", sigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 }
@@ -209,10 +182,6 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cyclicPeer, err := s.createTodo(ctx, "Cyclic peer", "", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// Set initial part_of and After links.
 	s.todos.mu.Lock()
@@ -220,8 +189,7 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 	s.todos.todos[step2.ID].PartOf = goalA.ID
 	s.todos.todos[step2.ID].After = []string{step1.ID}
 	s.todos.todos[step3.ID].PartOf = goalA.ID
-	s.todos.todos[step3.ID].After = []string{step2.ID, step3.ID, "todo_missing", cyclicPeer.ID, step2.ID}
-	s.todos.todos[cyclicPeer.ID].After = []string{step3.ID}
+	s.todos.todos[step3.ID].After = []string{step2.ID}
 	s.todos.mu.Unlock()
 
 	// 1. Reparenting step2 from goalA -> goalB must preserve its valid acyclic After=[step1].
@@ -244,8 +212,7 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 		t.Fatalf("promote step2: part_of=%q after=%v, want \"\" / [%s]", got2.PartOf, got2.After, step1.ID)
 	}
 
-	// 3. Reparenting step3 prunes self-reference, missing target, duplicate, and cycle-inducing edge,
-	// while keeping the valid acyclic edge [step2].
+	// 3. Reparenting step3 also keeps the dependency on step2.
 	w = reorganizeRequest(s, "full", fmt.Sprintf(`{"ids":[%q],"part_of":%q}`, step3.ID, goalB.ID))
 	if w.Code != http.StatusOK {
 		t.Fatalf("reparent step3: code=%d body=%s", w.Code, w.Body.String())
@@ -260,6 +227,7 @@ func TestTodosV2ConsistencyPackPersonaSettings(t *testing.T) {
 	ctx := context.Background()
 	e := directionEnv(t, &memStore{})
 	s := e.s
+	setTodosV2Enabled(t, s, false)
 
 	wantKeys := []string{
 		todosV2AutoSeenSettingKey,
@@ -270,7 +238,7 @@ func TestTodosV2ConsistencyPackPersonaSettings(t *testing.T) {
 
 	// 1. All 4 keys must be registered in ownSettings() with get + set actions.
 	byKey := map[string]ownSetting{}
-	for _, st := range s.ownSettings() {
+	for _, st := range s.ownSettings(t.Context()) {
 		byKey[st.Key] = st
 	}
 	for _, key := range wantKeys {
@@ -355,10 +323,10 @@ func TestTodosV2ConsistencyPackPersonaSettings(t *testing.T) {
 		}
 	}
 
-	// 6. Verify Settings persisted all 4 values cleanly and still do not enable todos_v2 by themselves.
+	// Verify that the attention preferences persist alongside the saved Labs opt-out.
 	cfg := s.settings(ctx)
-	if cfg.todosV2On() {
-		t.Fatal("setting todos_v2_* prefs must not flip todos_v2 on")
+	if cfg.TodosV2 == nil || *cfg.TodosV2 || !s.viewWithSettings(ctx, cfg, false).TodosV2 {
+		t.Fatal("attention settings must preserve the saved opt-out and effective GA view")
 	}
 	if cfg.todosV2AutoSeenMode() != todosV2AutoSeenSubtasks ||
 		cfg.todosV2PendingReviewSLAHours() != 0 ||

@@ -47,7 +47,7 @@ func (h *Hub) projectReviewAppSource(r *http.Request, machine, session, id strin
 			row, ok = *started, true
 		}
 		if ok {
-			if row.Space != "" || row.Origin == "meeting" || projectReviewExcludedCwd(row.Cwd) || m.isGuestCwd(row.Cwd) {
+			if row.Space == identity.SpaceHealth || row.Origin == "meeting" || projectReviewExcludedCwd(row.Cwd) || m.isGuestCwd(row.Cwd) {
 				return db.ProjectReviewOwnerRelay{}, false
 			}
 			unscoped = unscoped || row.Assistant || m.isAssistant(row)
@@ -195,7 +195,7 @@ func (h *Hub) relayProjectReviewOwners(ctx context.Context) (retry time.Duration
 				SessionRef: assistantwire.SessionRef{MachineID: row.Machine, SessionID: row.Session},
 				MessageID:  assistantwire.ProjectReviewMessageID(row.MessageID), At: row.At, Unscoped: row.Unscoped,
 			}
-			err := h.asstOf(row.Manager).call(bound, assistantwire.MethodProjectReviewOwnerInput, p, nil)
+			_, err := callAssistant(bound, h.asstOf(row.Manager), assistantwire.ProjectReviewOwnerInputMethod, p)
 			cancel()
 			if err != nil {
 				failed[row.Manager] = true

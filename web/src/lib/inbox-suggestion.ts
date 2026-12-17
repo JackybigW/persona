@@ -21,6 +21,11 @@ export function statusOf(it: InboxItem): InboxStatus {
   return it.tier === "fyi" || it.tier === "noise" ? it.tier : "action";
 }
 
+export interface AgentConfirmOptions {
+  startNew?: boolean;
+  readonly?: boolean;
+}
+
 export type SuggestionResult =
   | { ok: true; item: InboxItem }
   | { ok: false; stale: true; item?: InboxItem; error: string }
@@ -31,10 +36,13 @@ export type SuggestionResult =
  * The version shown goes with it, so a suggestion that changed since is not run: the hub answers 409 suggestion_stale
  * with the item as it is now.
  */
-export async function actOnSuggestion(path: string, version: number, action: SuggestionAction, text?: string, clientID = uuid(), manager?: string, due?: string): Promise<SuggestionResult> {
+export async function actOnSuggestion(path: string, version: number, action: SuggestionAction, text?: string, clientID = uuid(), manager?: string, due?: string, selectedSender?: string, agentOptions?: AgentConfirmOptions): Promise<SuggestionResult> {
   try {
     // the item's manager (another than the default: docs/assistant/managers.md "Clients") is named on its request
-    const item = await api<InboxItem>(`${path}/suggestion`, { method: "POST", json: { version, action, text: text || undefined, due: due || undefined, client_id: clientID }, headers: itemHeaders(manager) });
+    const json: Record<string, unknown> = { version, action, text: text || undefined, due: due || undefined, client_id: clientID, selected_sender: selectedSender || undefined };
+    if (agentOptions?.startNew !== undefined) json.start_new = agentOptions.startNew;
+    if (agentOptions?.readonly !== undefined) json.readonly = agentOptions.readonly;
+    const item = await api<InboxItem>(`${path}/suggestion`, { method: "POST", json, headers: itemHeaders(manager) });
     return { ok: true, item };
   } catch (e) {
     if (e instanceof ApiError && e.status === 409 && e.body?.code === "suggestion_stale") {
@@ -42,8 +50,12 @@ export async function actOnSuggestion(path: string, version: number, action: Sug
       return { ok: false, stale: true, item: item?.id ? item : undefined, error: t("lib-inbox-events.stale") };
     }
     const body = e instanceof ApiError ? e.body : undefined;
-    const item = body?.item as InboxItem | undefined;
-    return { ok: false, stale: false, error: errorText(e), code: typeof body?.code === "string" ? body.code : undefined,
+    const code = typeof body?.code === "string" ? body.code : undefined;
+    let item = body?.item as InboxItem | undefined;
+    if (e instanceof ApiError && e.status === 409 && code === "reply_target_changed" && item?.suggestion?.version === version) {
+      item = { ...item, suggestion: { ...item.suggestion, target_stale: true } };
+    }
+    return { ok: false, stale: false, error: errorText(e), code,
       item: item?.id ? item : undefined,
       delivered: body?.delivered === "none" || body?.delivered === "unknown" ? body.delivered : undefined,
       retryable: typeof body?.retryable === "boolean" ? body.retryable : undefined,
@@ -52,15 +64,19 @@ export async function actOnSuggestion(path: string, version: number, action: Sug
 }
 
 /** The toast after a suggestion was acted on. */
-export function actedText(s: InboxSuggestion, action: SuggestionAction): string {
+export function actedText(s: InboxSuggestion, action: SuggestionAction, agentOptions?: AgentConfirmOptions): string {
   if (action === "reject") return t("lib-inbox-events.rejected");
   if (action === "instruct") return t("lib-inbox-events.instructed");
   if (s.handback) return t("lib-inbox-events.handed_back");
   switch (s.kind) {
     case "reply":
       return t("lib-inbox-events.sent");
+    case "handoff":
+      return t("lib-inbox-events.handed_off");
     case "agent":
-      return t("lib-inbox-events.agent_started");
+      return s.session_id?.trim() && !agentOptions?.startNew
+        ? t("lib-inbox-events.agent_continued")
+        : t("lib-inbox-events.agent_started");
     case "conclusion":
       return t("lib-inbox-events.filed");
     case "todo":

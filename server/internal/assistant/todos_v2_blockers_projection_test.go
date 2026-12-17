@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -6,35 +8,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-type countingBlockerStore struct {
-	*memBlockerStore
-	listActiveCalls atomic.Int64
-}
-
-func newCountingBlockerStore() *countingBlockerStore {
-	return &countingBlockerStore{memBlockerStore: newMemBlockerStore()}
-}
-
-func (c *countingBlockerStore) ListActiveTodoBlockers(ctx context.Context) ([]db.TodoBlockerRow, error) {
-	c.listActiveCalls.Add(1)
-	return c.memBlockerStore.ListActiveTodoBlockers(ctx)
-}
 
 func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx := context.Background()
 
 	var mu sync.Mutex
@@ -84,22 +72,12 @@ func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 	// Use the default production forge fetcher path (no custom setTodoBlockerPRFetcher hook).
 	s.deploy.forge = githubForge{base: srv.URL, client: srv.Client()}
 
-	todoA, err := s.createTodo(ctx, "Downstream consumer A", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	todoB, err := s.createTodo(ctx, "Downstream consumer B", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	todoA := mustCreateTodo(t, ctx, s, "Downstream consumer A", "")
+	todoB := mustCreateTodo(t, ctx, s, "Downstream consumer B", "")
 
 	// Both todos depend on a pure external PR not tracked by any local todo, with slight casing variation.
-	if _, err := s.AddTodoBlocker(ctx, todoA.ID, todoBlockerKindExternalPR, "https://github.com/example/upstream/pull/99", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddTodoBlocker(ctx, todoB.ID, todoBlockerKindExternalPR, "https://github.com/Example/Upstream/pull/99/", ""); err != nil {
-		t.Fatal(err)
-	}
+	mustAddTodoBlocker(t, ctx, s, todoA.ID, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/99", "")
+	mustAddTodoBlocker(t, ctx, s, todoB.ID, todoBlockerKindPRMerged, "https://github.com/Example/Upstream/pull/99/", "")
 
 	var woke []string
 	s.setTodoBlockerUnblockedHook(func(_ context.Context, todoID string) {
@@ -108,56 +86,50 @@ func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 		mu.Unlock()
 	})
 
-	// 1. Network failure: sweep succeeds without stalling, deduplicates target_ref to 1 request, keeps edges active.
-	sumErr, err := s.ReconcileTodoBlockers(ctx, "")
-	if err != nil {
-		t.Fatalf("reconcile during upstream error: %v", err)
+	now := time.Now()
+	if err := s.refreshTodoBlockers(ctx, now); err != nil {
+		t.Fatal(err)
 	}
-	if sumErr.Evaluated != 2 || len(sumErr.ResolvedIDs) != 0 || len(sumErr.UnblockedTodoIDs) != 0 {
-		t.Fatalf("expected active blockers kept on network error, got %+v", sumErr)
+	if err := s.refreshTodoBlockers(ctx, now.Add(externalPRRetryMin/2)); err != nil {
+		t.Fatal(err)
 	}
 	mu.Lock()
 	if prRequests != 1 {
-		t.Fatalf("expected per-sweep deduplication to issue 1 request on error, got %d", prRequests)
+		t.Fatalf("shared PR received %d failed requests before backoff expired", prRequests)
 	}
 	failNext = false
-	prRequests = 0
 	mu.Unlock()
 
-	// 2. Open PR: still active, 1 deduplicated request across both blockers.
-	sumOpen, err := s.ReconcileTodoBlockers(ctx, "")
-	if err != nil {
-		t.Fatalf("reconcile while PR open: %v", err)
-	}
-	if len(sumOpen.ResolvedIDs) != 0 || len(sumOpen.UnblockedTodoIDs) != 0 {
-		t.Fatalf("expected blockers active while PR open, got %+v", sumOpen)
+	// The next successful read sees the PR open. A later tick within the TTL reuses it.
+	next := now.Add(2 * externalPRRetryMin)
+	if err := s.refreshTodoBlockers(ctx, next); err != nil {
+		t.Fatal(err)
 	}
 	mu.Lock()
-	if prRequests != 1 {
-		t.Fatalf("expected per-sweep cache to issue 1 request while open, got %d", prRequests)
-	}
 	prMerged = true
-	prRequests = 0
+	mu.Unlock()
+	if err := s.refreshTodoBlockers(ctx, next.Add(externalPRObservationTTL/2)); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if prRequests != 2 || len(woke) != 0 {
+		t.Fatalf("open PR was refetched or cleared before TTL: requests=%d wakes=%v", prRequests, woke)
+	}
 	mu.Unlock()
 
-	// 3. Merged PR: default forge fetcher resolves both edges and wakes both downstream todos.
-	sumMerged, err := s.ReconcileTodoBlockers(ctx, "")
-	if err != nil {
-		t.Fatalf("reconcile after PR merged: %v", err)
+	if err := s.refreshTodoBlockers(ctx, next.Add(2*externalPRObservationTTL)); err != nil {
+		t.Fatal(err)
 	}
-	if len(sumMerged.ResolvedIDs) != 2 {
-		t.Fatalf("expected 2 resolved blockers, got %+v", sumMerged.ResolvedIDs)
+	if active, err := st.ListActiveTodoBlockers(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("terminal observation left blockers active: %+v, %v", active, err)
 	}
 	wantWoke := []string{todoA.ID, todoB.ID}
 	if todoB.ID < todoA.ID {
 		wantWoke = []string{todoB.ID, todoA.ID}
 	}
-	if !reflect.DeepEqual(sumMerged.UnblockedTodoIDs, wantWoke) {
-		t.Fatalf("UnblockedTodoIDs = %v, want %v", sumMerged.UnblockedTodoIDs, wantWoke)
-	}
 	mu.Lock()
-	if prRequests != 1 {
-		t.Fatalf("expected per-sweep cache to issue 1 request on merge, got %d", prRequests)
+	if prRequests != 3 {
+		t.Fatalf("expected one fresh request on merge, got %d requests total", prRequests)
 	}
 	gotWoke := append([]string(nil), woke...)
 	mu.Unlock()
@@ -167,34 +139,20 @@ func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 }
 
 func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
-	st := newCountingBlockerStore()
+	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx := context.Background()
 
-	plainBlocked, err := s.createTodo(ctx, "Blocked plain task", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	needsYouBlocked, err := s.createTodo(ctx, "Failed start blocked task", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	plainBlocked := mustCreateTodo(t, ctx, s, "Blocked plain task", "")
+	needsYouBlocked := mustCreateTodo(t, ctx, s, "Failed start blocked task", "")
 	if err := s.failTodo(ctx, needsYouBlocked.ID, "agent failed to launch"); err != nil {
 		t.Fatal(err)
 	}
-	unblockedPlain, err := s.createTodo(ctx, "Unblocked plain task", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	unblockedPlain := mustCreateTodo(t, ctx, s, "Unblocked plain task", "")
 
 	prURL := "https://github.com/example/upstream/pull/101"
-	if _, err := s.AddTodoBlocker(ctx, plainBlocked.ID, todoBlockerKindExternalPR, prURL, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddTodoBlocker(ctx, needsYouBlocked.ID, todoBlockerKindExternalPR, prURL, ""); err != nil {
-		t.Fatal(err)
-	}
+	mustAddTodoBlocker(t, ctx, s, plainBlocked.ID, todoBlockerKindPRMerged, prURL, "")
+	mustAddTodoBlocker(t, ctx, s, needsYouBlocked.ID, todoBlockerKindPRMerged, prURL, "")
 
 	st.listActiveCalls.Store(0)
 	w := httptest.NewRecorder()
@@ -223,17 +181,17 @@ func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
 	if len(gotBlocked.ActiveBlockers) != 1 {
 		t.Fatalf("plainBlocked.ActiveBlockers = %+v, want 1 blocker", gotBlocked.ActiveBlockers)
 	}
-	if gotBlocked.ActiveBlockers[0].Kind != todoBlockerKindExternalPR || gotBlocked.ActiveBlockers[0].TargetRef != prURL {
+	if gotBlocked.ActiveBlockers[0].Kind != assistantwire.TodoActiveBlockerKindExternalPr || gotBlocked.ActiveBlockers[0].TargetRef != prURL {
 		t.Fatalf("unexpected active_blocker: %+v", gotBlocked.ActiveBlockers[0])
 	}
 	if gotBlocked.View == nil || gotBlocked.View.Section != assistantwire.TodoListSectionWaiting || gotBlocked.View.Phase != assistantwire.TodoPhaseWaiting {
 		t.Fatalf("plainBlocked.View = %+v, want waiting section/phase", gotBlocked.View)
 	}
-	if gotBlocked.View.Reason != assistantwire.TodoReasonParked || gotBlocked.View.Line == nil || gotBlocked.View.Line.Key != assistantwire.TodoLineKeyParked {
+	if gotBlocked.View.Reason != assistantwire.TodoReasonParked || gotBlocked.View.Line == nil || !gotBlocked.View.Line.HasKey(assistantwire.TodoLineKeyParked) {
 		t.Fatalf("plainBlocked.View reason/line = %+v, want parked with line", gotBlocked.View)
 	}
-	if reason := gotBlocked.View.Line.Args[assistantwire.TodoLineArgReason]; !strings.Contains(reason, "example/upstream#101") {
-		t.Fatalf("plainBlocked wait reason = %q, want to name example/upstream#101", reason)
+	if target := gotBlocked.View.Line.Args[assistantwire.TodoLineArgReason]; target != "example/upstream#101" {
+		t.Fatalf("plainBlocked wait target = %q, want example/upstream#101", target)
 	}
 
 	// Needs-you task must stay in needs_you even when it also has an active blocker.
@@ -262,7 +220,7 @@ func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
 	for _, g := range resp.Board.StatusGroups {
 		if g.Key == boardSectionWaiting {
 			for _, e := range g.Entries {
-				if e.TodoID == plainBlocked.ID {
+				if string(e.TodoID) == plainBlocked.ID {
 					foundInWaiting = true
 				}
 			}
@@ -273,47 +231,71 @@ func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
 	}
 }
 
+func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
+	st := newMemBlockerStore()
+	s, f := newQuietServiceOn(t, st)
+	e := &todoEnv{t: t, s: s, f: f}
+	first := e.create("Wait for upstream work").ID
+	second := e.create("Wait for another change").ID
+	plain := e.create("Personal to-do").ID
+	closed := e.create("Finished task").ID
+	for _, id := range []string{first, second, closed} {
+		mustAddTodoBlocker(t, t.Context(), s, id, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/101", "")
+	}
+	e.must("PATCH", "/api/v1/todos/"+closed, `{"done":true}`)
+
+	list, full, err := s.todosViewed(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := full.byID()
+	ranks := []int{byID[first].Rank, byID[second].Rank}
+	if byID[first].Section != assistantwire.TodoListSectionWaiting || byID[second].Section != assistantwire.TodoListSectionWaiting ||
+		ranks[0]+ranks[1] != 1 || ranks[0] == ranks[1] {
+		t.Errorf("waiting section ranks = %v for views %+v and %+v; want 0 and 1", ranks, byID[first], byID[second])
+	}
+	if got := byID[plain]; got.Section != assistantwire.TodoListSectionTodo || got.Rank != 0 {
+		t.Errorf("only personal to-do in its section = %+v; want rank 0", got)
+	}
+	for _, row := range list {
+		if row.ID == closed && (row.View.Phase != assistantwire.TodoPhaseDone || row.Wait != nil || len(row.ActiveBlockers) != 0) {
+			t.Errorf("closed task still has active blocker evidence: view=%+v wait=%+v blockers=%+v", row.View, row.Wait, row.ActiveBlockers)
+		}
+	}
+
+	gen, ids := s.todoViewGen(), map[string]bool{first: true}
+	hosted, _, hostErr := ownerWordsHost{s, s}.TaskViews(t.Context(), ids) // the progress card's read (#23246, #23240)
+	recheck, err := s.todoViewsOf(t.Context(), ids, s.todoViewNow())
+	if err != nil || hostErr != nil || hosted[first].Section != byID[first].Section || hosted[first].Reason != byID[first].Reason {
+		t.Fatal(err, hostErr, hosted)
+	}
+	if len(recheck.waits) != 1 || recheck.waits[0] == nil || recheck.waits[0].Kind != assistantwire.TodoWaitKindPrMerge {
+		t.Errorf("recheck lost the blocker wait: %+v", recheck.waits)
+	}
+	if s.todoViewsSeen(gen, recheck, ids) {
+		t.Errorf("rechecking an unchanged blocker changed the published class: %+v", recheck.views)
+	}
+}
+
 func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setBlockersTodosV2Flag(t, s, true, false)
 	ctx := context.Background()
 
 	prURL := "https://github.com/example/shared/pull/42"
 	prURLVariant := "https://github.com/Example/Shared/pull/42/"
 
-	todo1, err := s.createTodo(ctx, "Blocker edge task 1", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	todo2, err := s.createTodo(ctx, "Blocker edge task 2", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	todo3, err := s.createTodo(ctx, "Parked task 3", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	todo4, err := s.createTodo(ctx, "Parked task 4", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedTodo, err := s.createTodo(ctx, "Closed task with stale blocker", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	todo1 := mustCreateTodo(t, ctx, s, "Blocker edge task 1", "")
+	todo2 := mustCreateTodo(t, ctx, s, "Blocker edge task 2", "")
+	todo3 := mustCreateTodo(t, ctx, s, "Parked task 3", "")
+	todo4 := mustCreateTodo(t, ctx, s, "Parked task 4", "")
+	closedTodo := mustCreateTodo(t, ctx, s, "Closed task with stale blocker", "")
 
 	// todo1 and todo2 have persistent external_pr blockers on prURL (different casing).
-	if _, err := s.AddTodoBlocker(ctx, todo1.ID, todoBlockerKindExternalPR, prURL, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AddTodoBlocker(ctx, todo2.ID, todoBlockerKindExternalPR, prURLVariant, ""); err != nil {
-		t.Fatal(err)
-	}
+	mustAddTodoBlocker(t, ctx, s, todo1.ID, todoBlockerKindPRMerged, prURL, "")
+	mustAddTodoBlocker(t, ctx, s, todo2.ID, todoBlockerKindPRMerged, prURLVariant, "")
 	// closedTodo also has a persisted active blocker row, but is done and must be excluded.
-	if _, err := s.AddTodoBlocker(ctx, closedTodo.ID, todoBlockerKindExternalPR, prURL, ""); err != nil {
-		t.Fatal(err)
-	}
+	mustAddTodoBlocker(t, ctx, s, closedTodo.ID, todoBlockerKindPRMerged, prURL, "")
 	doneNow := time.Now().UTC()
 	s.todos.mu.Lock()
 	s.todos.todos[closedTodo.ID].DoneAt = &doneNow
@@ -355,54 +337,43 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 		t.Fatalf("SharedBlockers = %+v, want exactly 1 deduplicated group", resp.SharedBlockers)
 	}
 	sb := resp.SharedBlockers[0]
-	wantKey := projection.SharedBlockerKindPullRequest + ":" + prURL
-	if sb.Key != wantKey || sb.Kind != projection.SharedBlockerKindPullRequest || sb.Label != "example/shared#42" || sb.URL != prURL {
+	wantKey := string(assistantwire.TodoSharedBlockerKindPullRequest) + ":" + prURL
+	if sb.Key != wantKey || sb.Kind != assistantwire.TodoSharedBlockerKindPullRequest || sb.Label != "example/shared#42" || sb.URL != prURL {
 		t.Fatalf("unexpected shared blocker metadata: %+v", sb)
 	}
-	if sb.Count != 4 || len(sb.TodoIDs) != 4 {
-		t.Fatalf("expected union of 4 open todos (excluding closed), got count=%d ids=%v", sb.Count, sb.TodoIDs)
+	if sb.Count != 4 || len(sb.TodoIds) != 4 {
+		t.Fatalf("expected union of 4 open todos (excluding closed), got count=%d ids=%v", sb.Count, sb.TodoIds)
 	}
 	for _, id := range []string{todo1.ID, todo2.ID, todo3.ID, todo4.ID} {
 		found := false
-		for _, gotID := range sb.TodoIDs {
-			if gotID == id {
+		for _, gotID := range sb.TodoIds {
+			if gotID.String() == id {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("missing todo %s in shared blocker TodoIDs %v", id, sb.TodoIDs)
+			t.Fatalf("missing todo %s in shared blocker TodoIds %v", id, sb.TodoIds)
 		}
 	}
 }
 
-func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
-	st := newCountingBlockerStore()
+func TestTodosV2BlockersProjectionWithSavedOptOut(t *testing.T) {
+	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
+	setSettings(t, s, func(v *Settings) { v.TodosV2, v.TasksKernel.state = ptr(false), labsOff })
 	ctx := context.Background()
 
-	todoA, err := s.createTodo(ctx, "Task A", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	todoB, err := s.createTodo(ctx, "Task B", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	todoA := mustCreateTodo(t, ctx, s, "Task A", "")
+	todoB := mustCreateTodo(t, ctx, s, "Task B", "")
 
 	// Pre-populate persistent blockers directly in DB (e.g. written while todos_v2 was previously on).
 	prURL := "https://github.com/example/rollback/pull/7"
-	_, _ = st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
-		ID:        "blk_rb_a",
-		TodoID:    todoA.ID,
-		Kind:      todoBlockerKindExternalPR,
-		TargetRef: prURL,
+	mustUpsertTodoBlocker(t, ctx, st, db.TodoBlockerRow{
+		ID: "blk_rb_a", TodoID: todoA.ID, Kind: todoBlockerKindPRMerged, TargetRef: prURL,
 	})
-	_, _ = st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
-		ID:        "blk_rb_b",
-		TodoID:    todoB.ID,
-		Kind:      todoBlockerKindExternalPR,
-		TargetRef: prURL,
+	mustUpsertTodoBlocker(t, ctx, st, db.TodoBlockerRow{
+		ID: "blk_rb_b", TodoID: todoB.ID, Kind: todoBlockerKindPRMerged, TargetRef: prURL,
 	})
 
 	getRaw := func() []byte {
@@ -416,18 +387,6 @@ func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
 		return w.Body.Bytes()
 	}
 
-	// 1. Flag OFF (default): zero blocker DB queries, no active_blockers, no shared_blockers, plain todo stays in todo.
-	st.listActiveCalls.Store(0)
-	offBefore := getRaw()
-	if calls := st.listActiveCalls.Load(); calls != 0 {
-		t.Fatalf("todos_v2=false called ListActiveTodoBlockers %d times, want 0", calls)
-	}
-	if strings.Contains(string(offBefore), `"active_blockers"`) || strings.Contains(string(offBefore), `"shared_blockers"`) {
-		t.Fatalf("todos_v2=false leaked blocker fields on wire: %s", string(offBefore))
-	}
-
-	// 2. Toggle ON: active_blockers, waiting projection, and shared_blockers appear.
-	setBlockersTodosV2Flag(t, s, true, false)
 	onBody := getRaw()
 	var onResp todosList
 	if err := json.Unmarshal(onBody, &onResp); err != nil {
@@ -441,15 +400,193 @@ func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
 			t.Fatalf("todos_v2=true todo %s: active_blockers=%+v view=%+v", item.ID, item.ActiveBlockers, item.View)
 		}
 	}
+}
 
-	// 3. Toggle OFF: lossless rollback to byte-identical legacy payload with zero blocker DB queries.
-	setBlockersTodosV2Flag(t, s, false, true)
-	st.listActiveCalls.Store(0)
-	offAfter := getRaw()
-	if calls := st.listActiveCalls.Load(); calls != 0 {
-		t.Fatalf("todos_v2=false after rollback called ListActiveTodoBlockers %d times, want 0", calls)
+func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
+	st := newMemBlockerStore()
+	s, _ := newQuietServiceOn(t, st)
+	setTodosV2Enabled(t, s, false)
+	e := &todoEnv{t: t, s: s}
+	dep := e.create("Prepare release checklist")
+	dependent := e.create("Use the release checklist")
+	parked := e.create("Publish the release notes")
+	if _, err := st.UpsertTodoBlocker(t.Context(), db.TodoBlockerRow{
+		ID: "blk_checklist", TodoID: dependent.ID, Kind: todoBlockerKindTodoDone, TargetRef: dep.ID,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if string(offBefore) != string(offAfter) {
-		t.Fatalf("todos_v2 rollback not byte-identical:\nbefore: %s\nafter:  %s", string(offBefore), string(offAfter))
+	now := time.Now().UTC()
+	s.todos.mu.Lock()
+	s.todos.todos[dependent.ID].After = []string{dep.ID}
+	s.todos.todos[parked.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{
+		At: now, Verdict: reviewParked, WaitingOn: parkExternalEvent,
+		Evidence: &ParkEvidence{Kind: parkExternalEvent, Target: dep.ID},
+		Reason:   "Waiting for " + dep.ID,
+		Until:    now.Add(time.Hour),
+	}}}
+	s.todos.mu.Unlock()
+
+	listPath := "/api/v1/todos?closed_limit=1"
+	detailPath := "/api/v1/todos/" + dependent.ID
+	check := func(title, status string) {
+		t.Helper()
+		type row struct {
+			listedTodo
+			Blockers []map[string]any `json:"active_blockers"`
+		}
+		var resp struct {
+			Todos    []row            `json:"todos"`
+			Blockers []map[string]any `json:"shared_blockers"`
+		}
+		if err := json.Unmarshal(e.must(http.MethodGet, listPath, "").Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Blockers) != 1 {
+			t.Fatalf("expected one prerequisite group, got %+v", resp.Blockers)
+		}
+		group := resp.Blockers[0]
+		if group["kind"] != "todo" || group["label"] != title || group["target_todo_id"] != dep.ID ||
+			group["target_status"] != status || group["count"] != float64(2) {
+			t.Fatalf("unexpected prerequisite group: %+v", group)
+		}
+		checkWait := func(r row) {
+			t.Helper()
+			if r.Wait == nil || r.Wait.Kind != assistantwire.TodoWaitKindTodoHandoff || r.Wait.WaitingOn != title ||
+				r.Wait.HandoffTodoID != wireids.TodoID(dep.ID) || r.Wait.Reason != "" ||
+				r.View == nil || r.View.Line == nil || r.View.Line.Args["reason"] != title ||
+				r.View.Line.Args["remaining"] != "" {
+				t.Fatalf("expected one structured prerequisite wait on %q, got wait %+v, view %+v", title, r.Wait, r.View)
+			}
+		}
+		var listDependent, listParked row
+		for _, r := range resp.Todos {
+			switch r.ID {
+			case dependent.ID:
+				listDependent = r
+			case parked.ID:
+				listParked = r
+			}
+		}
+		checkWait(listDependent)
+		checkWait(listParked)
+		if !listParked.Wait.Until.Equal(now.Add(time.Hour)) || !listParked.Wait.Since.Equal(now) {
+			t.Fatalf("parked wait lost its timing: %+v", listParked.Wait)
+		}
+		if len(listDependent.Blockers) != 1 {
+			t.Fatalf("expected one canonical blocker, got %+v", listDependent.Blockers)
+		}
+		for _, b := range listDependent.Blockers {
+			if b["target_ref"] != dep.ID || b["target_title"] != title || b["target_status"] != status {
+				t.Fatalf("unexpected active blocker target: %+v", b)
+			}
+		}
+		var detail struct{ Todo row }
+		if err := json.Unmarshal(e.must(http.MethodGet, detailPath, "").Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(listDependent.Blockers, detail.Todo.Blockers) ||
+			!reflect.DeepEqual(listDependent.Wait, detail.Todo.Wait) {
+			t.Fatalf("list and detail diverged: list=%+v, detail=%+v", listDependent, detail.Todo)
+		}
+	}
+	check(dep.Title, "open")
+
+	const renamed = "Review the release checklist"
+	e.must(http.MethodPatch, "/api/v1/todos/"+dep.ID, `{"title":"`+renamed+`"}`)
+	check(renamed, "open")
+
+	s.todos.mu.Lock()
+	s.todos.todos[dep.ID].DoneAt = &now
+	s.todos.mu.Unlock()
+	check(renamed, "done")
+	s.todos.mu.Lock()
+	s.todos.todos[dep.ID].CancelledAt = &now
+	s.todos.mu.Unlock()
+	check(renamed, "cancelled")
+	s.todos.mu.Lock()
+	s.todos.todos[dep.ID].DoneAt, s.todos.todos[dep.ID].CancelledAt = nil, nil
+	s.todos.mu.Unlock()
+}
+
+func TestTodosV2CanonicalTodoDoneEdgeProjectsIntoAfter(t *testing.T) {
+	st := newMemBlockerStore()
+	s, _ := newQuietServiceOn(t, st)
+	e := &todoEnv{t: t, s: s}
+	dep := e.create("Prepare release checklist")
+	dependent := e.create("Use the release checklist")
+	if _, err := s.AddTodoBlocker(t.Context(), dependent.ID, todoBlockerKindTodoDone, dep.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var list todosList
+	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range list.Todos {
+		if row.ID == dependent.ID && !slices.Equal(row.After, []string{dep.ID}) {
+			t.Fatalf("canonical prerequisite did not reach the listed after projection: %+v", row.After)
+		}
+	}
+}
+
+func TestTodosV2MissingPrerequisiteUsesLocalizedLabel(t *testing.T) {
+	st := newMemBlockerStore()
+	s, _ := newQuietServiceOn(t, st)
+	e := &todoEnv{t: t, s: s}
+	const target = "todo_missing_target"
+	for _, kind := range []string{todoBlockerKindTodoDone, todoBlockerKindManualWait} {
+		dependent := e.create("Prepare the release")
+		if _, err := st.UpsertTodoBlocker(t.Context(), db.TodoBlockerRow{
+			ID: "blk_" + kind, TodoID: dependent.ID, Kind: kind, TargetRef: target, State: db.TodoBlockerStateActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var list todosList
+	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	fallback := i18n.T(s.lang(t.Context()), "assistant-tasks.linked_task")
+	if len(list.SharedBlockers) != 1 {
+		t.Fatalf("shared blockers = %+v, want one group for the missing prerequisite", list.SharedBlockers)
+	}
+	group := list.SharedBlockers[0]
+	if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != fallback || group.TargetTodoID != "" || group.TargetStatus != "" {
+		t.Fatalf("missing prerequisite group = %+v, want a localized label without navigation or status", group)
+	}
+	for _, row := range list.Todos {
+		if len(row.ActiveBlockers) != 1 || row.ActiveBlockers[0].TargetRef != target ||
+			row.ActiveBlockers[0].TargetTitle != fallback || row.ActiveBlockers[0].TargetStatus != "" ||
+			row.Wait == nil || row.Wait.Kind != assistantwire.TodoWaitKindTodoHandoff ||
+			row.Wait.WaitingOn != fallback || row.Wait.HandoffTodoID != "" {
+			t.Fatalf("missing prerequisite should use the fallback in the edge and wait: %+v, wait=%+v", row.ActiveBlockers, row.Wait)
+		}
+	}
+}
+
+func TestTodosV2PrerequisiteTitlesRespectExtensionVisibility(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	e.sessions("server", scopeListed()...)
+	hidden, err := e.s.createTaskTodo(t.Context(), "Prepare a private note", "", "h0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := e.create("Share general notes")
+	if _, err := e.s.AddTodoBlocker(t.Context(), visible.ID, todoBlockerKindTodoDone, hidden.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	detailPath := "/api/v1/todos/" + visible.ID
+	device := e.must(http.MethodGet, detailPath, "").Body.String()
+	if !strings.Contains(device, `"target_title":"`+hidden.Title+`"`) {
+		t.Fatalf("device detail did not resolve prerequisite title: %s", device)
+	}
+	for _, path := range []string{"/api/v1/todos", detailPath} {
+		res := e.doAs(roleExtension, http.MethodGet, path, "")
+		fallback := i18n.T(e.s.lang(t.Context()), "assistant-tasks.linked_task")
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"target_title":"`+fallback+`"`) {
+			t.Fatalf("extension %s should retain the visible dependent with a fallback label: %d %s", path, res.Code, res.Body)
+		}
+		noneOf(t, path, res.Body.Bytes(), hidden.Title, `"target_status"`, `"handoff_todo_id"`)
 	}
 }

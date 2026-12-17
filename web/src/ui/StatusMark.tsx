@@ -55,10 +55,19 @@ export function StatusMark({ state, size = "md", label = true, awaiting = false,
   return <span {...a11y} className="status-mark" data-shape={shape} data-state={reply ? "awaits_reply" : done ? "just_finished" : state} data-size={size} style={style} />;
 }
 
+/** The working arc that orbits the main chat's 18px Persona avatar. */
+export function PersonaProgressOrbit() {
+  return (
+    <svg aria-hidden data-persona-orbit className={`status-mark sidebar-persona-orbit ${BUSY_MOTION}`} data-shape="arc" viewBox="0 0 22 22">
+      <circle cx="11" cy="11" r="10.25" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" pathLength={100} strokeDasharray="28 72" />
+    </svg>
+  );
+}
+
 /** What a folded group still shows of its agents: a mark and a monospace count for each of needs you, working and done,
  *  needs you first. Spoken as one phrase; the marks and numbers themselves are hidden from a screen reader. `chats`:
  *  the group holds Persona chats, not agents (the sidebar's Persona chats and Recent, #13425), and the phrase says so. */
-export function StateTally({ counts, className, chats = false }: { counts: FoldedCounts; className?: string; chats?: boolean }) {
+export function StateTally({ counts, className, chats = false, rest = 0 }: { counts: FoldedCounts; className?: string; chats?: boolean; /** The others (idle, offline), a grey mark and number after the states, as the phone's group headings end. */ rest?: number }) {
   const shown = FOLDED_ORDER.filter((k) => counts[k.key] > 0);
   if (!shown.length) return null;
   const list = shown.map((k) => stateCount(k.key, counts[k.key])).join(t("sidebar.list_separator"));
@@ -72,6 +81,12 @@ export function StateTally({ counts, className, chats = false }: { counts: Folde
           {counts[k.key]}
         </span>
       ))}
+      {rest > 0 && (
+        <span aria-hidden data-state="idle">
+          <StatusMark state="idle" size="sm" label={false} />
+          {rest}
+        </span>
+      )}
     </span>
   );
 }

@@ -88,6 +88,23 @@ that statement whenever the cookie behavior changes.
   fallback to an older release while one is uploading, same address check). Without the data each tile links to its
   card on `/releases/`; the visitor's device is marked, and the web app tile says how to open it instead. Demo-only
   selectors are scoped to `.chat`, so the marked tile keeps the same grid-cell width and row height as its neighbours.
+- **Getting started** (`#start`): a card (`.path`) is a column without a gap, made for one button at its foot. A card
+  that ends in more than one puts them in a `.path-actions` row, spaced like the hero's `.cta` and wrapping when the
+  card is narrow; placed straight under the card they touch, and one's hover shadow covers the next (#19621).
+  `site/home-layout.test.mjs` checks both languages.
+- **FAQ** (`#faq`): the questions open on their own, several at once. That is on purpose: closing one answer when
+  another opens moves the question just tapped and stops a reader putting two answers together (#19645 compares the
+  options and what other sites do). Two rules keep a list that grows from jarring the reader.
+  An answer slides open and shut in 0.3 s, so the questions under it move with it instead of jumping its whole height
+  in one frame (72 to 208 px for the first question, by language and width). It is CSS alone:
+  `interpolate-size:allow-keywords` on the card and a `block-size` transition on its `::details-content`. A browser
+  without `interpolate-size` opens the answer at once, as before. The reduced-motion rule's `*` does not match
+  `::details-content`, so that block switches this transition off by name.
+  With answers open the list is more than twice its closed height beside a heading of a few lines, so where the
+  section is two columns the heading column (`.faq-head`) is sticky and stays in view; the `max-width:860px` rule
+  sets it back to `static`, because in one column it would sit on top of the questions scrolling under it. The page's
+  other two-column sections do not grow and are left as they are. `site/home-layout.test.mjs` checks both rules in
+  both languages.
 - **Light only.** The previous page also had a dark variant; this one follows the app icon's paper in both schemes.
 
 ## Legal pages and support
@@ -190,7 +207,11 @@ are on in one click, and still reach every other device, component and earlier v
 - `/releases/data.json` (`site/releases.mjs`) reads the public GitHub API (at most 100 releases) and keeps only semver
   `v*` tags that are published (no drafts, no media releases such as `promo-v1`), each with its tag, date, release page,
   note summary and files: name, size, kind (`app`, `computer`, `web`, `component`, `checksum`, `installer`, `other`),
-  platform and architecture from the file name, and GitHub's SHA-256 digest when present. `latest` is the highest stable
+  platform and architecture from the file name, and GitHub's SHA-256 digest when present. A `computer` file is
+  `Persona-<version>-<darwin|linux|windows>-<amd64|arm64>.tar.gz` / `.zip`, or the Windows desktop installer under
+  electron-builder's own words (`desktop/electron-builder.yml`, `artifactName`): `Persona-<version>-win-x64.exe` (amd64)
+  and `Persona-<version>-win-arm64.exe` (arm64). Its `.exe.blockmap` and `windows-desktop-release.json` stay `other`;
+  when a release has both the installer and the older `.zip` for one architecture, the page offers the installer. `latest` is the highest stable
   version, not the newest tag. The repository, API address and download origin are fixed; no URL or token is configured.
 - **Cache**: the slim copy stays in the edge cache, fresh for 10 minutes; after that GitHub is asked again, and when it
   cannot be reached the old copy is served marked `stale` for up to 30 days. With no copy the route answers 503 and

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -14,78 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type fakeTodoRepoStore struct {
-	*planMemStore
-	repos map[string][]repository.TaskRepository
-}
-
-func (f *fakeTodoRepoStore) TodoRepositories(_ context.Context, id string) (repository.TaskSet, error) {
-	return repository.TaskSet{SchemaVersion: 1, TodoID: id, Repositories: f.repos[id]}, nil
-}
-
-func (f *fakeTodoRepoStore) CreateTodoWithRepositories(context.Context, db.TodoRow, repository.CreateBindings) error {
-	return nil
-}
-
-func (f *fakeTodoRepoStore) SetTodoRepositories(context.Context, string, repository.SetInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (f *fakeTodoRepoStore) SetTodoRepositoryLinks(context.Context, string, string, repository.LinksInput) (repository.TaskSet, error) {
-	return repository.TaskSet{}, nil
-}
-
-func (f *fakeTodoRepoStore) ListTodoRepositories(_ context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
-	out := map[string][]repository.TaskRepository{}
-	for _, id := range ids {
-		if rows := f.repos[id]; len(rows) > 0 {
-			out[id] = rows
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeTodoRepoStore) FeedByRef(_ context.Context, ref string, kinds []string, limit int) ([]db.FeedRow, error) {
-	f.pmu.Lock()
-	defer f.pmu.Unlock()
-	var out []db.FeedRow
-	for _, row := range f.feed {
-		if row.Ref != ref {
-			continue
-		}
-		if len(kinds) > 0 {
-			matched := false
-			for _, k := range kinds {
-				if row.Kind == k {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		out = append(out, row)
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-func turnInboxTodoForwardOn(t *testing.T, s *Service) {
-	t.Helper()
-	on := true
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error {
-		v.InboxTodoForward = &on
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestNormalizeGitHubTaskURLAndExtract(t *testing.T) {
 	cases := []struct {
@@ -201,22 +134,7 @@ func TestNormalizeGitHubTaskURLAndExtract(t *testing.T) {
 
 func TestInboxTodoForwardSharedNumberPreservesEventKindAndRejectsZeroThread(t *testing.T) {
 	ctx := context.Background()
-	repoStore := &fakeTodoRepoStore{
-		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
-		repos:        map[string][]repository.TaskRepository{},
-	}
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, repoStore)
-	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTimes.gather = time.Millisecond
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	s, f, _, repoStore := forwardHub(t, nil)
 
 	todoPR := agentTask(t, s, f)
 	todoIssue := supervisedTodo(t, s, "Issue 322 task")
@@ -350,7 +268,7 @@ func TestInboxTodoForwardSettingDefaultOffAndToggle(t *testing.T) {
 
 	// Verify persona_settings exposes inbox.todo_forward.enabled and GET/PUT /api/v1/assistant round-trips it.
 	var foundSetting bool
-	for _, st := range s.ownSettings() {
+	for _, st := range s.ownSettings(t.Context()) {
 		if st.Key == inboxTodoForwardSettingKey {
 			foundSetting = true
 			got, err := st.get(ctx)
@@ -388,9 +306,7 @@ func TestInboxTodoForwardOffDoesZeroForwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	todo := agentTask(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/55"
-	s.todos.mu.Unlock()
+	setTodoPRURL(s, "https://github.com/example/repo/pull/55", todo)
 
 	it := &InboxItem{
 		ID:        "github:pr55",
@@ -419,22 +335,7 @@ func TestInboxTodoForwardOffDoesZeroForwards(t *testing.T) {
 
 func TestInboxTodoForwardPROverIssuePrecedenceAndTodoRepositories(t *testing.T) {
 	ctx := context.Background()
-	repoStore := &fakeTodoRepoStore{
-		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
-		repos:        map[string][]repository.TaskRepository{},
-	}
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, repoStore)
-	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTimes.gather = time.Millisecond
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	s, f, in, repoStore := forwardHub(t, nil)
 
 	// Model spy: deterministic path must make zero LLM calls.
 	model, calls := captureModel(t, `{"task_id":"wrong"}`)
@@ -549,12 +450,7 @@ func TestInboxTodoForwardPROverIssuePrecedenceAndTodoRepositories(t *testing.T) 
 func TestInboxTodoForwardSkipsClosedTodosAndSelfAuthor(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	forwardInbox(t, s, f, nil)
 
 	// Set owner identity in hello.
 	f.mu.Lock()
@@ -616,17 +512,10 @@ func TestInboxTodoForwardIdempotencyPersistedAcrossReload(t *testing.T) {
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	forwardInbox(t, s, f, nil)
 
 	todo := agentTask(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/303"
-	s.todos.mu.Unlock()
+	setTodoPRURL(s, "https://github.com/example/repo/pull/303", todo)
 
 	it := &InboxItem{
 		ID: "github:pr303", Source: "github", Kind: KindMention, Title: "PR #303", Sender: "reviewer",
@@ -679,16 +568,9 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 
 	t.Run("working agent queues cleanly", func(t *testing.T) {
 		s, f := newQuietService(t)
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 		todo := agentTask(t, s, f)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/401"
-		s.todos.mu.Unlock()
+		setTodoPRURL(s, "https://github.com/example/repo/pull/401", todo)
 		f.setSessions("box", proto.Session{
 			SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "Working",
 			Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now(),
@@ -711,18 +593,11 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("stopped non-user agent resumes and delivers", func(t *testing.T) {
+	t.Run("stopped non-user agent goes to the supervisor", func(t *testing.T) {
 		s, f := newQuietService(t)
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 		todo := agentTask(t, s, f)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/402"
-		s.todos.mu.Unlock()
+		setTodoPRURL(s, "https://github.com/example/repo/pull/402", todo)
 		f.setSessions("box", proto.Session{
 			SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "Idle-stopped",
 			Status: proto.StatusOffline, State: proto.StateOffline, ReadOnlyReason: "stopped", UpdatedAt: time.Now(),
@@ -738,41 +613,27 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		s.inbox.items[it.ID] = it
 		s.inbox.mu.Unlock()
 		s.forwardInboxToTodos(ctx)
-		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardResumed || it.TodoForward.SessionID != "sec00001" {
-			t.Fatalf("expected resumed status, got %+v", it.TodoForward)
+		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || it.TodoForward.SessionID != "conv1" {
+			t.Fatalf("expected supervisor delivery, got %+v", it.TodoForward)
 		}
-		// Verify DeviceSessionStart was called with resume_session_id and untrusted envelope prompt.
+		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
+			t.Fatal("stopped Agent's event did not reach the supervisor")
+		}
 		f.mu.Lock()
-		resumed := false
+		defer f.mu.Unlock()
 		for _, call := range f.calls {
-			if call.Method == DeviceSessionStart {
-				var p map[string]any
-				if json.Unmarshal(call.Params, &p) == nil && p["resume_session_id"] == "sec00001" && p["resume_automatic"] == true {
-					if prompt, _ := p["prompt"].(string); strings.Contains(prompt, "<persona-untrusted-inbox-event>") {
-						resumed = true
-					}
-				}
+			if call.Method == DeviceSessionStart && strings.Contains(string(call.Params), "resume_session_id") {
+				t.Fatal("Inbox event restarted a stopped Agent")
 			}
-		}
-		f.mu.Unlock()
-		if !resumed {
-			t.Fatal("expected session.start resume call with untrusted-content envelope")
 		}
 	})
 
 	t.Run("user-stopped agent refuses resume and falls back to supervisor", func(t *testing.T) {
 		s, f := newQuietService(t)
 		s.superviseTimes.gather = time.Hour
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 		todo := agentTask(t, s, f)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/403"
-		s.todos.mu.Unlock()
+		setTodoPRURL(s, "https://github.com/example/repo/pull/403", todo)
 		f.setSessions("box", proto.Session{
 			SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Title: "User-stopped",
 			Status: proto.StatusOffline, State: proto.StateOffline, ReadOnlyReason: "stopped", UpdatedAt: time.Now(),
@@ -805,16 +666,9 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 	t.Run("machine offline falls back to supervisor without dropping item", func(t *testing.T) {
 		s, f := newQuietService(t)
 		s.superviseTimes.gather = time.Hour
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 		todo := agentTask(t, s, f)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/404"
-		s.todos.mu.Unlock()
+		setTodoPRURL(s, "https://github.com/example/repo/pull/404", todo)
 		// Mark machine offline.
 		f.mu.Lock()
 		if f.down == nil {
@@ -845,24 +699,12 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 	t.Run("no bound agent falls back to supervisor", func(t *testing.T) {
 		s, f := newQuietService(t)
 		s.superviseTimes.gather = time.Hour
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 		todo := supervisedTodo(t, s, "No agent PR task")
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/405"
-		s.todos.mu.Unlock()
-		it := &InboxItem{
-			ID: "github:pr405", Source: "github", Kind: KindMention, Title: "PR #405", Sender: "reviewer",
-			Preview: "Needs changes", Last: "c1", UpdatedAt: time.Now(),
-			Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/405"},
-		}
-		s.inbox.mu.Lock()
-		s.inbox.items[it.ID] = it
-		s.inbox.mu.Unlock()
+		const url = "https://github.com/example/repo/pull/405"
+		setTodoPRURL(s, url, todo)
+		it := artifactInboxItem(s, "github:pr405", url)
+		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 		s.forwardInboxToTodos(ctx)
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || !strings.Contains(it.TodoForward.Reason, "no bound agent") {
 			t.Fatalf("expected no-agent fallback, got %+v", it.TodoForward)
@@ -870,8 +712,9 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		if !it.open() {
 			t.Fatal("no-agent fallback must keep Inbox item open")
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected supervisor fallback delivery for no bound agent")
+		if q := queuedRelays(s, "conv1"); len(q) != 1 || q[0].Tool != noticeTool ||
+			q[0].FromTitle != "任务「No agent PR task」" || !strings.Contains(q[0].Text, it.ID) { // i18n-ignore: expected localized title
+			t.Fatalf("expected a localized fallback notice in the supervisor's queue, got %+v", q)
 		}
 	})
 }
@@ -908,66 +751,57 @@ func hasFallbackDelivery(s *Service, f *fakeHub, convID, itemID string) bool {
 	return false
 }
 
-type flakyLedgerStore struct {
-	*memStore
-	mu          sync.Mutex
-	failGet     bool
-	failPut     bool
-	failRelay   bool
-	putHook     func(key string)
-	putAttempts int
+// flakyLedger fails its store's inbox forward ledger reads or writes, or relay queue writes; putHook runs before a write.
+type flakyLedger struct {
+	mu        sync.Mutex
+	failGet   bool
+	failPut   bool
+	failRelay bool
+	putHook   func(key string)
 }
 
-func (f *flakyLedgerStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	f.mu.Lock()
-	fail := f.failGet && key == inboxTodoForwardLedgerKey
-	f.mu.Unlock()
-	if fail {
-		return false, errors.New("ledger read failed")
-	}
-	return f.memStore.Setting(ctx, key, dst)
-}
-
-func (f *flakyLedgerStore) PutSetting(ctx context.Context, key string, val any) error {
-	f.mu.Lock()
-	hook := f.putHook
-	if key == inboxTodoForwardLedgerKey {
-		f.putAttempts++
-		if f.failPut {
+func (f *flakyLedger) store() *memOver {
+	m := &memStore{}
+	return &memOver{memStore: m, setting: func(ctx context.Context, key string, dst any) (bool, error) {
+		f.mu.Lock()
+		fail := f.failGet && key == inboxTodoForwardLedgerKey
+		f.mu.Unlock()
+		if fail {
+			return false, errors.New("ledger read failed")
+		}
+		return m.Setting(ctx, key, dst)
+	}, putSetting: func(ctx context.Context, key string, val any) error {
+		f.mu.Lock()
+		hook := f.putHook
+		if key == inboxTodoForwardLedgerKey && f.failPut {
 			f.mu.Unlock()
 			return errors.New("ledger write failed")
 		}
-	}
-	if key == relayKey && f.failRelay {
+		if key == relayKey && f.failRelay {
+			f.mu.Unlock()
+			return errors.New("relay queue write failed")
+		}
 		f.mu.Unlock()
-		return errors.New("relay queue write failed")
-	}
-	f.mu.Unlock()
-	if hook != nil {
-		hook(key)
-	}
-	return f.memStore.PutSetting(ctx, key, val)
+		if hook != nil {
+			hook(key)
+		}
+		return m.PutSetting(ctx, key, val)
+	}}
 }
 
 func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}, failPut: true}
+	ledger := &flakyLedger{failPut: true}
+	st := ledger.store()
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	forwardInbox(t, s, f, nil)
 
 	todo := agentTask(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/501"
-	s.todos.mu.Unlock()
+	setTodoPRURL(s, "https://github.com/example/repo/pull/501", todo)
 
 	it := &InboxItem{
 		ID: "github:pr501", Source: "github", Kind: KindMention, Title: "PR #501", Sender: "reviewer",
@@ -993,9 +827,9 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	}
 
 	// Pass 2: PutSetting succeeds; retry must reuse the same client_msg_id, persist durably, and deduplicate Pass 3.
-	st.mu.Lock()
-	st.failPut = false
-	st.mu.Unlock()
+	ledger.mu.Lock()
+	ledger.failPut = false
+	ledger.mu.Unlock()
 	s.forwardInboxToTodos(ctx)
 	if it.TodoForward == nil || it.TodoForward.Status != TodoForwardSent {
 		t.Fatalf("expected retry after ledger recovery to succeed, got %+v", it.TodoForward)
@@ -1006,7 +840,8 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 		if call.Method == DeviceSessionSend {
 			var p map[string]any
 			if json.Unmarshal(call.Params, &p) == nil {
-				if cid, _ := p["client_msg_id"].(string); cid != "" {
+				if cid, _ := p["client_msg_id"].(string); cid != "" && !strings.HasPrefix(cid, "asend_") {
+					// Skip the random per-call agent_send fallback (#26924); the durable ledger id is what retries must reuse.
 					clientIDs = append(clientIDs, cid)
 				}
 			}
@@ -1027,23 +862,16 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 
 func TestInboxTodoForwardSendUnknownRetriesSameClientIDWithoutFallback(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}}
+	st := (&flakyLedger{}).store()
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	in := newFakeInbox()
-	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	turnInboxTodoForwardOn(t, s)
+	forwardInbox(t, s, f, nil)
 
 	todo := agentTask(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/502"
-	s.todos.mu.Unlock()
+	setTodoPRURL(s, "https://github.com/example/repo/pull/502", todo)
 
 	it := &InboxItem{
 		ID: "github:pr502", Source: "github", Kind: KindMention, Title: "PR #502", Sender: "reviewer",
@@ -1091,7 +919,7 @@ func TestInboxTodoForwardSendUnknownRetriesSameClientIDWithoutFallback(t *testin
 		if call.Method == DeviceSessionSend {
 			var p map[string]any
 			if json.Unmarshal(call.Params, &p) == nil {
-				if cid, _ := p["client_msg_id"].(string); cid != "" {
+				if cid, _ := p["client_msg_id"].(string); cid != "" && !strings.HasPrefix(cid, "asend_") {
 					ids = append(ids, cid)
 				}
 			}
@@ -1111,23 +939,18 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 
 	t.Run("default config (inbox_signals=false) and owner-waiting task still deliver fallback", func(t *testing.T) {
 		f := newFakeHub().withMachine()
+		f.hello.Locale = "en"
+		f.settings = &Settings{MachineID: "server", Main: "conv1"}
+		f.known["conv1"] = true
 		s := newServiceOn(t, f, &memStore{})
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
-			t.Fatal(err)
-		}
 		if s.inboxSignalsOn(ctx) {
 			t.Fatal("expected assistant.inbox_signals to default to false")
 		}
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 
 		// Put conv1 live as assistant session so fallback delivers directly via DeviceAssistantSend.
-		f.setSessions("box", proto.Session{
-			SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
+		f.setSessions("server", proto.Session{
+			SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
 		})
 
 		todo := supervisedTodo(t, s, "Owner-waiting PR task")
@@ -1149,10 +972,12 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback {
 			t.Fatalf("expected accepted mandatory fallback, got %+v", it.TodoForward)
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected mandatory fallback to reach conv1 even with inbox_signals=false and reviewNeedsUser")
+		assertSentSource(t, f, &proto.MessageSource{Kind: proto.SourceNotice, Title: "Task " + todo.Title})
+		send := f.lastSend(t)
+		wantID := namedClientID("inbox-todo-forward-fallback\n" + it.ID + "\n" + todo.ID + "\n" + it.Last)
+		if send["session_id"] != "conv1" || send["once_id"] != wantID {
+			t.Fatalf("fallback destination/identity = %v/%v, want conv1/%s", send["session_id"], send["once_id"], wantID)
 		}
-		// Must NOT rely on setting-gated sigInbox.
 		if _, ok := pendingInbox(s, todo.ID); ok {
 			t.Fatal("mandatory fallback must not reuse setting-gated sigInbox")
 		}
@@ -1164,12 +989,7 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 			t.Fatal(err)
 		}
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 
 		f.setSessions("box", proto.Session{
 			SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
@@ -1200,24 +1020,18 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		}
 	})
 
-	t.Run("unaccepted fallback stays uncommitted and surfaces failed until accepted", func(t *testing.T) {
-		st := &flakyLedgerStore{memStore: &memStore{}, failRelay: true}
+	t.Run("unaccepted fallback persists a supervisor signal", func(t *testing.T) {
+		st := (&flakyLedger{failRelay: true}).store()
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
+		s.superviseTimes.gather = time.Hour
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
 			t.Fatal(err)
 		}
-		in := newFakeInbox()
-		f.inbox, in.svc = in, s
-		if err := s.inboxReady(ctx); err != nil {
-			t.Fatal(err)
-		}
-		turnInboxTodoForwardOn(t, s)
+		forwardInbox(t, s, f, nil)
 
 		todo := supervisedTodo(t, s, "Queue-failing fallback task")
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/505"
-		s.todos.mu.Unlock()
+		setTodoPRURL(s, "https://github.com/example/repo/pull/505", todo)
 
 		it := &InboxItem{
 			ID: "github:pr505", Source: "github", Kind: KindMention, Title: "PR #505", Sender: "reviewer",
@@ -1228,36 +1042,31 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		s.inbox.items[it.ID] = it
 		s.inbox.mu.Unlock()
 
-		// Pass 1: relay queue save fails -> status is failed and ledger stays uncommitted.
-		s.forwardInboxToTodos(ctx)
-		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFailed {
-			t.Fatalf("expected failed status when supervisor delivery not accepted, got %+v", it.TodoForward)
-		}
-		key := inboxTodoForwardKey(it.ID, todo.ID)
-		s.inbox.forwardMu.Lock()
-		_, committed := s.inbox.forwardLedger[key]
-		s.inbox.forwardMu.Unlock()
-		if committed {
-			t.Fatal("unaccepted fallback must not commit a terminal ledger record")
-		}
-
-		// Pass 2: relay store recovers -> retries and commits fallback.
-		st.mu.Lock()
-		st.failRelay = false
-		st.mu.Unlock()
 		s.forwardInboxToTodos(ctx)
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback {
-			t.Fatalf("expected retry to succeed with fallback once supervisor queue recovers, got %+v", it.TodoForward)
+			t.Fatalf("missing supervisor fallback after refused relay: %+v", it.TodoForward)
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected accepted fallback delivery after recovery")
+		want := superviseSignal{Todo: todo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: it.ID + "@" + it.Last,
+			Inbox: &prompts.SuperviseInbox{Item: it.ID}}
+		box, _ := s.todoOutbox()
+		row, found, err := box.Lookup(ctx, wakeDeliveryKey(want))
+		if err != nil || !found {
+			t.Fatalf("failed forwarding did not persist a supervisor wake: %v", err)
+		}
+		var g superviseSignal
+		if err := row.Decode(&g); err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := s.digestEntry(ctx, g, ""); !ok || e.Inbox == nil || e.Inbox.Item != it.ID {
+			t.Fatalf("signal did not render for supervision: %+v, %v", e, ok)
 		}
 	})
 }
 
 func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}, failGet: true}
+	ledger := &flakyLedger{failGet: true}
+	st := ledger.store()
 	// Pre-seed a persisted record in the underlying memStore.
 	existingKey := inboxTodoForwardKey("github:existing", "todo_existing")
 	if err := st.memStore.PutSetting(ctx, inboxTodoForwardLedgerKey, map[string]inboxTodoForwardRecord{
@@ -1287,9 +1096,9 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	}
 
 	// Once load succeeds, the pre-seeded record must be intact.
-	st.mu.Lock()
-	st.failGet = false
-	st.mu.Unlock()
+	ledger.mu.Lock()
+	ledger.failGet = false
+	ledger.mu.Unlock()
 	if err := s.loadTodoForwardLedger(ctx); err != nil {
 		t.Fatalf("loadTodoForwardLedger after recovery: %v", err)
 	}
@@ -1302,8 +1111,8 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	enteredFirst := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var hookOnce sync.Once
-	st.mu.Lock()
-	st.putHook = func(key string) {
+	ledger.mu.Lock()
+	ledger.putHook = func(key string) {
 		if key == inboxTodoForwardLedgerKey {
 			hookOnce.Do(func() {
 				close(enteredFirst)
@@ -1311,7 +1120,7 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 			})
 		}
 	}
-	st.mu.Unlock()
+	ledger.mu.Unlock()
 
 	var wg sync.WaitGroup
 	recA := inboxTodoForwardRecord{InboxItemID: "github:a", TodoID: "todo_a", Last: "1", Status: TodoForwardSent, ForwardedAt: time.Now().UTC()}
@@ -1348,5 +1157,149 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 		if _, exists := persisted[k]; !exists {
 			t.Fatalf("persisted ledger lost concurrent/existing key %q: %+v", k, persisted)
 		}
+	}
+}
+
+func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
+	ctx := context.Background()
+	repoStore := &fakeTodoRepoStore{
+		planMemStore: &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+		repos:        map[string][]repository.TaskRepository{},
+	}
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, repoStore)
+	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	forwardInbox(t, s, f, nil)
+
+	f.mu.Lock()
+	f.hello.Owner = "alice"
+	f.mu.Unlock()
+
+	todo := agentTask(t, s, f)
+	const mrURL = "https://git.example.com/team/app/merge_requests/881"
+	const glURL = "https://gitlab.example.com/group/sub/app/-/merge_requests/42"
+	rows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{
+		{URL: mrURL, Role: repository.LinkRoleReference},
+		{URL: glURL, Role: repository.LinkRoleDelivery},
+	}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[todo.ID] = rows
+
+	now := time.Now().UTC()
+	// 1. Generic host MR event with query/fragment and CI sender while tag author is owner ("alice").
+	ciItem := &InboxItem{
+		ID: "ext:mr881-ci", Source: "forge", Kind: "mr_ci", Title: "[team/app !881] CI failed", Sender: "Forge CI",
+		Preview: "Pipeline failed on revision 2", Last: "ci:881:2", UpdatedAt: now,
+		Connector: &InboxConnector{
+			URL: mrURL + "?tab=pipelines#job-9",
+			Tags: []connector.Tag{
+				{Key: "sender", Value: "Forge CI"},
+				{Key: "author", Value: "alice"},
+				{Key: "mr_url", Value: mrURL},
+			},
+		},
+	}
+	// 2. Self-authored event on the same MR (owner is explicit sender) must be skipped.
+	selfItem := &InboxItem{
+		ID: "ext:mr881-self", Source: "forge", Kind: "mr_comment", Title: "[team/app !881] My reply", Sender: "alice",
+		Preview: "Addressed comments", Last: "comment:881:self", UpdatedAt: now,
+		Connector: &InboxConnector{
+			URL: mrURL,
+			Tags: []connector.Tag{
+				{Key: "sender", Value: "alice"},
+				{Key: "author", Value: "alice"},
+			},
+		},
+	}
+	// 3. Self-hosted GitLab MR review event with subpath (/diffs) in body only.
+	glItem := &InboxItem{
+		ID: "mail:gl42", Source: "mail", Kind: KindMail, Title: "MR !42 review", Sender: "bob@example.com",
+		Body: "Please check " + glURL + "/diffs#note_77", Last: "m42", UpdatedAt: now,
+		Mail: &InboxMail{AccountID: "m1", From: MailAddress{Name: "Bob", Email: "bob@example.com"}},
+	}
+
+	s.inbox.mu.Lock()
+	for _, it := range []*InboxItem{ciItem, selfItem, glItem} {
+		s.inbox.items[it.ID] = it
+	}
+	s.inbox.mu.Unlock()
+
+	before := len(sentToAgent(f))
+	s.forwardInboxToTodos(ctx)
+	sent := sentToAgent(f)[before:]
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 forwarded MR events (CI + GitLab mail, skipping self), got %d: %v", len(sent), sent)
+	}
+	joined := strings.Join(sent, "\n===\n")
+	if !strings.Contains(joined, "<persona-untrusted-inbox-event>") ||
+		!strings.Contains(joined, "canonical_url: "+mrURL) ||
+		!strings.Contains(joined, "canonical_url: "+glURL) ||
+		!strings.Contains(joined, "match_kind: pull_request") {
+		t.Fatalf("forwarded envelopes missing expected untrusted wrapper or canonical MR URLs:\n%s", joined)
+	}
+	if ciItem.TodoForward == nil || ciItem.TodoForward.Status != TodoForwardSent || ciItem.TodoForward.MatchKind != todoForwardMatchPR || ciItem.TodoForward.CanonicalURL != mrURL {
+		t.Fatalf("unexpected ciItem TodoForward: %+v", ciItem.TodoForward)
+	}
+	if selfItem.TodoForward != nil {
+		t.Fatalf("self-authored MR event must not be forwarded: %+v", selfItem.TodoForward)
+	}
+	if glItem.TodoForward == nil || glItem.TodoForward.Status != TodoForwardSent || glItem.TodoForward.MatchKind != todoForwardMatchPR || glItem.TodoForward.CanonicalURL != glURL {
+		t.Fatalf("unexpected glItem TodoForward: %+v", glItem.TodoForward)
+	}
+
+	// Second pass must deduplicate idempotently.
+	s.forwardInboxToTodos(ctx)
+	if got := len(sentToAgent(f)) - before; got != 2 {
+		t.Fatalf("expected idempotent dedupe on second pass, got %d total sends", got)
+	}
+
+	// Ambiguous binding (2 open todos bound to the same MR) must refuse to forward.
+	todo2 := supervisedTodo(t, s, "Second MR task")
+	if todo2.ID == todo.ID {
+		t.Fatal("expected distinct second open todo")
+	}
+	const sharedMR = "https://git.example.com/team/app/merge_requests/878"
+	sharedRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: sharedMR, Role: repository.LinkRoleReference}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[todo.ID] = append(repoStore.repos[todo.ID], sharedRows...)
+	repoStore.repos[todo2.ID] = sharedRows
+	ambigItem := &InboxItem{
+		ID: "ext:mr878-ambig", Source: "forge", Kind: "mr_comment", Title: "[team/app !878]", Sender: "bob",
+		Preview: "Comment", Last: "c878", UpdatedAt: now,
+		Connector: &InboxConnector{URL: sharedMR},
+	}
+	s.inbox.mu.Lock()
+	s.inbox.items[ambigItem.ID] = ambigItem
+	s.inbox.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if ambigItem.TodoForward != nil || len(sentToAgent(f))-before != 2 {
+		t.Fatalf("ambiguous MR binding must not forward: %+v", ambigItem.TodoForward)
+	}
+
+	// Unavailable Agent falls back to supervising conversation.
+	fallbackTodo := supervisedTodo(t, s, "Fallback MR task")
+	const fallbackMR = "https://codeberg.org/team/app/pulls/99"
+	fbRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: fallbackMR}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStore.repos[fallbackTodo.ID] = fbRows
+	fbItem := &InboxItem{
+		ID: "ext:pr99-fb", Source: "forge", Kind: "mr_review", Title: "PR #99 review", Sender: "carol",
+		Preview: "Changes requested", Last: "r99", UpdatedAt: now,
+		Connector: &InboxConnector{URL: fallbackMR + "/files"},
+	}
+	s.inbox.mu.Lock()
+	s.inbox.items[fbItem.ID] = fbItem
+	s.inbox.mu.Unlock()
+	s.forwardInboxToTodos(ctx)
+	if fbItem.TodoForward == nil || fbItem.TodoForward.Status != TodoForwardFallback || fbItem.TodoForward.CanonicalURL != fallbackMR {
+		t.Fatalf("expected supervisor fallback for MR without active Agent, got %+v", fbItem.TodoForward)
 	}
 }

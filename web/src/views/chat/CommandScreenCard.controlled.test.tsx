@@ -127,15 +127,23 @@ describe("CommandScreenCard with controlled props", () => {
     expect(host.querySelector("[data-screen-risk]")?.textContent).toBe(t("chat-commandask.risk_delete"));
     expect(host.querySelector("[data-default-close-blocked]")).toBeNull();
 
-    act(() => buttonByText(t("chat-commandask.show_original"))!.click());
+    act(() => buttonByText(t("ui-disclosure.raw"))!.click());
     expect(host.textContent).toContain("Dangerous rm operation not ruled out");
+
+    const allowTrigger = buttonByText(t("chat-interactions.allow"))!;
+    const approvalActions = allowTrigger.closest(".ml-auto");
+    expect(approvalActions).not.toBeNull();
+    act(() => allowTrigger.click());
+    expect(onResolve).not.toHaveBeenCalled();
+    const confirm = buttonByText(t("approval-impact.confirm"))!;
+    expect(confirm.closest(".ml-auto")).toBe(approvalActions);
+    act(() => confirm.click());
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(onResolve).toHaveBeenCalledWith({ option: "1" });
 
     const allow = buttonByText(t("chat-interactions.allow"))!;
     const deny = buttonByText(t("chat-interactions.deny"))!;
     const handBack = buttonByText(t("chat-interactions.hand_back"))!;
-
-    act(() => allow.click());
-    expect(onResolve).toHaveBeenCalledWith({ option: "1" });
     expect(allow.disabled).toBe(true);
     expect(deny.disabled).toBe(true);
     expect(handBack.disabled).toBe(true);
@@ -150,10 +158,12 @@ describe("CommandScreenCard with controlled props", () => {
 
     act(() => deny.click());
     await flush();
+    expect(onResolve).toHaveBeenCalledTimes(2);
     expect(onResolve).toHaveBeenLastCalledWith({ option: "2" });
 
     act(() => handBack.click());
     await flush();
+    expect(onResolve).toHaveBeenCalledTimes(3);
     expect(onResolve).toHaveBeenLastCalledWith({ dismiss: true });
 
     expect(mocks.resolve).not.toHaveBeenCalled();
@@ -182,6 +192,7 @@ describe("CommandScreenCard with controlled props", () => {
     expect(optionButtons).toHaveLength(3);
     act(() => optionButtons[2].click());
     await flush();
+    expect(onResolve).toHaveBeenCalledTimes(1);
     expect(onResolve).toHaveBeenCalledWith({ option: "3" });
 
     act(() => {
@@ -189,6 +200,12 @@ describe("CommandScreenCard with controlled props", () => {
       card.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true }));
     });
     await flush();
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    const confirm = buttonByText(t("approval-impact.confirm"))!;
+    expect(confirm.closest(".ml-auto")).not.toBeNull();
+    act(() => confirm.click());
+    await flush();
+    expect(onResolve).toHaveBeenCalledTimes(2);
     expect(onResolve).toHaveBeenLastCalledWith({ option: "2" });
 
     act(() => buttonByText(t("chat-interactions.hand_back"))!.click());
@@ -267,6 +284,9 @@ describe("CommandScreenCard default compatibility", () => {
     expect(host.querySelector("[data-default-close-blocked]")?.getAttribute("data-default-close-blocked")).toBe("false");
 
     act(() => buttonByText(t("chat-interactions.allow"))!.click());
+    expect(mocks.resolve).not.toHaveBeenCalled();
+    act(() => buttonByText(t("approval-impact.confirm"))!.click());
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
     expect(mocks.resolve).toHaveBeenCalledWith(ix, { option: "1" });
     expect(host.querySelector("[data-default-close-blocked]")?.getAttribute("data-default-close-blocked")).toBe("true");
 
@@ -276,10 +296,12 @@ describe("CommandScreenCard default compatibility", () => {
 
     act(() => buttonByText(t("chat-interactions.deny"))!.click());
     await flush();
+    expect(mocks.resolve).toHaveBeenCalledTimes(2);
     expect(mocks.resolve).toHaveBeenLastCalledWith(ix, { option: "2" });
 
     act(() => buttonByText(t("chat-interactions.hand_back"))!.click());
     await flush();
+    expect(mocks.resolve).toHaveBeenCalledTimes(3);
     expect(mocks.resolve).toHaveBeenLastCalledWith(ix, { dismiss: true });
   });
 });

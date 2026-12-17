@@ -103,7 +103,7 @@ class PlanCardConversationTest {
                 val host = AssistantTaskHost(store, "main", emptyList(), { machines[it] ?: it }, {}, { throw it }, {})
                 val original = ChatTimeline().lines(transcript, false, emptySet()).lines
                 val lines = AssistantTaskCards.lines(AssistantConversation.project(original, transcript).foreground, items, current, todos,
-                    inline = style == AppStyle.Glass)
+                    inline = true)
                 CompositionLocalProvider(LocalAssistantTaskHost provides host, LocalHomeChrome provides HomeChrome(
                     listOf(NavItem("assistant", "Assistant", persona.core.designsystem.icons.PhIcons.House)), "assistant", onSelect = {}, leading = {})) {
                     Column(Modifier.fillMaxWidth().testTag("plan-shot").background(PersonaTheme.palette.background)
@@ -124,6 +124,17 @@ class PlanCardConversationTest {
         Snapshot.sendApplyNotifications()
         repeat(4) { rule.mainClock.advanceTimeByFrame() }
         rule.mainClock.advanceTimeBy(500)
+    }
+
+    /** ModalBottomSheet mounts on a later frame; wait for the editor, then restore the frozen screenshot clock. */
+    private fun openPlanEditor(tag: String, ready: SemanticsMatcher) {
+        rule.onNodeWithTag(tag).performClick()
+        rule.mainClock.autoAdvance = true
+        try {
+            rule.waitUntil(5_000) { rule.onAllNodes(ready).fetchSemanticsNodes().isNotEmpty() }
+        } finally {
+            rule.mainClock.autoAdvance = false
+        }
     }
 
     /** performScrollTo needs real choreographer frames; a frozen clock can otherwise fill the Robolectric heap. */
@@ -274,7 +285,7 @@ class PlanCardConversationTest {
         show(AppStyle.Glass, plans = listOf(named), items = listOf(FeedItem("named-feed", "main", at(5), "plan", "named")))
         namesTheModels()
         // what the task starts with stays as it is: the field holds the raw id, which is what Start sends
-        rule.onNodeWithTag("plan-edit-named").performClick(); settle()
+        openPlanEditor("plan-edit-named", hasText("claude-opus-4-8[1m]") and hasSetTextAction())
         rule.onNode(hasText("claude-opus-4-8[1m]") and hasSetTextAction()).assertExists()
     }
 
@@ -304,7 +315,7 @@ class PlanCardConversationTest {
 
     @Test fun editOpensTheEditSheetBeforeAnythingStarts() {
         show(AppStyle.Glass)
-        rule.onNodeWithTag("plan-edit-plan").performClick(); settle()
+        openPlanEditor("plan-edit-plan", hasText("Edit plan"))
         rule.onNode(hasText("Edit plan")).assertExists()
         assertNull(api.started)
     }
@@ -342,18 +353,17 @@ class PlanCardConversationTest {
         capture("plan-glass-320")
     }
 
-    private fun keepsThePlanBehindTheTrays(style: AppStyle) {
+    private fun drawsInlinePlanCard(style: AppStyle) {
         show(style)
-        rule.onAllNodesWithTag("plan-card-plan").assertCountEquals(0)
-        rule.onNodeWithText("Split into 2 tasks, started like this").assertDoesNotExist()
-        rule.onNodeWithText("Start 2 tasks").assertDoesNotExist()
-        // the conversation is its two messages alone
+        rule.onAllNodesWithTag("plan-card-plan").assertCountEquals(1)
+        rule.onNodeWithText("Split into 2 tasks, started like this").assertIsDisplayed()
+        rule.onNodeWithText("Start 2 tasks").assertIsDisplayed()
         rule.onNodeWithText("I made a plan; start it when you are ready.").assertIsDisplayed()
         capture("plan-${style.name.lowercase()}-light")
     }
 
-    @Test fun briefKeepsThePlanBehindTheTrays() = keepsThePlanBehindTheTrays(AppStyle.Brief)
-    @Test fun boardKeepsThePlanBehindTheTrays() = keepsThePlanBehindTheTrays(AppStyle.Board)
+    @Test fun briefDrawsInlinePlanCard() = drawsInlinePlanCard(AppStyle.Brief)
+    @Test fun boardDrawsInlinePlanCard() = drawsInlinePlanCard(AppStyle.Board)
 
     private fun words(language: String, heading: String, start: String, edit: String, dismiss: String, directly: String) {
         show(AppStyle.Glass)
@@ -366,7 +376,7 @@ class PlanCardConversationTest {
     }
 
     @Config(qualifiers = "zh-w400dp-h1200dp-xhdpi")
-    @Test fun simplifiedChinese() = words("zh", "拆成 2 件事，这样开", "开始 2 个任务", "改一下", "不开", "这些目录及子目录以后直接开")
+    @Test fun simplifiedChinese() = words("zh", "拆成 2 件事，这样开", "开始 2 个任务", "改一下", "暂不启动", "这些目录及子目录以后直接开")
 
     @Config(qualifiers = "ja-w400dp-h1200dp-xhdpi")
     @Test fun japanese() = words("ja", "2件に分けて、この内容で開始", "2件のタスクを開始", "編集", "開始しない", "今後このフォルダ以下はすぐに開始")

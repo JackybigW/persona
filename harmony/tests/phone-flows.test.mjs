@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if ((spec === '../core/PhoneSearchExcerpt' || spec === '../core/SessionNaming') && ctx.parentURL?.endsWith('.ets'))
-      return {url:new URL(spec+'.ts',ctx.parentURL).href,shortCircuit:true};
-    if (spec.startsWith('.') && ctx.parentURL?.endsWith('.ets'))
-      return {url:new URL(spec+'.ets',ctx.parentURL).href,shortCircuit:true};
+    if (ctx.parentURL?.endsWith('.ts') && spec.startsWith('.'))
+      return {url:new URL(spec.endsWith('.ts') ? spec : spec+'.ts', ctx.parentURL).href,shortCircuit:true};
+    if (spec.startsWith('../core/') && ctx.parentURL?.endsWith('.ets'))
+      return {url:new URL(spec.endsWith('.ts') ? spec : spec+'.ts',ctx.parentURL).href,shortCircuit:true};
+    if (spec.startsWith('.') && ctx.parentURL?.endsWith('.ets')) {
+      const base = new URL(spec, ctx.parentURL);
+      return {url:base.href+(existsSync(new URL(base.href+'.ts')) ? '.ts' : '.ets'),shortCircuit:true};
+    }
     return next(spec,ctx);
   },
   load(url,ctx,next) {
@@ -20,6 +24,19 @@ registerHooks({
 const {phonePlaceAtRoot,phonePanIntent,finishesPhonePan}=await import('../entry/src/main/ets/models/PhoneNavigation.ets');
 const {PhoneSearchIndex,PhoneChatMatch,mergeChatMatches,localChatMatches}=await import('../entry/src/main/ets/models/PhoneChatSearch.ets');
 const {phoneSearchExcerpt,searchHitRanges}=await import('../entry/src/main/ets/core/PhoneSearchExcerpt.ts');
+const {
+  buildFirstMessageText,
+  newAgentPermissionDetailKey,
+  normalizeDirectoryInput,
+  normalizeSubmittedDirectory,
+  resolveAgentStartBlocker,
+  resolveDefaultAgentFolder,
+  resolveNewAgentPermissionModes,
+  sentNewAgentPermissionMode,
+  supportsFirstMessageAttachments,
+  usableProjectFolder,
+  validAbsoluteFolder
+}=await import('../entry/src/main/ets/core/NewAgentStart.ts');
 
 test('sidebar search keeps the actual UTF-16 hits visible and bold across the phone type sizes',()=>{
   const sentence='顺便把 PR #42 的 review 意见处理掉',ranges=searchHitRanges([[4,6],[13,19],['wrong',2],[1],[2.8,4]]);
@@ -34,6 +51,8 @@ test('sidebar search keeps the actual UTF-16 hits visible and bold across the ph
   assert.deepEqual(phoneSearchExcerpt(unicode,[[4,5],[90,41]],3.2),[{text:unicode,matched:false}]);
   assert.deepEqual(phoneSearchExcerpt('first abcd',[[6,9],[7,10]],1),[{text:'first ',matched:false},{text:'abcd',matched:true}]);
   assert.deepEqual(phoneSearchExcerpt(sentence,[],3.2),[{text:sentence,matched:false}]);
+  assert.equal(phoneSearchExcerpt('Review the open issues', [[16, 22]], 1).map(s => s.text).join(''), '…open issues');
+  assert.equal(phoneSearchExcerpt('working with the open PR', [[17, 21]], 1).map(s => s.text).join(''), '…the open PR');
 });
 const {Tokens}=await import('../entry/src/main/ets/design/Tokens.ets');
 
@@ -83,7 +102,9 @@ test('compact sidebar rows, glyphs and their hit targets share the interface sca
   const shell=readFileSync(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
   const places=shell.slice(shell.indexOf('@Builder spaceRow(kind:'),shell.indexOf('  private measureSpaces'));
   assert.match(places,/this\.spaceRow\('persona'\)\s+this\.drawerDivider\(\)/);
-  assert.match(places,/this\.spaceRow\('devices'\)\s+if \(!this\.wide\(\)\) this\.drawerDivider\(\)/);
+  assert.match(places,/ForEach\(this\.arrangedSpaces\('drawer'\)/);
+  assert.match(places,/if \(!this\.wide\(\)\) this\.drawerDivider\(\)/);
+  assert.match(shell,/available = this\.wide\(\) \|\| this\.mergedPhone\(\)[\s\S]*?'devices'/);
   assert.match(places,/SymbolGlyph\(this\.spaceSymbol\(kind\)\)[^\n]*this\.drawerMetric\(24\)/);
   assert.ok(places.includes('constraintSize({minHeight:this.drawerMetric(44)})'));
 });
@@ -134,7 +155,9 @@ test('horizontal drawer and peer gestures leave pushed pages, vertical scroll an
   assert.equal(pan(0,true,false,25,200,14,2),'open');assert.equal(pan(4,true,true,240,150,-15,2),'close');
   assert.equal(pan(0,true,false,280,200,-18,0),'agents');assert.equal(pan(1,true,false,130,210,18,0),'persona');
   assert.equal(pan(0,true,false,150,150,-18,0),'agents');
-  assert.equal(pan(1,true,false,7,150,18,0),'persona');
+  assert.equal(pan(1,true,false,7,150,18,0),'open');
+  assert.equal(pan(4,true,false,20,150,18,0),'open');
+  assert.equal(pan(1,true,false,28,150,18,0),'persona');
   assert.equal(pan(0,true,false,200,160,18,14),'open');
   for(const args of [[1,false,false,7,80,18,0],[0,true,false,280,800,-18,0],[0,true,false,280,180,-18,20]])
     assert.equal(pan(...args),'');
@@ -200,9 +223,9 @@ test('the initial missing folder falls back once on its own machine and can neve
 test('model aliases keep the host title while raw GPT model IDs preserve GPT- prefix', () => {
   assert.equal(launchModelName('gpt-5.5-codex','GPT-5.5-Codex'),'GPT-5.5 Codex');
   assert.equal(launchModelName('gpt-5.5-mini','Team review'),'Team review');
-  assert.equal(launchModelName('gateway/glm-5.3','glm-5.3'),'glm-5.3');
+  assert.equal(launchModelName('gateway/glm-5.3','glm-5.3'),'GLM 5.3');
   assert.equal(launchModelName('foo/gpt-5.6-fast',''),'GPT-5.6 Fast');
-  assert.equal(launchModelName('gpt--mini',''),'gpt--mini');
+  assert.equal(launchModelName('gpt--mini',''),'GPT Mini');
   assert.equal(builtinLauncherTitle('claude'),'Claude Code');
   assert.equal(builtinLauncherTitle('codex'),'Codex');
   assert.equal(builtinLauncherTitle('claude-desktop'),'Claude Desktop');
@@ -235,13 +258,13 @@ test('model detail follows the configured launcher, explicit preset or typed mod
   ]};
   await choices.loadModels(makeOwner(async()=>catalog),'mac','claude');
   const view=(id,setting,launcher={},explicit=false)=>choices.modelPresentation(id,setting,launcher,explicit,word);
-  assert.deepEqual([view('','group/model').title,view('','group/model').detail],['phone_start_default_model','Model Settings: group/model']);
+  assert.deepEqual([view('','group/model').title,view('','group/model').detail],['phone_start_default_model','Model Settings: Model']);
   assert.deepEqual([view('chosen','group/model').title,view('chosen','group/model').detail],['Quality','chosen → remote-model']);
   assert.equal(view('local-default','group/model').detail,'local-default → launcher-model-5');
   assert.equal(view('remembered','group/model').detail,'phone_start_typed_model');
   assert.match(view('gpt-5.5','group/model').detail,/Typed model ID: gpt-5.5/);
-  assert.equal(view('','').detail,'launcher-model-5');
-  assert.equal(view('','group/model',{name:'omp',source:'path',agent:'omp'},true).detail,'launcher-model-5');
+  assert.equal(view('','').detail,'Launcher Model 5');
+  assert.equal(view('','group/model',{name:'omp',source:'path',agent:'omp'},true).detail,'Launcher Model 5');
   const offline=new AgentLaunchChoices();assert.equal(offline.modelPresentation('','',{},false,word).detail,'flow_use_default');
   choices.locked='locked by launcher';assert.equal(view('chosen','group/model').detail,'locked by launcher');
 });
@@ -252,8 +275,9 @@ test('the model picker preserves the host default as one choice and shows the la
     {id:'case/second',name:'Second',description:'Use this for reviews',efforts:['high']}
   ]}));
   await choices.loadModels(owner,'mac','coding');
-  assert.equal(choices.defaultModelName(),'First');assert.equal(choices.selectedModelId('first'),'');
+  assert.equal(choices.defaultModelName(),'First');assert.equal(choices.selectedModelId('first'),'first');assert.equal(choices.selectedModelId('default'),'');
   assert.deepEqual(choices.models.map(m=>[m.id,m.title,m.detail,m.description]),[
+    ['first','First','coding · first',''],
     ['case/second','Second','coding · case/second','Use this for reviews']]);
   choices.updateEfforts('case/second');assert.deepEqual(choices.effortNames,['high']);
 });
@@ -278,6 +302,9 @@ for (const name of required) {
   }
 }
 const nativeFormDependencies = { Wire, LaunchChoice, RecentAgentSetup, rememberAgentSetup, recentLaunchDirectories, providerStartModes, builtinLauncherTitle,
+  normalizeDirectoryInput, usableProjectFolder, validAbsoluteFolder, resolveDefaultAgentFolder,
+  resolveNewAgentPermissionModes, sentNewAgentPermissionMode, newAgentPermissionDetailKey,
+  supportsFirstMessageAttachments, buildFirstMessageText, normalizeSubmittedDirectory, resolveAgentStartBlocker,
   tr: key => ({ flow_start_model_terminal_hint:'{about} /model', phone_start_configured_model:'Model Settings: {model}',
     phone_start_typed_model_id:'Typed model ID: {id}' }[key] ?? key) };
 const NativeAgentForm = new Function(...Object.keys(nativeFormDependencies), 'return ' + stripTypeScriptTypes(
@@ -405,8 +432,8 @@ test('New Agent shows the row and picker default from the current machine purpos
   await form.launchChoices.loadModels(makeOwner(async()=>({agent:'claude',models:[{id:'host',name:'Host choice',is_default:true},
     {id:'preset-id',name:'Preset choice'}]})),'mac','claude');
   assert.equal(form.launchRowTitle('model'),'phone_start_default_model');
-  assert.equal(form.launchRowDetail('model'),'Model Settings: model-chat');
-  assert.equal(form.pickerOptions()[0].detail,'claude · Model Settings: model-chat');
+  assert.equal(form.launchRowDetail('model'),'Model Settings: Model Chat');
+  assert.equal(form.pickerOptions()[0].detail,'claude · Model Settings: Model Chat');
   assert.equal(form.agentModelId,'');
   form.launcher='codex';assert.equal(form.launchRowDetail('model'),'Host choice');
   form.agentPreset='explicit';form.agentModelId='preset-id';assert.equal(form.launchRowTitle('model'),'Preset choice');
@@ -513,7 +540,7 @@ test('the New Agent footer follows an available model purpose and still loads la
     assert.deepEqual(calls.slice(0,2),[launcherPath,purposePath]); assert.ok(calls[2].includes('/launchers/'+launcher+'/models?'));
     assert.equal(form.defaultLauncherName,launcher); assert.equal(form.machineDefaultLabel,label);
     assert.equal(form.launchListReady,true); assert.equal(form.agentModelHelp(),hint);
-    assert.equal(form.launchRowDetail('model'),purpose ? 'Model Settings: picked' : 'flow_use_default');
+    assert.equal(form.launchRowDetail('model'),purpose ? 'Model Settings: Picked' : 'flow_use_default');
     form.launcherData=[{name:launcher,source:'paseo',agent:'grok'}];
     assert.equal(form.agentModelHelp(),hint.replace(' /model',''));
   }
@@ -633,9 +660,11 @@ test('matches local titles and previews immediately; remote message snippet and 
   assert.equal(merged.length,1);assert.equal(merged[0].subtitle,'This sentence matches');assert.equal(merged[0].hitId,'actual-item');
   assert.deepEqual(merged[0].ranges,[[5,13]]);
 });
-test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async()=>{
+test('full-text requests are debounced, and clearing, switching scope or hiding search discards late hits',async(t)=>{
   const calls=[];const owner=makeOwner(async p=>{const g=gate();calls.push([p,g]);return g.promise});
-  const index=new PhoneSearchIndex();index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
+  const index=new PhoneSearchIndex();
+  t.after(() => index.close());
+  index.schedule(owner,'a',false);index.schedule(owner,'snow & rain',false);
   await new Promise(r=>setTimeout(r,250));assert.equal(calls.length,1);assert.match(calls[0][0],/q=snow%20%26%20rain/);
   index.close();calls[0][1].resolve({results:[{machine_id:'m',session_id:'old',title:'Old'}]});await new Promise(r=>setTimeout(r,5));assert.deepEqual(index.matches,[]);
   index.schedule(owner,'fresh',false);await new Promise(r=>setTimeout(r,230));owner.generation++;
@@ -798,7 +827,7 @@ test('a foreground appearance change recreates just the retained session header 
 test('the phone More button follows the restored session when Files or Git returns to its parent', () => {
   const header = formSource.slice(formSource.indexOf('  @Builder compactPlaces()'),formSource.indexOf('  private parentIndexes()'));
   const button = formSource.slice(formSource.indexOf('  @Builder compactSessionMore()'),formSource.indexOf('  @Builder destinationMenus('));
-  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{\s*this\.compactSessionMore\(\)/);
+  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{(?:(?!else if)[\s\S])*?this\.compactSessionMore\(\)/);
   assert.match(button,/\.enabled\(this\.phoneChatActionsReady\)\.onClick\(\(\) => this\.showChatActions\(this\.phoneTop,this\.phoneParam\)\)/);
   assert.match(button,/\.bindMenu\(this\.chatTitleMenuVisible && this\.phoneChatActionsReady,/);
   const expression=formSource.match(/@Computed get phoneChatActionsReady\(\): boolean \{\s*return ([\s\S]+?);\s*\}/)[1];
@@ -869,4 +898,40 @@ test('clearing a compact settings query keeps the field active and dismissing st
   assert.doesNotMatch(clear,/onDismissSearch/);
   assert.match(source,/this\.field\.stopEditing\(\); this\.onDismissSearch\(\); \}\)\.id\('settings.close'\)/);
   assert.match(source,/style:this.showDismissSearch \? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT/);
+});
+
+test('the Codex start catalog refreshes just its owner and describes the selected model version',async()=>{
+  const paths=[];
+  const owner=makeOwner(async path=>{paths.push(path);return {agent:'codex',models:[
+    {id:'sol',name:'GPT',description:'GPT 6.2 Sol',efforts:['high']},
+    {id:'astra',name:'GPT',description:'GPT 6.2 Astra',efforts:['low']}]};});
+  const c=new AgentLaunchChoices();await c.loadModels(owner,'machine','codex',true);
+  assert.deepEqual(paths,['/api/v1/machines/machine/launchers/codex/models?purpose=agent.new&refresh=1']);
+  assert.deepEqual(c.models.map(choice=>choice.title),['GPT 6.2 Sol','GPT 6.2 Astra']);
+  c.updateEfforts('astra');assert.deepEqual(c.effortNames,['low']);
+  assert.equal(c.modelPresentation('sol','',{},true,key=>key).title,'GPT 6.2 Sol');
+});
+
+
+test('ChatExportSheet stacks card toggles cleanly without truncating Include Timestamps and locks shareCardCanvas to vp', () => {
+  const exportSrc = readFileSync(new URL('../entry/src/main/ets/components/ChatExportSheet.ets', import.meta.url), 'utf8');
+  const cardOptions = exportSrc.slice(exportSrc.indexOf("if (this.mode === 'card')"), exportSrc.indexOf('this.shareCardCanvas()'));
+  assert.match(cardOptions, /Column\(\{ space: 0 \}\)\s*\{\s*this\.optionRow\(tr\('export_include_timestamps'\)/);
+  assert.match(cardOptions, /Divider\(\)/);
+  assert.doesNotMatch(cardOptions, /\.borderRadius\(Tokens\.radiusCapsule\)\s*\.margin\(/);
+  assert.match(exportSrc, /maxLines\(2\)/);
+  const canvas = exportSrc.slice(exportSrc.indexOf('@Builder shareCardCanvas()'), exportSrc.indexOf('  build()'));
+  assert.match(canvas, /Tokens\.cappedFontVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /Tokens\.typeLineHeightVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /fixedType:\s*true/);
+  assert.match(canvas, /compactHeadings:\s*true/);
+  assert.match(canvas, /Tokens\.tabularNumerals/);
+
+  const ruleBar = readFileSync(new URL('../entry/src/main/ets/components/RuleSuggestionBar.ets', import.meta.url), 'utf8');
+  assert.match(ruleBar, /wrap:\s*FlexWrap\.Wrap/);
+  assert.match(ruleBar, /minHeight:\s*34/);
+
+  const talkCapsule = readFileSync(new URL('../entry/src/main/ets/components/ComposerTalkCapsule.ets', import.meta.url), 'utf8');
+  assert.match(talkCapsule, /minWidth:\s*160/);
+  assert.match(talkCapsule, /TextOverflow\.Ellipsis/);
 });

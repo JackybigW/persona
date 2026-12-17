@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -124,6 +125,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		Key        string             `json:"key"`
 		Kind       string             `json:"kind"`
 		Name       string             `json:"name"`
+		Data       []byte             `json:"data"`
 		MachineID  string             `json:"machine_id"`
 		AsFile     bool               `json:"as_file"` // feishu.resource: the message's inline image slots are full
 		OpenID     string             `json:"open_id"`
@@ -134,6 +136,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		Reason     string             `json:"reason"`
 		ChatID     string             `json:"chat_id"`   // feishu.post / feishu.text: the chat to send into (default: the owner's)
 		Handoff    string             `json:"handoff"`   // feishu.text: a proxy reply (bots_handoff.go)
+		Guest      string             `json:"guest"`     // feishu.text / feishu.cot_create / feishu.guest_end: a guest turn (bots_guest.go)
 		Confirmed  bool               `json:"confirmed"` // feishu.text: the owner approved the draft
 		Outcome    string             `json:"outcome"`   // feishu.handoff_end
 		InThread   bool               `json:"in_thread"` // feishu.post / feishu.text: a reply goes into the parent's thread
@@ -173,6 +176,12 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 						st.TopicTodoModes = make(map[string]assistantwire.TopicTodoMode)
 					}
 					st.TopicTodoModes[chat.ChatID] = mode
+				}
+				if space := strings.TrimSpace(chat.Space); space != "" {
+					if st.TopicSpaces == nil {
+						st.TopicSpaces = make(map[string]string)
+					}
+					st.TopicSpaces[chat.ChatID] = space
 				}
 			}
 		}
@@ -224,12 +233,17 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		if err != nil {
 			return nil, err
 		}
-		id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, a.Card, a.Fallback, callerKey(a.UUID, feishuMaxUUID-4), a.InThread, a.NoDetour)
+		destChat := firstNonEmpty(parent, chatID)
+		card := h.decorateFeishuDMCard(ctx, set, destChat, a.Card)
+		id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, card, a.Fallback, callerKey(a.UUID, feishuMaxUUID-4), a.InThread, a.NoDetour)
 		if err == nil {
-			h.rememberMessageChat(id, firstNonEmpty(parent, chatID)) // what it sent is in a chat the bot may use
+			h.rememberMessageChat(id, destChat) // what it sent is in a chat the bot may use
 		}
 		return map[string]any{"message_id": id}, err
 	case assistantwire.FeishuText:
+		if a.Guest != "" {
+			return h.guestText(ctx, api, a.Guest, a.ChatID, a.ReplyTo, a.Text, a.FullAnswer)
+		}
 		if a.Handoff != "" {
 			return h.handoffText(ctx, api, set, struct {
 				ChatID, ReplyTo, Text, Handoff string
@@ -290,8 +304,39 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		return map[string]any{"message_id": id}, err
 	case assistantwire.FeishuHandoffEnd:
 		return map[string]any{}, h.endHandoff(ctx, a.Handoff, a.Outcome)
+	case assistantwire.FeishuGuestEnd:
+		return map[string]any{}, h.endGuest(ctx, a.Guest, a.Outcome)
 	case assistantwire.FeishuUpdateCard:
-		return map[string]any{}, api.UpdateCard(ctx, a.MessageID, a.Card)
+		// A message this hub sent as a text/rich-text fallback is not a card: the PATCH below would
+		// answer 230001 "This message is NOT a card" and the content/button retries could not fix it.
+		// Fail with that target-type error locally so callers post a fresh card instead.
+		if kind := h.messageKind(a.MessageID); kind != "" && kind != botcard.TypeInteractive {
+			h.logf("bots: card update skipped for known %s message %s; a fresh card is needed", kind, a.MessageID)
+			return nil, &botcard.APIError{Op: "update card", Code: 230001, Msg: "This message is NOT a card"}
+		}
+		card := h.decorateFeishuDMCard(ctx, set, h.messageChat(a.MessageID), a.Card)
+		err := api.UpdateCard(ctx, a.MessageID, card)
+		if err != nil && botcard.NotCard(err) {
+			// Feishu knows the target is not a card even though the hub's ring does not (a restart
+			// or an evicted kind): target-type, never strip/retry content or buttons.
+			h.logf("bots: card update targets a non-card message %s (code=%d: %v); a fresh card is needed",
+				a.MessageID, botcard.ErrorCode(err), err)
+			return map[string]any{}, err
+		}
+		if err != nil && botcard.CardRejected(err) {
+			if strippedImg, ok := botcard.StripImages(card); ok {
+				h.logf("bots: card update refused (code=%d: %v); retrying without images", botcard.ErrorCode(err), err)
+				card = strippedImg
+				err = api.UpdateCard(ctx, a.MessageID, card)
+			}
+		}
+		if err != nil && botcard.CardRejected(err) {
+			if stripped, ok := botcard.StripLinkButtons(card); ok {
+				h.logf("bots: card update refused (code=%d: %v); retrying without link buttons", botcard.ErrorCode(err), err)
+				err = api.UpdateCard(ctx, a.MessageID, stripped)
+			}
+		}
+		return map[string]any{}, err
 	case assistantwire.FeishuCardCreate:
 		if a.Card == "" {
 			return nil, errors.New("feishu.card_create needs a card")
@@ -323,6 +368,9 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		}
 		return map[string]any{}, feishuCoded(api.Recall(ctx, a.MessageID))
 	case assistantwire.FeishuCotCreate:
+		if a.Guest != "" {
+			return h.guestCotCreate(ctx, api, a.Guest)
+		}
 		chatID, err := botSendChat(set, a.ChatID)
 		if err != nil {
 			return nil, err
@@ -404,6 +452,21 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		}
 		path, err := h.uploadBytes(ctx, m, firstNonEmpty(a.Name, a.Key), data)
 		return map[string]any{"path": path}, err
+	case assistantwire.FeishuUploadImage:
+		if len(a.Data) == 0 {
+			return nil, errors.New("feishu.upload_image: image data is required")
+		}
+		if len(a.Data) > botcard.MaxUploadImageBytes {
+			return nil, fmt.Errorf("%w: exceeds %d MiB", botcard.ErrTooLarge, botcard.MaxUploadImageBytes>>20)
+		}
+		if _, _, ok := botcard.DetectImageMIME(a.Data); !ok {
+			return nil, errors.New("feishu.upload_image: unsupported image format")
+		}
+		key, err := api.UploadImage(ctx, a.Name, a.Data)
+		if err != nil {
+			return nil, feishuCoded(err)
+		}
+		return map[string]any{"image_key": key}, nil
 	}
 	return nil, fmt.Errorf("app %s has no method %s", assistantwire.AppFeishu, method)
 }
@@ -422,6 +485,8 @@ func (h *Manager) channelsCall(ctx context.Context, method string, params json.R
 		On      bool              `json:"on"`
 		Step    string            `json:"step"`
 		Values  map[string]string `json:"values"`
+		// ToneCard is the tone card an answer was written with (#28985): the hub keeps it in the ledger, never the program.
+		ToneCard proto.ToneCardRef `json:"tone_card"`
 		channel.SendParams
 	}
 	if len(params) > 0 {
@@ -434,7 +499,7 @@ func (h *Manager) channelsCall(ctx context.Context, method string, params json.R
 		list, overrides := h.channelListWithOverrides(ctx)
 		return map[string]any{"channels": list, "target_overrides": overrides}, nil
 	case assistantwire.ChannelsSend:
-		return h.channelSendPiece(ctx, a.Channel, a.SendParams)
+		return h.channelSendPiece(ctx, a.Channel, a.SendParams, a.ToneCard)
 	case assistantwire.ChannelsTyping:
 		return map[string]any{}, h.extensionCall(ctx, a.Channel, channel.MTyping, channel.TypingParams{On: a.On}, nil)
 	case assistantwire.ChannelsEnable:

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,24 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func acceptedForUserCheck(t *testing.T) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	return acceptedForUserCheckOn(t, nil)
-}
-
-func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo) {
-	t.Helper()
-	s, f, todo, _, _ := conclusionServiceOn(t, store, false)
-	waitsForReview(t, s, f, todo.ID, "The layout is ready to inspect.")
-	f.judge = `{"changed":"The layout is updated","link":"","how":"Inspect the task page"}`
-	reviewTask(t, s, todo.ID, map[string]any{
-		"verdict": "accepted", "user_check": true, "note": "Ready for the owner's check",
-		"checks": completeReviewChecks(todoNow(s, todo.ID)),
-	})
-	return s, f, todoNow(s, todo.ID)
-}
 
 func TestUserCheckKeepsTaskAndAgentOpenUntilPass(t *testing.T) {
 	ctx := context.Background()
@@ -287,21 +273,21 @@ func TestUserCheckRecoversPassAfterCompletionBeforeVerification(t *testing.T) {
 }
 
 type userCheckCloseFailure struct {
-	*db.DB
+	DB   *db.DB
 	fail bool
 }
 
-func (d *userCheckCloseFailure) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, guard func() error) (*db.TodoRow, bool, error) {
+func (d *userCheckCloseFailure) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
 	if d.fail {
 		return nil, false, errors.New("completion store unavailable")
 	}
-	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, guard)
+	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, guard)
 }
 
 func TestUserCheckFailedCompletionLeavesPassRetryable(t *testing.T) {
 	ctx := context.Background()
 	store := &userCheckCloseFailure{DB: todoTestDB(t)}
-	s, _, todo := acceptedForUserCheckOn(t, store)
+	s, _, todo := acceptedForUserCheckOn(t, overrideDB(store.DB, store))
 	store.fail = true
 	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, errAcceptStore) {
 		t.Fatalf("failed completion was reported accepted: %+v, %v", result, err)
@@ -344,7 +330,10 @@ func TestUserCheckReworkInvalidatesTheOldPass(t *testing.T) {
 func TestUserCheckReplacesAnEarlierDecision(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "The owner needs to choose a layout.")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "Choose the layout", "recommend": "Use the compact layout"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "Choose the layout", "recommend": "Use the compact layout"})
+	// The result now permits personal verification, while the earlier decision
+	// still exists and must be retired when the verification request opens.
+	f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: "I applied the compact layout and verified the task page."})
 	f.judge = `{"changed":"The layout is updated","link":"","how":"Inspect the task page"}`
 	reviewTask(t, s, todo.ID, map[string]any{
 		"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID)),

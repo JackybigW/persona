@@ -2,7 +2,9 @@
 // Claude and re-queues the others, in order (POST …/queue {keep}, node editQueue; iOS QueueStrip / editQueued).
 import { t } from "../i18n";
 import { quotePath } from "./attachments";
-import { CONTEXT_RE } from "./compatibility";
+import { replaceContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
+import { parseQuotes, splitQuotes, type DraftQuote } from "./drafts";
 import { parseUserText, tagAttrs, type AttachedFile } from "./turns";
 
 /** The order to re-queue in when message `index` moves `by` places (−1 up, +1 down; #6088): every message, that one moved.
@@ -88,10 +90,10 @@ const IMAGES_BLOCK = /<attached_images>([\s\S]*?)<\/attached_images>/g;
  */
 export function parseQueued(raw: string, photosBeside = 0): QueuedParts {
   const contexts: QueuedContext[] = [];
-  let rest = raw.replace(CONTEXT_RE, (_, attrs: string, body: string) => {
-    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(attrs);
+  let rest = replaceContextBlocks(raw, (block) => {
+    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(block.attrs);
     if (kind === "skill-instructions") return "";
-    contexts.push({ kind, title, url, text: body.trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
+    contexts.push({ kind, title, url, text: unescapeContextBody(block.body).trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
     return "";
   });
   rest = rest.replace(IMAGES_BLOCK, (_, body: string) => `<attached_images>${body.replace(/^\s*path: ?/gm, "")}</attached_images>`);
@@ -103,6 +105,14 @@ export function parseQueued(raw: string, photosBeside = 0): QueuedParts {
 function isStandIn(text: string): boolean {
   const s = normalize(text);
   return STAND_INS.includes(s) || s === t("lib-links.see_images") || s === t("lib-links.see_context");
+}
+
+/** A queued message's words read as its sent bubble reads them (#27291): the leading quote and comment blocks
+ *  (`splitQuotes` / `parseQuotes`, lib/drafts.ts) apart from what was typed after them. No quotes, `rest` the words
+ *  as they are, when the words do not start with a `> ` block. */
+export function queuedQuotes(text: string): { quotes: DraftQuote[]; rest: string } {
+  const split = splitQuotes(text);
+  return split ? { quotes: parseQuotes(split.quotes), rest: split.rest } : { quotes: [], rest: text };
 }
 
 /** What a pulled-back message puts in the box: its words, then the path of each file that did not go back to its tile

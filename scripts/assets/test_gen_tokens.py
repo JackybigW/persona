@@ -210,6 +210,24 @@ class GeneratorTests(unittest.TestCase):
                 self.save()
                 self.assertEqual(self.run_cli("--check")[0], 1)
 
+    def test_decimal_second_durations_with_whole_milliseconds_are_accepted(self):
+        original = copy.deepcopy(self.data)
+        for seconds, expected_ms in ((1.001, 1001), (2.01, 2010), (2.03, 2030), (16.1, 16100), (2147483.647, 2147483647)):
+            with self.subTest(seconds=seconds):
+                self.data = copy.deepcopy(original)
+                self.data["motion"]["state"] = token("duration", {"value": seconds, "unit": "s"})
+                self.save()
+                kt_path = self.root / "Tokens.kt"
+                code, log = self.run_cli("--kotlin", kt_path)
+                self.assertEqual(code, 0, log)
+                self.assertIn(f"const val state: Int = {expected_ms}", kt_path.read_text(encoding="utf-8"))
+        for bad_seconds in (1.0005, 2147483.648, 1e30):
+            with self.subTest(bad_seconds=bad_seconds):
+                self.data = copy.deepcopy(original)
+                self.data["motion"]["state"] = token("duration", {"value": bad_seconds, "unit": "s"})
+                self.save()
+                self.assertEqual(self.run_cli("--check")[0], 1)
+
     def test_reference_validation(self):
         for alias in ("{missing.token}", "{sample.alias}", "{radius.card}"):
             with self.subTest(alias=alias):
@@ -375,7 +393,7 @@ class RepositoryTests(unittest.TestCase):
 
     def test_committed_kotlin_matches_the_generator(self):
         self.assertEqual(self.KOTLIN.read_text(), gen.render_kotlin(self.catalog, "persona.core.designsystem"),
-                         f"Tokens.kt is stale: run python3 scripts/assets/gen_tokens.py --kotlin {self.KOTLIN.relative_to(gen.ROOT)}")
+                         f"Tokens.kt is stale: run python3 scripts/assets/gen_tokens.py --kotlin {self.KOTLIN.relative_to(gen.ROOT).as_posix()}")
 
     def test_repository_tokens_pass_the_check(self):
         output = io.StringIO()
@@ -428,6 +446,11 @@ class RepositoryTests(unittest.TestCase):
         # os(macOS) ones went (#13479), so the whole enum is the iPhone's (#13489).
         font = self.swift_enum("Font")
         styles = dict(re.findall(r'static let (\w+) = SwiftUI\.Font\.(\w+(?:\.[\w(.)]*)?)$', font, re.M))
+        # iOS-only display styles, named one by one so nothing else slips past: they have no Theme.Level case and no
+        # type.* token. presentation is the weekly review presenter's titles and key numbers, its only user (#19341,
+        # DESIGN_SYSTEM.md 2.2): the module is iPhone and iPad only, and the web presenter sizes its own text.
+        ios_only = {"presentation"}
+        self.assertLessEqual(ios_only, styles.keys(), "an iOS-only style left Theme.Font: drop it from ios_only")
         theme = (gen.ROOT / "apple/Shared/Design/Theme.swift").read_text()
         level = theme[theme.index("    enum Level {"):theme.index("var extraLeading")]
         sizes_block = level[:level.index("var lineHeight")]
@@ -444,7 +467,7 @@ class RepositoryTests(unittest.TestCase):
         weights = {"bold()": 700, "weight(.semibold)": 600, "weight(.medium)": 500}
         expected = {}
         for name, expr in styles.items():
-            if name in ("scale",) or name.endswith(("Strong", "Heavy", "Medium")):
+            if name in ("scale",) or name in ios_only or name.endswith(("Strong", "Heavy", "Medium")):
                 continue
             style, _, rest = expr.partition(".")
             weight = weights.get(rest, 600 if style == "headline" else 400)
@@ -456,6 +479,7 @@ class RepositoryTests(unittest.TestCase):
             if key.startswith("type."):
                 _, name, part = key.split(".")
                 tokens.setdefault(name, {})[part] = value["value"] if isinstance(value, dict) and "value" in value else value
+        self.assertFalse(ios_only & tokens.keys(), "an iOS-only style is in spec/tokens: make it a shared level instead")
         self.assertEqual(len(expected), 9)
         self.assertEqual(expected, tokens)
 
@@ -486,6 +510,8 @@ class RepositoryTests(unittest.TestCase):
         for name in ("state", "layout", "expand"):
             kind, duration = re.search(rf'static let {name} = Animation\.(snappy|smooth)\(duration: ([0-9.]+)\)', motion).groups()
             expected[name] = {"duration": round(float(duration) * 1000), "bounce": bounce[kind]}
+        press_down = seconds(r'static let pressDown = Animation\.easeOut\(duration: ([0-9.]+)\)')[0]
+        expected["pressDown"] = {"duration": round(press_down * 1000), "curve": "easeOut"}
         for name, curve in (("reveal", "easeOut"), ("conceal", "easeIn")):
             self.assertIn(f"static let {name} = Animation.{curve}(duration: {name}Time)", motion)
             expected[name] = {"duration": round(seconds(rf'static let {name}Time = ([0-9.]+)\n')[0] * 1000), "curve": curve}
@@ -519,13 +545,37 @@ class RepositoryTests(unittest.TestCase):
             "scale": seconds(r'static let composerPressScale: CGFloat = ([0-9.]+)\n')[0],
             "duration": round(float(press[2]) * 1000), "curve": press[1], "releaseDuration": round(release[4] * 1000),
         }
+        # Android-only motion groups that do not have an iOS Theme.Motion counterpart yet.
+        android_only = {"sendFlight"}
         tokens = {}
         for key, value in self.catalog.values.items():
             parts = key.split(".")
-            if parts[0] == "motion" and len(parts) == 3:
+            if parts[0] == "motion" and len(parts) == 3 and parts[1] not in android_only:
                 tokens.setdefault(parts[1], {})[parts[2]] = value["value"] if isinstance(value, dict) else value
         self.assertEqual(expected, tokens)
         self.assertEqual(self.catalog.values["motion.reduced"], {"value": 0, "unit": "ms"})
+
+    def test_android_send_flight_motion_tokens(self):
+        expected = {
+            "duration": {"value": 520, "unit": "ms"},
+            "bounce": 0.14,
+            "compactDuration": {"value": 460, "unit": "ms"},
+            "compactBounce": 0.08,
+            "placementDuration": {"value": 480, "unit": "ms"},
+            "placementBounce": 0.06,
+            "liftoffScale": 0.94,
+            "fallbackStartScale": 0.92,
+        }
+        for name, value in expected.items():
+            self.assertEqual(self.catalog.values[f"motion.sendFlight.{name}"], value)
+        kt = gen.render_kotlin(self.catalog, "persona.core.designsystem")
+        self.assertIn("object SendFlight {", kt)
+        self.assertIn("const val duration: Int = 520", kt)
+        self.assertIn("const val liftoffScale: Float = 0.94f", kt)
+        css = gen.render_css(self.catalog)
+        self.assertIn("--motion-send-flight-duration: var(--motion-reduced);", css)
+        self.assertIn("--motion-send-flight-compact-duration: var(--motion-reduced);", css)
+        self.assertIn("--motion-send-flight-placement-duration: var(--motion-reduced);", css)
 
     def test_existing_contrast_conflicts_are_not_silenced(self):
         failures = {(r.style, r.mode, r.rule) for r in self.catalog.contrast_results() if not r.passed}

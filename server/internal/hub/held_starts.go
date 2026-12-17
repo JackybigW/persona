@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -20,7 +22,7 @@ import (
 )
 
 func init() {
-	handleBus(devicewire.MethodReplayHeldStart, (*Hub).busReplayHeldStart)
+	handleTypedBusWithDecoder(devicewire.ReplayHeldStartMethod, decodeReplayHeldStart, (*Hub).busReplayHeldStart)
 }
 
 type heldStartReplayKey struct{}
@@ -70,7 +72,7 @@ func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	pr := principalOf(r.Context())
 	var caller *devicewire.Caller
-	if c := devicewire.CallerOf(r.Context()); c.Kind == "device" {
+	if c := devicewire.CallerOf(r.Context()); c.Kind == devicewire.CallerKindDevice {
 		cp := c
 		caller = &cp
 	}
@@ -107,8 +109,7 @@ func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var reply devicewire.HoldStartReply
-	err = h.callBusAsIs(hctx, owner, devicewire.MethodHoldStart, req, &reply)
+	reply, err := buswire.Call(hctx, h.managerCaller(owner), devicewire.HoldStartMethod, req)
 	if err != nil {
 		var re *rpc.Error
 		if errors.As(err, &re) {
@@ -116,7 +117,7 @@ func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.R
 			case devicewire.CodeMachineOnline:
 				return false // computer reconnected: proceed to live start
 			case devicewire.CodeHeldStartFull:
-				callErr(w, err)
+				callErr(w, r, err)
 				return true
 			}
 		}
@@ -128,19 +129,24 @@ func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.R
 	return true
 }
 
+// decodeReplayHeldStart keeps the role check ahead of decoding and the same error for missing or malformed params.
+func decodeReplayHeldStart(c *busConn, raw json.RawMessage) (devicewire.ReplayHeldStartRequest, error) {
+	var req devicewire.ReplayHeldStartRequest
+	if c.ident.Role != bus.RoleManager {
+		return req, &rpc.Error{Code: "forbidden", Message: "only managers can replay held starts"}
+	}
+	if err := json.Unmarshal(raw, &req); err != nil || req.Call.MachineID == "" || req.Call.OpID == "" {
+		return req, &rpc.Error{Code: bus.CodeInvalidParams, Message: "call.machine_id and call.op_id are required"}
+	}
+	return req, nil
+}
+
 // busReplayHeldStart replays a held new-Agent start through the hub's real startSessionWith validation and launch path
 // once its computer reconnects, or completes post-start todo handoff linkage when the node already created the session
 // for Call.OpID (#10674).
-func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, raw json.RawMessage) (any, error) {
-	if c.ident.Role != bus.RoleManager {
-		return nil, &rpc.Error{Code: "forbidden", Message: "only managers can replay held starts"}
-	}
-	var req devicewire.ReplayHeldStartRequest
-	if err := json.Unmarshal(raw, &req); err != nil || req.Call.MachineID == "" || req.Call.OpID == "" {
-		return nil, &rpc.Error{Code: "invalid_params", Message: "call.machine_id and call.op_id are required"}
-	}
+func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, req devicewire.ReplayHeldStartRequest) (devicewire.ReplayHeldStartReply, error) {
 	if err := h.ownsMachine(c, req.Call.MachineID); err != nil {
-		return nil, err
+		return devicewire.ReplayHeldStartReply{}, err
 	}
 	var p sessionStartRequest
 	if err := json.Unmarshal(req.Call.Params, &p); err != nil {
@@ -161,7 +167,7 @@ func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, raw json.RawMe
 
 	credID := req.Call.Principal.ID
 	if req.Call.Caller != nil && req.Call.Caller.CredentialID != "" {
-		credID = req.Call.Caller.CredentialID
+		credID = string(req.Call.Caller.CredentialID)
 	}
 	if credID != "" && h.isDeviceRevoked(credID) {
 		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeSignedOut}, nil
@@ -208,7 +214,7 @@ func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, raw json.RawMe
 	}
 	if !tracker.nodeCalled {
 		code := errorCodeOf(body)
-		if status == http.StatusServiceUnavailable && (code == "assistant_offline" || code == "node_unreachable" || code == "") {
+		if status == http.StatusServiceUnavailable && (code == "assistant_offline" || code == "node_unreachable" || code == "node_reconnecting" || code == "") {
 			return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeNotSent}, nil
 		}
 		return devicewire.ReplayHeldStartReply{
@@ -220,34 +226,7 @@ func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, raw json.RawMe
 }
 
 func classifyHeldStartNodeErr(err error, body []byte) devicewire.ReplayHeldStartReply {
-	if err == nil {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeUnclear}
-	}
-	if errors.Is(err, errOffline) {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeNotSent}
-	}
-	if errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, errManagerOffline) {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeUnclear}
-	}
-	var re *rpc.Error
-	if !errors.As(err, &re) {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeUnclear}
-	}
-	if re.Code == devicewire.CodeNodeClosed || re.Code == devicewire.CodeDeadline {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeUnclear}
-	}
-	var data struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(re.Data, &data)
-	if data.Delivered == sendUnknown {
-		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeUnclear}
-	}
-	return devicewire.ReplayHeldStartReply{
-		Outcome: devicewire.ReplayOutcomeRefused,
-		Reason:  cmp.Or(heldStartErrorText(body), textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)),
-	}
+	return clientop.ClassifyHeldStartNodeErr(err, body, errors.Is(err, errOffline), errors.Is(err, errManagerOffline), heldStartErrorText)
 }
 
 func heldStartErrorText(body []byte) string {

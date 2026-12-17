@@ -116,6 +116,7 @@ interface Opts {
   quotas?: Readonly<Record<string, LauncherQuotaAnswer>>;
   header?: React.ReactNode;
   held?: boolean;
+  scope?: "agent" | "assistant";
 }
 
 async function open(o: Opts = {}) {
@@ -129,7 +130,7 @@ async function open(o: Opts = {}) {
         onClose={onClose}
         providers={extra.providers ?? o.providers ?? [claude(), codex()]}
         state={extra.state ?? o.state ?? baseState}
-        scope="agent"
+        scope={o.scope ?? "agent"}
         onPick={onPick}
         onApplyCurrent={onApplyCurrent}
         onReload={o.onReload}
@@ -156,6 +157,26 @@ const key = (el: Element, k: string, init: KeyboardEventInit = {}) =>
   });
 const flyout = () => document.body.querySelector<HTMLElement>("[data-model-flyout]");
 const search = () => document.body.querySelector<HTMLInputElement>("[data-model-panel] input")!;
+
+it("expands a cooling product and keeps the account and model reasons separate", async () => {
+  const model = { id: "gemini", name: "Gemini", efforts: [] };
+  const work = { id: "agy@work", name: "Work", engine: "agy", models: [model] };
+  const cooling = { ...work, id: "agy", unavailable: "Cooling", unavailableUntil: new Date(Date.now() + 60_000).toISOString(),
+    models: [{ ...model, unavailable: t("ui-modelpanel.quota_pending") }] };
+  await open({ providers: [claude(), cooling, work], state: { current: { provider: "agy", model: "gemini" }, recommended: [] } });
+  const parent = launcher("agy");
+  expect(parent.disabled).toBe(false);
+  act(() => parent.click());
+  expect(parent.getAttribute("aria-expanded")).toBe("false");
+  act(() => parent.click());
+  expect(parent.getAttribute("aria-expanded")).toBe("true");
+  const account = document.querySelector('[data-agy-account="agy"]')!;
+  expect(account.textContent).toContain("Cooling");
+  expect(account.textContent).toContain(t("ui-modelpanel.quota_pending"));
+  act(() => document.querySelector<HTMLButtonElement>('[data-agy-account="agy@work"]')!.click());
+  expect(rows().some(item => item.dataset.panelRow === "model:agy@work\ngemini" && !item.hasAttribute("aria-disabled"))).toBe(true);
+});
+
 function type(el: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   act(() => {
@@ -252,16 +273,16 @@ describe("the model panel", () => {
     expect(document.body.querySelector('[data-panel-launcher="claude"] [data-weekly-remaining]')?.className).toContain("bg-accent");
   });
 
-  it("shows a known model's price tier and per-million flyout details, with nothing when price is unknown", async () => {
+  it("says a known model's input / output price on its row and every figure in its flyout, and an unknown one as unknown", async () => {
     const priced = claude({
       models: [
         {
           id: "opus",
           name: "Opus 5.5",
           efforts: EFFORTS,
-          price: { input: 4, output: 20, cache_read: 0.2 },
+          price: { input: 4, output: 20, cache_read: 0.2, cache_write: 5, cache_write_1h: 8 },
         },
-        { id: "unknown", name: "Unknown", efforts: [] },
+        { id: "unknown", name: "Unknown", efforts: EFFORTS },
       ],
     });
     await open({
@@ -269,26 +290,66 @@ describe("the model panel", () => {
       state: { current: null, recommended: ["claude"] },
     });
     act(() => launcher("claude").click());
-    expect(row("Opus").querySelector("[data-price-tier]")?.getAttribute("data-price-tier")).toBe("3");
-    expect(row("Unknown").querySelector("[data-price-tier]")).toBeNull();
+    const figure = row("Opus").querySelector("[data-row-price]")!;
+    expect(figure.querySelector("[aria-hidden]")?.textContent).toBe("$4 / $20");
+    expect(figure.getAttribute("title")).toBe("每 1M token：输入 $4，输出 $20");
+    expect(figure.querySelector(".sr-only")?.textContent).toBe("每 1M token：输入 $4，输出 $20");
+    expect(row("Opus").querySelector("[data-price-tier]")).toBeNull();
+    // the price gives way first (layout jsdom can't measure): its box comes after the name and the row's buttons, before
+    // the setup, starts at no width and takes only the room left, and is one line that hides the figures rather than cut
+    // them when they don't fit there
+    const room = figure.closest<HTMLElement>("[data-row-price-room]")!;
+    const line = [...room.parentElement!.children];
+    expect(line.indexOf(room)).toBeGreaterThan(line.indexOf(row("Opus").querySelector("[data-row-customize]")!));
+    expect(line.indexOf(room)).toBe(line.indexOf(row("Opus").querySelector("[data-row-setup]")!.parentElement!) - 1);
+    expect(room.className.split(" ")).toEqual(expect.arrayContaining(["flex-1", "min-w-0", "h-5", "flex-wrap", "overflow-hidden"]));
+    expect(figure.className).toContain("shrink-0");
+    expect(figure.className).not.toContain("truncate");
+    // no figure is made up for a model without a price
+    expect(row("Unknown").querySelector("[data-row-price], [data-row-price-room]")).toBeNull();
     act(() => row("Opus").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
     await flush();
-    expect(flyout()!.textContent).toContain("每 100 万 token");
-    expect(flyout()!.textContent).toContain("输入 $4");
-    expect(flyout()!.textContent).toContain("输出 $20");
-    expect(flyout()!.textContent).toContain("缓存读取 $0.2");
+    const details = flyout()!.querySelector("[data-model-price]")!;
+    expect(details.textContent).toContain("每 1M token");
+    expect([...details.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["输入", "输出", "缓存读取", "5 分钟", "1 小时"]);
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["$4", "$20", "$0.2", "$5", "$8"]);
+    // the two cache writes under one heading, as they cost differently: a heading outside the lists, no term without a
+    // figure, the two durations a list of their own after it
+    const heading = details.querySelector("[data-price-heading]")!;
+    expect(heading.textContent).toBe("缓存写入");
+    expect(heading.closest("dl")).toBeNull();
+    expect(heading.nextElementSibling?.tagName).toBe("DL");
+    expect([...heading.nextElementSibling!.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["5 分钟", "1 小时"]);
+    for (const dl of details.querySelectorAll("dl")) expect(dl.querySelectorAll("dt").length).toBe(dl.querySelectorAll("dd").length);
+    act(() => row("Unknown").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+    await flush();
+    expect(flyout()!.querySelector("[data-model-price]")).toBeNull();
+    expect(flyout()!.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+  });
+
+  it("draws no price in a Persona chat's panel, not even an unknown one", async () => {
+    const priced = claude({ models: [{ id: "opus", name: "Opus 5.5", efforts: EFFORTS, price: { input: 4, output: 20 } }] });
+    await open({ providers: [priced], state: { current: null, recommended: ["claude"] }, scope: "assistant" });
+    act(() => launcher("claude").click());
+    expect(row("Opus").querySelector("[data-row-price]")).toBeNull();
+    act(() => row("Opus").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+    await flush();
+    expect(flyout()).not.toBeNull();
+    expect(flyout()!.querySelector("[data-model-price], [data-price-unknown]")).toBeNull();
   });
 
   it("a pick waits for the chat: applied, it goes into Recent and the panel closes", async () => {
     const { onPick, onClose } = await open();
     key(row("Sonnet"), "Enter");
     await flush();
+    // the effort running now goes along where the model takes it (#26534)
     expect(onPick).toHaveBeenCalledWith({
       provider: "claude",
       model: "sonnet",
+      effort: "xhigh",
     });
     expect(onClose).toHaveBeenCalled();
-    expect(stored("recent")).toEqual([{ provider: "claude", model: "sonnet" }]);
+    expect(stored("recent")).toEqual([{ provider: "claude", model: "sonnet", effort: "xhigh" }]);
   });
 
   it("a refused pick keeps the panel open and records nothing", async () => {
@@ -500,7 +561,7 @@ describe("the model panel", () => {
 
   it("the star saves a copy of the row's setup once; Favorites lists it, and its star removes it", async () => {
     await open();
-    const star = () => document.body.querySelector('[data-panel-section="provider"]')!.querySelectorAll<HTMLButtonElement>('button[aria-label="存为收藏"]')[1];
+    const star = () => document.body.querySelector('[data-panel-section="provider"]')!.querySelectorAll<HTMLButtonElement>('button[aria-label="加入收藏"]')[1];
     act(() => star().click());
     // the row's star is one way: a second press saves nothing new
     act(() => star().click());
@@ -551,7 +612,7 @@ describe("the model panel", () => {
     act(() => button("Codex").click());
     type(search(), "vendor/new-1");
     expect(rows().map((r) => r.textContent)).toEqual([expect.stringContaining("使用「vendor/new-1」")]);
-    expect(row("使用「vendor/new-1」").textContent).toContain("Claude · 列表里没有，按输入的 ID 使用");
+    expect(row("使用「vendor/new-1」").textContent).toContain("Claude · 未在列表中，将直接按输入的 ID 使用");
     key(search(), "Enter");
     await flush();
     expect(onPick).toHaveBeenCalledWith({
@@ -566,9 +627,9 @@ describe("the model panel", () => {
     const onForget = vi.fn();
     await open({ onForget });
     const typed = row("vendor/model-x");
-    expect(typed.textContent).toContain("Claude · 输入过的");
+    expect(typed.textContent).toContain("Claude · 历史输入");
     expect(typed.querySelector(".font-mono")).not.toBeNull();
-    act(() => typed.querySelector<HTMLButtonElement>('button[aria-label="忘记「vendor/model-x」"]')!.click());
+    act(() => typed.querySelector<HTMLButtonElement>('button[aria-label="移除「vendor/model-x」"]')!.click());
     expect(onForget).toHaveBeenCalledWith("claude", "vendor/model-x");
   });
 
@@ -591,7 +652,7 @@ describe("the model panel", () => {
     });
     const sections = [...document.body.querySelectorAll('[data-panel-section="provider"]')];
     act(() => launcher("codex").click());
-    expect(sections[1].querySelector('[role="status"]')?.textContent).toContain("正在读取模型");
+    expect(sections[1].querySelector('[role="status"]')?.textContent).toContain("正在加载模型");
     expect(sections[2].textContent).toContain("连不上");
     act(() => button("重试").click());
     expect(onReload).toHaveBeenCalledWith("cx2");
@@ -642,13 +703,40 @@ describe("launcher-first acceptance #10249", () => {
       if (header.dataset.panelLauncher === "account-2") {
         expect(header.textContent).toContain("当前");
         expect(header.textContent).not.toContain("Opus 5.5");
-      } else expect(header.textContent).toContain("Claude Code · Opus 5.5 · 3 个模型");
+      } else expect(header.textContent).toContain("Opus 5.5 · 3 个模型");
     }
+    // launcher-first narrow view lists configured launchers directly
+    expect(document.body.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
     act(() => launcher("account-4").click());
     const wanted = document.body.querySelector<HTMLElement>('[data-panel-row="model:account-4\\a sonnet"]')!;
     act(() => wanted.click());
     await flush();
     expect(onPick).toHaveBeenCalledWith({ provider: "account-4", model: "sonnet" });
+  });
+
+  it("deduplicates a gateway's launcher and the hub's route for it while keeping its direct API apart", async () => {
+    const providers: PanelProvider[] = [
+      claude(),
+      claude({ id: "relaygate", name: "RelayGate" }),
+      claude({ id: "relaygate_api", name: "RelayGate" }),
+      claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
+      codex({ id: "relaygate-codex", name: "RelayGate Codex", unavailable: undefined }),
+      codex({ id: "execution:relaygate:codex", name: "RelayGate · Codex", runtime: "codex", channel: "relaygate", unavailable: undefined }),
+      codex({ id: "execution:relaygate:omp", name: "RelayGate · Oh My Pi", engine: "omp", runtime: "omp", channel: "relaygate", unavailable: undefined }),
+    ];
+    await open({ providers, state: { current: null, recommended: [] } });
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toEqual(["claude", "relaygate", "relaygate_api", "relaygate-codex", "execution:relaygate:omp"]);
+  });
+
+  it("keeps the hub's route as the gateway's row when it is the one that runs", async () => {
+    const providers: PanelProvider[] = [
+      claude({ id: "relaygate", name: "RelayGate" }),
+      claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
+    ];
+    await open({ providers, state: { current: { provider: "execution:relaygate:claude", model: "opus" }, recommended: [] } });
+    const ids = [...document.body.querySelectorAll<HTMLElement>("[data-panel-launcher]")].map((el) => el.dataset.panelLauncher);
+    expect(ids).toContain("execution:relaygate:claude");
   });
 
   it("without a current launcher starts all twelve collapsed, never hiding a launcher in another bucket", async () => {
@@ -678,7 +766,7 @@ describe("launcher-first acceptance #10249", () => {
   it("search waits for unread launcher lists before claiming there are no matches", async () => {
     const { render } = await open({ providers: [claude(), codex({ models: null, loading: true, unavailable: undefined })] });
     type(search(), "unlisted model");
-    expect(document.body.querySelector('[role="status"]')?.textContent).toContain("正在读取模型");
+    expect(document.body.querySelector('[role="status"]')?.textContent).toContain("正在加载模型");
     expect(document.body.textContent).not.toContain("没有匹配的模型");
     act(() => render({ providers: [claude(), codex({ models: [], unavailable: undefined })] }));
     expect(document.body.querySelector('[role="status"]')).toBeNull();
@@ -762,7 +850,7 @@ describe("a long list", () => {
     expect(document.body.querySelector("[data-panel-more]")).toBeNull();
   });
 
-  it.each(["", "A detailed model"])("a name cut short shows the launcher and whole model ID; others add them only on a touch screen (description: %s)", async (description) => {
+  it.each(["", "A detailed model"])("every row shows its real model id in monospace under the name and the description, whatever the screen (#26534; description: %s)", async (description) => {
     const sw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
     const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
     // a name longer than 20 characters does not fit
@@ -784,7 +872,7 @@ describe("a long list", () => {
         providers: [
           claude({
             models: [
-              { id: long, name: long, description, efforts: [] },
+              { id: long, name: "Preview Model", description, efforts: [] },
               { id: "sonnet", name: "Sonnet 5", efforts: [] },
             ],
           }),
@@ -793,15 +881,16 @@ describe("a long list", () => {
         state: { current: null, recommended: [] },
       });
       act(() => launcher("claude").click());
-      const cut = row(long).querySelector<HTMLElement>("[data-row-id]")!;
-      expect(cut.dataset.rowId).toBe("always");
-      expect(cut.textContent).toBe(`Claude · ${long}`);
-      expect(cut.firstElementChild!.className).toContain("line-clamp-2");
+      // the id itself, whole, is a line of its own (no launcher: the left column says it)
+      const cut = row("Preview Model").querySelector<HTMLElement>("[data-row-id]")!;
+      expect(cut.textContent).toBe(long);
+      expect(cut.className).toContain("font-mono");
+      expect(cut.className).not.toContain("hidden");
+      expect(cut.title).toBe(long);
       type(search(), "sonnet");
       const short = row("Sonnet 5").querySelector<HTMLElement>("[data-row-id]")!;
-      expect(short.dataset.rowId).toBe("touch");
-      expect(short.className).toContain("hidden");
-      expect(short.textContent).toBe("Claude · sonnet");
+      expect(short.textContent).toBe("sonnet");
+      expect(short.className).not.toContain("hidden");
     } finally {
       if (sw) Object.defineProperty(HTMLElement.prototype, "scrollWidth", sw);
       if (cw) Object.defineProperty(HTMLElement.prototype, "clientWidth", cw);
@@ -848,16 +937,16 @@ describe("model families", () => {
     });
     act(() => launcher("claude-max").click());
     expect([...document.body.querySelectorAll("[data-panel-family]")].map((f) => f.getAttribute("aria-label"))).toEqual(["Claude"]);
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5"]);
     expect(row("Opus 5.5").querySelector("[data-row-latest]")?.textContent).toBe("最新");
-    expect(row("Default (recommended)").querySelector("[data-row-latest]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).querySelector("[data-row-latest]")).toBeNull();
 
     const claudeFold = fold("claude");
     expect(claudeFold.textContent).toBe("更早版本 · 3");
     expect(claudeFold.getAttribute("aria-label")).toBe("Claude：显示 3 个更早版本");
     expect(claudeFold.getAttribute("aria-expanded")).toBe("false");
     act(() => claudeFold.click());
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
     expect(fold("claude").getAttribute("aria-expanded")).toBe("true");
     expect(fold("claude").textContent).toBe("收起更早版本");
     act(() => fold("claude").click());
@@ -877,7 +966,7 @@ describe("model families", () => {
         starting: true,
       },
     });
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
     expect(fold("claude").textContent).toBe("更早版本 · 2");
     const now = row("Opus 4.7");
     expect(now.hasAttribute("data-current")).toBe(true);
@@ -926,7 +1015,7 @@ describe("model families", () => {
       "Acme Custom 1",
       "vendor/model-x",
     ]);
-    expect(row("Default (recommended)").closest("[data-panel-family]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).closest("[data-panel-family]")).toBeNull();
 
     const glmRow = row("GLM 5.3");
     act(() => glmRow.focus());
@@ -934,5 +1023,39 @@ describe("model families", () => {
     expect(document.activeElement).toBe(row("Acme Custom 1"));
     await key(row("Acme Custom 1"), "ArrowUp");
     expect(document.activeElement).toBe(glmRow);
+  });
+
+  it("aligns the hover glide highlight relative to the scroll container even inside positioned quick-pick groups (#22232)", async () => {
+    localStorage.setItem(panelStoreKey("agent", "favorites"), JSON.stringify([{ uid: "f1", provider: "claude", model: "opus" }]));
+    act(() => {
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[claude(), codex()]}
+          state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+          scope="agent"
+          follow={{ active: true, label: "Follow model settings", detail: "Claude Code · Opus 5.5", onFollow: () => true }}
+          onPick={vi.fn(async () => true)}
+        />,
+      );
+    });
+    await flush();
+    const list = document.body.querySelector<HTMLElement>('[role="group"][aria-label]')!;
+    const glide = list.querySelector<HTMLElement>("[aria-hidden].pointer-events-none")!;
+    const quickRow = document.body.querySelector<HTMLElement>("[data-panel-quick] [data-panel-row]")!;
+    expect(quickRow).not.toBeNull();
+    // Simulate real browser geometry where data-panel-quick is positioned below FollowRow
+    list.scrollTop = 12;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 320, 400));
+    vi.spyOn(quickRow, "getBoundingClientRect").mockReturnValue(new DOMRect(108, 276, 304, 36));
+
+    act(() => {
+      quickRow.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    });
+    expect(glide.style.opacity).toBe("1");
+    expect(glide.style.transform).toBe("translate(8px, 88px)");
+    expect(glide.style.width).toBe("304px");
+    expect(glide.style.height).toBe("36px");
   });
 });

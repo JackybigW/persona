@@ -89,6 +89,7 @@ function createMockWsServer({ dropAfterInit = false } = {}) {
         if (existing) return Promise.resolve(existing);
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('Timed out waiting for WS message')), timeoutMs);
+          test.after(() => clearTimeout(timer));
           this.waiters.push({
             predicate,
             resolve: (msg) => { clearTimeout(timer); resolve(msg); }
@@ -158,6 +159,7 @@ function createMockWsServer({ dropAfterInit = false } = {}) {
     server,
     connections,
     async listen() {
+      test.after(() => this.close());
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       return `ws://127.0.0.1:${server.address().port}/openclaw/v1/ws/link`;
     },
@@ -192,6 +194,8 @@ function createMockHubServer({ recordingEnabled = true, rejectAuth = false, wate
         method: req.method,
         url: req.url,
         auth: req.headers.authorization,
+        protocol: req.headers['x-persona-client-protocol'],
+        minHub: req.headers['x-persona-min-hub-protocol'],
         manager: req.headers['x-persona-manager'] || '',
         body
       });
@@ -278,6 +282,7 @@ function createMockHubServer({ recordingEnabled = true, rejectAuth = false, wate
     setHoldWorking(v) { holdWorking = v; },
     resetMessageSent() { messageSent = false; },
     async listen() {
+      test.after(() => this.close());
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       return `http://127.0.0.1:${server.address().port}`;
     },
@@ -485,6 +490,10 @@ test('handleOpenClawRpc handles bare JSON-RPC status, todos, water, agent task, 
       params: { message: { parts: [{ text: 'Log water 350 ml' }] } }
     }, hubClient, (f) => waterOut.push(f));
     assert.equal(waterOut[0].result.status.message.parts[0].text, 'Logged 350 ml. Today: 850 / 2000 ml.');
+    for (const req of hub.requests.filter((r) => r.url !== '/api/v1/health')) {
+      assert.equal(req.protocol, '2');
+      assert.equal(req.minHub, '1');
+    }
     const waterPost = hub.requests.find((r) => r.url.includes('/health/intake') && r.method === 'POST');
     assert.equal(waterPost.manager, '');
 
@@ -565,6 +574,7 @@ test('OpenClawBridge completes dual-server WebSocket round-trip via Rfc6455WebSo
 
   const silentLogger = { info() {}, warn() {}, error() {} };
   const bridge = new OpenClawBridge(cfg, { logger: silentLogger });
+  test.after(() => bridge.stop());
   bridge.start();
 
   try {
@@ -764,6 +774,7 @@ test('runPreflightCheck validates Hub + live WS stay-open handshake, catches pos
     heartbeatMs: 5000,
     askTimeoutMs: 2000
   }, { logger: silentLogger, stableConnectionMs: 120 });
+  test.after(() => flakyBridge.stop());
   flakyBridge.start();
   try {
     const firstConn = await flakyServer.waitForConnections(1);

@@ -20,6 +20,8 @@ type ChatTarget struct {
 	SessionID string `json:"session_id,omitempty"`
 	// TodoID is set only on a to-do reminder's cards: a reply still goes to the conversation, with that to-do as data.
 	TodoID string `json:"todo_id,omitempty"`
+	// Space is the domain space slug when starting a new conversation for a space-bound topic.
+	Space string `json:"space,omitempty"`
 }
 
 // The kinds of a ChatTarget.
@@ -47,10 +49,11 @@ type ChatResolved struct {
 // NudgeProgress is one kind of nudge's durable delivery state. The ordinary nudge keeps its original flat fields
 // (ChatCardRef) for wire compatibility; the deadline nudge has its own record so either one cannot suppress the other.
 type NudgeProgress struct {
-	NudgedAt  time.Time `json:"nudged_at,omitzero"`
-	SkippedAt time.Time `json:"skipped_at,omitzero"`
-	Tries     int       `json:"tries,omitempty"`
-	TriedAt   time.Time `json:"tried_at,omitzero"`
+	NudgedAt  time.Time     `json:"nudged_at,omitzero"`
+	SkippedAt time.Time     `json:"skipped_at,omitzero"`
+	Tries     int           `json:"tries,omitempty"`
+	TriedAt   time.Time     `json:"tried_at,omitzero"`
+	MessageID ChatMessageID `json:"message_id,omitempty"`
 }
 
 // Settled: the nudge went out, or was given up.
@@ -58,15 +61,16 @@ func (p NudgeProgress) Settled() bool { return !p.NudgedAt.IsZero() || !p.Skippe
 
 // ChatCard is a card asking an interaction, open in the chat.
 type ChatCard struct {
-	MessageID string
-	Thread    string            // the topic the card was posted into (the run anchor it replies to); "" in the root chat
-	ChatID    string            // the group chat the card is in (a topic's card); "" in the owner's DM
-	Ix        proto.Interaction // what it asks (to close it when it ended unseen)
-	At        time.Time         // when it was posted: the latest waiting card is the one a typed answer answers
-	NudgedAt  time.Time         // when it was nudged under, zero before (the lark module's nudge.go)
-	SkippedAt time.Time         // when its nudge was given up (ChatCardRef.SkippedAt)
-	Tries     int               // nudge sends tried
-	TriedAt   time.Time         // when the first nudge send was tried
+	MessageID      string
+	Thread         string            // the topic the card was posted into (the run anchor it replies to); "" in the root chat
+	ChatID         string            // the group chat the card is in (a topic's card); "" in the owner's DM
+	Ix             proto.Interaction // what it asks (to close it when it ended unseen)
+	At             time.Time         // when it was posted: the latest waiting card is the one a typed answer answers
+	NudgedAt       time.Time         // when it was nudged under, zero before (the lark module's nudge.go)
+	SkippedAt      time.Time         // when its nudge was given up (ChatCardRef.SkippedAt)
+	Tries          int               // nudge sends tried
+	TriedAt        time.Time         // when the first nudge send was tried
+	NudgeMessageID ChatMessageID     // ordinary nudge card message ID when posted as an actionable card
 	// DeadlineNudge is independent of the ordinary nudge above, including retries and the one-shot marker.
 	DeadlineNudge NudgeProgress
 }
@@ -80,8 +84,9 @@ type ChatCardRef struct {
 	Kind            string    `json:"kind,omitempty"`
 	MachineID       string    `json:"machine_id,omitempty"`
 	SessionID       string    `json:"session_id,omitempty"`
-	Thread          string    `json:"thread,omitempty"`  // the topic it was posted into (ChatCard.Thread)
-	ChatID          string    `json:"chat_id,omitempty"` // the group chat of that topic (ChatCard.ChatID); "" in the owner's DM
+	CreatedAt       time.Time `json:"created_at,omitzero"` // occurrence this message asks, for safe same-ID replacement handling
+	Thread          string    `json:"thread,omitempty"`    // the topic it was posted into (ChatCard.Thread)
+	ChatID          string    `json:"chat_id,omitempty"`   // the group chat of that topic (ChatCard.ChatID); "" in the owner's DM
 	At              time.Time `json:"at"`
 	ExpiresAt       time.Time `json:"expires_at,omitzero"` // the decision deadline when posted; a live prepared card may extend it
 	ApprovalBatchID string    `json:"approval_batch_id,omitempty"`
@@ -95,10 +100,11 @@ type ChatCardRef struct {
 	// SkippedAt is when the nudge for this card was given up (not due any more when nudges came on again, the chat
 	// refused it, too many tries): never nudged, and not shown as nudged. Tries and TriedAt are the sends tried and
 	// when the first went out, for the retry limits.
-	SkippedAt     time.Time     `json:"nudge_skipped_at,omitzero"`
-	Tries         int           `json:"nudge_tries,omitempty"`
-	TriedAt       time.Time     `json:"nudge_tried_at,omitzero"`
-	DeadlineNudge NudgeProgress `json:"deadline_nudge,omitzero"`
+	SkippedAt      time.Time     `json:"nudge_skipped_at,omitzero"`
+	Tries          int           `json:"nudge_tries,omitempty"`
+	TriedAt        time.Time     `json:"nudge_tried_at,omitzero"`
+	NudgeMessageID ChatMessageID `json:"nudge_message_id,omitempty"`
+	DeadlineNudge  NudgeProgress `json:"deadline_nudge,omitzero"`
 }
 
 // ChatBoardRef is the standing "waiting for you" card: its message and when it was sent.
@@ -153,6 +159,7 @@ type ChatTodoSource struct {
 	Channel   string
 	ChatID    string
 	MessageID string
+	ThreadID  FeishuThreadID
 	Anchor    string
 	Handoff   string
 }
@@ -173,6 +180,9 @@ type ChatOpenTodo struct {
 // FeishuTopicMayOpenTodo holds the pairing of a run started in an unbound main_decides topic.
 const FeishuTopicMayOpenTodo = "topic_may_open_todo"
 
+// FeishuReadChatKey is the persisted run extension for the chat that asked /read.
+const FeishuReadChatKey = "read_chat"
+
 // What noting a topic message as its to-do's decision came to (larkhost.Host.TopicDecision).
 const (
 	DecisionNotNoted = ""          // not noted (no store, or a failure that was logged): the words still go on
@@ -180,3 +190,55 @@ const (
 	DecisionSeen     = "seen"      // this message was noted before
 	DecisionTodoGone = "todo_gone" // the to-do is gone
 )
+
+// ChatModelQuery addresses a resolved conversation, or its prospective first turn.
+type ChatModelQuery struct {
+	IncludeListed bool // request the live launcher list for legacy model commands
+	Target        ChatTarget
+	Lang          string
+	Candidate     string // optional model to check against the current launcher's list
+}
+
+type ChatModelAlias struct {
+	Name string
+	Spec proto.ExecutionSpec
+}
+
+type ChatModelCatalog struct {
+	Current                     proto.ExecutionSpec
+	Launcher                    string
+	Default, Running, Switching bool
+	Listed                      proto.LauncherModels
+	CandidateListed             bool
+	Choices                     []proto.CombinationVerdict
+	Aliases                     []ChatModelAlias
+	Efforts                     []string
+}
+
+// ChatModelPatch leaves unspecified dimensions to the execution resolver.
+type ChatModelPatch proto.ExecutionSpec
+
+type ChatMessageID string
+
+type ChatModelSwitchReq struct {
+	Target         ChatTarget
+	MessageID      ChatMessageID
+	Patch          ChatModelPatch
+	Reset          bool
+	ListedLauncher string // the legacy command stays on this connection
+}
+
+type ChatSwitchOutcome string
+
+const (
+	ChatSwitched  ChatSwitchOutcome = "switched"
+	ChatSwitching ChatSwitchOutcome = "switching"
+	ChatQueued    ChatSwitchOutcome = "queued"
+	ChatRefused   ChatSwitchOutcome = "refused"
+)
+
+type ChatModelSwitchResult struct {
+	Outcome      ChatSwitchOutcome
+	ReasonKey    string
+	Alternatives []proto.ExecutionSpec
+}

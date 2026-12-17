@@ -10,10 +10,17 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var errNoInboxItem = i18n.ErrEnglish("inbox-errors.no_item")
@@ -36,22 +43,47 @@ func (s *Service) inboxRoutes() {
 	s.inboxMergeRoutes()
 	s.inboxTodoRoutes()
 	s.inboxSuggestionRoutes()
+	s.inboxSendersRoutes()
 	s.inboxRetryRoutes()
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
-	s.translateRoutes()
+	s.inboxtranslate().Routes()
+	s.inboxScopeRoutes()
+	s.inboxSourceRoutes()
 	// Items of connectors (GitHub…) only go to apps that draw them (?sources=all): an older app would show a PR as
 	// a mail and send a reply as one. triage says how many new items wait for the model, and why (inbox_admit.go).
 	s.handle("GET /api/v1/inbox", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
 			return
 		}
-		if q := r.URL.Query(); q.Has("since") { // only what changed since a list it had (inbox_delta.go)
-			s.writeInboxSince(w, inboxShape{all: q.Get("sources") == "all", lean: q.Get("chain") == "last"}, q.Get("since"))
+		q := r.URL.Query()
+		filter, err := inboxSourceFilter(q)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all") // from each item's kept bytes (inbox_list_memo.go)
+		filtered := filter != (db.InboxSourceFilter{})
+		all := filtered || q.Get("sources") == "all"
+		if id := q.Get("scope"); id != "" { // always a whole scope (inbox_scope.go)
+			s.writeInboxScoped(w, r, all, id, filter)
+			return
+		}
+		omitFolded := q.Get("folded") == "omit"
+		if filtered {
+			items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
+				return (!omitFolded || it.keepWithoutFoldedNoise()) && filter.Matches(it.Source, it.SourceLabel)
+			})
+			if s.projectInboxItems(w, r, items) {
+				apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage()})
+			}
+			return
+		}
+		if q.Has("since") { // only what changed since a list it had (inbox_delta.go)
+			s.writeInboxSince(w, r, inboxShape{all: all, lean: q.Get("chain") == "last", omitFolded: omitFolded}, q.Get("since"))
+			return
+		}
+		s.writeInboxList(w, r, all, omitFolded)
 	})
 	s.handle("GET /api/v1/inbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -86,16 +118,25 @@ func (s *Service) inboxRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
 			return
 		}
-		// Its knowledge base chat (inbox_kb_chat.go), for the user's own apps.
+		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
+		// apps: an extension reading the item learns nothing of the user's Agents.
 		var chat *inboxKBChat
+		var handoff *assistantwire.InboxHandoffOffers
+		var unavailable inboxreconcile.UnavailableChats
+		if !s.projectInboxItems(w, r, nil, &c) {
+			return
+		}
 		if fullRole(r) {
 			chat = s.itemKBChat(r.Context(), &c)
+			handoff, unavailable = s.inboxHandoffOffers(r.Context(), &c, inboxResponseLang(w, r), r.URL.Query())
 		}
 		apierr.WriteJSON(w, struct {
 			InboxItem
-			ReplyTarget *inboxMailTarget `json:"reply_target,omitempty"`
-			KBChat      *inboxKBChat     `json:"kb_chat,omitempty"`
-		}{c, mailTarget(c), chat})
+			ReplyTarget *inboxMailTarget                  `json:"reply_target,omitempty"`
+			KBChat      *inboxKBChat                      `json:"kb_chat,omitempty"`
+			Handoff     *assistantwire.InboxHandoffOffers `json:"handoff,omitempty"`
+			Unavailable inboxreconcile.UnavailableChats   `json:"handoff_unavailable,omitempty"`
+		}{c, mailTarget(c), chat, handoff, unavailable})
 	})
 	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -129,25 +170,19 @@ func (s *Service) inboxRoutes() {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		text, err := s.draftReply(r.Context(), r.PathValue("id"), in.Instruction)
-		switch {
-		case errors.Is(err, errNoInboxItem):
-			apierr.Write(w, http.StatusNotFound, err)
-		case errors.Is(err, errReplyPolicyDenied):
-			apierr.Write(w, http.StatusForbidden, err)
-		case errors.Is(err, errSuggestionStale), errors.Is(err, errInboxItemDone):
-			apierr.Write(w, http.StatusConflict, err)
-		case modelUnconfigured(err):
-			// Nothing the hub can call is set up for drafting: a coded answer the apps can explain, not a bare 502
-			// (an internal error's text never reaches the screen).
-			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeModelUnavailable, i18n.Err("assistant-inbox.draft_no_model"))
-		case errors.Is(err, errDraftWithheld): // the drafts kept repeating what an extension marked never to quote
-			apierr.WriteCode(w, http.StatusUnprocessableEntity, "draft_withheld", err)
-		case errors.Is(err, errReplyPolicyBlocked):
-			apierr.WriteCode(w, http.StatusUnprocessableEntity, assistantwire.CodeInboxReplyPolicyBlocked, err)
-		case err != nil:
-			apierr.Write(w, http.StatusBadGateway, err)
-		default:
+		if err == nil {
 			apierr.WriteJSON(w, map[string]any{"text": text})
+			return
+		}
+		status, code := inboxcontext.DraftQuickHTTPStatus(errors.Is(err, errNoInboxItem), errors.Is(err, errReplyPolicyDenied),
+			errors.Is(err, errSuggestionStale) || errors.Is(err, errInboxItemDone), modelUnconfigured(err),
+			errors.Is(err, errDraftWithheld), errors.Is(err, errReplyPolicyBlocked))
+		if code == assistantwire.CodeModelUnavailable {
+			apierr.WriteCode(w, status, code, i18n.Err("assistant-inbox.draft_no_model"))
+		} else if code != "" {
+			apierr.WriteCode(w, status, code, err)
+		} else {
+			apierr.Write(w, status, err)
 		}
 	})
 	s.handle("POST /api/v1/inbox/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
@@ -155,22 +190,39 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		var in struct {
-			Text            string      `json:"text"`
-			Changes         []DocChange `json:"changes"` // documents: status moves to make with the reply
-			ClientID        string      `json:"client_id"`
-			ExpectedUID     *uint32     `json:"expected_uid"`
-			ExpectedVersion *string     `json:"expected_version"`
-			ExpectedSender  string      `json:"expected_sender_identity"`
-			Card            string      `json:"card"` // the message card it is sent from (sendFromCard)
+			Text            string          `json:"text"`
+			Changes         []DocChange     `json:"changes"` // documents: status moves to make with the reply
+			ClientID        string          `json:"client_id"`
+			ExpectedUID     *uint32         `json:"expected_uid"`
+			ExpectedVersion *string         `json:"expected_version"`
+			ExpectedSender  string          `json:"expected_sender_identity"`
+			SelectedSender  proto.SenderKey `json:"selected_sender,omitempty"`
+			Card            string          `json:"card"` // the message card it is sent from (sendFromCard)
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" && len(in.Changes) == 0 {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.text_required"))
 			return
 		}
 		if !fullRole(r) {
-			// Posted as the user, a "/agent …" comes back as their request and starts an agent (docs/extensions/lark-agent.md).
-			if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) {
+			// Posted as the user, a configured trigger prefix comes back as their request and starts an agent (docs/extensions/lark-agent.md).
+			if len(in.Changes) > 0 || in.SelectedSender != "" {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+			cfg, err := s.inboxConfigFresh(r.Context())
+			if err != nil || cfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(in.Text, cfg.AgentPrefixes) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+		}
+		if in.SelectedSender != "" {
+			if !ownFullDevice(r) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > outboundtext.MaxMessageBytes {
+				status, code, msg, _ := inboxcontext.ReplyCodedError(i18n.OfWriter(w), true, false, false, false, false)
+				apierr.WriteBody(w, status, map[string]any{"code": code, "error": msg, "retryable": false, "delivered": "none"})
 				return
 			}
 		}
@@ -182,6 +234,14 @@ func (s *Service) inboxRoutes() {
 			}
 			ctx = context.WithValue(ctx, inboxExpectedSenderKey{}, in.ExpectedSender)
 		}
+		if in.SelectedSender != "" {
+			surface := inboxSurfaceReply
+			if in.Card != "" {
+				surface = inboxSurfaceTaskDraft
+			}
+			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
+		}
+		ctx = context.WithValue(ctx, sentDraftKey{}, s.sentDraft(ctx, r.PathValue("id"), in.Card, strings.TrimSpace(in.Text))) // to the ledger (#28305)
 		send := func() (InboxItem, error) {
 			return s.replyInboxCheckedRole(ctx, r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
 		}
@@ -192,15 +252,15 @@ func (s *Service) inboxRoutes() {
 		} else {
 			it, err = send()
 		}
+		if status, code, msg, ok := inboxcontext.ReplyCodedError(i18n.OfWriter(w), errors.Is(err, errInboxInvalidSender),
+			errors.Is(err, errInboxSenderChanged), errors.Is(err, errMailReplyTargetChanged),
+			errors.Is(err, errDraftDismissed), errors.Is(err, errInboxItemDone)); ok {
+			apierr.WriteBody(w, status, map[string]any{"code": code, "error": msg, "retryable": false, "delivered": "none"})
+			return
+		}
 		switch {
-		case errors.Is(err, errInboxSenderChanged):
-			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "outbound_sender_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-outbound.scope_changed"), "retryable": false, "delivered": "none"})
-		case errors.Is(err, errMailReplyTargetChanged):
-			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "mail_reply_target_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-inbox.mail_target_changed"), "retryable": false, "delivered": "none"})
-		case errors.Is(err, errDraftDismissed):
-			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "task_draft_dismissed", "error": i18n.T(i18n.OfWriter(w), "assistant-tasks.draft_dismissed"), "retryable": false, "delivered": "none"})
-		case errors.Is(err, errInboxItemDone):
-			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "inbox_item_done", "error": i18n.T(i18n.OfWriter(w), "assistant-inbox.item_done"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errReplyTargetChanged):
+			s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err, it)
 		case errors.Is(err, errNoInboxItem):
 			apierr.Write(w, http.StatusNotFound, err)
 		case errors.Is(err, errAnswerOnly):
@@ -241,15 +301,77 @@ func (s *Service) inboxRoutes() {
 		if !s.inboxUp(w, r) {
 			return
 		}
-		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, map[string]any{"round": assistantwire.RoundFull}, nil); err != nil {
+		in, err := inboxcontext.DecodeRefreshRequest(http.MaxBytesReader(w, r.Body, 8192))
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, in, nil); err != nil {
 			s.logf("inbox: refresh: %v", err)
 			l := i18n.OfWriter(w)
 			apierr.WriteBody(w, http.StatusBadGateway, map[string]any{"code": assistantwire.CodeInboxRefreshFailed,
 				"error": i18n.T(l, "assistant-inbox.refresh_failed"), "detail": i18n.Localize(err, l), "retryable": true})
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all")
+		s.writeInboxList(w, r, r.URL.Query().Get("sources") == "all", false)
 	})
+}
+
+func inboxResponseLang(w http.ResponseWriter, r *http.Request) i18n.Lang {
+	return i18n.OfWriter(w).Or(i18n.FromRequest(r))
+}
+
+func inboxViewItem(it *InboxItem) inboxview.Item {
+	var forward, agent string
+	if it.TodoForward != nil {
+		forward = it.TodoForward.TodoID
+	}
+	if it.Agent != nil {
+		agent = it.Agent.TodoID
+	}
+	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.entityContext())
+}
+
+func (it *InboxItem) entityContext() inboxview.EntityContext {
+	return inboxview.NewEntityContext(it.Title, it.Where, it.Sender, it.AccountName, it.Preview)
+}
+
+func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
+	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), ids, hints, s.inboxTodoLinkReader(), inboxview.BindingsReader(s.store()), s.inboxTodoSummaries)
+	if err != nil {
+		s.logf("inbox: read item associations: %v", err)
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)
+	}
+	return projected, err == nil
+}
+
+func (s *Service) projectInboxItems(w http.ResponseWriter, r *http.Request, items []InboxItem, others ...*InboxItem) bool {
+	if !fullRole(r) || len(items)+len(others) == 0 {
+		return true
+	}
+	ids := make([]string, 0, len(items)+len(others))
+	var hints inboxview.Hints
+	capture := func(item *InboxItem) {
+		ids = append(ids, item.ID)
+		hints.Capture(item.ID, inboxViewItem(item))
+	}
+	for i := range items {
+		capture(&items[i])
+	}
+	for _, item := range others {
+		capture(item)
+	}
+	projected, ok := s.readInboxProjection(w, r, ids, hints)
+	if !ok {
+		return false
+	}
+	for i := range items {
+		items[i].InboxItemProjection = projected[items[i].ID]
+	}
+	for _, item := range others {
+		item.InboxItemProjection = projected[item.ID]
+	}
+	return true
 }
 
 type inboxMailTarget struct {
@@ -330,6 +452,12 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	if inboxMemoVerify { // tests: every list checks the bytes GET /api/v1/inbox keeps too (inbox_list_memo.go)
 		s.inboxListRaw(all)
 	}
+	return s.inboxListWhere(all, nil)
+}
+
+// inboxListWhere is inboxListAt with only the items keep holds for (nil: all of them), an Inbox scope's
+// (inbox_scope.go).
+func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxItem, time.Time) {
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -339,7 +467,7 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	duplicates := b.larkDuplicates(cutoff, cut, all)
 	out := make([]InboxItem, 0, len(b.items))
 	for _, it := range b.items {
-		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) {
+		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
 			continue
 		}
 		it.arrived(now)
@@ -348,7 +476,7 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return inboxListOrder(out[i].UpdatedAt, out[i].ID, out[j].UpdatedAt, out[j].ID) < 0
+		return inboxview.CompareListRows(out[i].UpdatedAt, out[i].ID, out[j].UpdatedAt, out[j].ID) < 0
 	})
 	return out, now
 }
@@ -389,6 +517,9 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 	if failed[id] {
 		return InboxItem{}, errInboxNotPersisted
 	}
+	if done {
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
+	}
 	b.mu.Lock()
 	out := it.listed()
 	b.mu.Unlock()
@@ -397,7 +528,7 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 
 // ---- what the hub asks of the inbox ----
 
-// InboxItemJSON is inbox.item: one item as it is stored (an extension's inbox_item slot draws it).
+// InboxItemJSON is inbox.item: the item record for an extension's inbox_item slot.
 func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage, bool) {
 	if s.inboxReady(ctx) != nil {
 		return nil, false
@@ -409,7 +540,9 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 	if it == nil {
 		return nil, false
 	}
-	raw, _ := json.Marshal(it)
+	c := *it
+	c.LastAlias = ""
+	raw, _ := json.Marshal(&c)
 	return raw, true
 }
 

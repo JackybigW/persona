@@ -40,6 +40,14 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.CoreTaskPhase
+import persona.core.contracts.generated.TaskID
+import persona.core.contracts.generated.TaskList
+import persona.core.contracts.generated.TaskListCounts
+import persona.core.contracts.generated.TaskManagerID
+import persona.core.contracts.generated.TaskPageCursor
+import persona.core.contracts.generated.TaskSummary
+import persona.core.contracts.generated.TaskTitle
 import persona.core.designsystem.*
 import persona.core.navigation.*
 import persona.feature.agents.*
@@ -77,6 +85,7 @@ class PersonaShellOverlayTest {
         cwd = "/example/travel", updatedAt = "2026-11-12T09:00:00Z")
     private val route = ChatRoute(agent.machineId, agent.sessionId, ConversationKind.Agent)
     private val otherAgent = agent.copy(sessionId = "packing", title = "Review the packing list")
+    private val tripTaskRoute = CoreTaskDetailRoute(ManagerRoster.ASSISTANT_MANAGER, "trip")
     private val repositories = object : SessionsRepository {
         override val machines = MutableStateFlow(listOf(Machine("computer", "Computer A", online = true)))
         override val sessions = MutableStateFlow(listOf(agent, otherAgent))
@@ -240,14 +249,14 @@ class PersonaShellOverlayTest {
         awaitText("The trip outline is ready.")
     }
 
-    @Test fun leavingTheAgentsOverlayForAPersonaTodoKeepsThePreviousAgentInItsStack() = shell(agents = true, withTodos = true) { scenario ->
+    @Test fun leavingTheAgentsOverlayForAPersonaTodoKeepsThePreviousAgentInItsStack() = shell(agents = true, withCoreTasks = true) { scenario ->
         awaitText("The trip outline is ready.")
         sidebar()
         close().assertExists()
         clickText("Assistant")
         close().assertDoesNotExist()
         sidebar()
-        clickText("To-dos")
+        clickText("Tasks")
         awaitText("Trip plan")
         clickText("Trip plan")
         awaitText(otherAgent.displayTitle)
@@ -258,6 +267,7 @@ class PersonaShellOverlayTest {
         back(scenario)
         // Back returns to its Persona source; the retained Agents stack must still hold the earlier chat.
         awaitText("Trip plan")
+        rule.onNodeWithTag("core-task-detail-screen").assertIsDisplayed()
         awaitSavedAgent(agent.sessionId)
     }
 
@@ -283,7 +293,7 @@ class PersonaShellOverlayTest {
 
     @Test fun aSharedTodoEntryUsesTheOrdinaryNavigatorEvenWithAnOpenAgentsOverlay() {
         val agents = mutableListOf<NavKey>(AgentsRoute, route)
-        val persona = mutableListOf<NavKey>(AssistantRoute, TodoDetailRoute("trip"))
+        val persona = mutableListOf<NavKey>(AssistantRoute, tripTaskRoute)
         var selected = AppTab.Persona
         val navigator = AppNavigator(mapOf(AppTab.Agents to agents, AppTab.Persona to persona), { selected }, { selected = it },
             chatTab = { AppTab.Agents })
@@ -292,9 +302,9 @@ class PersonaShellOverlayTest {
             override fun navigate(key: NavKey) { pickAgentsList(navigator, agents, shown, key) }
         }
         // Keep the modal flag true deliberately: tab-change clearing must not mask a shared-entry wiring regression.
-        shell(withTodos = true, content = { session ->
+        shell(withCoreTasks = true, content = { session ->
             val provider = entryProvider<NavKey> { agentsEntries(navigator, session.agents, listNavigator = listNavigator) }
-            provider(TodoDetailRoute("trip")).Content()
+            provider(tripTaskRoute).Content()
         }) {
             awaitText(otherAgent.displayTitle)
             clickText(otherAgent.displayTitle)
@@ -306,7 +316,7 @@ class PersonaShellOverlayTest {
         }
     }
 
-    @Test fun aNonDetailActionFromTheOverlaidListReturnsToThePreviousChat() = shell(agents = true, withTodos = true,
+    @Test fun aNonDetailActionFromTheOverlaidListReturnsToThePreviousChat() = shell(agents = true, withCoreTasks = true,
         groupByTodo = true) { scenario ->
         awaitText("The trip outline is ready.")
         sidebar()
@@ -381,7 +391,9 @@ class PersonaShellOverlayTest {
 
             rule.runOnIdle { width.value = 1000 }
             frames()
-            assertFalse(isTextDisplayed("Weekend plans"))
+            // The opened chat's own title reads "Weekend plans", so the folded column is told apart by its toggle.
+            assertFalse(hasDisplayedContentDescription("Hide sidebar"))
+            assertTrue(hasDisplayedContentDescription("Sidebar"))
             awaitSavedColumns(sidebar = false)
         }
     }
@@ -497,6 +509,8 @@ class PersonaShellOverlayTest {
             rule.runOnIdle { styleStore.setLarkHomeMessages(true) }
             frames()
             sidebar()
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             clickText("Messages")
             awaitText("Listed Lark chat")
             clickText("Listed Lark chat")
@@ -516,10 +530,10 @@ class PersonaShellOverlayTest {
         val app = ApplicationProvider.getApplicationContext<OverlayTestApplication>()
         val styleStore = AppStyleStore(app).apply { setLarkHomeMessages(true) }
         val navigation = mutableStateOf<((Router) -> ResolvedRoute?)?>(null)
-        shell(withTodos = true, styleStore = styleStore, larkMessagesRepository = listedMessagesRepository(),
+        shell(withCoreTasks = true, styleStore = styleStore, larkMessagesRepository = listedMessagesRepository(),
             openNavigation = navigation) {
             awaitText("The trip outline is ready.")
-            rule.runOnIdle { navigation.value = { ResolvedRoute(AppTab.Persona, TodoDetailRoute("trip")) } }
+            rule.runOnIdle { navigation.value = { ResolvedRoute(AppTab.Persona, tripTaskRoute) } }
             frames()
             awaitText("Trip plan")
             awaitText(otherAgent.displayTitle)
@@ -529,7 +543,7 @@ class PersonaShellOverlayTest {
             awaitText("Listed Lark chat")
             // The same detail over Messages makes Navigation trim its duplicate from the background conversation;
             // the saved Assistant path is then the only copy that cleanup can restore.
-            rule.runOnIdle { navigation.value = { ResolvedRoute(AppTab.Persona, TodoDetailRoute("trip")) } }
+            rule.runOnIdle { navigation.value = { ResolvedRoute(AppTab.Persona, tripTaskRoute) } }
             frames()
             awaitText(otherAgent.displayTitle)
             rule.runOnIdle { navigation.value = { ResolvedRoute(AppTab.Agents, AgentsRoute) } }
@@ -556,6 +570,8 @@ class PersonaShellOverlayTest {
         shell(styleStore = styleStore, larkMessagesFlow = messages) {
             awaitText("The trip outline is ready.")
             sidebar()
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             awaitText("Messages")
             clickText("Messages")
             awaitText("Loading Lark chats")
@@ -584,12 +600,12 @@ class PersonaShellOverlayTest {
 
     @Config(qualifiers = "en-w411dp-h951dp-mdpi")
     @Test fun mergedDrawerPicksAPlaceAsRootAndKeepsItsDrillDownBack() {
-        shell(withTodos = true, sidebarLayout = SidebarLayout.Merged) { scenario ->
+        shell(withCoreTasks = true, sidebarLayout = SidebarLayout.Merged) { scenario ->
             awaitText("The trip outline is ready.")
             rule.onNodeWithTag("home-switcher").assertDoesNotExist()
             sidebar()
-            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("To-dos"))
-            clickText("To-dos")
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Tasks"))
+            clickText("Tasks")
             close().assertDoesNotExist()
             awaitText("Trip plan")
             assertTrue(hasDisplayedContentDescription("Sidebar"))
@@ -599,6 +615,7 @@ class PersonaShellOverlayTest {
             assertTrue(hasDisplayedContentDescription("Back"))
             back(scenario)
             awaitText("Trip plan")
+            rule.onNodeWithTag("core-tasks-screen").assertIsDisplayed()
             back(scenario)
             awaitText("The trip outline is ready.")
         }
@@ -612,6 +629,9 @@ class PersonaShellOverlayTest {
             sidebarLayout = SidebarLayout.Merged, withComputers = true) { scenario ->
             awaitText("The trip outline is ready.")
             sidebar()
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasTestTag("sidebar-more-toggle"))
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Computers"))
             val healthTop = rule.onNodeWithText("Health").fetchSemanticsNode().boundsInRoot.top
             val messagesTop = rule.onNodeWithText("Messages").fetchSemanticsNode().boundsInRoot.top
@@ -696,11 +716,12 @@ class PersonaShellOverlayTest {
     }
 
     @Config(qualifiers = "en-w1000dp-h800dp-mdpi")
-    @Test fun separateIsDefaultAndAppearanceSwitchKeepsTheOpenChatAndSettings() {
-        shell(sidebarLayout = SidebarLayout.Separate) { scenario ->
+    @Test fun regularWindowDefaultsToMergedAndExplicitSeparatePersistsWithOpenChat() {
+        shell(sidebarLayout = null) { scenario ->
             awaitText("The trip outline is ready.")
-            rule.onNodeWithTag("home-switcher").assertExists()
-            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
+            // Unset preference on a regular window auto-selects Merged without manual setup.
+            rule.onNodeWithTag("home-switcher").assertDoesNotExist()
+            rule.onNodeWithTag("merged-sidebar-list").assertExists()
             val draft = "Draft before the sidebar change"
             rule.onNode(hasSetTextAction()).performTextInput(draft)
             frames()
@@ -711,19 +732,38 @@ class PersonaShellOverlayTest {
             frames()
             rule.onNode(hasText("Appearance") and hasClickAction() and !hasSetTextAction()).performClick()
             frames()
-            rule.onNodeWithText("Separate").assertIsDisplayed().assertIsSelected()
-            clickText("Merged")
-            rule.onNodeWithText("Merged").assertIsSelected()
-            rule.onNodeWithText("Separate").assertIsNotSelected()
+            rule.mainClock.autoAdvance = true
+            try {
+                rule.onNodeWithText("Merged").performScrollTo().assertIsDisplayed().assertIsSelected()
+                rule.onNodeWithText("Separate").assertIsNotSelected()
+            } finally {
+                rule.mainClock.autoAdvance = false
+            }
+            // Picking Separate explicitly overrides the wide-window Merged default and preserves the draft.
             clickText("Separate")
             rule.onNodeWithText("Separate").assertIsSelected()
-            clickText("Merged")
+            rule.onNodeWithText("Merged").assertIsNotSelected()
             back(scenario)
             back(scenario)
             awaitText("The trip outline is ready.")
-            rule.onNodeWithTag("home-switcher").assertDoesNotExist()
-            rule.onNodeWithTag("merged-sidebar-list").assertExists()
+            rule.onNodeWithTag("home-switcher").assertExists()
+            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
             rule.onNode(hasSetTextAction() and hasText(draft)).assertExists()
+            // Separate wide sidebar stays free of engineering Places (Session info / Launcher).
+            rule.onAllNodesWithText("Session info").assertCountEquals(0)
+            rule.onAllNodesWithText("Launcher").assertCountEquals(0)
+        }
+        // Reopening with persisted user preference honors Separate even on a wide window.
+        val app = ApplicationProvider.getApplicationContext<OverlayTestApplication>()
+        assertEquals(SidebarLayout.Separate, AppStyleStore(app).sidebarChoice.value)
+    }
+
+    @Config(qualifiers = "en-w411dp-h951dp-mdpi")
+    @Test fun compactWindowDefaultsToSeparateWhenUnset() {
+        shell(sidebarLayout = null) {
+            awaitText("The trip outline is ready.")
+            rule.onNodeWithTag("home-switcher").assertExists()
+            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
         }
     }
 
@@ -769,12 +809,12 @@ class PersonaShellOverlayTest {
     }
 
     private fun shell(agents: Boolean = false, sideInset: Int = 0, width: MutableState<Int>? = null,
-        withTodos: Boolean = false, withComputers: Boolean = false, groupByTodo: Boolean = false,
+        withCoreTasks: Boolean = false, withComputers: Boolean = false, groupByTodo: Boolean = false,
         automation: Boolean = true,
         styleStore: AppStyleStore? = null,
         larkMessagesRepository: LarkMessagesRepository? = null,
         larkMessagesFlow: MutableStateFlow<LarkMessagesRepository?>? = null,
-        sidebarLayout: SidebarLayout? = null,
+        sidebarLayout: SidebarLayout? = SidebarLayout.Separate,
         openNavigation: MutableState<((Router) -> ResolvedRoute?)?>? = null,
         files: SessionFiles? = null, assistantReply: String? = null,
         onConversationReady: ((() -> Unit) -> Unit)? = null,
@@ -782,8 +822,8 @@ class PersonaShellOverlayTest {
         check: (ActivityScenario<ComponentActivity>) -> Unit) {
         AssistantManagerChoice.choose("hub", null, "assistant")
         val app = ApplicationProvider.getApplicationContext<OverlayTestApplication>()
-        val appearance = styleStore ?: sidebarLayout?.let { AppStyleStore(app) }
-        if (sidebarLayout != null && sidebarLayout != SidebarLayout.Separate) appearance?.setSidebar(sidebarLayout)
+        val appearance = styleStore ?: AppStyleStore(app)
+        if (sidebarLayout != null) appearance.setSidebar(sidebarLayout) else appearance.clearSidebarChoice()
         Shadows.shadowOf(app.packageManager).addActivityIfNotPresent(ComponentName(app, ComponentActivity::class.java))
         val main = Session("computer", "assistant", title = "Main conversation", assistant = true)
         val recent = main.copy(sessionId = "recent", title = "Weekend plans")
@@ -823,8 +863,11 @@ class PersonaShellOverlayTest {
         val hubScope = HubScope("overlay-test", "fixture")
         File(app.noBackupFilesDir, "hub-data/${hubScope.path}").mkdirs()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val todo = Todo("trip", "Trip plan", agents = listOf(TodoAgent(otherAgent.machineId, otherAgent.sessionId)))
-        val tasks = if (withTodos) persona.core.domain.tasks.TasksStore(object : TasksApi {
+        val todo = Todo(tripTaskRoute.taskId, "Trip plan", agents = listOf(
+            TodoAgent(otherAgent.machineId, otherAgent.sessionId, title = otherAgent.displayTitle),
+        ))
+        // Agents' grouping by to-do still reads the legacy store. Its detail opens through Core Tasks.
+        val tasks = if (groupByTodo) persona.core.domain.tasks.TasksStore(object : TasksApi {
             override suspend fun todos() = listOf(todo)
             override suspend fun todoDecisions(todoId: String) = emptyList<TodoDecision>()
             override suspend fun feed(conversation: String, since: String?): FeedResponse = error("No feed in this fixture")
@@ -837,6 +880,9 @@ class PersonaShellOverlayTest {
             override suspend fun mainConversation(): String? = null
             override suspend fun inboxReply(itemId: String, text: String, card: String?) = error("No replies in this fixture")
         }, connection, scope) else null
+        val roster = if (withCoreTasks) ManagerRoster(managers = listOf(
+            HubManager(id = tripTaskRoute.manager, online = true, isDefault = true, tasksContractsV1 = true),
+        )) else null
         val drafts = object : DraftRepository {
             override fun observe(key: DraftKey) = MutableStateFlow(DraftSnapshot(hubScope, key))
             override suspend fun read(key: DraftKey) = DraftSnapshot(hubScope, key)
@@ -888,7 +934,7 @@ class PersonaShellOverlayTest {
                 override suspend fun dashboard() = error("No metrics in this fixture")
                 override suspend fun history(machineId: String, range: MetricRange) = error("No metrics in this fixture")
             } else null,
-            tasks = tasks)
+            tasks = tasks, coreTasksApi = if (withCoreTasks) tripCoreTasksApi(todo) else null)
         val host = object : ShellHost {
             override val automation = automation
             override val posture = mutableStateOf<String?>(null)
@@ -925,7 +971,7 @@ class PersonaShellOverlayTest {
                                 })
                         }
                         CompositionLocalProvider(LocalWindowInfo provides window, LocalAssistantHost provides assistantHost,
-                            LocalAppStyleStore provides appearance) {
+                            LocalAppStyleStore provides appearance, LocalManagerRoster provides roster) {
                             Box(Modifier.then(if (width == null) Modifier.fillMaxSize() else
                                 Modifier.width(width.value.dp).fillMaxHeight())) {
                                 if (content != null) content(session)
@@ -945,6 +991,47 @@ class PersonaShellOverlayTest {
         }
         scope.cancel()
     }
+
+    private fun tripCoreTasksApi(todo: Todo): CoreTasksApi {
+        val summary = TaskSummary(
+            id = TaskID(todo.id),
+            manager = TaskManagerID(tripTaskRoute.manager),
+            title = TaskTitle(todo.title),
+            phase = CoreTaskPhase.Working,
+            updatedAt = "2026-11-12T09:00:00Z",
+        )
+        val taskAddress = TaskAddress(summary)
+        return object : CoreTasksApi by unused() {
+            override suspend fun list(
+                manager: TaskManagerID,
+                query: CoreTaskQuery,
+                cursor: TaskPageCursor?,
+                ifNoneMatch: String?,
+            ): ConditionalTaskRead<TaskList> {
+                assertEquals(taskAddress.manager, manager)
+                return ConditionalTaskRead.Updated(
+                    TaskList(listOf(summary), TaskListCounts(open = 1, closed = 0, needsYou = 0)),
+                    CoreTaskValidators(etag = null, revision = null),
+                )
+            }
+
+            override suspend fun detail(address: TaskAddress): CoreTaskDetail {
+                assertEquals(taskAddress, address)
+                return CoreTaskDetail(
+                    task = CoreTaskDetailRow(summary, CoreTaskContent(
+                        notes = "", createdAt = summary.updatedAt, quiet = false, agents = todo.agents,
+                    )),
+                    criteria = emptyList(), rounds = emptyList(), decisions = emptyList(),
+                )
+            }
+
+            override suspend fun timeline(address: TaskAddress): CoreTaskTimeline {
+                assertEquals(taskAddress, address)
+                return CoreTaskTimeline(address.id, address.manager, events = emptyList())
+            }
+        }
+    }
+
     private fun close() = rule.onNodeWithContentDescription("Close")
     private fun sidebar() {
         val buttons = rule.onAllNodesWithContentDescription("Sidebar")

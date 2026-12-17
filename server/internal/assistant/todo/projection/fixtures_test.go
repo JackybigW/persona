@@ -16,8 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The shared To-dos view cases (spec/fixtures/todo-view and todo-counts, #10226): the projection answers every one
-// exactly, compared as JSON values, and what it writes holds to schema/wire/todo-view.schema.json.
+// The shared cases also serve old clients. Pin the manager's SLA and ranking differences here, without
+// rewriting the cross-client corpus. Every projected view still has to hold to schema/wire/todo-view.schema.json.
 
 const fixtures = "../../../../../spec/fixtures/"
 
@@ -188,20 +188,54 @@ func holdsTo(t *testing.T, def string, raw []byte) string {
 }
 
 func TestProjectionFollowsTheViewCases(t *testing.T) {
+	nextChange := map[string]string{
+		"can_wait_decision":                          "2026-11-12T10:00:00Z",
+		"step_and_parent_both_ask":                   "2026-11-12T09:00:00Z",
+		"can_wait_with_agent_asks":                   "2026-11-12T10:00:00Z",
+		"stopped_unfinished_closeout_needs_followup": "2026-11-19T10:00:00Z",
+	}
 	for _, c := range readCases[viewInput](t, "todo-view/todo_view.json") {
 		t.Run(c.Name, func(t *testing.T) {
 			list := viewList(t, c.Input)
 			v := View(relate(list)[0], c.Input.Now)
-			sameJSON(t, "TodoSummary", v, c.Expected.View)
-			// Read with its steps as a list, it ranks 0 in its section and reads the same.
-			if all := Views(list, c.Input.Now); !reflect.DeepEqual(all[0], v) {
-				t.Errorf("in its list: %+v, alone %+v", all[0], v)
+			want := c.Expected.View
+			switch c.Name {
+			case "review_pending":
+				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-10T11:30:00Z","next_change_at":"2026-11-11T11:30:00Z","rank":0}`)
+			case "reported_done_seen_awaits_acceptance":
+				want = json.RawMessage(`{"phase":"working","section":"working","reason":"persona_working","line":{"key":"persona_working"},"since":"2026-11-18T10:00:00Z","next_change_at":"2026-11-19T10:00:00Z","rank":0}`)
+			}
+			if at := nextChange[c.Name]; at != "" {
+				var fields map[string]any
+				if err := json.Unmarshal(want, &fields); err != nil {
+					t.Fatal(err)
+				}
+				fields["next_change_at"] = at
+				updated, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = updated
+			}
+			sameJSON(t, "TodoSummary", v, want)
+			wantInList := v
+			if c.Name == "step_decision_rolls_up" || c.Name == "step_and_parent_both_ask" {
+				wantInList.Rank = 1
+			}
+			if all := Views(list, c.Input.Now); !reflect.DeepEqual(all[0], wantInList) {
+				t.Errorf("in its list: %+v, want %+v", all[0], wantInList)
 			}
 		})
 	}
 }
 
 func TestProjectionFollowsTheCountsCases(t *testing.T) {
+	needsYouOrder := map[string][]string{
+		"mixed_list":                          {"todo_a1", "todo_b1", "todo_e1"},
+		"step_counted_once":                   {"todo_ad2", "todo_ad1"},
+		"ranked_list":                         {"todo_rk_n1", "todo_rk_n3", "todo_rk_n2", "todo_rk_n4", "todo_rk_c2", "todo_rk_c1"},
+		"can_wait_and_supervisor_held_counts": {"todo_cw_real", "todo_cw_wait"},
+	}
 	for _, c := range readCases[countsInput](t, "todo-counts/todo_counts.json") {
 		t.Run(c.Name, func(t *testing.T) {
 			list := listFacts(t, c.Input)
@@ -217,9 +251,12 @@ func TestProjectionFollowsTheCountsCases(t *testing.T) {
 			if c.Expected.Order == nil {
 				return
 			}
+			if order := needsYouOrder[c.Name]; order != nil {
+				c.Expected.Order["needs_you"] = order
+			}
 			got, rankOf := map[string][]string{}, map[string]int{}
 			for i, v := range views {
-				got[v.Section] = append(got[v.Section], list[i].ID)
+				got[string(v.Section)] = append(got[string(v.Section)], list[i].ID)
 				rankOf[list[i].ID] = v.Rank
 			}
 			for _, ids := range got {
@@ -235,7 +272,7 @@ func TestProjectionFollowsTheCountsCases(t *testing.T) {
 // Every documented line key has a fixture that produces it. Both standalone and list projections use known reasons and keys.
 func TestProjectionCasesUseKnownNames(t *testing.T) {
 	keys, documented := assistantwire.TodoLineKeys, readmeLineKeys(t)
-	seen := map[string]bool{}
+	seen := map[assistantwire.TodoLineKey]bool{}
 	for _, k := range keys {
 		if !slices.Contains(documented, k) {
 			t.Errorf("line key %s is not in spec/fixtures/todo-view/README.md's \"Line keys\"", k)
@@ -251,8 +288,9 @@ func TestProjectionCasesUseKnownNames(t *testing.T) {
 			t.Errorf("%s: reason %s", where, v.Reason)
 		}
 		if v.Line != nil {
-			seen[v.Line.Key] = true
-			if !slices.Contains(keys, v.Line.Key) {
+			key := assistantwire.TodoLineKey(v.Line.Key)
+			seen[key] = true
+			if !key.Valid() {
 				t.Errorf("%s: line key %s", where, v.Line.Key)
 			}
 		}
@@ -275,7 +313,7 @@ func TestProjectionCasesUseKnownNames(t *testing.T) {
 }
 
 // readmeLineKeys are the keys of the "### Line keys" table of spec/fixtures/todo-view/README.md.
-func readmeLineKeys(t *testing.T) []string {
+func readmeLineKeys(t *testing.T) []assistantwire.TodoLineKey {
 	t.Helper()
 	readme, err := os.ReadFile(fixtures + "todo-view/README.md")
 	if err != nil {
@@ -288,11 +326,11 @@ func readmeLineKeys(t *testing.T) []string {
 	if end := strings.Index(section, "\n#"); end >= 0 {
 		section = section[:end]
 	}
-	var out []string
+	var out []assistantwire.TodoLineKey
 	for line := range strings.Lines(section) {
 		if cell, ok := strings.CutPrefix(line, "| `"); ok {
 			if key, _, ok := strings.Cut(cell, "`"); ok {
-				out = append(out, key)
+				out = append(out, assistantwire.TodoLineKey(key))
 			}
 		}
 	}

@@ -4,9 +4,11 @@ import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.domain.sort.ownQueued
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl
@@ -22,11 +24,15 @@ class HttpChatActions internal constructor(
     /** Slow lane with custom headers (e.g. `X-Persona-Op-Id` on idempotent session starts); falls back to [slowRequest]. */
     private val slowRequestWithHeaders: (suspend (String, String, RequestBody?, Map<String, String>) -> Response)? = null,
     private val crossMachineHierarchy: () -> Boolean = { false },
+    /** Normal lane with custom headers (e.g. `X-Persona-Op-Id` on idempotent edit sends); falls back to [request]. */
+    private val requestWithHeaders: (suspend (String, String, RequestBody?, Map<String, String>) -> Response)? = null,
+    private val sessionsLookup: () -> Boolean = { true },
+    private val agentSessionArchives: () -> Boolean = { false },
 ) : ChatActions {
     internal constructor(
         slowRequest: (suspend (String, String, RequestBody?) -> Response)? = null,
         request: suspend (String, String, RequestBody?) -> Response,
-    ) : this(slowRequest, request, null, { false })
+    ) : this(slowRequest, request, null, { false }, null, { true }, { false })
 
     constructor(connection: OkHttpHubConnection) : this(
         slowRequest = { path, method, body -> connection.request(path, method, body, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS) },
@@ -35,11 +41,18 @@ class HttpChatActions internal constructor(
             connection.request(path, method, body, headers = headers, readTimeoutSeconds = REWIND_READ_TIMEOUT_SECONDS)
         },
         crossMachineHierarchy = { SESSIONS_CROSS_MACHINE_HIERARCHY in connection.serverFeatures.value },
+        requestWithHeaders = { path, method, body, headers ->
+            connection.request(path, method, body, headers = headers)
+        },
+        sessionsLookup = { "sessions_lookup" in connection.serverFeatures.value },
+        agentSessionArchives = { AgentArchives.FEATURE in connection.serverFeatures.value },
     )
 
     private val slow get() = slowRequest ?: request
     private suspend fun slowWithHeaders(path: String, method: String, body: RequestBody?, headers: Map<String, String>): Response =
         slowRequestWithHeaders?.invoke(path, method, body, headers) ?: slow(path, method, body)
+    private suspend fun fastWithHeaders(path: String, method: String, body: RequestBody?, headers: Map<String, String>): Response =
+        requestWithHeaders?.invoke(path, method, body, headers) ?: request(path, method, body)
 
     private val lock = Mutex()
     private val uncertain = mutableMapOf<Pair<SessionKey, String>, ChatAction>()
@@ -49,7 +62,7 @@ class HttpChatActions internal constructor(
     override suspend fun execute(session: Session, action: ChatAction): ChatActionResult = lock.withLock {
         val key = session.key to kind(action)
         uncertain[key]?.let { previous ->
-            if (verifyLocked(session, previous) != ChatActionResult.Done) return@withLock ChatActionResult.Unknown
+            if (!verifyLocked(session, previous).isDone) return@withLock ChatActionResult.Unknown
             if (previous == action) return@withLock ChatActionResult.Done
         }
         var sent = false
@@ -67,13 +80,23 @@ class HttpChatActions internal constructor(
                 }
                 is ChatAction.Rename -> buildJsonObject { put("title", action.title.trim()) }
                 is ChatAction.Modes -> buildJsonObject {
-                    action.launcher?.let { put("launcher", it) }
-                    action.from?.let { put("from", it) }
-                    action.model?.let { put("model", it) }
-                    action.permissionMode?.let { put("permission_mode", it) }
-                    action.effort?.let { put("effort", it) }
-                    action.ultracode?.let { put("ultracode", it) }
-                    action.dismissUltracodeLost?.let { put("ultracode_dismiss_lost", it) }
+                    action.serviceTier?.let { tier ->
+                        require(tier.isNotBlank()) { "service_tier must be non-empty" }
+                        require(
+                            action.launcher == null && action.from == null && action.model == null &&
+                                action.permissionMode == null && action.effort == null &&
+                                action.ultracode == null && action.dismissUltracodeLost == null
+                        ) { "service_tier must be sent alone in its own request" }
+                        put("service_tier", tier)
+                    } ?: run {
+                        action.launcher?.let { put("launcher", it) }
+                        action.from?.let { put("from", it) }
+                        action.model?.let { put("model", it) }
+                        action.permissionMode?.let { put("permission_mode", it) }
+                        action.effort?.let { put("effort", it) }
+                        action.ultracode?.let { put("ultracode", it) }
+                        action.dismissUltracodeLost?.let { put("ultracode_dismiss_lost", it) }
+                    }
                 }
                 else -> buildJsonObject { }
             }
@@ -83,12 +106,14 @@ class HttpChatActions internal constructor(
                 else -> api("sessions", session.machineId, session.sessionId, kind(action))
             }
             val method = when (action) { is ChatAction.Mute -> "PUT"; ChatAction.Delete -> "DELETE"; else -> "POST" }
+            val send = if (action is ChatAction.Modes && action.serviceTier != null) slow else request
             sent = true
-            request(path, method,
-                if (action == ChatAction.Delete) null else payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use {
-                if (!it.isSuccessful) throw HubFailure.from(it)
+            val applied = send(path, method,
+                if (action == ChatAction.Delete) null else payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use { response ->
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                if (action is ChatAction.Modes) parseModesApplied(response.body?.string()) else null
             }
-            ChatActionResult.Done
+            if (applied != null) ChatActionResult.ModesDone(applied) else ChatActionResult.Done
         } catch (error: CancellationException) {
             if (sent) uncertain[key] = action
             throw error
@@ -115,7 +140,12 @@ class HttpChatActions internal constructor(
 
     override suspend fun editQueue(session: Session, keep: List<Int>): QueueEdit {
         // An empty keep list is meaningful (delete the only queued message), so the body is written out explicitly.
-        val body = buildJsonObject { put("keep", JsonArray(keep.map(::JsonPrimitive))) }
+        val body = buildJsonObject {
+            put("keep", JsonArray(keep.map(::JsonPrimitive)))
+            if (session.agent == "codex") {
+                put("expected_queue", JsonArray(session.queued.orEmpty().take(session.ownQueued).map(::JsonPrimitive)))
+            }
+        }
         return request(api("sessions", session.machineId, session.sessionId, "queue"), "POST",
             body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
@@ -148,6 +178,18 @@ class HttpChatActions internal constructor(
         }
     }
 
+    override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) {
+        require(session.sessionId.isNotBlank() && messageId.isNotBlank())
+        val body = buildJsonObject { }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val path = api("assistant", "conversations", session.sessionId, "undelivered", messageId, "stop-background-and-send")
+        val headers = session.manager?.trim()?.takeIf(String::isNotEmpty)?.let { mapOf(ManagerHeader to it) } ?: emptyMap()
+        // Stopping background tasks on the node can take up to 30 s (`HandleStopAndSend`): use the slow read timeout.
+        val response = if (headers.isNotEmpty()) slowWithHeaders(path, "POST", body, headers) else slow(path, "POST", body)
+        response.use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+        }
+    }
+
     override suspend fun fork(session: Session, atItemId: String): String {
         val body = buildJsonObject { put("at_item_id", atItemId) }
         return request(api("sessions", session.machineId, session.sessionId, "fork"), "POST",
@@ -164,6 +206,9 @@ class HttpChatActions internal constructor(
             put("occurrence", target.occurrence)
             put("prompts_after", target.promptsAfter)
             put("restore", restore.wire)
+            target.targetItemId?.takeIf(String::isNotBlank)?.let { put("target_item_id", it) }
+            target.expectedHistory?.takeIf(String::isNotBlank)?.let { put("expected_history", it) }
+            if (target.reason != RewindReason.Rewind) put("reason", target.reason.wire)
         }
         val response = try {
             slow(api("sessions", session.machineId, session.sessionId, "rewind"), "POST",
@@ -175,13 +220,41 @@ class HttpChatActions internal constructor(
         }
     }
 
+    override suspend fun sendEditedMessage(
+        session: Session,
+        text: String,
+        clientMessageId: String,
+        editGroupId: String?,
+        reuseImagesFromItemId: String?,
+        clearDraft: String?,
+    ) {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        require(clientMessageId.isNotBlank())
+        val body = buildJsonObject {
+            put("text", text)
+            put("client_msg_id", clientMessageId)
+            editGroupId?.takeIf(String::isNotBlank)?.let { put("edit_group_id", it) }
+            reuseImagesFromItemId?.takeIf(String::isNotBlank)?.let { put("reuse_images_from_item_id", it) }
+            clearDraft?.let { put("clear_draft", it) }
+        }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val headers = ProtocolCompatibility.operationHeaders(clientMessageId)
+        val path = api("sessions", session.machineId, session.sessionId, "messages")
+        fastWithHeaders(path, "POST", body, headers).use {
+            if (!it.isSuccessful) throw HubFailure.from(it)
+        }
+    }
+
     /** The hub's answer to a rewind that did not happen (web `rewindFailure`); a network failure stays what it is. */
     private fun rewindFailure(failure: HubFailure): Exception = when {
         (failure.status == 404 || failure.status == 405) && failure.code != "gone" ->
-            RewindFailure(RewindFailure.Reason.HubUnsupported, cause = failure)
-        failure.status == 403 -> RewindFailure(RewindFailure.Reason.NeedsFullDevice, cause = failure)
-        failure.status != null -> RewindFailure(RewindFailure.Reason.Refused,
-            (failure.detail ?: failure.message).takeUnless { it.isBlank() || it.startsWith("HTTP ") }, failure)
+            RewindFailure(RewindFailure.Reason.HubUnsupported, cause = failure, code = failure.code)
+        failure.status == 403 -> RewindFailure(RewindFailure.Reason.NeedsFullDevice, cause = failure, code = failure.code)
+        failure.status != null -> RewindFailure(
+            RewindFailure.Reason.Refused,
+            (failure.detail ?: failure.message).takeUnless { it.isBlank() || it.startsWith("HTTP ") },
+            failure,
+            code = failure.code,
+        )
         else -> failure
     }
 
@@ -259,21 +332,137 @@ class HttpChatActions internal constructor(
         return CodexContinuationReceipt.receiptOutcome(receipt, session.machineId)
     }
 
+    override suspend fun questionReads(session: SessionKey): QuestionReadsResult<QuestionReadsSnapshot> {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        val path = api("sessions", session.machineId, session.sessionId, "question-reads")
+        return try {
+            request(path, "GET", null).use { response ->
+                if (response.code == 404 || response.code == 405) return QuestionReadsResult.Unsupported
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                val body = response.body?.string().orEmpty()
+                val obj = try {
+                    JsonCodec.parseToJsonElement(body) as? JsonObject
+                } catch (error: SerializationException) {
+                    throw HubFailure(HubError.Protocol, "invalid question-reads payload", cause = error, retryable = true)
+                } ?: throw HubFailure(HubError.Protocol, "invalid question-reads payload", retryable = true)
+                val since = (obj["since"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.takeIf(String::isNotBlank)
+                val rawIds = obj["ids"]
+                val ids = when (rawIds) {
+                    null, is JsonNull -> emptyList()
+                    is JsonArray -> rawIds.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
+                    else -> throw HubFailure(HubError.Protocol, "invalid question-reads ids", retryable = true)
+                }
+                QuestionReadsResult.Ok(QuestionReadsSnapshot(since = since, ids = ids))
+            }
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) QuestionReadsResult.Unsupported
+            else throw failure
+        }
+    }
+
+    override suspend fun markQuestionsRead(session: SessionKey, ids: List<String>): QuestionReadsResult<Unit> {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
+        if (ids.isEmpty()) return QuestionReadsResult.Ok(Unit)
+        require(ids.size <= QUESTION_READS_MAX_BATCH) { "question-reads batch exceeds $QUESTION_READS_MAX_BATCH" }
+        ids.forEach { id ->
+            require(id.isNotEmpty() && id.toByteArray(Charsets.UTF_8).size <= QUESTION_READS_MAX_ID_BYTES) {
+                "invalid question-read id"
+            }
+        }
+        val path = api("sessions", session.machineId, session.sessionId, "question-reads")
+        val body = buildJsonObject {
+            put("ids", JsonArray(ids.map(::JsonPrimitive)))
+        }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        return try {
+            request(path, "POST", body).use { response ->
+                if (response.code == 404 || response.code == 405) return QuestionReadsResult.Unsupported
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                val raw = response.body?.string().orEmpty()
+                val obj = try {
+                    JsonCodec.parseToJsonElement(raw) as? JsonObject
+                } catch (error: SerializationException) {
+                    throw HubFailure(HubError.Protocol, "invalid question-reads acknowledgement", cause = error, retryable = true)
+                }
+                if (obj?.get("ok")?.let { it as? JsonPrimitive }?.booleanOrNull != true) {
+                    throw HubFailure(HubError.Protocol, "question-reads missing acknowledgement", retryable = true)
+                }
+                QuestionReadsResult.Ok(Unit)
+            }
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) QuestionReadsResult.Unsupported
+            else throw failure
+        }
+    }
+
     override suspend fun info(session: Session): SessionInfo =
         request(api("sessions", session.machineId, session.sessionId, "info"), "GET", null).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
             JsonCodec.decodeFromString<SessionInfo>(it.body!!.string())
         }
 
-    override suspend fun completeRow(session: Session): Session? {
-        val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
-            .addQueryParameter("summary", "0").addQueryParameter("limit", "1")
-            .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId).build()
-        return request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
-            if (!it.isSuccessful) throw HubFailure.from(it)
-            JsonCodec.decodeFromString<SessionsResponse>(it.body!!.string()).sessions
-                .firstOrNull { row -> row.sessionId == session.sessionId }?.copy(machineId = session.machineId)
+    override suspend fun completeRow(session: Session): Session? = completeRow(session, includeArchived = false)
+
+    override suspend fun completeRow(session: Session, includeArchived: Boolean): Session? {
+        if (sessionsLookup()) {
+            val url = HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/sessions")
+                .addQueryParameter("summary", "0").addQueryParameter("limit", "1")
+                .addQueryParameter("machine_id", session.machineId).addQueryParameter("session_id", session.sessionId)
+                .apply {
+                    if (includeArchived && agentSessionArchives()) addQueryParameter("include_archived", "1")
+                }.build()
+            val row = try {
+                request(url.encodedPath + "?" + url.encodedQuery, "GET", null).use {
+                    if (!it.isSuccessful) throw HubFailure.from(it)
+                    JsonCodec.decodeFromString<SessionsResponse>(it.body!!.string()).sessions
+                        .firstOrNull { candidate ->
+                            candidate.sessionId == session.sessionId &&
+                                (candidate.machineId.isEmpty() || candidate.machineId == session.machineId)
+                        }?.copy(machineId = session.machineId)
+                }
+            } catch (failure: HubFailure) {
+                if (!includeArchived || !isLookupUnsupported(failure)) throw failure
+                null
+            }
+            if (row != null) return row
         }
+        if (!includeArchived) return null
+        return archivedSessionInfo(session)
+    }
+
+    private fun isLookupUnsupported(failure: HubFailure): Boolean =
+        failure.status in setOf(404, 405, 501) ||
+            failure.code in setOf("unsupported", "unsupported_feature", "not_supported")
+
+    private suspend fun archivedSessionInfo(session: Session): Session? = try {
+        request(api("sessions", session.machineId, session.sessionId, "info"), "GET", null).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            decodeArchivedSessionInfo(response.body!!.string(), session)
+        }
+    } catch (failure: HubFailure) {
+        if (failure.status in setOf(404, 405, 501)) null else throw failure
+    }
+
+    private fun decodeArchivedSessionInfo(body: String, session: Session): Session? = try {
+        val obj = JsonCodec.parseToJsonElement(body) as? JsonObject ?: return null
+        if (obj["archived"]?.jsonPrimitive?.booleanOrNull != true) return null
+        val normalized = if (obj["session_id"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+            JsonObject(obj + ("session_id" to JsonPrimitive(session.sessionId)))
+        } else {
+            obj
+        }
+        val row = JsonCodec.decodeFromJsonElement<Session>(normalized)
+        if (row.isArchivedAgent &&
+            (row.sessionId.isEmpty() || row.sessionId == session.sessionId) &&
+            (row.machineId.isEmpty() || row.machineId == session.machineId)
+        ) {
+            row.copy(machineId = session.machineId, sessionId = session.sessionId)
+        } else {
+            null
+        }
+    } catch (_: SerializationException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     override suspend fun childRows(session: Session): List<Session> = childPage(session).sessions
@@ -345,6 +534,37 @@ class HttpChatActions internal constructor(
         }
     }
 
+    override suspend fun standingAuthorizations(session: Session): StandingAuthorizationList? {
+        val manager = session.manager?.trim()?.takeIf(String::isNotEmpty)
+        val url = HttpUrl.Builder().scheme("https").host("example.com")
+            .addPathSegments("api/v1/assistant/standing-authorizations")
+            .apply { manager?.let { addQueryParameter(ManagerQuery, it) } }
+            .build()
+        val path = url.encodedQuery?.let { "${url.encodedPath}?$it" } ?: url.encodedPath
+        val headers = manager?.let { mapOf(ManagerHeader to it) } ?: emptyMap()
+        return fastWithHeaders(path, "GET", null, headers).use { response ->
+            if (response.code == 403 || response.code == 404 || response.code == 405 || response.code == 501) return null
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            val text = response.body?.string().orEmpty()
+            if (text.isBlank()) StandingAuthorizationList() else decodeStandingAuthorizations(JsonCodec.parseToJsonElement(text))
+        }
+    }
+
+    override suspend fun revokeStandingAuthorization(session: Session, id: String) {
+        require(id.isNotBlank())
+        val manager = session.manager?.trim()?.takeIf(String::isNotEmpty)
+        val url = HttpUrl.Builder().scheme("https").host("example.com")
+            .addPathSegment("api").addPathSegment("v1").addPathSegment("assistant")
+            .addPathSegment("standing-authorizations").addPathSegment(id)
+            .apply { manager?.let { addQueryParameter(ManagerQuery, it) } }
+            .build()
+        val path = url.encodedQuery?.let { "${url.encodedPath}?$it" } ?: url.encodedPath
+        val headers = manager?.let { mapOf(ManagerHeader to it) } ?: emptyMap()
+        fastWithHeaders(path, "DELETE", null, headers).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+        }
+    }
+
     override suspend fun verify(session: Session, action: ChatAction): ChatActionResult = lock.withLock {
         verifyLocked(session, uncertain[session.key to kind(action)] ?: action)
     }
@@ -413,7 +633,7 @@ internal fun modesApplied(current: Session, action: ChatAction.Modes): Boolean {
             pending.effort.orEmpty() == action.effort.orEmpty()
     }
     return (action.launcher == null || current.pendingSwitch == null) &&
-        (action.model == null || current.model.equals(action.model, ignoreCase = true)) &&
+        (action.model?.let { modelMatches(current, it) } != false) &&
         // a queued bypass restart keeps the running mode with bypassPending; cancelling it clears bypassPending
         (action.permissionMode == null ||
             (action.permissionMode == "bypassPermissions" && current.bypassPending) ||
@@ -421,5 +641,32 @@ internal fun modesApplied(current: Session, action: ChatAction.Modes): Boolean {
         (action.effort == null || current.effort == action.effort) &&
         // a queued switch went through too: the node applies it after the turn
         (action.ultracode == null || current.ultracode == action.ultracode || current.ultracodePending) &&
-        (action.dismissUltracodeLost == null || current.ultracodeLostAt == null)
+        (action.dismissUltracodeLost == null || current.ultracodeLostAt == null) &&
+        (action.serviceTier?.let { sameSpeedTier(current.serviceTier, it) } != false)
+}
+
+private fun parseModesApplied(body: String?): String? {
+    val text = body?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val obj = runCatching { JsonCodec.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+    return (obj["applied"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+}
+
+private fun modelMatches(current: Session, requested: String): Boolean {
+    if (requested.equals("default", ignoreCase = true)) {
+        return current.requestedModel == "" || current.model.equals(requested, ignoreCase = true)
+    }
+    return current.requestedModel.equals(requested, ignoreCase = true) ||
+        current.model.equals(requested, ignoreCase = true)
+}
+
+private fun canonicalSpeedTier(tier: String?): String = when (tier?.trim()?.lowercase()) {
+    "default" -> "standard"
+    "priority" -> "fast"
+    else -> tier?.trim()?.lowercase().orEmpty()
+}
+
+private fun sameSpeedTier(current: String?, requested: String): Boolean {
+    val want = canonicalSpeedTier(requested)
+    val got = canonicalSpeedTier(current)
+    return got == want || (want == "standard" && got.isEmpty())
 }

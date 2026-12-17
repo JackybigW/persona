@@ -1,24 +1,55 @@
 {
   "name": "ask_escalate",
-  "description": "Hand the cards a task's agents wait on to the user, when a 督办 message gave them to you first and only the user can decide: a form or secret; an approval that sends or replies in their name, spends money or deletes; a question that is irreversible, seen by others, changes the goal or contradicts a decision made on the task. Other permissions and plans are yours (interaction_answer); no card reaches the user on a timeout. Every card of the task the user has not been told of goes to them at once, as one reminder (with push grading on it pushes only for why_owner or p0), with your reason and recommendation; their answers go to the agents and are kept as the task's decisions. Only the task's supervisor and main can; main is told of a leader's escalation, so don't ask the user again.",
+  "description": "Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one of todo_id or interaction_id. Ordinary owner decisions need recommend, prior_decision and new_context; personal action, secret and form cards are exempt. Do not ask twice.",
   "input_schema": {
     "type": "object",
     "required": [
-      "todo_id",
       "reason"
     ],
     "properties": {
+      "links": {
+        "type": "array",
+        "maxItems": 4,
+        "items": {
+          "type": "object",
+          "required": [
+            "label",
+            "url"
+          ],
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "link": {
+        "type": "string"
+      },
       "todo_id": {
-        "type": "string",
-        "description": "the task's todo id (todo_…), from the 督办 message"
+        "type": "string"
+      },
+      "interaction_id": {
+        "type": "string"
       },
       "reason": {
         "type": "string",
-        "description": "in a sentence, in the user's language: what they are to decide and why it is theirs"
+        "description": "what the user must decide and why, in their language"
       },
       "recommend": {
         "type": "string",
-        "description": "the option you recommend, in a line (an option's label when there is one)"
+        "description": "recommended choice"
+      },
+      "prior_decision": {
+        "type": "string",
+        "description": "earlier owner position and date, or \"none\""
+      },
+      "new_context": {
+        "type": "string",
+        "description": "what changed or why the prior decision does not cover this"
       },
       "why_owner": {
         "type": "string",
@@ -29,11 +60,11 @@
           "acceptance",
           "only_owner_knows"
         ],
-        "description": "why only the user can decide it. In the user's push grading only irreversible, visible_to_others and only_owner_knows push to their phone; the rest wait in their Needs you list and briefing"
+        "description": "with push grading, irreversible, visible_to_others and only_owner_knows push; others wait in Needs you"
       },
       "p0": {
         "type": "boolean",
-        "description": "true: the user must do or decide this themselves now, so it pushes even in push grading whatever why_owner says"
+        "description": "true if the user must act now; pushes even with push grading"
       }
     }
   }

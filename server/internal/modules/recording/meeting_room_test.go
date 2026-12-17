@@ -14,6 +14,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// The room's CLAUDE.md calls the assistant by the name the owner gave it (Hello.AssistantName).
+func TestMeetingRoomUsesTheAssistantsName(t *testing.T) {
+	r := newRoomFixture(t)
+	r.f.mu.Lock()
+	r.f.hello.AssistantName = "Nova"
+	r.f.mu.Unlock()
+	r.upload(meetingRec, 1, map[string]any{"room": map[string]any{"attendance": "off"}, "attendance": "participant", "title": "Design review"})
+	r.roomUp(meetingRec, "participant")
+	if len(r.prepared) != 1 {
+		t.Fatalf("prepared %v", r.prepared)
+	}
+	if md, _ := r.prepared[0]["claude_md"].(string); !strings.Contains(md, "# Nova in a meeting\n\nYou are Nova, the assistant of") {
+		t.Fatalf("the room's CLAUDE.md does not name the assistant:\n%s", md)
+	}
+}
+
 // The room starts once the role is not off, after the upload answered: in its own directory with the meeting
 // CLAUDE.md, under the session id derived from the recording, as a guest of kind meeting with the meeting tools,
 // its first message the meeting header (message source meeting); it is a guest and an origin meeting, titled
@@ -43,7 +59,7 @@ func TestMeetingRoomStarts(t *testing.T) {
 	start := sends[0]
 	guest, _ := start["guest"].(map[string]any)
 	text, _ := start["text"].(string)
-	if start["new_session_id"] != sid || start["client_msg_id"] != "meeting-"+meetingRec || guest["kind"] != "meeting" || len(guest["tools"].([]any)) != 5 || start["is_main"] != false ||
+	if start["new_session_id"] != sid || start["client_msg_id"] != "meeting-"+meetingRec || guest["kind"] != "meeting" || len(guest["tools"].([]any)) != meetingRoomLegacyMaxTools || start["is_main"] != false ||
 		start["config_dir"] != meetingProfile || !strings.Contains(text, "Title: Design review") || !strings.Contains(text, `"kind":"meeting"`) || !strings.Contains(text, "Role: participant") {
 		t.Fatalf("start %v", start)
 	}
@@ -246,11 +262,15 @@ func TestMeetingRoomDeleted(t *testing.T) {
 	r.upload(meetingRec, 2, map[string]any{"room": map[string]any{"attendance": "listener"}, "complete": true,
 		"ended_at": time.Now().UTC().Format(time.RFC3339), "segments": []map[string]any{{"start": 0, "end": 9, "text": "We keep the cap"}}})
 	r.minutesFor(meetingRec, `{"title":"Design review","decisions":[{"text":"Keep the cap","line":1}]}`)
-	e.PruneRecordings(time.Now().AddDate(0, 0, 30))
-	if rec, _ := e.Store.Recording(meetingRec); rec == nil || !rec.Trimmed() {
+	e.trim(meetingRec)
+	if rec, _ := e.Recording(meetingRec); rec == nil || !rec.Trimmed() {
 		t.Fatal("not trimmed")
 	}
-	r.s.meetingRoomsSweep(context.Background(), e)
+	r.s.RoomsSweep(t.Context(), recordingwire.NoProvider{})
+	if len(deletes) != 0 {
+		t.Fatalf("sweep without a writable provider deleted rooms: %v", deletes)
+	}
+	r.s.RoomsSweep(context.Background(), e.RecordingProvider())
 	if len(deletes) != 1 || deletes[0]["session_id"] != sid || deletes[0]["dir"] != meetingRoomDir+"/"+meetingRec {
 		t.Fatalf("deletes %v", deletes)
 	}
@@ -258,7 +278,7 @@ func TestMeetingRoomDeleted(t *testing.T) {
 		t.Fatalf("a node too old: %+v", m.Room)
 	}
 	fail = nil
-	r.s.meetingRoomsSweep(context.Background(), e)
+	r.s.RoomsSweep(context.Background(), e.RecordingProvider())
 	if m := r.meeting(meetingRec); m.Room.State != recordingwire.RoomDeleted || m.Room.SessionID != "" {
 		t.Fatalf("deleted: %+v", m.Room)
 	}
@@ -455,6 +475,19 @@ func TestMeetingRoomAskResumes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// A read-only reopen shows the interruption without resuming the turn or settling it on disk.
+	r.f.mu.Lock()
+	r.f.hello.KB = &KBSettings{ReadOnly: true}
+	r.f.mu.Unlock()
+	if asks := r.asksOf(meetingRec); len(asks) != 1 || asks[0]["error"] != askInterrupted {
+		t.Fatalf("read-only view: %v", asks)
+	}
+	if l, _, err := writersOf(r.engine()).LiveRead(meetingRec); err != nil || len(l.Asks) != 1 || l.Asks[0].State != askPending {
+		t.Fatalf("read-only log: %+v, %v", l.Asks, err)
+	}
+	r.f.mu.Lock()
+	r.f.hello.KB = &KBSettings{}
+	r.f.mu.Unlock()
 	r.asksOf(meetingRec) // a read takes it up
 	r.idle()
 	asks := r.asksOf(meetingRec)
@@ -484,7 +517,7 @@ func TestMeetingRoomAskResumesForTheFeeder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	r.s.attendResume(r.engine())
+	r.s.AttendResume(r.engine().RecordingProvider())
 	r.do("POST", livePath(meetingRec), "", `{"from":0,"segments":[{"start":10,"end":14,"text":"Ada: we keep the cap."}]}`, http.StatusOK)
 	sends := len(r.sends())
 	r.look(meetingRec)
@@ -520,15 +553,6 @@ func TestMeetingLiveParts(t *testing.T) {
 		defer r.f.mu.Unlock()
 		return slices.Contains(r.f.events, "meeting_live")
 	})
-	d, err := r.engine().Get(recordingwire.KindRecording, meetingRec, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var meta map[string]any
-	_ = json.Unmarshal(d.Meta, &meta)
-	if meta["private"] != true || meta["attendance"] != "listener" || meta["room"].(map[string]any)["state"] != "ready" || meta["revs"] != nil {
-		t.Fatalf("detail.meta %v", meta)
-	}
 }
 
 // PUT …/private: the contract's errors in order; a note is not_meeting.
@@ -553,4 +577,85 @@ func TestMeetingPrivateRoute(t *testing.T) {
 	}
 	r.do("DELETE", "/api/v1/recordings/"+meetingRec, "", nil, http.StatusOK)
 	wantCode(t, r.do("PUT", p, "", map[string]any{"private": false}, http.StatusGone), codeRecordingDeleted)
+}
+
+// GuestIsolation runtime (#20011): when DeviceAssistantSend returns a runtime-prefixed session_id with
+// guest_runtime=true, roomCreate adopts that session_id and mirrors room ownership onto it; a mismatched session_id
+// without guest_runtime=true still fails with node_too_old.
+func TestMeetingRoomAdoptsGuestRuntimeSessionID(t *testing.T) {
+	t.Run("guest_runtime=true adopts runtime session_id", func(t *testing.T) {
+		r := newRoomFixture(t)
+		const runtimeSID = "agy-room-99"
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantSend] = func(string, json.RawMessage) (any, error) {
+			return map[string]any{"session_id": runtimeSID, "guest_runtime": true}, nil
+		}
+		r.f.mu.Unlock()
+		got := r.roomUp(meetingRec, "listener")
+		if got != runtimeSID {
+			t.Fatalf("room session_id = %q, want %q", got, runtimeSID)
+		}
+		if rec, ok, err := r.s.roomOf(context.Background(), "server", runtimeSID); err != nil || !ok || rec != meetingRec {
+			t.Fatalf("roomOf(%s) = (%s, %v, %v), want %s", runtimeSID, rec, ok, err, meetingRec)
+		}
+		if !r.s.isRoom(runtimeSID) {
+			t.Fatalf("isRoom(%s) = false, want true", runtimeSID)
+		}
+		placeholder := meetingSessionID(meetingRec, partRoom)
+		if rec, ok, err := r.s.roomOf(context.Background(), "server", placeholder); err != nil || !ok || rec != meetingRec {
+			t.Fatalf("roomOf(placeholder %s) = (%s, %v, %v), want %s", placeholder, rec, ok, err, meetingRec)
+		}
+
+		// A retention sweep while the room is live MUST NOT treat the deterministic placeholder sid as an orphan
+		// or delete the live room directory.
+		var deleted []string
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantGuestDelete] = func(_ string, raw json.RawMessage) (any, error) {
+			var p struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			deleted = append(deleted, p.SessionID)
+			return map[string]any{"deleted": true}, nil
+		}
+		r.f.mu.Unlock()
+		r.s.RoomsSweep(context.Background(), r.engine().RecordingProvider())
+		if len(deleted) != 0 {
+			t.Fatalf("RoomsSweep deleted live guest-runtime room sessions: %v", deleted)
+		}
+		if origins := r.s.originsOf(context.Background(), OriginMeeting); len(origins) != 1 || origins[0].session != runtimeSID {
+			t.Fatalf("originsOf(OriginMeeting) = %+v, want only %s", origins, runtimeSID)
+		}
+		if m := r.meeting(meetingRec); m.Room == nil || m.Room.State != recordingwire.RoomReady || m.Room.SessionID != runtimeSID {
+			t.Fatalf("live room after sweep = %+v, want ready/%s", m.Room, runtimeSID)
+		}
+
+		// Deleting the room cleans up both the adopted runtime session and the deterministic placeholder guest mapping.
+		if !r.s.roomDelete(context.Background(), writersOf(r.engine()), meetingRec, "server", runtimeSID) {
+			t.Fatal("roomDelete returned false")
+		}
+		if !slices.Equal(deleted, []string{runtimeSID}) {
+			t.Fatalf("deleted sessions = %v, want [%s]", deleted, runtimeSID)
+		}
+		if _, ok, _ := r.s.roomOf(context.Background(), "server", runtimeSID); ok {
+			t.Fatalf("roomOf(%s) still registered after roomDelete", runtimeSID)
+		}
+		if _, ok, _ := r.s.roomOf(context.Background(), "server", placeholder); ok {
+			t.Fatalf("roomOf(placeholder %s) still registered after roomDelete", placeholder)
+		}
+	})
+
+	t.Run("mismatched session_id without guest_runtime stays node_too_old", func(t *testing.T) {
+		r := newRoomFixture(t)
+		r.f.mu.Lock()
+		r.f.nodes[DeviceAssistantSend] = func(string, json.RawMessage) (any, error) {
+			return map[string]any{"session_id": "other-session-id"}, nil
+		}
+		r.f.mu.Unlock()
+		r.upload(meetingRec, 1, map[string]any{"room": map[string]any{"attendance": "listener"}, "title": "Old node test"})
+		r.look(meetingRec)
+		if m := r.meeting(meetingRec); m.Room == nil || m.Room.State != recordingwire.RoomUnavailable || m.Room.Problem != recordingwire.RoomNodeTooOld {
+			t.Fatalf("room = %+v, want unavailable/node_too_old", m.Room)
+		}
+	})
 }

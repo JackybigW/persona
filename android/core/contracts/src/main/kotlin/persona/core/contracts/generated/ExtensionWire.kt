@@ -7,6 +7,8 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -44,16 +46,29 @@ data class ExtensionManifest(
      */
     val icon: String? = null,
     /**
+     * Open category ids for the capability catalog, in primary-first order. Omit to classify by contributions.
+     */
+    val categories: List<String>? = null,
+    /**
      * What the market shows and searches (docs "Extension market"): at most 16, each 1 to 24 characters. Packages and
      * indexes carry the manifest without them (hubs before tags refuse an unknown field); the index entry carries
      * them instead.
      */
     val tags: List<String>? = null,
+    /**
+     * Client platforms this extension's UI supports. Omitted means all platforms.
+     */
+    val clients: List<String>? = null,
     val engines: ExtensionEngines? = null,
     val runtime: ExtensionRuntime? = null,
     val node: ExtensionNodeRuntime? = null,
     @SerialName("activation_events") val activationEvents: List<String>? = null,
     val contributes: ExtensionContributes? = null,
+    /**
+     * Extension-local scopes for conversation intents. IDs must be unique; UI and quick prompt references must belong
+     * to this installation.
+     */
+    @SerialName("conversation_scopes") val conversationScopes: List<ExtensionConversationScope>? = null,
     /**
      * Contributions ("<point>/<id>") that start switched off: at install, and at an upgrade the ones the version
      * before did not have (docs "Contribution switches"). Not a connector or a channel bound to one (their switch is
@@ -77,6 +92,7 @@ data class ExtensionManifest(
      */
     val configuration: JsonElement? = null,
     val secrets: List<ExtensionSecretSpec>? = null,
+    @SerialName("setup_guide") val setupGuide: ExtensionSetupGuideSpec? = null,
     /**
      * The program checks a change of its settings or secrets before the hub saves it (settings.check).
      */
@@ -174,6 +190,45 @@ data class ExtensionToolNPM(
 )
 
 /**
+ * A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned localhost
+ * HTTP callback). A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionAuthModeSerializer::class)
+sealed interface ExtensionAuthMode {
+    val raw: String
+
+    data object Steps : ExtensionAuthMode { override val raw: String = "steps" }
+    data object LoopbackOauth : ExtensionAuthMode { override val raw: String = "loopback_oauth" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAuthMode
+
+    companion object {
+        val ALL: List<ExtensionAuthMode> = listOf(ExtensionAuthMode.Steps, ExtensionAuthMode.LoopbackOauth)
+
+        fun of(raw: String): ExtensionAuthMode = when (raw) {
+            "steps" -> ExtensionAuthMode.Steps
+            "loopback_oauth" -> ExtensionAuthMode.LoopbackOauth
+            else -> ExtensionAuthMode.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAuthModeSerializer : KSerializer<ExtensionAuthMode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAuthMode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAuthMode {
+        val raw = decoder.decodeString()
+        val value = ExtensionAuthMode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAuthMode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * The extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in (auth)").
  */
 @Serializable
@@ -185,6 +240,10 @@ data class ExtensionAuthSpec(
      * do leave it out of its pages.
      */
     val page: String? = null,
+    /**
+     * Sign-in flows the extension supports; absent means ["steps"].
+     */
+    val flows: List<ExtensionAuthMode>? = null,
 )
 
 /**
@@ -342,6 +401,11 @@ data class ExtensionSecretSpec(
     val name: String = "",
     val title: String = "",
     val description: String? = null,
+    /**
+     * Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+     * omission.
+     */
+    val section: String? = null,
     val required: Boolean? = null,
     /**
      * last4: once set, the settings show its last four characters.
@@ -350,10 +414,32 @@ data class ExtensionSecretSpec(
 )
 
 /**
+ * Plain-text instructions for setting up the extension, in the order its author declares.
+ */
+@Serializable
+data class ExtensionSetupGuideSpec(
+    val title: String = "",
+    val summary: String? = null,
+    val steps: List<ExtensionSetupGuideStep> = emptyList(),
+)
+
+@Serializable
+data class ExtensionSetupGuideStep(
+    val title: String = "",
+    val description: String? = null,
+    /**
+     * An absolute HTTPS link with a host and no credentials, whitespace, or backslashes.
+     */
+    val url: String? = null,
+    @SerialName("link_label") val linkLabel: String? = null,
+)
+
+/**
  * A closed vocabulary: a permission the hub does not know fails the install.
  */
 @Serializable
 data class ExtensionPermissions(
+    val browser: ExtensionBrowserPermission? = null,
     val network: List<String>? = null,
     /**
      * The old way: the hub's full token. With hub scopes, the scopes win.
@@ -385,17 +471,42 @@ data class ExtensionPermissions(
      */
     @SerialName("routine_facts") val routineFacts: Boolean? = null,
     /**
+     * The manager asks this extension over its local HTTP socket to stream decoded meeting audio into the meeting
+     * recording capture port, and supplies per-meeting endpoints when requested. Needed by contributes.meeting_audio.
+     */
+    @SerialName("meeting_audio") val meetingAudio: Boolean? = null,
+    /**
      * It receives the error and crash reports of the hub and the user's devices, scrubbed (no message text, tokens,
      * user names, machine names or IP addresses). Needed by contributes.error_reports.
      */
     @SerialName("error_reports") val errorReports: Boolean? = null,
     val storage: ExtensionStoragePermission? = null,
+    val secrets: ExtensionSecretsPermission? = null,
     /**
      * It is handed the authorization links the user's Agents stop at (only links its contributes.auth_relay names,
      * printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
      * contributes.auth_relay.
      */
     @SerialName("auth_relay") val authRelay: Boolean? = null,
+)
+
+/**
+ * Sites the extension may open with browser.run. Exact HTTPS origins only: no user information, path, query, fragment
+ * or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and the default port 443.
+ * This does not grant network access to the extension's own program.
+ */
+@Serializable
+data class ExtensionBrowserPermission(
+    val sites: List<String> = emptyList(),
+)
+
+/**
+ * Read, write and delete only these exact installation-owned secret names. No wildcards, user-supplied credentials or
+ * business storage access.
+ */
+@Serializable
+data class ExtensionSecretsPermission(
+    val keys: List<String> = emptyList(),
 )
 
 /**
@@ -419,6 +530,7 @@ data class ExtensionContributes(
     val connectors: List<ExtensionConnectorItem>? = null,
     val voice: List<ExtensionNamedItem>? = null,
     val transcription: List<ExtensionNamedItem>? = null,
+    @SerialName("meeting_audio") val meetingAudio: List<ExtensionMeetingAudioItem>? = null,
     val speech: List<ExtensionNamedItem>? = null,
     val computer: List<ExtensionNamedItem>? = null,
     val browser: List<ExtensionNamedItem>? = null,
@@ -426,9 +538,12 @@ data class ExtensionContributes(
     val quota: List<ExtensionQuotaItem>? = null,
     val usage: List<ExtensionUsageItem>? = null,
     val providers: List<ExtensionProviderItem>? = null,
+    @SerialName("model_channels") val modelChannels: List<ExtensionModelChannelItem>? = null,
     val api: List<ExtensionAPIItem>? = null,
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
+    @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
+    @SerialName("prompt_sections") val promptSections: List<ExtensionPromptSectionItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -443,12 +558,22 @@ data class ExtensionContributes(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    val schedules: List<ExtensionScheduleItem>? = null,
+    @SerialName("notification_categories") val notificationCategories: List<ExtensionNotificationCategoryItem>? = null,
+    @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
+    @SerialName("lark_token_providers") val larkTokenProviders: List<ExtensionLarkTokenProviderItem>? = null,
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
+    @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
+    @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
+    @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
+    @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
+    @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
+    @SerialName("terminal_sessions") val terminalSessions: List<ExtensionTerminalSessionItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
     /** Extra keys stay at this object's level on the wire; declared fields always win. */
     val additionalProperties: Map<String, JsonElement> = emptyMap(),
@@ -459,6 +584,7 @@ private data class ExtensionContributesKnown(
     val connectors: List<ExtensionConnectorItem>? = null,
     val voice: List<ExtensionNamedItem>? = null,
     val transcription: List<ExtensionNamedItem>? = null,
+    @SerialName("meeting_audio") val meetingAudio: List<ExtensionMeetingAudioItem>? = null,
     val speech: List<ExtensionNamedItem>? = null,
     val computer: List<ExtensionNamedItem>? = null,
     val browser: List<ExtensionNamedItem>? = null,
@@ -466,9 +592,12 @@ private data class ExtensionContributesKnown(
     val quota: List<ExtensionQuotaItem>? = null,
     val usage: List<ExtensionUsageItem>? = null,
     val providers: List<ExtensionProviderItem>? = null,
+    @SerialName("model_channels") val modelChannels: List<ExtensionModelChannelItem>? = null,
     val api: List<ExtensionAPIItem>? = null,
     val assistant: List<ExtensionAssistantItem>? = null,
     @SerialName("mcp_servers") val mcpServers: List<ExtensionMCPServerItem>? = null,
+    @SerialName("mcp_tools") val mcpTools: List<ExtensionMCPToolItem>? = null,
+    @SerialName("prompt_sections") val promptSections: List<ExtensionPromptSectionItem>? = null,
     val ui: List<ExtensionUIItem>? = null,
     @SerialName("track_kinds") val trackKinds: List<ExtensionTrackKindItem>? = null,
     @SerialName("agent_sources") val agentSources: List<ExtensionAgentSourceItem>? = null,
@@ -483,18 +612,28 @@ private data class ExtensionContributesKnown(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    val schedules: List<ExtensionScheduleItem>? = null,
+    @SerialName("notification_categories") val notificationCategories: List<ExtensionNotificationCategoryItem>? = null,
+    @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
+    @SerialName("lark_token_providers") val larkTokenProviders: List<ExtensionLarkTokenProviderItem>? = null,
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
+    @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
+    @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
+    @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
+    @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
+    @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
+    @SerialName("terminal_sessions") val terminalSessions: List<ExtensionTerminalSessionItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
 )
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "error_reports", "auth_relay", "secret_providers", "repository_providers", "memory_sources", "disk_offload", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -506,6 +645,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             connectors = fields.connectors,
             voice = fields.voice,
             transcription = fields.transcription,
+            meetingAudio = fields.meetingAudio,
             speech = fields.speech,
             computer = fields.computer,
             browser = fields.browser,
@@ -513,9 +653,12 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             quota = fields.quota,
             usage = fields.usage,
             providers = fields.providers,
+            modelChannels = fields.modelChannels,
             api = fields.api,
             assistant = fields.assistant,
             mcpServers = fields.mcpServers,
+            mcpTools = fields.mcpTools,
+            promptSections = fields.promptSections,
             ui = fields.ui,
             trackKinds = fields.trackKinds,
             agentSources = fields.agentSources,
@@ -530,12 +673,22 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = fields.agentFilters,
             tunnels = fields.tunnels,
             routineFacts = fields.routineFacts,
+            schedules = fields.schedules,
+            notificationCategories = fields.notificationCategories,
+            inboxScopes = fields.inboxScopes,
             errorReports = fields.errorReports,
             authRelay = fields.authRelay,
             secretProviders = fields.secretProviders,
+            larkTokenProviders = fields.larkTokenProviders,
             repositoryProviders = fields.repositoryProviders,
+            textLookup = fields.textLookup,
             memorySources = fields.memorySources,
             diskOffload = fields.diskOffload,
+            webShells = fields.webShells,
+            webSurfaces = fields.webSurfaces,
+            cloudHosts = fields.cloudHosts,
+            codeIntelligence = fields.codeIntelligence,
+            terminalSessions = fields.terminalSessions,
             messaging = fields.messaging,
             additionalProperties = obj.filterKeys { it !in keys },
         )
@@ -547,6 +700,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             connectors = value.connectors,
             voice = value.voice,
             transcription = value.transcription,
+            meetingAudio = value.meetingAudio,
             speech = value.speech,
             computer = value.computer,
             browser = value.browser,
@@ -554,9 +708,12 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             quota = value.quota,
             usage = value.usage,
             providers = value.providers,
+            modelChannels = value.modelChannels,
             api = value.api,
             assistant = value.assistant,
             mcpServers = value.mcpServers,
+            mcpTools = value.mcpTools,
+            promptSections = value.promptSections,
             ui = value.ui,
             trackKinds = value.trackKinds,
             agentSources = value.agentSources,
@@ -571,12 +728,22 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = value.agentFilters,
             tunnels = value.tunnels,
             routineFacts = value.routineFacts,
+            schedules = value.schedules,
+            notificationCategories = value.notificationCategories,
+            inboxScopes = value.inboxScopes,
             errorReports = value.errorReports,
             authRelay = value.authRelay,
             secretProviders = value.secretProviders,
+            larkTokenProviders = value.larkTokenProviders,
             repositoryProviders = value.repositoryProviders,
+            textLookup = value.textLookup,
             memorySources = value.memorySources,
             diskOffload = value.diskOffload,
+            webShells = value.webShells,
+            webSurfaces = value.webSurfaces,
+            cloudHosts = value.cloudHosts,
+            codeIntelligence = value.codeIntelligence,
+            terminalSessions = value.terminalSessions,
             messaging = value.messaging,
         )
         val obj = output.json.encodeToJsonElement(known, fields) as JsonObject
@@ -602,6 +769,73 @@ data class ExtensionSkillItem(
      */
     val dir: String = "",
     val source: String? = null,
+    /**
+     * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+     * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the
+     * skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+     */
+    val programs: Map<String, Map<String, String>>? = null,
+    /**
+     * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+     * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+     * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+     * data. Hubs before it refuse the manifest.
+     */
+    val agents: Boolean? = null,
+)
+
+/**
+ * Identifies one web_shells contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWebShellID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A static Web/Desktop frontend bundle (docs "Web shells", #15396): a package directory containing index.html and
+ * static assets, served on the hub origin only when the user explicitly selects it, with a guaranteed ?shell=builtin
+ * fallback.
+ */
+@Serializable
+data class ExtensionWebShellItem(
+    val id: ExtensionWebShellID = ExtensionWebShellID(""),
+    /**
+     * Display name shown in Settings › Appearance.
+     */
+    val name: String = "",
+    /**
+     * Short summary of the layout or workflow this shell provides.
+     */
+    val description: String? = null,
+    /**
+     * Directory inside the package containing index.html and static assets.
+     */
+    val dir: String = "",
+)
+
+/**
+ * Identifies one web_surfaces contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWebSurfaceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A read-only Web surface for the credential-free HTML runtime. Settings v2 must be enabled on the owning manager.
+ */
+@Serializable
+data class ExtensionWebSurfaceItem(
+    val id: ExtensionWebSurfaceID = ExtensionWebSurfaceID(""),
+    val name: String = "",
+    val description: String? = null,
+    /**
+     * A package-relative directory of local files, including index.html.
+     */
+    val dir: String = "",
 )
 
 /**
@@ -673,8 +907,8 @@ data class ExtensionThemeColors(
 )
 
 /**
- * A theme (Theme Color): the design system's role colors for light and dark; the apps check the contrast and do not
- * offer one that fails.
+ * A theme with role colors for light and dark. Themes declaring static content tokens are offered only in Settings
+ * v2.
  */
 @Serializable
 data class ExtensionThemeItem(
@@ -682,7 +916,105 @@ data class ExtensionThemeItem(
     val name: String = "",
     val light: ExtensionThemeColors = ExtensionThemeColors(),
     val dark: ExtensionThemeColors = ExtensionThemeColors(),
+    val tokens: ExtensionThemeTokens? = null,
 )
+
+/**
+ * Settings v2 tokens for ordinary content and message bubbles. Persona owns the appearance and placement of approval
+ * cards, identity chrome, and recovery controls.
+ */
+@Serializable
+data class ExtensionThemeTokens(
+    val colors: ExtensionThemeTokenColors? = null,
+    val radii: ExtensionThemeTokenRadii? = null,
+    val shadow: String? = null,
+    @SerialName("border_strength") val borderStrength: String? = null,
+    val density: String? = null,
+    val typography: String? = null,
+    @SerialName("bubble_style") val bubbleStyle: String? = null,
+)
+
+@Serializable
+data class ExtensionThemeTokenColors(
+    val light: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette(),
+    val dark: ExtensionThemeTokenPalette = ExtensionThemeTokenPalette(),
+)
+
+@Serializable
+data class ExtensionThemeTokenPalette(
+    val content: ExtensionThemeTextSurface = ExtensionThemeTextSurface(),
+    val bubble: ExtensionThemeTextSurface? = null,
+)
+
+/**
+ * An opaque surface and its text colors. The hub requires each text color to have at least 4.5:1 contrast against
+ * this surface.
+ */
+@Serializable
+data class ExtensionThemeTextSurface(
+    val surface: String = "",
+    val text: String = "",
+    @SerialName("muted_text") val mutedText: String? = null,
+)
+
+/**
+ * Panel and message-bubble corner radii in logical pixels.
+ */
+@Serializable
+data class ExtensionThemeTokenRadii(
+    val panel: Int = 0,
+    val bubble: Int = 0,
+)
+
+/**
+ * Values of ThemeShadow.
+ */
+object ExtensionThemeShadow {
+    const val NONE = "none"
+    const val SUBTLE = "subtle"
+    const val RAISED = "raised"
+    val ALL = listOf("none", "subtle", "raised")
+}
+
+/**
+ * Values of ThemeBorderStrength.
+ */
+object ExtensionThemeBorderStrength {
+    const val SUBTLE = "subtle"
+    const val STANDARD = "standard"
+    const val STRONG = "strong"
+    val ALL = listOf("subtle", "standard", "strong")
+}
+
+/**
+ * Values of ThemeDensity.
+ */
+object ExtensionThemeDensity {
+    const val COMPACT = "compact"
+    const val COMFORTABLE = "comfortable"
+    const val SPACIOUS = "spacious"
+    val ALL = listOf("compact", "comfortable", "spacious")
+}
+
+/**
+ * Values of ThemeTypography.
+ */
+object ExtensionThemeTypography {
+    const val SYSTEM = "system"
+    const val SANS = "sans"
+    const val SERIF = "serif"
+    val ALL = listOf("system", "sans", "serif")
+}
+
+/**
+ * Values of ThemeBubbleStyle.
+ */
+object ExtensionThemeBubbleStyle {
+    const val FILLED = "filled"
+    const val OUTLINED = "outlined"
+    const val PLAIN = "plain"
+    val ALL = listOf("filled", "outlined", "plain")
+}
 
 /**
  * The look every app draws itself: Mochi (the default).
@@ -882,6 +1214,76 @@ data class ExtensionSecretProviderItem(
 )
 
 /**
+ * Access tokens for the user's Feishu / Lark apps, supplied instead of the app secret: when an app's token source is
+ * this contribution, the manager calls lark_tokens.tenant, lark_tokens.user and lark_tokens.endpoint
+ * (protocol.schema.json) for that app and the hub never reads or sends its secret. The install's permission summary
+ * says that Persona gives it the authorization codes and refresh tokens of the accounts the user connects; a kind
+ * added on upgrade asks again. Needs the program to speak the protocol.
+ */
+@Serializable
+data class ExtensionLarkTokenProviderItem(
+    val id: ExtensionLarkTokenContributionID = ExtensionLarkTokenContributionID(""),
+    /**
+     * Whose tokens these are, in a few words: the bot's settings list it by this name.
+     */
+    val name: String = "",
+    /**
+     * The clouds whose apps it supplies tokens for: feishu (Feishu and private deployments) and lark (Lark).
+     */
+    val kinds: List<ExtensionLarkTokenKind> = emptyList(),
+)
+
+/**
+ * Identifies one lark_token_providers contribution within its extension; a setting names it <extension
+ * id>/<contribution id>. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionLarkTokenContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A cloud a lark_token_providers contribution supplies tokens for: feishu (Feishu, and an app on a private
+ * deployment) or lark (Lark). A value this app does not know decodes to Unknown with the raw value, and encodes back
+ * as it came.
+ */
+@Serializable(with = ExtensionLarkTokenKindSerializer::class)
+sealed interface ExtensionLarkTokenKind {
+    val raw: String
+
+    data object Feishu : ExtensionLarkTokenKind { override val raw: String = "feishu" }
+    data object Lark : ExtensionLarkTokenKind { override val raw: String = "lark" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionLarkTokenKind
+
+    companion object {
+        val ALL: List<ExtensionLarkTokenKind> = listOf(ExtensionLarkTokenKind.Feishu, ExtensionLarkTokenKind.Lark)
+
+        fun of(raw: String): ExtensionLarkTokenKind = when (raw) {
+            "feishu" -> ExtensionLarkTokenKind.Feishu
+            "lark" -> ExtensionLarkTokenKind.Lark
+            else -> ExtensionLarkTokenKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionLarkTokenKindSerializer : KSerializer<ExtensionLarkTokenKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionLarkTokenKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionLarkTokenKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionLarkTokenKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionLarkTokenKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * A code-hosting source on the exact hosts it names, for the repository catalog and a to-do's repositories and links
  * there: the manager asks the program (repo.parse, repo.check, repo.link, repo.describe; repository.schema.json) and
  * re-checks every answer. Needs the program to speak the protocol. A host another installed extension claims, on or
@@ -913,6 +1315,118 @@ data class ExtensionRepositoryProviderItem(
 )
 
 /**
+ * Identifies one text_lookup dictionary within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionTextLookupContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A dictionary the apps ask for the meaning of a word the user taps (text_lookup.state, text_lookup.lookup,
+ * text_lookup.save, text_lookup.remove). Needs the program to speak the protocol. Only English (languages ["en"]) for
+ * now.
+ */
+@Serializable
+data class ExtensionTextLookupItem(
+    val id: ExtensionTextLookupContributionID = ExtensionTextLookupContributionID(""),
+    /**
+     * What the dictionary is called, in a few words.
+     */
+    val name: String? = null,
+    /**
+     * The languages it looks up. Only "en" is accepted for now; omitted means ["en"].
+     */
+    val languages: List<String>? = null,
+)
+
+/**
+ * Identifies one code_intelligence provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCodeIntelligenceContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A question a code_intelligence provider answers about a file the built-in file viewer shows: definition,
+ * implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy are reserved:
+ * a manifest may name them, the manager does not ask for them yet. A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCodeIntelCapabilitySerializer::class)
+sealed interface ExtensionCodeIntelCapability {
+    val raw: String
+
+    data object Definition : ExtensionCodeIntelCapability { override val raw: String = "definition" }
+    data object Implementation : ExtensionCodeIntelCapability { override val raw: String = "implementation" }
+    data object References : ExtensionCodeIntelCapability { override val raw: String = "references" }
+    data object Hover : ExtensionCodeIntelCapability { override val raw: String = "hover" }
+    data object Symbols : ExtensionCodeIntelCapability { override val raw: String = "symbols" }
+    data object WorkspaceSymbols : ExtensionCodeIntelCapability { override val raw: String = "workspace_symbols" }
+    data object CallHierarchy : ExtensionCodeIntelCapability { override val raw: String = "call_hierarchy" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCodeIntelCapability
+
+    companion object {
+        val ALL: List<ExtensionCodeIntelCapability> = listOf(ExtensionCodeIntelCapability.Definition, ExtensionCodeIntelCapability.Implementation, ExtensionCodeIntelCapability.References, ExtensionCodeIntelCapability.Hover, ExtensionCodeIntelCapability.Symbols, ExtensionCodeIntelCapability.WorkspaceSymbols, ExtensionCodeIntelCapability.CallHierarchy)
+
+        fun of(raw: String): ExtensionCodeIntelCapability = when (raw) {
+            "definition" -> ExtensionCodeIntelCapability.Definition
+            "implementation" -> ExtensionCodeIntelCapability.Implementation
+            "references" -> ExtensionCodeIntelCapability.References
+            "hover" -> ExtensionCodeIntelCapability.Hover
+            "symbols" -> ExtensionCodeIntelCapability.Symbols
+            "workspace_symbols" -> ExtensionCodeIntelCapability.WorkspaceSymbols
+            "call_hierarchy" -> ExtensionCodeIntelCapability.CallHierarchy
+            else -> ExtensionCodeIntelCapability.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCodeIntelCapabilitySerializer : KSerializer<ExtensionCodeIntelCapability> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCodeIntelCapability", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCodeIntelCapability {
+        val raw = decoder.decodeString()
+        val value = ExtensionCodeIntelCapability.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCodeIntelCapability) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md "Code intelligence for
+ * the file viewer"): where a name is defined or implemented, where it is used, what it is, and a file's outline, on a
+ * computer's files. The manager asks the program (code_intel.status, code_intel.definition,
+ * code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols;
+ * code_intelligence.schema.json). Needs the program to speak the protocol.
+ */
+@Serializable
+data class ExtensionCodeIntelligenceItem(
+    val id: ExtensionCodeIntelligenceContributionID = ExtensionCodeIntelligenceContributionID(""),
+    /**
+     * What the provider is called, in a few words.
+     */
+    val name: String? = null,
+    /**
+     * The questions it answers, each once.
+     */
+    val capabilities: List<ExtensionCodeIntelCapability> = emptyList(),
+    /**
+     * The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted
+     * says nothing.
+     */
+    val languages: List<String>? = null,
+)
+
+/**
  * A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back
  * (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its inventory beside
  * the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job,
@@ -937,6 +1451,94 @@ data class ExtensionDiskOffloadItem(
 )
 
 /**
+ * A provider of cloud instances and hosted servers (docs/design/machine-cloud-ops.md): it lists the instances of the
+ * accounts the user set it up with, says how each is, and starts, stops and restarts them, reads their addresses
+ * back, snapshots them and opens their console, for the computers' page and the assistant. The manager asks the
+ * program (cloud.instances, cloud.instance, cloud.action, cloud.snapshots; cloud.schema.json), a write only after its
+ * safety gate passed. The vendor's credentials are the extension's own secrets. Needs the program to speak the
+ * protocol.
+ */
+@Serializable
+data class ExtensionCloudHostItem(
+    val id: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    /**
+     * What the computers' page calls the provider (Example Cloud). Not only spaces, no control characters.
+     */
+    val name: String = "",
+    /**
+     * A short lowercase id of whose machines these are (aws, gcp, oci, a panel's own name): the badge beside a bound
+     * computer. Several contributions may share one.
+     */
+    val vendor: String = "",
+    /**
+     * Actions of its own beside the standard ones (renew, a keep-alive probe), each id once. An instance offers one
+     * by naming its id in custom_actions.
+     */
+    @SerialName("custom_actions") val customActions: List<ExtensionCloudCustomAction>? = null,
+)
+
+/**
+ * A provider's own action on an instance. safety is the gate the hub holds it to; confirm is what the confirmation
+ * asks, in a sentence (needed unless safety is read).
+ */
+@Serializable
+data class ExtensionCloudCustomAction(
+    val id: ExtensionCloudCustomActionID = ExtensionCloudCustomActionID(""),
+    /**
+     * The button's words (Renew). Not only spaces, no control characters.
+     */
+    val title: String = "",
+    val safety: ExtensionCloudSafety = ExtensionCloudSafety.Unknown(""),
+    /**
+     * The confirmation's sentence. Not only spaces, no control characters.
+     */
+    val confirm: String? = null,
+)
+
+/**
+ * The gate an action on a cloud instance passes before a program hears of it: read (none: it changes nothing),
+ * confirm (a person agreed to exactly this action), destructive (a person agreed and acknowledged the instance by its
+ * id: it may lose what is unsaved). A value this app does not know decodes to Unknown with the raw value, and encodes
+ * back as it came.
+ */
+@Serializable(with = ExtensionCloudSafetySerializer::class)
+sealed interface ExtensionCloudSafety {
+    val raw: String
+
+    data object Read : ExtensionCloudSafety { override val raw: String = "read" }
+    data object Confirm : ExtensionCloudSafety { override val raw: String = "confirm" }
+    data object Destructive : ExtensionCloudSafety { override val raw: String = "destructive" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudSafety
+
+    companion object {
+        val ALL: List<ExtensionCloudSafety> = listOf(ExtensionCloudSafety.Read, ExtensionCloudSafety.Confirm, ExtensionCloudSafety.Destructive)
+
+        fun of(raw: String): ExtensionCloudSafety = when (raw) {
+            "read" -> ExtensionCloudSafety.Read
+            "confirm" -> ExtensionCloudSafety.Confirm
+            "destructive" -> ExtensionCloudSafety.Destructive
+            else -> ExtensionCloudSafety.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudSafetySerializer : KSerializer<ExtensionCloudSafety> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudSafety", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudSafety {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudSafety.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudSafety) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * What a disk_offload provider takes: file, dir (a folder) or app (a macOS app bundle).
  */
 object ExtensionDiskOffloadKind {
@@ -945,6 +1547,34 @@ object ExtensionDiskOffloadKind {
     const val APP = "app"
     val ALL = listOf("file", "dir", "app")
 }
+
+/**
+ * Identifies one terminal_sessions provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionTerminalSessionContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * An interactive PTY terminal session provider (terminal.open, terminal.input, terminal.resize, terminal.close;
+ * terminal.frame and terminal.closed events; terminal.schema.json). Isolated from real computer machines/herdr panes;
+ * only full devices may open or type after explicit owner confirmation.
+ */
+@Serializable
+data class ExtensionTerminalSessionItem(
+    val id: ExtensionTerminalSessionContributionID = ExtensionTerminalSessionContributionID(""),
+    /**
+     * Display label for the terminal provider.
+     */
+    val title: String? = null,
+    val description: String? = null,
+    /**
+     * Optional concurrent session cap (default and hard limit 4 per extension).
+     */
+    @SerialName("max_sessions") val maxSessions: Int? = null,
+)
 
 /**
  * The extension's memory, read by the manager one entry at a time (memory.entries; memory.schema.json) so the hub
@@ -1011,6 +1641,153 @@ data class ExtensionRoutineFactsItem(
 )
 
 /**
+ * Identifies one meeting audio contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionMeetingAudioContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A meeting audio stream decoder served over the extension's HTTP socket (/meeting-audio/<id>/ws), dialed only by the
+ * manager. Requires an HTTP runtime and permissions.meeting_audio.
+ */
+@Serializable
+data class ExtensionMeetingAudioItem(
+    val id: ExtensionMeetingAudioContributionID = ExtensionMeetingAudioContributionID(""),
+    val name: String? = null,
+    val kinds: List<String> = emptyList(),
+)
+
+/**
+ * Identifies one scheduled job within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionScheduleContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+@Serializable
+data class ExtensionScheduleItem(
+    val id: ExtensionScheduleContributionID = ExtensionScheduleContributionID(""),
+    /**
+     * Shown to the owner and translated with l10n/<lang>.json schedules.<id>.
+     */
+    val title: String = "",
+    /**
+     * Run every N minutes, 5 to 10080 (at most once a week).
+     */
+    @SerialName("every_minutes") val everyMinutes: Int? = null,
+    /**
+     * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+     * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+     */
+    val cron: String? = null,
+    /**
+     * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+     * Defaults to false.
+     */
+    val durable: Boolean? = null,
+)
+
+/**
+ * Identifies one notification category within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionNotificationCategoryID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionNotificationPrioritySerializer::class)
+sealed interface ExtensionNotificationPriority {
+    val raw: String
+
+    data object P0 : ExtensionNotificationPriority { override val raw: String = "P0" }
+    data object P1 : ExtensionNotificationPriority { override val raw: String = "P1" }
+    data object P2 : ExtensionNotificationPriority { override val raw: String = "P2" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionNotificationPriority
+
+    companion object {
+        val ALL: List<ExtensionNotificationPriority> = listOf(ExtensionNotificationPriority.P0, ExtensionNotificationPriority.P1, ExtensionNotificationPriority.P2)
+
+        fun of(raw: String): ExtensionNotificationPriority = when (raw) {
+            "P0" -> ExtensionNotificationPriority.P0
+            "P1" -> ExtensionNotificationPriority.P1
+            "P2" -> ExtensionNotificationPriority.P2
+            else -> ExtensionNotificationPriority.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionNotificationPrioritySerializer : KSerializer<ExtensionNotificationPriority> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionNotificationPriority", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionNotificationPriority {
+        val raw = decoder.decodeString()
+        val value = ExtensionNotificationPriority.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionNotificationPriority) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+@Serializable
+data class ExtensionNotificationCategoryItem(
+    val id: ExtensionNotificationCategoryID = ExtensionNotificationCategoryID(""),
+    /**
+     * Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>.
+     */
+    val title: String = "",
+    /**
+     * Default push grading urgency P0/P1/P2; omitted reads as P1.
+     */
+    val priority: ExtensionNotificationPriority? = null,
+)
+
+/**
+ * Identifies one Inbox scope provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionInboxScopeContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+@Serializable
+data class ExtensionInboxScopeItem(
+    val id: ExtensionInboxScopeContributionID = ExtensionInboxScopeContributionID(""),
+    val name: String = "",
+)
+
+/**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
  * program to speak the protocol, on_startup and permissions.error_reports.
  */
@@ -1071,6 +1848,72 @@ data class ExtensionAgentFilterItem(
 )
 
 /**
+ * Who reads what a write tool produces, declared by the tool or connector (never model-overridable): read_only (no
+ * external write), machine_or_admin (machine/system/API state only), owner_internal (owner-only notes, tasks or
+ * private views), or human_external (content visible to other people, observed by Persona's visible-write boundary).
+ */
+object ExtensionVisibleWriteAudience {
+    const val READ_ONLY = "read_only"
+    const val MACHINE_OR_ADMIN = "machine_or_admin"
+    const val OWNER_INTERNAL = "owner_internal"
+    const val HUMAN_EXTERNAL = "human_external"
+    val ALL = listOf("read_only", "machine_or_admin", "owner_internal", "human_external")
+}
+
+/**
+ * Content syntax carried in visible_text_fields so Persona's visible-write boundary parses inline formatting, links
+ * and tables cleanly: plain (default), markdown, html, or xml_fragment.
+ */
+object ExtensionVisibleWriteFormat {
+    const val PLAIN = "plain"
+    const val MARKDOWN = "markdown"
+    const val HTML = "html"
+    const val XML_FRAGMENT = "xml_fragment"
+    val ALL = listOf("plain", "markdown", "html", "xml_fragment")
+}
+
+/**
+ * Visible-write classification for one exact write action of a connector (Manifest.VisibleWrites).
+ */
+@Serializable
+data class ExtensionConnectorVisibleWrite(
+    /**
+     * The exact action name, the connector's id and _ first.
+     */
+    val action: String = "",
+    val audience: String = "",
+    val format: String? = null,
+    /**
+     * Argument JSON field paths carrying human-visible prose (supports top-level, dot-nested and array-wildcard paths
+     * such as operations[].text).
+     */
+    @SerialName("visible_text_fields") val visibleTextFields: List<String>? = null,
+)
+
+/**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+@Serializable
+data class ExtensionConnectorWritePolicy(
+    /**
+     * The exact action name, the connector's id and _ first.
+     */
+    val action: String = "",
+    /**
+     * What it does can be undone afterwards.
+     */
+    val reversible: Boolean? = null,
+    /**
+     * The top-level string argument naming the resource it writes to.
+     */
+    @SerialName("resource_arg") val resourceArg: String? = null,
+    /**
+     * Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+     */
+    val ledger: String? = null,
+)
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 @Serializable
@@ -1082,9 +1925,38 @@ data class ExtensionConnectorItem(
     @SerialName("agent_tools") val agentTools: List<String>? = null,
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
+    /**
+     * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+     * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+     * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+     * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+     * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a
+     * conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still
+     * win, and an action whose name sends, pays, deletes or touches credentials is refused.
+     */
+    @SerialName("write_policies") val writePolicies: List<ExtensionConnectorWritePolicy>? = null,
+    /**
+     * Visible-write audience, format and field metadata for exact write actions of this connector (each exact action
+     * at most once).
+     */
+    @SerialName("visible_writes") val visibleWrites: List<ExtensionConnectorVisibleWrite>? = null,
+    /**
+     * Connector-specific opaque internal handle prefixes (for example usr_ or ch_) containing at least one delimiter
+     * (_, -, or :) observed when leaked into human-visible prose.
+     */
+    @SerialName("handle_prefixes") val handlePrefixes: List<String>? = null,
+    /**
+     * Destination-platform autolink prefixes (for example # or !) that render as clickable links and are exempted
+     * from bare-reference observations.
+     */
+    val autolinks: List<String>? = null,
     @SerialName("poll_seconds") val pollSeconds: Int? = null,
     val kinds: List<String>? = null,
     @SerialName("kind_descriptions") val kindDescriptions: Map<String, String>? = null,
+    /**
+     * Maximum archive.history page size. Zero uses the profile default.
+     */
+    @SerialName("history_page_limit") val historyPageLimit: Int? = null,
     @SerialName("archive_sources") val archiveSources: List<String>? = null,
     @SerialName("meta_description") val metaDescription: String? = null,
     val cli: String? = null,
@@ -1156,6 +2028,9 @@ data class ExtensionUsageItem(
     val id: String = "",
     val name: String = "",
     val hosts: List<String>? = null,
+    val direct: Boolean? = null,
+    @SerialName("remote_address") val remoteAddress: String? = null,
+    @SerialName("remote_key") val remoteKey: String? = null,
 )
 
 @Serializable
@@ -1177,6 +2052,87 @@ data class ExtensionProviderItem(
 data class ExtensionProviderModel(
     val id: String = "",
     val name: String? = null,
+)
+
+/**
+ * Identifies one model channel contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionModelChannelContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * Values of ModelChannelProtocol.
+ */
+object ExtensionModelChannelProtocol {
+    const val ANTHROPIC_MESSAGES = "anthropic_messages"
+    const val OPENAI_RESPONSES = "openai_responses"
+    const val OPENAI_CHAT = "openai_chat"
+    const val GEMINI_NATIVE = "gemini_native"
+    val ALL = listOf("anthropic_messages", "openai_responses", "openai_chat", "gemini_native")
+}
+
+/**
+ * Values of ModelChannelCredentialMode.
+ */
+object ExtensionModelChannelCredentialMode {
+    const val HUB_MANAGED = "hub_managed"
+    const val NONE = "none"
+    val ALL = listOf("hub_managed", "none")
+}
+
+/**
+ * Values of ModelChannelAuthMode.
+ */
+object ExtensionModelChannelAuthMode {
+    const val API_KEY = "api_key"
+    const val BEARER = "bearer"
+    val ALL = listOf("api_key", "bearer")
+}
+
+/**
+ * Credential slot metadata for a model channel. Never carries secret values.
+ */
+@Serializable
+data class ExtensionModelChannelCredential(
+    val mode: String = "",
+    val required: Boolean? = null,
+    val auth: String? = null,
+    @SerialName("allow_reference") val allowReference: Boolean? = null,
+    @SerialName("key_hint") val keyHint: String? = null,
+)
+
+/**
+ * One static protocol endpoint declared in the manifest for a non-dynamic model channel.
+ */
+@Serializable
+data class ExtensionModelChannelStaticEndpoint(
+    val protocol: String = "",
+    @SerialName("base_url") val baseUrl: String? = null,
+    val api: Boolean? = null,
+)
+
+/**
+ * A live model channel backed by an extension. Metadata stays synced with the hub while credentials remain sealed on
+ * the hub.
+ */
+@Serializable
+data class ExtensionModelChannelItem(
+    val id: ExtensionModelChannelContributionID = ExtensionModelChannelContributionID(""),
+    val name: String = "",
+    val description: String? = null,
+    val dynamic: Boolean? = null,
+    @SerialName("default_channel_name") val defaultChannelName: String? = null,
+    val protocols: List<String> = emptyList(),
+    @SerialName("supports_direct_api") val supportsDirectApi: Boolean? = null,
+    @SerialName("base_url") val baseUrl: String? = null,
+    val endpoints: List<ExtensionModelChannelStaticEndpoint>? = null,
+    val models: List<ExtensionProviderModel>? = null,
+    val credential: ExtensionModelChannelCredential? = null,
+    @SerialName("config_keys") val configKeys: List<String>? = null,
+    @SerialName("adopt_launchers") val adoptLaunchers: List<String>? = null,
 )
 
 @Serializable
@@ -1247,6 +2203,109 @@ data class ExtensionMCPServerItem(
 )
 
 /**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionMCPToolName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * What an assistant tool does: mixed follows write consent and can attest individual read requests; read only reads;
+ * write acts on the user's behalf (sends, changes, deletes).
+ */
+object ExtensionMCPToolAccess {
+    const val READ = "read"
+    const val WRITE = "write"
+    const val MIXED = "mixed"
+    val ALL = listOf("read", "write", "mixed")
+}
+
+/**
+ * The tool's exposure class for the protocol-layer MCP folding policy (#23568). When the field is omitted the class
+ * is normal (the code default). normal is an ordinary tool. outward is a tool that sends or writes outside Persona
+ * (mail_send, message_send…); it may stay in a fixed core set. high is an S2 tool: privileged execution, credential
+ * stores, network/host operations, desktop or device control, or endpoint probing. High tools never enter a fixed
+ * core set and are excluded from tools/list, search and call by default in ordinary, Space and coding-Agent
+ * conversations unless the owner explicitly allowlists the name in MCP tool visibility; in the main conversation they
+ * stay folded and discoverable. Declare high for credential-manager, network-operations, remote-control and
+ * endpoint-probing tools; the hub keeps an exact built-in S2 table and never guesses from names.
+ */
+object ExtensionMCPToolSensitivity {
+    const val NORMAL = "normal"
+    const val OUTWARD = "outward"
+    const val HIGH = "high"
+    val ALL = listOf("normal", "outward", "high")
+}
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+typealias ExtensionMCPToolInputSchema = JsonElement
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+@Serializable
+data class ExtensionMCPToolItem(
+    val id: ExtensionMCPToolName = ExtensionMCPToolName(""),
+    /**
+     * What the tool does, for the model; translated in l10n's mcp_tools.<name>.description.
+     */
+    val description: String = "",
+    @SerialName("input_schema") val inputSchema: ExtensionMCPToolInputSchema = JsonNull,
+    val access: String = "",
+    val sensitivity: String? = null,
+    val audience: String? = null,
+    /**
+     * Argument JSON field paths carrying human-visible prose when audience is human_external (supports top-level,
+     * dot-nested and array-wildcard paths).
+     */
+    @SerialName("visible_text_fields") val visibleTextFields: List<String>? = null,
+    /**
+     * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+     * one under extension dev. Without it only the assistant's conversations get it.
+     */
+    val agents: Boolean? = null,
+)
+
+/**
+ * Identifies one prompt section within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionPromptSectionContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A section of the assistant's instructions, static Markdown in one package file per language
+ * (docs/extensions/extensions.md "Assistant prompt sections (`prompt_sections`, #13401)"). At most 3 per extension;
+ * the manifest and its files are checked at install, and rendering into the assistant's instructions comes in a
+ * following #13401 PR.
+ */
+@Serializable
+data class ExtensionPromptSectionItem(
+    val id: ExtensionPromptSectionContributionID = ExtensionPromptSectionContributionID(""),
+    /**
+     * The section's .md file in the package by language (zh-Hans, en, ja); zh-Hans or en is required. Each file is a
+     * regular UTF-8 file inside the package and at most 6 KB.
+     */
+    val files: Map<String, String> = emptyMap(),
+    /**
+     * Tools of this extension's mcp_tools the section is about: the section is included only while all of them are
+     * switched on. Every name must be one of this manifest's mcp_tools.
+     */
+    val tools: List<ExtensionMCPToolName>? = null,
+)
+
+/**
  * A place in the apps the extension draws (docs "UI slots").
  */
 @Serializable
@@ -1254,6 +2313,15 @@ data class ExtensionUIItem(
     val id: String = "",
     val title: String = "",
     val placement: String = "",
+    /**
+     * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+     * them.
+     */
+    val clients: List<String>? = null,
+    /**
+     * Full pages only. Another declarative full page in this extension to open when this page is unsupported.
+     */
+    @SerialName("fallback_ui") val fallbackUi: String? = null,
     /**
      * launcher_section only.
      */
@@ -1288,6 +2356,161 @@ data class ExtensionUIItem(
      * l10n's groups.
      */
     val group: ExtensionUIGroup? = null,
+    /**
+     * An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime.
+     */
+    @SerialName("web_bundle") val webBundle: ExtensionWebBundle? = null,
+    /**
+     * Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
+     */
+    val upload: ExtensionUIUpload? = null,
+)
+
+/**
+ * The files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a larger file
+ * and more files at once, and hands the rest to ui.action as files.
+ */
+@Serializable
+data class ExtensionUIUpload(
+    /**
+     * File name extensions, lowercase with the dot (".epub").
+     */
+    val accept: List<String> = emptyList(),
+    /**
+     * The most one file may be, in bytes (at most 1 GiB).
+     */
+    @SerialName("max_bytes") val maxBytes: Int = 0,
+    /**
+     * The most files one press takes (1 when not said).
+     */
+    @SerialName("max_files") val maxFiles: Int? = null,
+)
+
+/**
+ * Static pages have no data or action bridge. Privileged pages may declare named queries and actions. A value this
+ * app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionWebBundleTierSerializer::class)
+sealed interface ExtensionWebBundleTier {
+    val raw: String
+
+    data object Static : ExtensionWebBundleTier { override val raw: String = "static" }
+    data object Privileged : ExtensionWebBundleTier { override val raw: String = "privileged" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionWebBundleTier
+
+    companion object {
+        val ALL: List<ExtensionWebBundleTier> = listOf(ExtensionWebBundleTier.Static, ExtensionWebBundleTier.Privileged)
+
+        fun of(raw: String): ExtensionWebBundleTier = when (raw) {
+            "static" -> ExtensionWebBundleTier.Static
+            "privileged" -> ExtensionWebBundleTier.Privileged
+            else -> ExtensionWebBundleTier.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionWebBundleTierSerializer : KSerializer<ExtensionWebBundleTier> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionWebBundleTier", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionWebBundleTier {
+        val raw = decoder.decodeString()
+        val value = ExtensionWebBundleTier.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionWebBundleTier) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+@Serializable
+data class ExtensionWebBundle(
+    val tier: ExtensionWebBundleTier = ExtensionWebBundleTier.Unknown(""),
+    /**
+     * A listed .html or .htm entry relative to the page directory.
+     */
+    val entry: String = "",
+    /**
+     * Every sealed HTML, script, stylesheet, image, font or JSON file, in ascending path order with each path listed
+     * once.
+     */
+    val files: List<ExtensionWebBundleFile> = emptyList(),
+    /**
+     * Privileged only. Exact extension action names that the page may request.
+     */
+    @SerialName("allowed_actions") val allowedActions: List<String>? = null,
+    /**
+     * Privileged only. Exact read-only queries the page may run without a user gesture.
+     */
+    @SerialName("allowed_queries") val allowedQueries: List<String>? = null,
+    /**
+     * Privileged only. Optional confirmation requirements keyed by allowed action name.
+     */
+    @SerialName("action_metadata") val actionMetadata: Map<String, ExtensionWebBundleActionMetadata>? = null,
+)
+
+@Serializable
+data class ExtensionWebBundleActionMetadata(
+    /**
+     * Persona asks the user for confirmation before invoking the action.
+     */
+    val confirm: Boolean? = null,
+    /**
+     * Persona asks for destructive confirmation before invoking the action.
+     */
+    val destructive: Boolean? = null,
+    val verify: ExtensionWebBundleVerification? = null,
+)
+
+/**
+ * The host must verify this action. Only biometric_or_confirm permits owner confirmation without biometrics. A value
+ * this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionWebBundleVerificationSerializer::class)
+sealed interface ExtensionWebBundleVerification {
+    val raw: String
+
+    data object Biometric : ExtensionWebBundleVerification { override val raw: String = "biometric" }
+    data object BiometricOrConfirm : ExtensionWebBundleVerification { override val raw: String = "biometric_or_confirm" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionWebBundleVerification
+
+    companion object {
+        val ALL: List<ExtensionWebBundleVerification> = listOf(ExtensionWebBundleVerification.Biometric, ExtensionWebBundleVerification.BiometricOrConfirm)
+
+        fun of(raw: String): ExtensionWebBundleVerification = when (raw) {
+            "biometric" -> ExtensionWebBundleVerification.Biometric
+            "biometric_or_confirm" -> ExtensionWebBundleVerification.BiometricOrConfirm
+            else -> ExtensionWebBundleVerification.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionWebBundleVerificationSerializer : KSerializer<ExtensionWebBundleVerification> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionWebBundleVerification", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionWebBundleVerification {
+        val raw = decoder.decodeString()
+        val value = ExtensionWebBundleVerification.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionWebBundleVerification) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+@Serializable
+data class ExtensionWebBundleFile(
+    val path: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
 )
 
 /**
@@ -1425,9 +2648,11 @@ object ExtensionErrorCode {
     const val NO_CAPABILITY = "no_capability"
     const val NO_CONTRIBUTION = "no_contribution"
     const val PERMISSION_DENIED = "permission_denied"
+    const val BROWSER_SITE_DENIED = "browser_site_denied"
+    const val BROWSER_SITE_GUARD_UNAVAILABLE = "browser_site_guard_unavailable"
     const val TIMEOUT = "timeout"
     const val UNSUPPORTED = "unsupported"
-    val ALL = listOf("not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported")
+    val ALL = listOf("not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported")
 }
 
 /**
@@ -1467,12 +2692,69 @@ data class ExtensionAuthStatus(
 )
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before.
+ * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill. A
+ * value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionAuthPromptKindSerializer::class)
+sealed interface ExtensionAuthPromptKind {
+    val raw: String
+
+    data object DeviceCode : ExtensionAuthPromptKind { override val raw: String = "device_code" }
+    data object Qr : ExtensionAuthPromptKind { override val raw: String = "qr" }
+    data object LoopbackOauth : ExtensionAuthPromptKind { override val raw: String = "loopback_oauth" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAuthPromptKind
+
+    companion object {
+        val ALL: List<ExtensionAuthPromptKind> = listOf(ExtensionAuthPromptKind.DeviceCode, ExtensionAuthPromptKind.Qr, ExtensionAuthPromptKind.LoopbackOauth)
+
+        fun of(raw: String): ExtensionAuthPromptKind = when (raw) {
+            "device_code" -> ExtensionAuthPromptKind.DeviceCode
+            "qr" -> ExtensionAuthPromptKind.Qr
+            "loopback_oauth" -> ExtensionAuthPromptKind.LoopbackOauth
+            else -> ExtensionAuthPromptKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAuthPromptKindSerializer : KSerializer<ExtensionAuthPromptKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAuthPromptKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAuthPromptKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionAuthPromptKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAuthPromptKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. It encodes as the
+ * bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionAuthPromptState(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
+ * callback URL offered by a client that supports loopback_oauth.
  */
 @Serializable
 data class ExtensionAuthStepParams(
     val step: String = "",
     val values: Map<String, String>? = null,
+    /**
+     * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+     * http://[::1]:<port>/...) for loopback_oauth.
+     */
+    @SerialName("callback_url") val callbackUrl: String? = null,
 )
 
 @Serializable
@@ -1484,19 +2766,24 @@ data class ExtensionAuthField(
 )
 
 /**
- * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter) or a QR
- * code (url, scanned with another app), or done. For device_code and qr the app asks the same step again (no values)
- * every interval seconds.
+ * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
+ * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
+ * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
  */
 @Serializable
 data class ExtensionAuthPrompt(
     val step: String? = null,
     val fields: List<ExtensionAuthField>? = null,
     /**
-     * Empty: fields to fill; device_code; qr.
+     * Absent or empty: fields to fill; device_code; qr; loopback_oauth.
      */
-    val kind: String? = null,
+    val kind: ExtensionAuthPromptKind? = null,
     val url: String? = null,
+    /**
+     * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the
+     * authorization code.
+     */
+    val state: ExtensionAuthPromptState? = null,
     @SerialName("user_code") val userCode: String? = null,
     val interval: Int? = null,
     val hint: String? = null,
@@ -1553,7 +2840,16 @@ object ExtensionHubCapability {
     const val INBOX_GROUP_STATE = "inbox_group_state"
     const val TOOL_IMAGES = "tool_images"
     const val TOOL_VIEWS = "tool_views"
-    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views")
+    const val RELEASE_ENTITIES = "release_entities"
+    const val MEMORY_APPLICABILITY = "memory_applicability"
+    const val MEMORY_APPLICABILITY_REINCLUDED = "memory_applicability_reincluded"
+    const val ASSISTANT_SESSION_PLACES = "assistant_session_places"
+    const val STYLE_CARDS = "style_cards"
+    const val APPOINTMENTS = "appointments"
+    const val MODEL_CANDIDATE_EFFORT = "model_candidate_effort"
+    const val APPOINTMENT_CALLS = "appointment_calls"
+    const val MODEL_CACHE_SYSTEM = "model_cache_system"
+    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system")
 }
 
 /**
@@ -1646,6 +2942,21 @@ data class ExtensionInitializeResult(
 )
 
 /**
+ * The authenticated viewing device's credential id (dev_<12hex>) when known; omitted for non-device or unidentified
+ * callers. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionViewerDeviceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One JSON value whose shape belongs to the extension's named query or action.
+ */
+typealias ExtensionWebBundleValue = JsonElement
+
+/**
  * ui.render's and ui.action's parameters: what to draw, where, for whom.
  */
 @Serializable
@@ -1654,15 +2965,91 @@ data class ExtensionUIParams(
     val state: String = "",
     val action: String? = null,
     val values: Map<String, String>? = null,
+    /**
+     * Structured Web page action input, independent of the legacy string values.
+     */
+    val params: ExtensionWebBundleValue? = null,
+    /**
+     * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that
+     * lets the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+     */
+    @SerialName("owner_ui_token") val ownerUiToken: String? = null,
     val placement: String = "",
     val size: String = "",
     @SerialName("ui_version") val uiVersion: Int = 0,
+    /**
+     * Recognized host presentations for scoped conversation intents, independent of ui_version. If absent, keep the
+     * existing workflow.
+     */
+    @SerialName("conversation_presentations") val conversationPresentations: List<ExtensionWorkspacePresentation>? = null,
     val tz: String? = null,
     val locale: String? = null,
     val platform: String? = null,
+    @SerialName("viewer_device_id") val viewerDeviceId: ExtensionViewerDeviceID? = null,
     val machine: ExtensionUIMachine? = null,
     val launcher: ExtensionUILauncher? = null,
     val item: ExtensionUIInboxItem? = null,
+    /**
+     * ui.action only, for an action with upload: the files the user picked, in the order picked.
+     */
+    val files: List<ExtensionUIFile>? = null,
+)
+
+/**
+ * A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called (no
+ * directories), its size in bytes, and where it is now, inside the extension's own data directory. The hub deletes it
+ * when ui.action returns: move or copy it to keep it.
+ */
+@Serializable
+data class ExtensionUIFile(
+    val name: String = "",
+    val size: Int = 0,
+    val path: String = "",
+)
+
+/**
+ * A privileged Web bundle action's host-only clipboard result. Value is limited to 4096 UTF-8 bytes. Label and toast
+ * must be public.
+ */
+@Serializable
+data class ExtensionProtectedCopy(
+    val value: String = "",
+    @SerialName("clear_after_seconds") val clearAfterSeconds: Int? = null,
+    val label: String? = null,
+    val toast: String? = null,
+)
+
+/**
+ * A custom page's ui.action reply. Only toast, view.state and optional JSON data reach the page.
+ */
+@Serializable
+data class ExtensionUIBundleActionResult(
+    val toast: String? = null,
+    val view: ExtensionView? = null,
+    val data: ExtensionWebBundleValue? = null,
+    @SerialName("protected_copy") val protectedCopy: ExtensionProtectedCopy? = null,
+)
+
+/**
+ * A read-only ui.query from an authorized custom page. May run on load or after ui.invalidate, without a user
+ * gesture.
+ */
+@Serializable
+data class ExtensionUIQueryParams(
+    val contribution: String = "",
+    val query: String = "",
+    val params: ExtensionWebBundleValue? = null,
+    val placement: String = "",
+    val size: String = "",
+    @SerialName("ui_version") val uiVersion: Int = 0,
+    val platform: String? = null,
+    @SerialName("viewer_device_id") val viewerDeviceId: ExtensionViewerDeviceID? = null,
+    val locale: String? = null,
+)
+
+@Serializable
+data class ExtensionUIQueryResult(
+    val data: ExtensionWebBundleValue = JsonNull,
 )
 
 /**
@@ -1754,6 +3141,11 @@ data class ExtensionUIContext(
     val locale: String? = null,
     val platform: String? = null,
     @SerialName("ui_version") val uiVersion: Int? = null,
+    /**
+     * Explicit opt-in to scoped conversations. The host ignores unknown presentation names. No known value means
+     * unsupported.
+     */
+    @SerialName("conversation_presentations") val conversationPresentations: List<String>? = null,
     /**
      * Component types this client cannot draw even within ui_version (such as ["scene"] while rendering v12 "map").
      * The hub downgrades each listed type in place.
@@ -1921,6 +3313,35 @@ data class ExtensionShortcutRunParams(
 data class ExtensionShortcutResult(
     val text: String? = null,
     val view: ExtensionView? = null,
+)
+
+/**
+ * One durable acceptance per installation and key. Independent of notification replacement IDs. It encodes as the
+ * bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionNotifyOccurrenceKey(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A review identified by its ISO week, never an application URL or path. N-1 projection retires with #30273.
+ */
+@Serializable
+data class ExtensionNotifyDestination(
+    val review: String = "",
+)
+
+/**
+ * Delivery selection for one notification. A duplicate was already accepted; its physical delivery is not known.
+ */
+@Serializable
+data class ExtensionNotifyResult(
+    val sent: Boolean = false,
+    val held: Boolean? = null,
+    val reason: String? = null,
+    val duplicate: Boolean? = null,
 )
 
 /**
@@ -2134,9 +3555,92 @@ data class ExtensionAuthRelayResult(
 )
 
 /**
+ * text_lookup.state's parameters: which contribution to ask for the words the user saved and whether saved words are
+ * underlined.
+ */
+@Serializable
+data class ExtensionTextLookupStateParams(
+    val contribution: String = "",
+)
+
+/**
+ * What text_lookup.state answers. words is capped by the manager at 5000.
+ */
+@Serializable
+data class ExtensionTextLookupStateResult(
+    @SerialName("underline_saved") val underlineSaved: Boolean = false,
+    val words: List<String>? = null,
+)
+
+/**
+ * text_lookup.lookup's parameters: the word the user tapped, an optional sentence around it, the word's language and
+ * the language of the app.
+ */
+@Serializable
+data class ExtensionTextLookupLookupParams(
+    val contribution: String = "",
+    val word: String = "",
+    val context: String? = null,
+    val lang: String = "",
+    @SerialName("ui_lang") val uiLang: String = "",
+)
+
+/**
+ * One meaning of a looked-up word.
+ */
+@Serializable
+data class ExtensionTextLookupSense(
+    val pos: String? = null,
+    val text: String = "",
+)
+
+/**
+ * What text_lookup.lookup answers: found is false when the dictionary has no entry.
+ */
+@Serializable
+data class ExtensionTextLookupLookupResult(
+    val found: Boolean = false,
+    val word: String = "",
+    val lemma: String? = null,
+    val phonetic: String? = null,
+    val senses: List<ExtensionTextLookupSense>? = null,
+    val saved: Boolean = false,
+)
+
+/**
+ * text_lookup.save's parameters: the word to remember, an optional sentence around it and where the user saved it
+ * from.
+ */
+@Serializable
+data class ExtensionTextLookupSaveParams(
+    val contribution: String = "",
+    val word: String = "",
+    val context: String? = null,
+    val source: String? = null,
+)
+
+/**
+ * text_lookup.remove's parameters: the saved word to forget.
+ */
+@Serializable
+data class ExtensionTextLookupRemoveParams(
+    val contribution: String = "",
+    val word: String = "",
+)
+
+/**
+ * What text_lookup.save and text_lookup.remove answer: whether the word is saved afterwards.
+ */
+@Serializable
+data class ExtensionTextLookupSavedResult(
+    val saved: Boolean = false,
+)
+
+/**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 @Serializable
 data class ExtensionSecretPurpose(
@@ -2156,13 +3660,63 @@ data class ExtensionSecretsDescribeParams(
 )
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 @Serializable
 data class ExtensionSecretsDescribeResult(
     val title: String = "",
     val detail: String? = null,
+    /**
+     * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+     * item without any.
+     */
+    val websites: List<String>? = null,
+    val kind: ExtensionSecretFieldKind? = null,
 )
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else). A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionSecretFieldKindSerializer::class)
+sealed interface ExtensionSecretFieldKind {
+    val raw: String
+
+    data object Concealed : ExtensionSecretFieldKind { override val raw: String = "concealed" }
+    data object Otp : ExtensionSecretFieldKind { override val raw: String = "otp" }
+    data object Text : ExtensionSecretFieldKind { override val raw: String = "text" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionSecretFieldKind
+
+    companion object {
+        val ALL: List<ExtensionSecretFieldKind> = listOf(ExtensionSecretFieldKind.Concealed, ExtensionSecretFieldKind.Otp, ExtensionSecretFieldKind.Text)
+
+        fun of(raw: String): ExtensionSecretFieldKind = when (raw) {
+            "concealed" -> ExtensionSecretFieldKind.Concealed
+            "otp" -> ExtensionSecretFieldKind.Otp
+            "text" -> ExtensionSecretFieldKind.Text
+            else -> ExtensionSecretFieldKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionSecretFieldKindSerializer : KSerializer<ExtensionSecretFieldKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionSecretFieldKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionSecretFieldKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionSecretFieldKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSecretFieldKind) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 /**
  * secrets.resolve's parameters: the reference and what it is resolved for. Only the manager calls it.
@@ -2172,6 +3726,11 @@ data class ExtensionSecretsResolveParams(
     val contribution: String = "",
     val reference: String = "",
     val purpose: ExtensionSecretPurpose = ExtensionSecretPurpose(),
+    /**
+     * The manager still holds an earlier value of the reference and uses it if this fails: the provider must not ask
+     * the user (no authorization prompt), and answers not_signed_in at once when it cannot answer without them.
+     */
+    val quiet: Boolean? = null,
 )
 
 /**
@@ -2181,6 +3740,193 @@ data class ExtensionSecretsResolveParams(
 @Serializable
 data class ExtensionSecretsResolveResult(
     val value: String = "",
+)
+
+/**
+ * A Feishu / Lark app's id on its open platform (its client id). It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionLarkAppID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The kind of token the platform's token endpoint answered: Bearer. A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionLarkTokenTypeSerializer::class)
+sealed interface ExtensionLarkTokenType {
+    val raw: String
+
+    data object Bearer : ExtensionLarkTokenType { override val raw: String = "Bearer" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionLarkTokenType
+
+    companion object {
+        val ALL: List<ExtensionLarkTokenType> = listOf(ExtensionLarkTokenType.Bearer)
+
+        fun of(raw: String): ExtensionLarkTokenType = when (raw) {
+            "Bearer" -> ExtensionLarkTokenType.Bearer
+            else -> ExtensionLarkTokenType.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionLarkTokenTypeSerializer : KSerializer<ExtensionLarkTokenType> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionLarkTokenType", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionLarkTokenType {
+        val raw = decoder.decodeString()
+        val value = ExtensionLarkTokenType.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionLarkTokenType) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
+ * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
+ * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ */
+@Serializable
+data class ExtensionLarkTenantTokenParams(
+    val contribution: String = "",
+    @SerialName("app_id") val appId: ExtensionLarkAppID = ExtensionLarkAppID(""),
+    val domain: String = "",
+)
+
+/**
+ * What lark_tokens.tenant answers: a tenant access token and its lifetime in seconds. Errors: rate_limited
+ * (data.retry_after), refused, unavailable.
+ */
+@Serializable
+data class ExtensionLarkTenantTokenResult(
+    @SerialName("access_token") val accessToken: String = "",
+    @SerialName("expires_in") val expiresIn: Int = 0,
+)
+
+/**
+ * What a lark_tokens.user call trades: an authorization code the authorization page redirected with, or a refresh
+ * token. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionLarkUserGrantTypeSerializer::class)
+sealed interface ExtensionLarkUserGrantType {
+    val raw: String
+
+    data object AuthorizationCode : ExtensionLarkUserGrantType { override val raw: String = "authorization_code" }
+    data object RefreshToken : ExtensionLarkUserGrantType { override val raw: String = "refresh_token" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionLarkUserGrantType
+
+    companion object {
+        val ALL: List<ExtensionLarkUserGrantType> = listOf(ExtensionLarkUserGrantType.AuthorizationCode, ExtensionLarkUserGrantType.RefreshToken)
+
+        fun of(raw: String): ExtensionLarkUserGrantType = when (raw) {
+            "authorization_code" -> ExtensionLarkUserGrantType.AuthorizationCode
+            "refresh_token" -> ExtensionLarkUserGrantType.RefreshToken
+            else -> ExtensionLarkUserGrantType.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionLarkUserGrantTypeSerializer : KSerializer<ExtensionLarkUserGrantType> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionLarkUserGrantType", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionLarkUserGrantType {
+        val raw = decoder.decodeString()
+        val value = ExtensionLarkUserGrantType.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionLarkUserGrantType) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * lark_tokens.user's parameters: trade an authorization code (with the redirect_uri and PKCE code_verifier the hub
+ * used) or a refresh token for the user's access token. The platform rotates refresh tokens, so the hub calls it once
+ * per code or refresh token and never retries. Only the manager calls it.
+ */
+@Serializable
+data class ExtensionLarkUserTokenParams(
+    val contribution: String = "",
+    @SerialName("app_id") val appId: ExtensionLarkAppID = ExtensionLarkAppID(""),
+    val domain: String = "",
+    @SerialName("grant_type") val grantType: ExtensionLarkUserGrantType = ExtensionLarkUserGrantType.Unknown(""),
+    /**
+     * authorization_code only.
+     */
+    val code: String? = null,
+    /**
+     * authorization_code only: the redirect URL the authorization page was opened with.
+     */
+    @SerialName("redirect_uri") val redirectUri: String? = null,
+    /**
+     * authorization_code only, when the page was opened with PKCE.
+     */
+    @SerialName("code_verifier") val codeVerifier: String? = null,
+    /**
+     * refresh_token only.
+     */
+    @SerialName("refresh_token") val refreshToken: String? = null,
+)
+
+/**
+ * What lark_tokens.user answers: the user's token as the platform's token endpoint answers it. A refresh_token absent
+ * keeps the old one; refresh_token_expires_in absent or 0 is unknown. Errors: invalid_grant (the code or refresh
+ * token is no longer valid: the user authorizes again), rate_limited (data.retry_after), refused, unavailable.
+ */
+@Serializable
+data class ExtensionLarkUserTokenResult(
+    @SerialName("access_token") val accessToken: String = "",
+    @SerialName("expires_in") val expiresIn: Int = 0,
+    @SerialName("refresh_token") val refreshToken: String? = null,
+    @SerialName("refresh_token_expires_in") val refreshTokenExpiresIn: Int? = null,
+    /**
+     * The granted scopes, space-separated.
+     */
+    val scope: String? = null,
+    @SerialName("token_type") val tokenType: ExtensionLarkTokenType? = null,
+)
+
+/**
+ * lark_tokens.endpoint's parameters: the app whose event long connection the hub opens now (at start and on every
+ * reconnect). Only the manager calls it.
+ */
+@Serializable
+data class ExtensionLarkEndpointParams(
+    val contribution: String = "",
+    @SerialName("app_id") val appId: ExtensionLarkAppID = ExtensionLarkAppID(""),
+    val domain: String = "",
+)
+
+/**
+ * What lark_tokens.endpoint answers: the long connection's address (wss://) as the platform's endpoint call gives it,
+ * and the client settings that came with it. Errors: rate_limited (data.retry_after), refused, unavailable.
+ */
+@Serializable
+data class ExtensionLarkEndpointResult(
+    val url: String = "",
+    @SerialName("client_config") val clientConfig: ExtensionLarkEndpointClientConfig? = null,
+)
+
+/**
+ * The long connection's client settings the platform hands out with its address, in seconds (counts for
+ * reconnect_count); 0 or absent: the hub's own.
+ */
+@Serializable
+data class ExtensionLarkEndpointClientConfig(
+    @SerialName("reconnect_count") val reconnectCount: Int? = null,
+    @SerialName("reconnect_interval") val reconnectInterval: Int? = null,
+    @SerialName("reconnect_nonce") val reconnectNonce: Int? = null,
+    @SerialName("ping_interval") val pingInterval: Int? = null,
 )
 
 /**
@@ -2260,6 +4006,12 @@ data class ExtensionNotification(
     val ui: String? = null,
     val state: String? = null,
     val actions: List<ExtensionNotifyAction>? = null,
+    /**
+     * The extension's notification category id (one of its manifest notification_categories), when the alert named
+     * one (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+     * constructors keep the historical (extension, ui, state, actions) parameter order.
+     */
+    val category: ExtensionNotificationCategoryID? = null,
 )
 
 /**
@@ -2329,6 +4081,86 @@ object ExtensionChartKind {
 }
 
 /**
+ * A series' own kind in a bar, line or area chart (UI version 17). A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionChartSeriesKindSerializer::class)
+sealed interface ExtensionChartSeriesKind {
+    val raw: String
+
+    data object Bar : ExtensionChartSeriesKind { override val raw: String = "bar" }
+    data object Line : ExtensionChartSeriesKind { override val raw: String = "line" }
+    data object Area : ExtensionChartSeriesKind { override val raw: String = "area" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionChartSeriesKind
+
+    companion object {
+        val ALL: List<ExtensionChartSeriesKind> = listOf(ExtensionChartSeriesKind.Bar, ExtensionChartSeriesKind.Line, ExtensionChartSeriesKind.Area)
+
+        fun of(raw: String): ExtensionChartSeriesKind = when (raw) {
+            "bar" -> ExtensionChartSeriesKind.Bar
+            "line" -> ExtensionChartSeriesKind.Line
+            "area" -> ExtensionChartSeriesKind.Area
+            else -> ExtensionChartSeriesKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionChartSeriesKindSerializer : KSerializer<ExtensionChartSeriesKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionChartSeriesKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionChartSeriesKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionChartSeriesKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionChartSeriesKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A chart's value axis (UI version 17): left (the default) or right. A value this app does not know decodes to
+ * Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionChartAxisSerializer::class)
+sealed interface ExtensionChartAxis {
+    val raw: String
+
+    data object Left : ExtensionChartAxis { override val raw: String = "left" }
+    data object Right : ExtensionChartAxis { override val raw: String = "right" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionChartAxis
+
+    companion object {
+        val ALL: List<ExtensionChartAxis> = listOf(ExtensionChartAxis.Left, ExtensionChartAxis.Right)
+
+        fun of(raw: String): ExtensionChartAxis = when (raw) {
+            "left" -> ExtensionChartAxis.Left
+            "right" -> ExtensionChartAxis.Right
+            else -> ExtensionChartAxis.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionChartAxisSerializer : KSerializer<ExtensionChartAxis> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionChartAxis", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionChartAxis {
+        val raw = decoder.decodeString()
+        val value = ExtensionChartAxis.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionChartAxis) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one is the other.
  */
 object ExtensionCandleRising {
@@ -2368,7 +4200,8 @@ object ExtensionButtonRole {
 
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
- * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
+ * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
+ * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
  */
 object ExtensionPlacement {
     const val PLUGIN_PAGE = "plugin_page"
@@ -2380,7 +4213,8 @@ object ExtensionPlacement {
     const val EXTENSION_PAGE = "extension_page"
     const val WIDGET = "widget"
     const val CAPSULE_CARD = "capsule_card"
-    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card")
+    const val SIDE_PANEL = "side_panel"
+    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel")
 }
 
 /**
@@ -2516,6 +4350,10 @@ data class ExtensionView(
      */
     val state: String? = null,
     /**
+     * Sensitive content: clients must not persist this view or its page state in a local cache.
+     */
+    @SerialName("no_cache") val noCache: Boolean? = null,
+    /**
      * Draw again after this many seconds while on screen (30 at least; 0 never).
      */
     @SerialName("refresh_after") val refreshAfter: Int? = null,
@@ -2533,10 +4371,44 @@ data class ExtensionView(
      * refers to this root map.
      */
     val pages: Map<String, ExtensionView>? = null,
+    /**
+     * Bounded client-local reactive data store (UI version 14): max 32 KB UTF-8, max 128 keys recursively, max depth
+     * 4, max array length 256, finite leaf primitives only.
+     */
+    val model: ExtensionDataModel? = null,
+    /**
+     * Preferred presentation mode for the card (UI version 14): inline (default), side_panel, or fullscreen.
+     */
+    @SerialName("display_mode") val displayMode: String? = null,
+    /**
+     * An assistant card's few numbers that say it at a glance (#23000), in the order drawn: a client that folds the
+     * card (a pinned card's bar) shows them beside its title, and keeps them on top as the open card's index. Absent
+     * for none. The card's root only: a detail page carries none, and extension views leave it out.
+     */
+    val counts: List<ExtensionViewCount>? = null,
+    /**
+     * The one number of an assistant card that a client folding it into an entry (the main chat's Summary capsule,
+     * #25535) shows on that entry: what on the card waits for the owner's own hand, counted by the hub (the progress
+     * card: its replies nobody answered plus its lines still to sort; its decisions are counted under Needs you
+     * already). Clients draw it as given and never pick it out of counts. Absent for none, and from a hub before it:
+     * the entry then shows no number. The card's root only.
+     */
+    @SerialName("entry_count") val entryCount: Int? = null,
+    /**
+     * An assistant card still needs the owner's look (#23246): the hub sets it while the card shows something for the
+     * owner that no app of theirs has opened the card since, and clears it once one does (the card's action `opened`)
+     * or nothing is left for them on it, so every device shows the same. Clients only read it. Absent for false. The
+     * card's root only: a detail page carries none, and extension views leave it out.
+     */
+    @SerialName("needs_look") val needsLook: Boolean? = null,
 )
 
 @Serializable
 data class ExtensionSection(
+    /**
+     * Whether to show this section. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
     /**
      * Stable section identity in stream protocol 1 (UI version 7); optional for legacy snapshots.
      */
@@ -2554,11 +4426,58 @@ data class ExtensionSection(
     @SerialName("icon_color") val iconColor: String? = null,
     val link: ExtensionSectionLink? = null,
     /**
-     * How many rows sit side by side in the section on a wide screen (UI version 8), in reading order; one on a
-     * narrow screen and when absent. Other components keep the whole width.
+     * How many rows (UI version 8) or fields (UI version 18) sit side by side in reading order on wide screens. One
+     * on narrow screens or when absent. Other components keep the whole width unless they opt in with span.
      */
     val columns: Int? = null,
+    /**
+     * Let the user expand or collapse this section locally.
+     */
+    val collapsible: Boolean? = null,
+    /**
+     * Initially collapsed. Requires collapsible: true; otherwise sections start expanded.
+     */
+    val collapsed: Boolean? = null,
 )
+
+/**
+ * Space in a section's columns (UI version 18): auto takes one column, full starts a new row and spans it. A value
+ * this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionComponentSpanSerializer::class)
+sealed interface ExtensionComponentSpan {
+    val raw: String
+
+    data object Auto : ExtensionComponentSpan { override val raw: String = "auto" }
+    data object Full : ExtensionComponentSpan { override val raw: String = "full" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionComponentSpan
+
+    companion object {
+        val ALL: List<ExtensionComponentSpan> = listOf(ExtensionComponentSpan.Auto, ExtensionComponentSpan.Full)
+
+        fun of(raw: String): ExtensionComponentSpan = when (raw) {
+            "auto" -> ExtensionComponentSpan.Auto
+            "full" -> ExtensionComponentSpan.Full
+            else -> ExtensionComponentSpan.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionComponentSpanSerializer : KSerializer<ExtensionComponentSpan> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionComponentSpan", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionComponentSpan {
+        val raw = decoder.decodeString()
+        val value = ExtensionComponentSpan.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionComponentSpan) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 /**
  * One component of a view, told apart by type. A type an app does not know is skipped and the rest drawn.
@@ -2571,8 +4490,8 @@ sealed interface ExtensionComponent {
     data class Unknown(override val type: String, val raw: JsonObject = JsonObject(emptyMap())) : ExtensionComponent
 
     companion object {
-        val TYPES = listOf("text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel", "graph", "scene", "map")
-        val SINCE = mapOf("text" to 1, "metric" to 1, "progress" to 1, "row" to 1, "button" to 1, "link" to 1, "field" to 1, "divider" to 1, "chart" to 2, "stat_grid" to 2, "segmented" to 2, "markdown" to 3, "table" to 3, "empty" to 3, "loading" to 3, "html" to 4, "header" to 4, "breadcrumb" to 4, "file_tree" to 4, "code" to 4, "diff" to 4, "comment_thread" to 4, "composer" to 4, "image" to 6, "grid" to 6, "carousel" to 6, "graph" to 10, "scene" to 11, "map" to 12)
+        val TYPES = listOf("text", "metric", "progress", "row", "button", "link", "field", "divider", "chart", "stat_grid", "segmented", "markdown", "table", "empty", "loading", "html", "header", "breadcrumb", "file_tree", "code", "diff", "comment_thread", "composer", "image", "grid", "carousel", "graph", "scene", "map", "cell_strip", "matrix_grid", "diagram", "formula", "control_bar")
+        val SINCE = mapOf("text" to 1, "metric" to 1, "progress" to 1, "row" to 1, "button" to 1, "link" to 1, "field" to 1, "divider" to 1, "chart" to 2, "stat_grid" to 2, "segmented" to 2, "markdown" to 3, "table" to 3, "empty" to 3, "loading" to 3, "html" to 4, "header" to 4, "breadcrumb" to 4, "file_tree" to 4, "code" to 4, "diff" to 4, "comment_thread" to 4, "composer" to 4, "image" to 6, "grid" to 6, "carousel" to 6, "graph" to 10, "scene" to 11, "map" to 12, "cell_strip" to 14, "matrix_grid" to 14, "diagram" to 14, "formula" to 14, "control_bar" to 14)
     }
 }
 
@@ -2615,6 +4534,11 @@ object ExtensionComponentSerializer : KSerializer<ExtensionComponent> {
                 "graph" -> input.json.decodeFromJsonElement(ExtensionGraphComponent.serializer(), obj)
                 "scene" -> input.json.decodeFromJsonElement(ExtensionSceneComponent.serializer(), obj)
                 "map" -> input.json.decodeFromJsonElement(ExtensionMapComponent.serializer(), obj)
+                "cell_strip" -> input.json.decodeFromJsonElement(ExtensionCellStripComponent.serializer(), obj)
+                "matrix_grid" -> input.json.decodeFromJsonElement(ExtensionMatrixGridComponent.serializer(), obj)
+                "diagram" -> input.json.decodeFromJsonElement(ExtensionDiagramComponent.serializer(), obj)
+                "formula" -> input.json.decodeFromJsonElement(ExtensionFormulaComponent.serializer(), obj)
+                "control_bar" -> input.json.decodeFromJsonElement(ExtensionControlBarComponent.serializer(), obj)
                 else -> ExtensionComponent.Unknown(tag, obj)
             }
         } catch (_: SerializationException) {
@@ -2656,6 +4580,11 @@ object ExtensionComponentSerializer : KSerializer<ExtensionComponent> {
             is ExtensionGraphComponent -> output.json.encodeToJsonElement(ExtensionGraphComponent.serializer(), value) as JsonObject
             is ExtensionSceneComponent -> output.json.encodeToJsonElement(ExtensionSceneComponent.serializer(), value) as JsonObject
             is ExtensionMapComponent -> output.json.encodeToJsonElement(ExtensionMapComponent.serializer(), value) as JsonObject
+            is ExtensionCellStripComponent -> output.json.encodeToJsonElement(ExtensionCellStripComponent.serializer(), value) as JsonObject
+            is ExtensionMatrixGridComponent -> output.json.encodeToJsonElement(ExtensionMatrixGridComponent.serializer(), value) as JsonObject
+            is ExtensionDiagramComponent -> output.json.encodeToJsonElement(ExtensionDiagramComponent.serializer(), value) as JsonObject
+            is ExtensionFormulaComponent -> output.json.encodeToJsonElement(ExtensionFormulaComponent.serializer(), value) as JsonObject
+            is ExtensionControlBarComponent -> output.json.encodeToJsonElement(ExtensionControlBarComponent.serializer(), value) as JsonObject
             is ExtensionComponent.Unknown -> value.raw
         }
         output.encodeJsonElement(JsonObject(obj + ("type" to JsonPrimitive(value.type))))
@@ -2668,6 +4597,11 @@ object ExtensionComponentSerializer : KSerializer<ExtensionComponent> {
 @Serializable
 data class ExtensionTextComponent(
     override val type: String = "text",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val text: String = "",
     val style: String? = null,
@@ -2679,6 +4613,11 @@ data class ExtensionTextComponent(
 @Serializable
 data class ExtensionMetricComponent(
     override val type: String = "metric",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val label: String = "",
     val value: String = "",
@@ -2695,6 +4634,11 @@ data class ExtensionMetricComponent(
 @Serializable
 data class ExtensionProgressComponent(
     override val type: String = "progress",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val label: String = "",
     val ratio: Double = 0.0,
@@ -2714,6 +4658,11 @@ data class ExtensionProgressComponent(
 @Serializable
 data class ExtensionRowComponent(
     override val type: String = "row",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String = "",
     val subtitle: String? = null,
@@ -2745,6 +4694,11 @@ data class ExtensionRowComponent(
 @Serializable
 data class ExtensionButtonComponent(
     override val type: String = "button",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String = "",
     val action: ExtensionAction = ExtensionAction(),
@@ -2757,6 +4711,11 @@ data class ExtensionButtonComponent(
 @Serializable
 data class ExtensionLinkComponent(
     override val type: String = "link",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String = "",
     val url: String = "",
@@ -2768,10 +4727,19 @@ data class ExtensionLinkComponent(
 @Serializable
 data class ExtensionFieldComponent(
     override val type: String = "field",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val name: String = "",
     val label: String = "",
     val kind: String = "",
+    /**
+     * Mirror edits to this local View.model key without an RPC. Never on a secret field. Submission still uses name.
+     */
+    val bind: String? = null,
     val value: String? = null,
     val choices: List<ExtensionChoice>? = null,
     val placeholder: String? = null,
@@ -2795,6 +4763,11 @@ data class ExtensionFieldComponent(
 @Serializable
 data class ExtensionDividerComponent(
     override val type: String = "divider",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
 ) : ExtensionComponent
 
@@ -2806,6 +4779,11 @@ data class ExtensionDividerComponent(
 @Serializable
 data class ExtensionChartComponent(
     override val type: String = "chart",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val kind: String = "",
     val series: List<ExtensionChartSeries> = emptyList(),
@@ -2821,6 +4799,18 @@ data class ExtensionChartComponent(
      * candlestick: the color of a rising candle.
      */
     val rising: String? = null,
+    /**
+     * bar, line and area: dashed target or reference lines across the plot.
+     */
+    @SerialName("reference_lines") val referenceLines: List<ExtensionChartReferenceLine>? = null,
+    /**
+     * bar, line and area: shaded ranges (a normal range) under the data.
+     */
+    @SerialName("reference_bands") val referenceBands: List<ExtensionChartReferenceBand>? = null,
+    /**
+     * The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+     */
+    @SerialName("right_unit") val rightUnit: String? = null,
 ) : ExtensionComponent
 
 /**
@@ -2829,6 +4819,11 @@ data class ExtensionChartComponent(
 @Serializable
 data class ExtensionStatGridComponent(
     override val type: String = "stat_grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val stats: List<ExtensionStat> = emptyList(),
 ) : ExtensionComponent
@@ -2839,6 +4834,11 @@ data class ExtensionStatGridComponent(
 @Serializable
 data class ExtensionSegmentedComponent(
     override val type: String = "segmented",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val name: String = "",
     val choices: List<ExtensionChoice> = emptyList(),
@@ -2854,6 +4854,11 @@ data class ExtensionSegmentedComponent(
 @Serializable
 data class ExtensionMarkdownComponent(
     override val type: String = "markdown",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val text: String = "",
 ) : ExtensionComponent
@@ -2865,11 +4870,32 @@ data class ExtensionMarkdownComponent(
 @Serializable
 data class ExtensionTableComponent(
     override val type: String = "table",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val columns: List<ExtensionTableColumn> = emptyList(),
     val rows: List<List<String>> = emptyList(),
     val caption: String? = null,
+    /**
+     * Whether the person can sort rows by a column locally.
+     */
+    val sortable: Boolean? = null,
+    /**
+     * Optional styles tied to the original row and column indexes.
+     */
+    @SerialName("cell_styles") val cellStyles: List<ExtensionTableCellStyle>? = null,
 ) : ExtensionComponent
+
+@Serializable
+data class ExtensionTableCellStyle(
+    val row: Int = 0,
+    val col: Int = 0,
+    val tone: String? = null,
+    val badge: ExtensionBadge? = null,
+)
 
 /**
  * An empty state: nothing here yet, and maybe one thing to do about it. An older app gets a text and a button.
@@ -2877,6 +4903,11 @@ data class ExtensionTableComponent(
 @Serializable
 data class ExtensionEmptyComponent(
     override val type: String = "empty",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String = "",
     val detail: String? = null,
@@ -2892,6 +4923,11 @@ data class ExtensionEmptyComponent(
 @Serializable
 data class ExtensionLoadingComponent(
     override val type: String = "loading",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String? = null,
 ) : ExtensionComponent
@@ -2903,6 +4939,11 @@ data class ExtensionLoadingComponent(
 @Serializable
 data class ExtensionHtmlComponent(
     override val type: String = "html",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val html: String = "",
     val height: Int? = null,
@@ -2916,12 +4957,21 @@ data class ExtensionHtmlComponent(
 @Serializable
 data class ExtensionHeaderComponent(
     override val type: String = "header",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String = "",
     val subtitle: String? = null,
     val badges: List<ExtensionBadge>? = null,
     val facts: List<ExtensionFact>? = null,
     val avatar: ExtensionAvatar? = null,
+    /**
+     * A cover in place of an avatar. Older apps get the header without the cover.
+     */
+    val thumbnail: ExtensionThumbnail? = null,
 ) : ExtensionComponent
 
 /**
@@ -2930,6 +4980,11 @@ data class ExtensionHeaderComponent(
 @Serializable
 data class ExtensionBreadcrumbComponent(
     override val type: String = "breadcrumb",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val crumbs: List<ExtensionCrumb> = emptyList(),
 ) : ExtensionComponent
@@ -2942,6 +4997,11 @@ data class ExtensionBreadcrumbComponent(
 @Serializable
 data class ExtensionFileTreeComponent(
     override val type: String = "file_tree",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val entries: List<ExtensionTreeEntry> = emptyList(),
     val selected: String? = null,
@@ -2956,6 +5016,11 @@ data class ExtensionFileTreeComponent(
 @Serializable
 data class ExtensionCodeComponent(
     override val type: String = "code",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val path: String? = null,
     val language: String? = null,
@@ -2969,6 +5034,13 @@ data class ExtensionCodeComponent(
      * (…/blob/<sha>/a.go#L{start}-L{end}).
      */
     @SerialName("line_url") val lineUrl: String? = null,
+    /**
+     * Go to definition (UI version 13): a name in the code chosen to follow it (⌘/Ctrl-click or ⌘/Ctrl+B on it;
+     * Alt+F7 for its usages) calls ui.action with action and values {path, line, column (1-based, in characters),
+     * word, intent: definition or references}; ⌘[ (Ctrl+Alt+← elsewhere) calls it with {path, intent: back}. An older
+     * app leaves it out.
+     */
+    val navigate: ExtensionAction? = null,
 ) : ExtensionComponent
 
 /**
@@ -2980,6 +5052,11 @@ data class ExtensionCodeComponent(
 @Serializable
 data class ExtensionDiffComponent(
     override val type: String = "diff",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val path: String = "",
     @SerialName("old_path") val oldPath: String? = null,
@@ -3037,6 +5114,11 @@ data class ExtensionDiffComponent(
 @Serializable
 data class ExtensionCommentThreadComponent(
     override val type: String = "comment_thread",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String? = null,
     val comments: List<ExtensionComment> = emptyList(),
@@ -3051,6 +5133,11 @@ data class ExtensionCommentThreadComponent(
 @Serializable
 data class ExtensionComposerComponent(
     override val type: String = "composer",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val name: String = "",
     val placeholder: String? = null,
@@ -3066,6 +5153,11 @@ data class ExtensionComposerComponent(
 @Serializable
 data class ExtensionImageComponent(
     override val type: String = "image",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val src: ExtensionImageSource = ExtensionImageSource(),
     /**
@@ -3088,6 +5180,11 @@ data class ExtensionImageComponent(
 @Serializable
 data class ExtensionGridComponent(
     override val type: String = "grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val tiles: List<ExtensionTile> = emptyList(),
     @SerialName("max_columns") val maxColumns: Int? = null,
@@ -3100,6 +5197,11 @@ data class ExtensionGridComponent(
 @Serializable
 data class ExtensionCarouselComponent(
     override val type: String = "carousel",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     val key: String? = null,
     val title: String? = null,
     val tiles: List<ExtensionTile> = emptyList(),
@@ -3119,11 +5221,20 @@ data class ExtensionCarouselComponent(
 data class ExtensionGraphComponent(
     override val type: String = "graph",
     /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    /**
      * Keeps the person's pan, zoom and folding across redraws of the page.
      */
     val key: String? = null,
     val nodes: List<ExtensionGraphNode> = emptyList(),
     val edges: List<ExtensionGraphEdge>? = null,
+    /**
+     * An ordered walkthrough that highlights nodes and edges already in the graph.
+     */
+    val steps: List<ExtensionGraphStep>? = null,
     val layout: String? = null,
     val direction: String? = null,
     /**
@@ -3198,6 +5309,22 @@ data class ExtensionGraphNodeLink(
 data class ExtensionGraphEdge(
     val from: String = "",
     val to: String = "",
+    val label: String? = null,
+    val tone: String? = null,
+)
+
+@Serializable
+data class ExtensionGraphStepEdge(
+    val from: String = "",
+    val to: String = "",
+)
+
+@Serializable
+data class ExtensionGraphStep(
+    val title: String = "",
+    val detail: String? = null,
+    val nodes: List<String>? = null,
+    val edges: List<ExtensionGraphStepEdge>? = null,
 )
 
 /**
@@ -3232,6 +5359,11 @@ object ExtensionGraphDirection {
 @Serializable
 data class ExtensionSceneComponent(
     override val type: String = "scene",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     /**
      * Keeps the person's camera across redraws of the page.
      */
@@ -3452,6 +5584,11 @@ object ExtensionSceneWarmth {
 @Serializable
 data class ExtensionMapComponent(
     override val type: String = "map",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
     /**
      * Keeps camera state across redraws of the page.
      */
@@ -3930,7 +6067,55 @@ data class ExtensionAssistantView(
     val view: ExtensionView = ExtensionView(),
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
+    /**
+     * Fail-closed context sensitivity classification for Phase 3 HTML/MCP execution routing.
+     */
+    val sensitivity: String? = null,
+    /**
+     * Where the card is pinned in its conversation besides where it was shown; absent for none. A conversation has at
+     * most one pinned card.
+     */
+    val pin: ExtensionAssistantViewPin? = null,
 )
+
+/**
+ * Where a live card is pinned in its conversation (#23000): top, a bar under the conversation's header that opens to
+ * the card, in place of the card in the transcript. A client that does not draw the bar, or does not know the value,
+ * draws the card where it was shown. A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
+ */
+@Serializable(with = ExtensionAssistantViewPinSerializer::class)
+sealed interface ExtensionAssistantViewPin {
+    val raw: String
+
+    data object Top : ExtensionAssistantViewPin { override val raw: String = "top" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionAssistantViewPin
+
+    companion object {
+        val ALL: List<ExtensionAssistantViewPin> = listOf(ExtensionAssistantViewPin.Top)
+
+        fun of(raw: String): ExtensionAssistantViewPin = when (raw) {
+            "top" -> ExtensionAssistantViewPin.Top
+            else -> ExtensionAssistantViewPin.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionAssistantViewPinSerializer : KSerializer<ExtensionAssistantViewPin> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionAssistantViewPin", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionAssistantViewPin {
+        val raw = decoder.decodeString()
+        val value = ExtensionAssistantViewPin.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionAssistantViewPin) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 @Serializable
 data class ExtensionViewAction(
@@ -4080,8 +6265,21 @@ data class ExtensionViewChangedError(
 )
 
 /**
- * What a row, a button or a segmented does: ui.action with its id. An object, so later kinds of action (push or pop a
- * page) are fields added here.
+ * Copy text on the device after a user gesture (UI version 18). A sensitive copy must not be persisted. Only clear
+ * the clipboard if it still contains this copy.
+ */
+@Serializable
+data class ExtensionCopyAction(
+    val text: String = "",
+    val sensitive: Boolean? = null,
+    @SerialName("clear_after_seconds") val clearAfterSeconds: Int? = null,
+    val label: String? = null,
+    val toast: String? = null,
+)
+
+/**
+ * A row, button or control calls ui.action with its id unless it declares another behavior such as navigation, set or
+ * copy.
  */
 @Serializable
 data class ExtensionAction(
@@ -4100,9 +6298,9 @@ data class ExtensionAction(
      */
     val reply: String? = null,
     /**
-     * Assistant only, except that a full extension page may open persona://session/<machine>/<session> or
-     * persona://task/<id>: an https URL or a validated persona session, task, kb or file target, opened inside the
-     * app.
+     * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
+     * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
+     * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
      */
     val open: String? = null,
     /**
@@ -4115,11 +6313,66 @@ data class ExtensionAction(
      */
     val push: ExtensionPush? = null,
     /**
-     * Values the action carries (UI version 4): sent with the page's and the component's values, these winning on a
-     * name they share. An older app sends none.
+     * Local DataModel mutation map (UI version 14). Mutually exclusive with reply/open/push/pop; cannot combine with
+     * confirm or submit; never consumes persistent reply.
+     */
+    val set: ExtensionSetActionTarget? = null,
+    /**
+     * Ask the user for files first: the app offers the files the page's ui contribution declares in upload
+     * (manifest), uploads them to the hub, and sends this action with them; the extension gets them as files. An app
+     * that does not know it sends the action without files.
+     */
+    val upload: Boolean? = null,
+    /**
+     * Local clipboard action only. The id identifies the action, never an RPC. Do not combine with other actions,
+     * confirm, submit or values.
+     */
+    val copy: ExtensionCopyAction? = null,
+    /**
+     * Values the action carries (UI version 4; BindableString entries in UI version 14): sent with the page's and the
+     * component's values, these winning on a name they share. An older app sends none.
      */
     val values: Map<String, String>? = null,
 )
+
+/**
+ * How to present the destination (UI version 18): a page by default, or a sheet. A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionPushPresentationSerializer::class)
+sealed interface ExtensionPushPresentation {
+    val raw: String
+
+    data object Page : ExtensionPushPresentation { override val raw: String = "page" }
+    data object Sheet : ExtensionPushPresentation { override val raw: String = "sheet" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionPushPresentation
+
+    companion object {
+        val ALL: List<ExtensionPushPresentation> = listOf(ExtensionPushPresentation.Page, ExtensionPushPresentation.Sheet)
+
+        fun of(raw: String): ExtensionPushPresentation = when (raw) {
+            "page" -> ExtensionPushPresentation.Page
+            "sheet" -> ExtensionPushPresentation.Sheet
+            else -> ExtensionPushPresentation.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionPushPresentationSerializer : KSerializer<ExtensionPushPresentation> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionPushPresentation", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionPushPresentation {
+        val raw = decoder.decodeString()
+        val value = ExtensionPushPresentation.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionPushPresentation) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 /**
  * A page pushed on the navigation stack: ui.render of the extension's ui (this one when empty; a full page:
@@ -4128,6 +6381,7 @@ data class ExtensionAction(
 @Serializable
 data class ExtensionPush(
     val ui: String? = null,
+    val presentation: ExtensionPushPresentation? = null,
     /**
      * Assistant only: a page in the root View.pages. Never combined with ui or state.
      */
@@ -4188,8 +6442,8 @@ data class ExtensionAvatar(
 )
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 @Serializable
 data class ExtensionThumbnail(
@@ -4235,6 +6489,17 @@ data class ExtensionEmptyButton(
     val action: ExtensionAction = ExtensionAction(),
 )
 
+/**
+ * One of an assistant card's counts (#23000): how many there are of one thing the card lists, its short label and its
+ * named color. The hub's words and color: a client draws them as they come, never counting the card's rows itself.
+ */
+@Serializable
+data class ExtensionViewCount(
+    val label: String = "",
+    val count: Int = 0,
+    val color: String? = null,
+)
+
 @Serializable
 data class ExtensionBadge(
     val text: String = "",
@@ -4258,6 +6523,38 @@ data class ExtensionChartSeries(
     val tone: String? = null,
     val points: List<ExtensionChartPoint> = emptyList(),
     val color: String? = null,
+    /**
+     * bar, line and area charts: this series' own kind; the chart's kind when left out.
+     */
+    val kind: ExtensionChartSeriesKind? = null,
+    /**
+     * bar, line and area charts: the value axis of this series; left when left out.
+     */
+    val axis: ExtensionChartAxis? = null,
+)
+
+/**
+ * A dashed line at a value on one axis (UI version 17): a goal, a limit.
+ */
+@Serializable
+data class ExtensionChartReferenceLine(
+    val value: Double = 0.0,
+    val label: String? = null,
+    val tone: String? = null,
+    val axis: ExtensionChartAxis? = null,
+)
+
+/**
+ * A shaded range from one value to a higher one on one axis (UI version 17): a normal range. It does not stretch the
+ * axis.
+ */
+@Serializable
+data class ExtensionChartReferenceBand(
+    val from: Double = 0.0,
+    val to: Double = 0.0,
+    val label: String? = null,
+    val tone: String? = null,
+    val axis: ExtensionChartAxis? = null,
 )
 
 /**
@@ -4273,6 +6570,10 @@ data class ExtensionChartPoint(
     val low: Double? = null,
     val close: Double? = null,
     val volume: Double? = null,
+    /**
+     * No reading at this label (UI version 17): a gap, not a zero. value is then 0 and not drawn.
+     */
+    val missing: Boolean? = null,
 )
 
 @Serializable
@@ -4285,13 +6586,14 @@ data class ExtensionStat(
 )
 
 /**
- * What ui.action answers: a new view, a short message, an https link to open, a page to push or to pop (UI version
- * 3), or nothing (draw again).
+ * What ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing (draw again).
  */
 @Serializable
 data class ExtensionActionResult(
     val view: ExtensionView? = null,
     val toast: String? = null,
+    @SerialName("protected_copy") val protectedCopy: ExtensionProtectedCopy? = null,
+    val conversation: ExtensionConversationIntent? = null,
     @SerialName("open_url") val openUrl: String? = null,
     /**
      * Then open this page on top (after a submit: list, detail, edit).
@@ -4383,9 +6685,477 @@ data class ExtensionCardPart(
 )
 
 /**
+ * Presentation mode for an assistant or extension card (UI version 14).
+ */
+object ExtensionViewDisplayMode {
+    const val INLINE = "inline"
+    const val SIDE_PANEL = "side_panel"
+    const val FULLSCREEN = "fullscreen"
+    val ALL = listOf("inline", "side_panel", "fullscreen")
+}
+
+/**
+ * Fail-closed context sensitivity classification for assistant HTML/MCP cards (UI version 14).
+ */
+object ExtensionViewSensitivity {
+    const val SENSITIVE = "sensitive"
+    const val NON_SENSITIVE = "non_sensitive"
+    val ALL = listOf("sensitive", "non_sensitive")
+}
+
+/**
+ * Bounded client-local reactive data store for UI version 14 (max 32 KB UTF-8, <= 128 keys total recursively, max
+ * depth 4, max array length 256, leaf primitives only).
+ */
+@Serializable(with = ExtensionDataModelSerializer::class)
+data class ExtensionDataModel(
+    /** Extra keys stay at this object's level on the wire; declared fields always win. */
+    val additionalProperties: Map<String, JsonElement> = emptyMap(),
+)
+
+@Serializable
+private class ExtensionDataModelKnown
+
+object ExtensionDataModelSerializer : KSerializer<ExtensionDataModel> {
+    private val known = ExtensionDataModelKnown.serializer()
+    private val keys = setOf<String>()
+    override val descriptor: SerialDescriptor = known.descriptor
+
+    override fun deserialize(decoder: Decoder): ExtensionDataModel {
+        val input = decoder as? JsonDecoder ?: throw SerializationException("ExtensionDataModel needs JSON")
+        val obj = input.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("ExtensionDataModel needs an object")
+        val fields = input.json.decodeFromJsonElement(known, JsonObject(obj.filterKeys { it in keys }))
+        return ExtensionDataModel(
+            additionalProperties = obj.filterKeys { it !in keys },
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionDataModel) {
+        val output = encoder as? JsonEncoder ?: throw SerializationException("ExtensionDataModel needs JSON")
+        val fields = ExtensionDataModelKnown(
+        )
+        val obj = output.json.encodeToJsonElement(known, fields) as JsonObject
+        output.encodeJsonElement(JsonObject(value.additionalProperties.filterKeys { it !in keys } + obj))
+    }
+}
+
+/**
+ * Exact allowlist of 28 deterministic pure expression operators (UI version 14).
+ */
+object ExtensionExprOp {
+    const val ADD = "add"
+    const val SUB = "sub"
+    const val MUL = "mul"
+    const val DIV = "div"
+    const val MOD = "mod"
+    const val ROUND = "round"
+    const val CLAMP = "clamp"
+    const val MIN = "min"
+    const val MAX = "max"
+    const val EQ = "eq"
+    const val NE = "ne"
+    const val LT = "lt"
+    const val LTE = "lte"
+    const val GT = "gt"
+    const val GTE = "gte"
+    const val AND = "and"
+    const val OR = "or"
+    const val NOT = "not"
+    const val IF = "if"
+    const val FMT = "fmt"
+    const val CONCAT = "concat"
+    const val FIXED = "fixed"
+    const val PERCENT = "percent"
+    const val GET = "get"
+    const val LEN = "len"
+    const val MAP = "map"
+    const val INDEX = "index"
+    const val LOOKUP = "lookup"
+    val ALL = listOf("add", "sub", "mul", "div", "mod", "round", "clamp", "min", "max", "eq", "ne", "lt", "lte", "gt", "gte", "and", "or", "not", "if", "fmt", "concat", "fixed", "percent", "get", "len", "map", "index", "lookup")
+}
+
+/**
+ * One element of an $expr S-expression array (operator name, scalar literal, or nested $expr call) (UI version 14).
+ * Opaque JSON: An $expr array holds an allowlisted operator name followed by JSON scalar literals or recursive $expr
+ * AST nodes validated by CheckExpr.
+ */
+typealias ExtensionExprArg = JsonElement
+
+/**
+ * Deterministic allowlisted expression call node (UI version 14): {"$expr": [op, ...args]} (array length 1..16, max
+ * AST depth 8, max 200 nodes).
+ */
+@Serializable
+data class ExtensionExprCall(
+    @SerialName("\$expr") val expr: List<ExtensionExprArg> = emptyList(),
+)
+
+/**
+ * Deterministic allowlisted expression AST node (max AST depth 8, max 200 nodes). Form: {"$expr": [op, ...args]} or
+ * JSON scalar.
+ */
+typealias ExtensionExprNode = JsonElement
+
+/**
+ * String literal (<= 2000 chars) or $expr binding (UI version 14).
+ */
+typealias ExtensionBindableString = JsonElement
+
+/**
+ * Finite number literal or $expr binding (UI version 14).
+ */
+typealias ExtensionBindableNumber = JsonElement
+
+/**
+ * Boolean literal or $expr binding (UI version 14).
+ */
+typealias ExtensionBindableBoolean = JsonElement
+
+/**
+ * Semantic Tone or $expr binding (UI version 14).
+ */
+typealias ExtensionBindableTone = JsonElement
+
+/**
+ * Named Color or $expr binding (UI version 14).
+ */
+typealias ExtensionBindableColor = JsonElement
+
+/**
+ * Local DataModel mutation map (UI version 14). Mutates 1..16 keys in View.model locally with zero Hub roundtrip and
+ * never consumes persistent reply.
+ */
+@Serializable(with = ExtensionSetActionTargetSerializer::class)
+data class ExtensionSetActionTarget(
+    /** Extra keys stay at this object's level on the wire; declared fields always win. */
+    val additionalProperties: Map<String, JsonElement> = emptyMap(),
+)
+
+@Serializable
+private class ExtensionSetActionTargetKnown
+
+object ExtensionSetActionTargetSerializer : KSerializer<ExtensionSetActionTarget> {
+    private val known = ExtensionSetActionTargetKnown.serializer()
+    private val keys = setOf<String>()
+    override val descriptor: SerialDescriptor = known.descriptor
+
+    override fun deserialize(decoder: Decoder): ExtensionSetActionTarget {
+        val input = decoder as? JsonDecoder ?: throw SerializationException("ExtensionSetActionTarget needs JSON")
+        val obj = input.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("ExtensionSetActionTarget needs an object")
+        val fields = input.json.decodeFromJsonElement(known, JsonObject(obj.filterKeys { it in keys }))
+        return ExtensionSetActionTarget(
+            additionalProperties = obj.filterKeys { it !in keys },
+        )
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSetActionTarget) {
+        val output = encoder as? JsonEncoder ?: throw SerializationException("ExtensionSetActionTarget needs JSON")
+        val fields = ExtensionSetActionTargetKnown(
+        )
+        val obj = output.json.encodeToJsonElement(known, fields) as JsonObject
+        output.encodeJsonElement(JsonObject(value.additionalProperties.filterKeys { it !in keys } + obj))
+    }
+}
+
+/**
+ * Stable identifier of a cell within a cell_strip or matrix_grid (UI version 14). It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCellID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One cell of a cell_strip or matrix_grid (UI version 14).
+ */
+@Serializable
+data class ExtensionCellItem(
+    val id: ExtensionCellID? = null,
+    val label: ExtensionBindableString = JsonNull,
+    val value: ExtensionBindableString? = null,
+    val tone: ExtensionBindableTone? = null,
+    val color: ExtensionBindableColor? = null,
+    val active: ExtensionBindableBoolean? = null,
+    @SerialName("width_ratio") val widthRatio: ExtensionBindableNumber? = null,
+)
+
+/**
+ * A horizontal strip of proportional or uniform cells for byte masks, SIMD lanes, cache lines and traffic splits (UI
+ * version 14).
+ */
+@Serializable
+data class ExtensionCellStripComponent(
+    override val type: String = "cell_strip",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    val key: String? = null,
+    val title: String? = null,
+    val caption: String? = null,
+    val cells: List<ExtensionCellItem> = emptyList(),
+) : ExtensionComponent
+
+/**
+ * A 2D grid of cells with optional row and column labels for matrices, attention weights and memory layouts (UI
+ * version 14).
+ */
+@Serializable
+data class ExtensionMatrixGridComponent(
+    override val type: String = "matrix_grid",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    val key: String? = null,
+    val title: String? = null,
+    val columns: Int = 0,
+    @SerialName("row_labels") val rowLabels: List<ExtensionBindableString>? = null,
+    @SerialName("col_labels") val colLabels: List<ExtensionBindableString>? = null,
+    val cells: List<ExtensionCellItem> = emptyList(),
+) : ExtensionComponent
+
+/**
+ * Allowlisted vector primitive kind inside a diagram component (UI version 14). A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionDiagramNodeKindSerializer::class)
+sealed interface ExtensionDiagramNodeKind {
+    val raw: String
+
+    data object Rect : ExtensionDiagramNodeKind { override val raw: String = "rect" }
+    data object Circle : ExtensionDiagramNodeKind { override val raw: String = "circle" }
+    data object Line : ExtensionDiagramNodeKind { override val raw: String = "line" }
+    data object Path : ExtensionDiagramNodeKind { override val raw: String = "path" }
+    data object Text : ExtensionDiagramNodeKind { override val raw: String = "text" }
+    data object Group : ExtensionDiagramNodeKind { override val raw: String = "group" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionDiagramNodeKind
+
+    companion object {
+        val ALL: List<ExtensionDiagramNodeKind> = listOf(ExtensionDiagramNodeKind.Rect, ExtensionDiagramNodeKind.Circle, ExtensionDiagramNodeKind.Line, ExtensionDiagramNodeKind.Path, ExtensionDiagramNodeKind.Text, ExtensionDiagramNodeKind.Group)
+
+        fun of(raw: String): ExtensionDiagramNodeKind = when (raw) {
+            "rect" -> ExtensionDiagramNodeKind.Rect
+            "circle" -> ExtensionDiagramNodeKind.Circle
+            "line" -> ExtensionDiagramNodeKind.Line
+            "path" -> ExtensionDiagramNodeKind.Path
+            "text" -> ExtensionDiagramNodeKind.Text
+            "group" -> ExtensionDiagramNodeKind.Group
+            else -> ExtensionDiagramNodeKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionDiagramNodeKindSerializer : KSerializer<ExtensionDiagramNodeKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionDiagramNodeKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionDiagramNodeKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionDiagramNodeKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionDiagramNodeKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Horizontal text alignment inside a diagram node (UI version 14).
+ */
+object ExtensionDiagramTextAnchor {
+    const val START = "start"
+    const val MIDDLE = "middle"
+    const val END = "end"
+    val ALL = listOf("start", "middle", "end")
+}
+
+/**
+ * One declarative vector node inside a diagram component (UI version 14). No scripts, external href/url() or
+ * foreignObject.
+ */
+@Serializable
+data class ExtensionDiagramNode(
+    val kind: ExtensionDiagramNodeKind = ExtensionDiagramNodeKind.Unknown(""),
+    val x: ExtensionBindableNumber? = null,
+    val y: ExtensionBindableNumber? = null,
+    val x2: ExtensionBindableNumber? = null,
+    val y2: ExtensionBindableNumber? = null,
+    val w: ExtensionBindableNumber? = null,
+    val h: ExtensionBindableNumber? = null,
+    val r: ExtensionBindableNumber? = null,
+    val rx: ExtensionBindableNumber? = null,
+    val d: String? = null,
+    val text: ExtensionBindableString? = null,
+    @SerialName("text_anchor") val textAnchor: String? = null,
+    @SerialName("fill_tone") val fillTone: ExtensionBindableTone? = null,
+    @SerialName("fill_color") val fillColor: ExtensionBindableColor? = null,
+    @SerialName("stroke_tone") val strokeTone: ExtensionBindableTone? = null,
+    @SerialName("stroke_color") val strokeColor: ExtensionBindableColor? = null,
+    @SerialName("stroke_width") val strokeWidth: ExtensionBindableNumber? = null,
+    val opacity: ExtensionBindableNumber? = null,
+    val children: List<ExtensionDiagramNode>? = null,
+)
+
+/**
+ * An allowlisted declarative vector diagram rendered natively on every client (UI version 14).
+ */
+@Serializable
+data class ExtensionDiagramComponent(
+    override val type: String = "diagram",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    val key: String? = null,
+    val alt: String = "",
+    @SerialName("view_box") val viewBox: List<Double> = emptyList(),
+    val aspect: String? = null,
+    val nodes: List<ExtensionDiagramNode> = emptyList(),
+) : ExtensionComponent
+
+/**
+ * Node kind inside a structured formula component (UI version 14). A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionFormulaTermKindSerializer::class)
+sealed interface ExtensionFormulaTermKind {
+    val raw: String
+
+    data object Symbol : ExtensionFormulaTermKind { override val raw: String = "symbol" }
+    data object Op : ExtensionFormulaTermKind { override val raw: String = "op" }
+    data object Value : ExtensionFormulaTermKind { override val raw: String = "value" }
+    data object Fraction : ExtensionFormulaTermKind { override val raw: String = "fraction" }
+    data object Group : ExtensionFormulaTermKind { override val raw: String = "group" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionFormulaTermKind
+
+    companion object {
+        val ALL: List<ExtensionFormulaTermKind> = listOf(ExtensionFormulaTermKind.Symbol, ExtensionFormulaTermKind.Op, ExtensionFormulaTermKind.Value, ExtensionFormulaTermKind.Fraction, ExtensionFormulaTermKind.Group)
+
+        fun of(raw: String): ExtensionFormulaTermKind = when (raw) {
+            "symbol" -> ExtensionFormulaTermKind.Symbol
+            "op" -> ExtensionFormulaTermKind.Op
+            "value" -> ExtensionFormulaTermKind.Value
+            "fraction" -> ExtensionFormulaTermKind.Fraction
+            "group" -> ExtensionFormulaTermKind.Group
+            else -> ExtensionFormulaTermKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionFormulaTermKindSerializer : KSerializer<ExtensionFormulaTermKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionFormulaTermKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionFormulaTermKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionFormulaTermKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionFormulaTermKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * One structured term of a formula (UI version 14).
+ */
+@Serializable
+data class ExtensionFormulaTerm(
+    val kind: ExtensionFormulaTermKind = ExtensionFormulaTermKind.Unknown(""),
+    val text: ExtensionBindableString? = null,
+    val sub: ExtensionBindableString? = null,
+    val sup: ExtensionBindableString? = null,
+    val tone: ExtensionBindableTone? = null,
+    val color: ExtensionBindableColor? = null,
+    val num: List<ExtensionFormulaTerm>? = null,
+    val den: List<ExtensionFormulaTerm>? = null,
+    val children: List<ExtensionFormulaTerm>? = null,
+)
+
+/**
+ * A structured mathematical or compute formula block with live $expr-bound values (UI version 14).
+ */
+@Serializable
+data class ExtensionFormulaComponent(
+    override val type: String = "formula",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    val key: String? = null,
+    val title: String? = null,
+    val terms: List<ExtensionFormulaTerm> = emptyList(),
+    val caption: String? = null,
+) : ExtensionComponent
+
+/**
+ * Control bar interaction kind (UI version 14): pills or slider.
+ */
+object ExtensionControlBarKind {
+    const val PILLS = "pills"
+    const val SLIDER = "slider"
+    val ALL = listOf("pills", "slider")
+}
+
+/**
+ * Scalar value assigned to View.model by a control_bar option (UI version 14).
+ */
+typealias ExtensionControlBarValue = JsonElement
+
+/**
+ * One selectable pill option of a control_bar (UI version 14).
+ */
+@Serializable
+data class ExtensionControlBarOption(
+    val label: String = "",
+    val value: ExtensionControlBarValue = JsonNull,
+)
+
+/**
+ * A client-local reactive control bar (pills or slider) bound to a View.model key with zero Hub roundtrip (UI version
+ * 14).
+ */
+@Serializable
+data class ExtensionControlBarComponent(
+    override val type: String = "control_bar",
+    /**
+     * Whether to show this item. Defaults to true. A binding can read the local view model.
+     */
+    val visible: ExtensionBindableBoolean? = null,
+    val span: ExtensionComponentSpan? = null,
+    val key: String? = null,
+    val kind: String = "",
+    val label: String? = null,
+    val bind: String = "",
+    val options: List<ExtensionControlBarOption>? = null,
+    val min: Double? = null,
+    val max: Double? = null,
+    /**
+     * Positive step size (> 0, checked by the hub).
+     */
+    val step: Double? = null,
+    val unit: String? = null,
+) : ExtensionComponent
+
+/**
  * What a source supports (docs "3. Capabilities"). The apps show only what is supported; an unknown one is ignored.
  */
 object ExtensionMessagingCapability {
+    const val SEND = "send"
+    const val READ = "read"
+    const val READ_ONLY = "read_only"
     const val ACCOUNTS = "accounts"
     const val PINNED = "pinned"
     const val MENTIONS = "mentions"
@@ -4403,7 +7173,7 @@ object ExtensionMessagingCapability {
     const val POSTS = "posts"
     const val EDIT_HISTORY = "edit_history"
     const val TRANSLATION = "translation"
-    val ALL = listOf("accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
+    val ALL = listOf("send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation")
 }
 
 /**
@@ -5317,6 +8087,160 @@ data class ExtensionMessagingError(
     val error: String = "",
     val code: String? = null,
     val view: ExtensionView? = null,
+)
+
+/**
+ * ConversationScopeID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionConversationScopeID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * WorkspaceUIID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWorkspaceUIID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * WorkspacePromptID: an ID. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWorkspacePromptID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A stable opaque lookup key within the installation and scope. Never encode private content, names or credentials.
+ * Possession is not authorization. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWorkspaceObjectRef(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * An expiring, immutable focus for one interaction on this object. Never a conversation key, instruction or
+ * credential. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionWorkspaceContextRef(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * WorkspaceOperation: a closed set of values. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = ExtensionWorkspaceOperationSerializer::class)
+sealed interface ExtensionWorkspaceOperation {
+    val raw: String
+
+    data object Read : ExtensionWorkspaceOperation { override val raw: String = "read" }
+    data object ProposeUpdate : ExtensionWorkspaceOperation { override val raw: String = "propose_update" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionWorkspaceOperation
+
+    companion object {
+        val ALL: List<ExtensionWorkspaceOperation> = listOf(ExtensionWorkspaceOperation.Read, ExtensionWorkspaceOperation.ProposeUpdate)
+
+        fun of(raw: String): ExtensionWorkspaceOperation = when (raw) {
+            "read" -> ExtensionWorkspaceOperation.Read
+            "propose_update" -> ExtensionWorkspaceOperation.ProposeUpdate
+            else -> ExtensionWorkspaceOperation.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionWorkspaceOperationSerializer : KSerializer<ExtensionWorkspaceOperation> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionWorkspaceOperation", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionWorkspaceOperation {
+        val raw = decoder.decodeString()
+        val value = ExtensionWorkspaceOperation.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionWorkspaceOperation) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * WorkspacePresentation: a closed set of values. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionWorkspacePresentationSerializer::class)
+sealed interface ExtensionWorkspacePresentation {
+    val raw: String
+
+    data object Adaptive : ExtensionWorkspacePresentation { override val raw: String = "adaptive" }
+    data object Panel : ExtensionWorkspacePresentation { override val raw: String = "panel" }
+    data object Sheet : ExtensionWorkspacePresentation { override val raw: String = "sheet" }
+    data object Page : ExtensionWorkspacePresentation { override val raw: String = "page" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionWorkspacePresentation
+
+    companion object {
+        val ALL: List<ExtensionWorkspacePresentation> = listOf(ExtensionWorkspacePresentation.Adaptive, ExtensionWorkspacePresentation.Panel, ExtensionWorkspacePresentation.Sheet, ExtensionWorkspacePresentation.Page)
+
+        fun of(raw: String): ExtensionWorkspacePresentation = when (raw) {
+            "adaptive" -> ExtensionWorkspacePresentation.Adaptive
+            "panel" -> ExtensionWorkspacePresentation.Panel
+            "sheet" -> ExtensionWorkspacePresentation.Sheet
+            "page" -> ExtensionWorkspacePresentation.Page
+            else -> ExtensionWorkspacePresentation.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionWorkspacePresentationSerializer : KSerializer<ExtensionWorkspacePresentation> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionWorkspacePresentation", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionWorkspacePresentation {
+        val raw = decoder.decodeString()
+        val value = ExtensionWorkspacePresentation.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionWorkspacePresentation) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * An extension-local object type, its enabled UI contributions, optional quick prompts and maximum capabilities. The
+ * host may permit less.
+ */
+@Serializable
+data class ExtensionConversationScope(
+    val id: ExtensionConversationScopeID = ExtensionConversationScopeID(""),
+    val ui: List<ExtensionWorkspaceUIID> = emptyList(),
+    val prompts: List<ExtensionWorkspacePromptID>? = null,
+    val operations: List<ExtensionWorkspaceOperation> = emptyList(),
+)
+
+/**
+ * Ask the host to open an object. The host chooses presentation. A quick prompt suggests an editable draft, never a
+ * send.
+ */
+@Serializable
+data class ExtensionConversationIntent(
+    val scope: ExtensionConversationScopeID = ExtensionConversationScopeID(""),
+    @SerialName("object_ref") val objectRef: ExtensionWorkspaceObjectRef = ExtensionWorkspaceObjectRef(""),
+    @SerialName("context_ref") val contextRef: ExtensionWorkspaceContextRef? = null,
+    @SerialName("prompt_id") val promptId: ExtensionWorkspacePromptID? = null,
+    val presentation: ExtensionWorkspacePresentation? = null,
 )
 
 /**
@@ -6286,6 +9210,7 @@ object ExtensionUIStreamClientEnvelopeSerializer : KSerializer<ExtensionUIStream
 @Serializable(with = ExtensionUIStreamActionResultSerializer::class)
 data class ExtensionUIStreamActionResult(
     val toast: String? = null,
+    val conversation: ExtensionConversationIntent? = null,
     @SerialName("open_url") val openUrl: String? = null,
     val push: ExtensionUIStreamPush? = null,
     val pop: Boolean? = null,
@@ -6295,6 +9220,7 @@ data class ExtensionUIStreamActionResult(
 @Serializable
 private data class ExtensionUIStreamActionResultKnown(
     val toast: String? = null,
+    val conversation: ExtensionConversationIntent? = null,
     @SerialName("open_url") val openUrl: String? = null,
     val push: ExtensionUIStreamPush? = null,
     val pop: Boolean? = null,
@@ -6303,7 +9229,7 @@ private data class ExtensionUIStreamActionResultKnown(
 
 object ExtensionUIStreamActionResultSerializer : KSerializer<ExtensionUIStreamActionResult> {
     private val known = ExtensionUIStreamActionResultKnown.serializer()
-    private val keys = setOf<String>("toast", "open_url", "push", "pop", "lines")
+    private val keys = setOf<String>("toast", "conversation", "open_url", "push", "pop", "lines")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionUIStreamActionResult {
@@ -6313,6 +9239,7 @@ object ExtensionUIStreamActionResultSerializer : KSerializer<ExtensionUIStreamAc
         val fields = input.json.decodeFromJsonElement(known, obj)
         return ExtensionUIStreamActionResult(
             toast = fields.toast,
+            conversation = fields.conversation,
             openUrl = fields.openUrl,
             push = fields.push,
             pop = fields.pop,
@@ -6324,6 +9251,7 @@ object ExtensionUIStreamActionResultSerializer : KSerializer<ExtensionUIStreamAc
         val output = encoder as? JsonEncoder ?: throw SerializationException("ExtensionUIStreamActionResult needs JSON")
         val fields = ExtensionUIStreamActionResultKnown(
             toast = value.toast,
+            conversation = value.conversation,
             openUrl = value.openUrl,
             push = value.push,
             pop = value.pop,
@@ -6342,6 +9270,7 @@ object ExtensionUIStreamActionResultSerializer : KSerializer<ExtensionUIStreamAc
 @Serializable(with = ExtensionUIStreamPushSerializer::class)
 data class ExtensionUIStreamPush(
     val ui: String? = null,
+    val presentation: ExtensionPushPresentation? = null,
     val state: String? = null,
     val title: String? = null,
 )
@@ -6349,13 +9278,14 @@ data class ExtensionUIStreamPush(
 @Serializable
 private data class ExtensionUIStreamPushKnown(
     val ui: String? = null,
+    val presentation: ExtensionPushPresentation? = null,
     val state: String? = null,
     val title: String? = null,
 )
 
 object ExtensionUIStreamPushSerializer : KSerializer<ExtensionUIStreamPush> {
     private val known = ExtensionUIStreamPushKnown.serializer()
-    private val keys = setOf<String>("ui", "state", "title")
+    private val keys = setOf<String>("ui", "presentation", "state", "title")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionUIStreamPush {
@@ -6365,6 +9295,7 @@ object ExtensionUIStreamPushSerializer : KSerializer<ExtensionUIStreamPush> {
         val fields = input.json.decodeFromJsonElement(known, obj)
         return ExtensionUIStreamPush(
             ui = fields.ui,
+            presentation = fields.presentation,
             state = fields.state,
             title = fields.title,
         )
@@ -6374,6 +9305,7 @@ object ExtensionUIStreamPushSerializer : KSerializer<ExtensionUIStreamPush> {
         val output = encoder as? JsonEncoder ?: throw SerializationException("ExtensionUIStreamPush needs JSON")
         val fields = ExtensionUIStreamPushKnown(
             ui = value.ui,
+            presentation = value.presentation,
             state = value.state,
             title = value.title,
         )
@@ -6952,6 +9884,218 @@ object ExtensionUIPageSnapshotSerializer : KSerializer<ExtensionUIPageSnapshot> 
 }
 
 /**
+ * Opaque stable identifier of a stream protocol 2 surface (UI version 14). Never an authority claim or a credential.
+ * It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionSurfaceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * Opens a stream protocol 2 surface in read-only mode (persistent reply/open actions locked until surface_commit
+ * passes CheckAssistantView and registration).
+ */
+@Serializable
+data class ExtensionSurfaceBeginFrame(
+    override val op: String = "surface_begin",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    @SerialName("ui_version") val uiVersion: Int = 0,
+    val title: String? = null,
+    val fallback: String = "",
+    @SerialName("display_mode") val displayMode: String? = null,
+    val model: ExtensionDataModel? = null,
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * Applies an RFC 7396 Merge Patch subset to View.model while enforcing UI v14 DataModel budgets and prototype-key
+ * rejection.
+ */
+@Serializable
+data class ExtensionSurfacePatchModelFrame(
+    override val op: String = "patch_model",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    val patch: ExtensionDataModel = ExtensionDataModel(),
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * Creates, updates, reorders or removes a keyed section in a stream protocol 2 surface.
+ */
+@Serializable
+data class ExtensionSurfacePatchSectionFrame(
+    override val op: String = "patch_section",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    @SerialName("section_key") val sectionKey: String = "",
+    val title: String? = null,
+    val footer: String? = null,
+    @SerialName("before_section") val beforeSection: String? = null,
+    val remove: Boolean? = null,
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * Atomically inserts, replaces or removes a complete component node by section_key and item_key (never partial
+ * property merges).
+ */
+@Serializable
+data class ExtensionSurfacePatchItemFrame(
+    override val op: String = "patch_item",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    @SerialName("section_key") val sectionKey: String = "",
+    @SerialName("item_key") val itemKey: String = "",
+    @SerialName("before_item") val beforeItem: String? = null,
+    val item: ExtensionComponent? = null,
+    val remove: Boolean? = null,
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * Finalizes a stream protocol 2 surface, triggering full CheckAssistantView validation and registration.
+ */
+@Serializable
+data class ExtensionSurfaceCommitFrame(
+    override val op: String = "surface_commit",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    /**
+     * Set true by the Hub only after CheckAssistantView and durable registration succeed, lifting the read-only lock
+     * on persistent reply/open actions.
+     */
+    val registered: Boolean? = null,
+    @SerialName("view_key") val viewKey: String? = null,
+    val version: Long? = null,
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * Aborts a stream protocol 2 surface safely to plain-text fallback while keeping persistent actions locked.
+ */
+@Serializable
+data class ExtensionSurfaceAbortFrame(
+    override val op: String = "surface_abort",
+    val protocol: Int = 0,
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    val seq: Long = 0L,
+    val reason: String? = null,
+    val fallback: String? = null,
+) : ExtensionSurfaceStreamFrame
+
+/**
+ * One JSONL frame of stream protocol 2 (UI version 14) carrying surface_id and monotonic seq.
+ */
+@Serializable(with = ExtensionSurfaceStreamFrameSerializer::class)
+sealed interface ExtensionSurfaceStreamFrame {
+    val op: String
+
+    /** A op this app does not know, or a variant it could not read: reject the entire request. */
+    data class Unknown(override val op: String, val raw: JsonObject = JsonObject(emptyMap())) : ExtensionSurfaceStreamFrame
+
+    companion object {
+        val OPS = listOf("surface_begin", "patch_model", "patch_section", "patch_item", "surface_commit", "surface_abort")
+        val SINCE = mapOf("surface_begin" to 14, "patch_model" to 14, "patch_section" to 14, "patch_item" to 14, "surface_commit" to 14, "surface_abort" to 14)
+    }
+}
+
+object ExtensionSurfaceStreamFrameSerializer : KSerializer<ExtensionSurfaceStreamFrame> {
+    override val descriptor: SerialDescriptor = JsonElement.serializer().descriptor
+
+    override fun deserialize(decoder: Decoder): ExtensionSurfaceStreamFrame {
+        val input = decoder as? JsonDecoder ?: throw SerializationException("ExtensionSurfaceStreamFrame needs JSON")
+        val obj = input.decodeJsonElement() as? JsonObject
+            ?: return ExtensionSurfaceStreamFrame.Unknown("")
+        val tag = (obj["op"] as? JsonPrimitive)?.contentOrNull ?: ""
+        return try {
+            when (tag) {
+                "surface_begin" -> input.json.decodeFromJsonElement(ExtensionSurfaceBeginFrame.serializer(), obj)
+                "patch_model" -> input.json.decodeFromJsonElement(ExtensionSurfacePatchModelFrame.serializer(), obj)
+                "patch_section" -> input.json.decodeFromJsonElement(ExtensionSurfacePatchSectionFrame.serializer(), obj)
+                "patch_item" -> input.json.decodeFromJsonElement(ExtensionSurfacePatchItemFrame.serializer(), obj)
+                "surface_commit" -> input.json.decodeFromJsonElement(ExtensionSurfaceCommitFrame.serializer(), obj)
+                "surface_abort" -> input.json.decodeFromJsonElement(ExtensionSurfaceAbortFrame.serializer(), obj)
+                else -> ExtensionSurfaceStreamFrame.Unknown(tag, obj)
+            }
+        } catch (_: SerializationException) {
+            ExtensionSurfaceStreamFrame.Unknown(tag, obj)
+        } catch (_: IllegalArgumentException) {
+            ExtensionSurfaceStreamFrame.Unknown(tag, obj)
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSurfaceStreamFrame) {
+        val output = encoder as? JsonEncoder ?: throw SerializationException("ExtensionSurfaceStreamFrame needs JSON")
+        val obj = when (value) {
+            is ExtensionSurfaceBeginFrame -> output.json.encodeToJsonElement(ExtensionSurfaceBeginFrame.serializer(), value) as JsonObject
+            is ExtensionSurfacePatchModelFrame -> output.json.encodeToJsonElement(ExtensionSurfacePatchModelFrame.serializer(), value) as JsonObject
+            is ExtensionSurfacePatchSectionFrame -> output.json.encodeToJsonElement(ExtensionSurfacePatchSectionFrame.serializer(), value) as JsonObject
+            is ExtensionSurfacePatchItemFrame -> output.json.encodeToJsonElement(ExtensionSurfacePatchItemFrame.serializer(), value) as JsonObject
+            is ExtensionSurfaceCommitFrame -> output.json.encodeToJsonElement(ExtensionSurfaceCommitFrame.serializer(), value) as JsonObject
+            is ExtensionSurfaceAbortFrame -> output.json.encodeToJsonElement(ExtensionSurfaceAbortFrame.serializer(), value) as JsonObject
+            is ExtensionSurfaceStreamFrame.Unknown -> value.raw
+        }
+        output.encodeJsonElement(JsonObject(obj + ("op" to JsonPrimitive(value.op))))
+    }
+}
+
+/**
+ * WebSocket event type of a stream protocol 2 surface envelope. A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionSurfaceStreamEnvelopeTypeSerializer::class)
+sealed interface ExtensionSurfaceStreamEnvelopeType {
+    val raw: String
+
+    data object AssistantSurfaceStream : ExtensionSurfaceStreamEnvelopeType { override val raw: String = "assistant_surface_stream" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionSurfaceStreamEnvelopeType
+
+    companion object {
+        val ALL: List<ExtensionSurfaceStreamEnvelopeType> = listOf(ExtensionSurfaceStreamEnvelopeType.AssistantSurfaceStream)
+
+        fun of(raw: String): ExtensionSurfaceStreamEnvelopeType = when (raw) {
+            "assistant_surface_stream" -> ExtensionSurfaceStreamEnvelopeType.AssistantSurfaceStream
+            else -> ExtensionSurfaceStreamEnvelopeType.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionSurfaceStreamEnvelopeTypeSerializer : KSerializer<ExtensionSurfaceStreamEnvelopeType> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionSurfaceStreamEnvelopeType", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionSurfaceStreamEnvelopeType {
+        val raw = decoder.decodeString()
+        val value = ExtensionSurfaceStreamEnvelopeType.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSurfaceStreamEnvelopeType) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Hub-relayed WebSocket envelope for assistant stream protocol 2 surface updates.
+ */
+@Serializable
+data class ExtensionSurfaceStreamEnvelope(
+    val type: ExtensionSurfaceStreamEnvelopeType = ExtensionSurfaceStreamEnvelopeType.Unknown(""),
+    val conversation: String = "",
+    @SerialName("surface_id") val surfaceId: ExtensionSurfaceID = ExtensionSurfaceID(""),
+    /**
+     * True while streaming or aborted; becomes false only on a Hub-verified surface_commit with registered: true.
+     */
+    val readonly: Boolean = false,
+    val frame: ExtensionSurfaceStreamFrame? = null,
+)
+
+/**
  * Whether the provider can work on this computer: ready; needs_install (its tool is not on the computer: the first
  * offload asks to install it, OffloadTool); needs_setup (the user has to set it up first, in the extension's
  * settings: detail says what); unavailable (detail says why).
@@ -7254,3 +10398,1180 @@ data class ExtensionOffloadError(
     val detail: String? = null,
     val items: List<ExtensionOffloadRunItem>? = null,
 )
+
+/**
+ * A provider's own name for a set of credentials, a project or a panel login: opaque to the hub, never a secret. It
+ * encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudAccountID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * An instance's id at its vendor: opaque to the hub, kept as given. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudInstanceID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A snapshot's id at its vendor. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudSnapshotID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One request to act, the same for its retries. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudRequestID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A computer's id at the hub. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudMachineID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A cloud_hosts contribution's id (manifest.schema.json ID). It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudProviderID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A custom action's id, as the manifest declares it (manifest.schema.json ID). It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudCustomActionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One line for people, in the reader's language: why something failed or was refused. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCloudMessage(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * error.code a provider answers besides the base ErrorCode: not_found (no such instance or account, or the
+ * credentials cannot see it), not_signed_in (credentials are missing, expired or refused: the user sets them in the
+ * extension's settings), unsupported (this instance has no such action), invalid_state (the action does not apply to
+ * the state the instance is in, such as start on a running one), rate_limited (the vendor's API asks to slow down),
+ * capacity (the vendor has no capacity or quota for it now, such as a spot instance that cannot be placed), refused
+ * (the vendor said no: say why in message), failed (anything else, say why in message). The manager shows the message
+ * on one line, clipped. A value this app does not know decodes to Unknown with the raw value, and encodes back as it
+ * came.
+ */
+@Serializable(with = ExtensionCloudErrorCodeSerializer::class)
+sealed interface ExtensionCloudErrorCode {
+    val raw: String
+
+    data object NotFound : ExtensionCloudErrorCode { override val raw: String = "not_found" }
+    data object NotSignedIn : ExtensionCloudErrorCode { override val raw: String = "not_signed_in" }
+    data object Unsupported : ExtensionCloudErrorCode { override val raw: String = "unsupported" }
+    data object InvalidState : ExtensionCloudErrorCode { override val raw: String = "invalid_state" }
+    data object RateLimited : ExtensionCloudErrorCode { override val raw: String = "rate_limited" }
+    data object Capacity : ExtensionCloudErrorCode { override val raw: String = "capacity" }
+    data object Refused : ExtensionCloudErrorCode { override val raw: String = "refused" }
+    data object Failed : ExtensionCloudErrorCode { override val raw: String = "failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudErrorCode
+
+    companion object {
+        val ALL: List<ExtensionCloudErrorCode> = listOf(ExtensionCloudErrorCode.NotFound, ExtensionCloudErrorCode.NotSignedIn, ExtensionCloudErrorCode.Unsupported, ExtensionCloudErrorCode.InvalidState, ExtensionCloudErrorCode.RateLimited, ExtensionCloudErrorCode.Capacity, ExtensionCloudErrorCode.Refused, ExtensionCloudErrorCode.Failed)
+
+        fun of(raw: String): ExtensionCloudErrorCode = when (raw) {
+            "not_found" -> ExtensionCloudErrorCode.NotFound
+            "not_signed_in" -> ExtensionCloudErrorCode.NotSignedIn
+            "unsupported" -> ExtensionCloudErrorCode.Unsupported
+            "invalid_state" -> ExtensionCloudErrorCode.InvalidState
+            "rate_limited" -> ExtensionCloudErrorCode.RateLimited
+            "capacity" -> ExtensionCloudErrorCode.Capacity
+            "refused" -> ExtensionCloudErrorCode.Refused
+            "failed" -> ExtensionCloudErrorCode.Failed
+            else -> ExtensionCloudErrorCode.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudErrorCodeSerializer : KSerializer<ExtensionCloudErrorCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudErrorCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudErrorCode {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudErrorCode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudErrorCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * An instance's state in the words every vendor's are mapped to: running; stopped (off, and can be started);
+ * starting; stopping; rebooting; preempted (a spot instance the vendor took back: off, and start may bring it back);
+ * terminated (gone or being deleted: nothing acts on it); unknown (the provider cannot say). A value this app does
+ * not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCloudInstanceStateSerializer::class)
+sealed interface ExtensionCloudInstanceState {
+    val raw: String
+
+    data object Running : ExtensionCloudInstanceState { override val raw: String = "running" }
+    data object Stopped : ExtensionCloudInstanceState { override val raw: String = "stopped" }
+    data object Starting : ExtensionCloudInstanceState { override val raw: String = "starting" }
+    data object Stopping : ExtensionCloudInstanceState { override val raw: String = "stopping" }
+    data object Rebooting : ExtensionCloudInstanceState { override val raw: String = "rebooting" }
+    data object Preempted : ExtensionCloudInstanceState { override val raw: String = "preempted" }
+    data object Terminated : ExtensionCloudInstanceState { override val raw: String = "terminated" }
+    data object UnknownValue : ExtensionCloudInstanceState { override val raw: String = "unknown" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudInstanceState
+
+    companion object {
+        val ALL: List<ExtensionCloudInstanceState> = listOf(ExtensionCloudInstanceState.Running, ExtensionCloudInstanceState.Stopped, ExtensionCloudInstanceState.Starting, ExtensionCloudInstanceState.Stopping, ExtensionCloudInstanceState.Rebooting, ExtensionCloudInstanceState.Preempted, ExtensionCloudInstanceState.Terminated, ExtensionCloudInstanceState.UnknownValue)
+
+        fun of(raw: String): ExtensionCloudInstanceState = when (raw) {
+            "running" -> ExtensionCloudInstanceState.Running
+            "stopped" -> ExtensionCloudInstanceState.Stopped
+            "starting" -> ExtensionCloudInstanceState.Starting
+            "stopping" -> ExtensionCloudInstanceState.Stopping
+            "rebooting" -> ExtensionCloudInstanceState.Rebooting
+            "preempted" -> ExtensionCloudInstanceState.Preempted
+            "terminated" -> ExtensionCloudInstanceState.Terminated
+            "unknown" -> ExtensionCloudInstanceState.UnknownValue
+            else -> ExtensionCloudInstanceState.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudInstanceStateSerializer : KSerializer<ExtensionCloudInstanceState> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudInstanceState", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudInstanceState {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudInstanceState.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudInstanceState) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * What can be asked of an instance. Power: start, stop (a graceful shutdown), reboot (a graceful restart), hard_reset
+ * (reset without shutting the system down), force_stop (power off without shutting it down). Operations: sync_ip
+ * (read its addresses back from the vendor now), snapshot_list (its snapshots, asked with cloud.snapshots, never
+ * cloud.action), snapshot_create, console (a link to its page or console at the vendor), custom (one of the
+ * manifest's custom_actions, named by its id). The safety level of each is the hub's (manifest.schema.json
+ * CloudSafety): sync_ip, snapshot_list and console read; start, stop, reboot and snapshot_create confirm; hard_reset
+ * and force_stop destructive; a custom action's is the manifest's. A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCloudActionKindSerializer::class)
+sealed interface ExtensionCloudActionKind {
+    val raw: String
+
+    data object Start : ExtensionCloudActionKind { override val raw: String = "start" }
+    data object Stop : ExtensionCloudActionKind { override val raw: String = "stop" }
+    data object Reboot : ExtensionCloudActionKind { override val raw: String = "reboot" }
+    data object HardReset : ExtensionCloudActionKind { override val raw: String = "hard_reset" }
+    data object ForceStop : ExtensionCloudActionKind { override val raw: String = "force_stop" }
+    data object SyncIp : ExtensionCloudActionKind { override val raw: String = "sync_ip" }
+    data object SnapshotList : ExtensionCloudActionKind { override val raw: String = "snapshot_list" }
+    data object SnapshotCreate : ExtensionCloudActionKind { override val raw: String = "snapshot_create" }
+    data object Console : ExtensionCloudActionKind { override val raw: String = "console" }
+    data object Custom : ExtensionCloudActionKind { override val raw: String = "custom" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudActionKind
+
+    companion object {
+        val ALL: List<ExtensionCloudActionKind> = listOf(ExtensionCloudActionKind.Start, ExtensionCloudActionKind.Stop, ExtensionCloudActionKind.Reboot, ExtensionCloudActionKind.HardReset, ExtensionCloudActionKind.ForceStop, ExtensionCloudActionKind.SyncIp, ExtensionCloudActionKind.SnapshotList, ExtensionCloudActionKind.SnapshotCreate, ExtensionCloudActionKind.Console, ExtensionCloudActionKind.Custom)
+
+        fun of(raw: String): ExtensionCloudActionKind = when (raw) {
+            "start" -> ExtensionCloudActionKind.Start
+            "stop" -> ExtensionCloudActionKind.Stop
+            "reboot" -> ExtensionCloudActionKind.Reboot
+            "hard_reset" -> ExtensionCloudActionKind.HardReset
+            "force_stop" -> ExtensionCloudActionKind.ForceStop
+            "sync_ip" -> ExtensionCloudActionKind.SyncIp
+            "snapshot_list" -> ExtensionCloudActionKind.SnapshotList
+            "snapshot_create" -> ExtensionCloudActionKind.SnapshotCreate
+            "console" -> ExtensionCloudActionKind.Console
+            "custom" -> ExtensionCloudActionKind.Custom
+            else -> ExtensionCloudActionKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudActionKindSerializer : KSerializer<ExtensionCloudActionKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudActionKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudActionKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudActionKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudActionKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * cloud.action's answer: done (it has taken effect: instance, snapshot or url say what is there now), accepted (the
+ * vendor took the request and the instance is on its way: read its state to follow), refused (nothing happened;
+ * message says why). A value this app does not know decodes to Unknown with the raw value, and encodes back as it
+ * came.
+ */
+@Serializable(with = ExtensionCloudActionStatusSerializer::class)
+sealed interface ExtensionCloudActionStatus {
+    val raw: String
+
+    data object Done : ExtensionCloudActionStatus { override val raw: String = "done" }
+    data object Accepted : ExtensionCloudActionStatus { override val raw: String = "accepted" }
+    data object Refused : ExtensionCloudActionStatus { override val raw: String = "refused" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudActionStatus
+
+    companion object {
+        val ALL: List<ExtensionCloudActionStatus> = listOf(ExtensionCloudActionStatus.Done, ExtensionCloudActionStatus.Accepted, ExtensionCloudActionStatus.Refused)
+
+        fun of(raw: String): ExtensionCloudActionStatus = when (raw) {
+            "done" -> ExtensionCloudActionStatus.Done
+            "accepted" -> ExtensionCloudActionStatus.Accepted
+            "refused" -> ExtensionCloudActionStatus.Refused
+            else -> ExtensionCloudActionStatus.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudActionStatusSerializer : KSerializer<ExtensionCloudActionStatus> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudActionStatus", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudActionStatus {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudActionStatus.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudActionStatus) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A snapshot: creating, ready, failed or deleting. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCloudSnapshotStateSerializer::class)
+sealed interface ExtensionCloudSnapshotState {
+    val raw: String
+
+    data object Creating : ExtensionCloudSnapshotState { override val raw: String = "creating" }
+    data object Ready : ExtensionCloudSnapshotState { override val raw: String = "ready" }
+    data object Failed : ExtensionCloudSnapshotState { override val raw: String = "failed" }
+    data object Deleting : ExtensionCloudSnapshotState { override val raw: String = "deleting" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudSnapshotState
+
+    companion object {
+        val ALL: List<ExtensionCloudSnapshotState> = listOf(ExtensionCloudSnapshotState.Creating, ExtensionCloudSnapshotState.Ready, ExtensionCloudSnapshotState.Failed, ExtensionCloudSnapshotState.Deleting)
+
+        fun of(raw: String): ExtensionCloudSnapshotState = when (raw) {
+            "creating" -> ExtensionCloudSnapshotState.Creating
+            "ready" -> ExtensionCloudSnapshotState.Ready
+            "failed" -> ExtensionCloudSnapshotState.Failed
+            "deleting" -> ExtensionCloudSnapshotState.Deleting
+            else -> ExtensionCloudSnapshotState.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudSnapshotStateSerializer : KSerializer<ExtensionCloudSnapshotState> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudSnapshotState", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudSnapshotState {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudSnapshotState.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudSnapshotState) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * One instance of a provider: the account that holds it (the provider's own name for a set of credentials, a project
+ * or a panel login, never a secret) and its id at the vendor. Both are opaque to the hub and kept as given.
+ */
+@Serializable
+data class ExtensionCloudInstanceRef(
+    val account: ExtensionCloudAccountID = ExtensionCloudAccountID(""),
+    val id: ExtensionCloudInstanceID = ExtensionCloudInstanceID(""),
+)
+
+/**
+ * An instance's size. size is the vendor's name for it (its instance type, machine type or shape); cpu its virtual
+ * CPUs (a burstable share may be a fraction); memory_mb and disk_gb what it has.
+ */
+@Serializable
+data class ExtensionCloudSpec(
+    val size: String? = null,
+    val cpu: Double? = null,
+    @SerialName("memory_mb") val memoryMb: Long? = null,
+    @SerialName("disk_gb") val diskGb: Long? = null,
+    val arch: String? = null,
+    val os: String? = null,
+)
+
+/**
+ * What ends or interrupts an instance. spot: the vendor may take it back at any time (spot, preemptible). expires_at:
+ * when what was paid for ends. renews_at: when it is charged or renewed next. keepalive_at: by when the account has
+ * to show activity to keep it (a free tier's idle rule). auto_renew: it renews by itself.
+ */
+@Serializable
+data class ExtensionCloudLifecycle(
+    val spot: Boolean? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    @SerialName("renews_at") val renewsAt: String? = null,
+    @SerialName("keepalive_at") val keepaliveAt: String? = null,
+    @SerialName("auto_renew") val autoRenew: Boolean? = null,
+)
+
+/**
+ * One instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is what people call
+ * it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first. console_url is an
+ * https address of its page at the vendor, without credentials. actions are what can be asked of this instance now
+ * (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that
+ * apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in
+ * the caller's language, one line.
+ */
+@Serializable
+data class ExtensionCloudInstance(
+    val account: ExtensionCloudAccountID = ExtensionCloudAccountID(""),
+    val id: ExtensionCloudInstanceID = ExtensionCloudInstanceID(""),
+    @SerialName("display_name") val displayName: String? = null,
+    val state: ExtensionCloudInstanceState = ExtensionCloudInstanceState.Unknown(""),
+    @SerialName("state_detail") val stateDetail: String? = null,
+    val region: String? = null,
+    val zone: String? = null,
+    @SerialName("public_ips") val publicIps: List<String>? = null,
+    @SerialName("private_ips") val privateIps: List<String>? = null,
+    val spec: ExtensionCloudSpec? = null,
+    val lifecycle: ExtensionCloudLifecycle? = null,
+    @SerialName("console_url") val consoleUrl: String? = null,
+    val actions: List<ExtensionCloudActionKind>? = null,
+    @SerialName("custom_actions") val customActions: List<ExtensionCloudCustomActionID>? = null,
+    @SerialName("observed_at") val observedAt: String? = null,
+)
+
+/**
+ * cloud.instances: every instance of every account the provider is set up with. refresh asks it not to answer from
+ * its own cache.
+ */
+@Serializable
+data class ExtensionCloudInstancesParams(
+    val contribution: String = "",
+    val locale: String = "",
+    val refresh: Boolean? = null,
+)
+
+/**
+ * The provider's instances, at most 500. partial when the list may be incomplete (an account could not be read:
+ * detail says which, in the caller's language). instances may be left out when there are none.
+ */
+@Serializable
+data class ExtensionCloudInstanceList(
+    val instances: List<ExtensionCloudInstance>? = null,
+    val partial: Boolean? = null,
+    val detail: String? = null,
+)
+
+/**
+ * cloud.instance: how one instance is now. refresh asks the vendor rather than the provider's cache. Answered with
+ * the CloudInstance of that account and id, or not_found.
+ */
+@Serializable
+data class ExtensionCloudInstanceParams(
+    val contribution: String = "",
+    val locale: String = "",
+    val instance: ExtensionCloudInstanceRef = ExtensionCloudInstanceRef(),
+    val refresh: Boolean? = null,
+)
+
+/**
+ * cloud.action: act on one instance. action is never snapshot_list; custom carries the manifest's custom action id in
+ * custom. name is a new snapshot's name (snapshot_create). The gate of the action's safety level has passed before
+ * the program hears of it. request_id is the same for a retry of the same request: a program that already did it
+ * answers what it answered.
+ */
+@Serializable
+data class ExtensionCloudActionParams(
+    val contribution: String = "",
+    val locale: String = "",
+    val instance: ExtensionCloudInstanceRef = ExtensionCloudInstanceRef(),
+    val action: ExtensionCloudActionKind = ExtensionCloudActionKind.Unknown(""),
+    val custom: ExtensionCloudCustomActionID? = null,
+    val name: String? = null,
+    @SerialName("request_id") val requestId: ExtensionCloudRequestID = ExtensionCloudRequestID(""),
+)
+
+/**
+ * One snapshot of an instance.
+ */
+@Serializable
+data class ExtensionCloudSnapshot(
+    val id: ExtensionCloudSnapshotID = ExtensionCloudSnapshotID(""),
+    val name: String? = null,
+    val state: ExtensionCloudSnapshotState = ExtensionCloudSnapshotState.Unknown(""),
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("size_gb") val sizeGb: Double? = null,
+)
+
+/**
+ * cloud.action's answer (CloudActionStatus). instance is the instance after the request when the program knows it
+ * (sync_ip always answers it); snapshot the one snapshot_create made; url what console opens: an https address, which
+ * may be signed and short-lived (expires_at). message is one line for people in the caller's language: why it was
+ * refused, or what a custom action found.
+ */
+@Serializable
+data class ExtensionCloudActionResult(
+    val status: ExtensionCloudActionStatus = ExtensionCloudActionStatus.Unknown(""),
+    val instance: ExtensionCloudInstance? = null,
+    val snapshot: ExtensionCloudSnapshot? = null,
+    val url: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    val message: String? = null,
+)
+
+/**
+ * cloud.snapshots: one instance's snapshots, newest first. Asked only of an instance whose actions name
+ * snapshot_list.
+ */
+@Serializable
+data class ExtensionCloudSnapshotsParams(
+    val contribution: String = "",
+    val locale: String = "",
+    val instance: ExtensionCloudInstanceRef = ExtensionCloudInstanceRef(),
+)
+
+/**
+ * An instance's snapshots, at most 200. snapshots may be left out when there are none; the manager's answer to the
+ * apps always has it.
+ */
+@Serializable
+data class ExtensionCloudSnapshotList(
+    val snapshots: List<ExtensionCloudSnapshot>? = null,
+)
+
+/**
+ * One enabled cloud_hosts contribution, as the manager lists it for the apps.
+ */
+@Serializable
+data class ExtensionCloudProvider(
+    val extension: String = "",
+    val id: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    val name: String = "",
+    val vendor: String = "",
+)
+
+/**
+ * GET /api/v1/extensions/-/cloud: the enabled providers. No program is asked.
+ */
+@Serializable
+data class ExtensionCloudProviders(
+    val providers: List<ExtensionCloudProvider> = emptyList(),
+)
+
+/**
+ * One thing the apps can ask of a host, with the gate the hub holds it to (safety). id, title and confirm_text are a
+ * custom action's, from the manifest.
+ */
+@Serializable
+data class ExtensionCloudHostAction(
+    val action: ExtensionCloudActionKind = ExtensionCloudActionKind.Unknown(""),
+    val id: ExtensionCloudCustomActionID? = null,
+    val title: String? = null,
+    val safety: ExtensionCloudSafety = ExtensionCloudSafety.Unknown(""),
+    @SerialName("confirm_text") val confirmText: String? = null,
+)
+
+/**
+ * One instance as the manager gives it to the apps: its provider (extension, provider, provider_name, vendor), the
+ * instance as the program answered it and the hub re-checked it, the actions it takes with their safety levels, and
+ * machine_id when a computer is bound to it.
+ */
+@Serializable
+data class ExtensionCloudHost(
+    val extension: String = "",
+    val provider: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    @SerialName("provider_name") val providerName: String = "",
+    val vendor: String = "",
+    val instance: ExtensionCloudInstance = ExtensionCloudInstance(),
+    val actions: List<ExtensionCloudHostAction> = emptyList(),
+    @SerialName("machine_id") val machineId: ExtensionCloudMachineID? = null,
+)
+
+/**
+ * A provider whose instances could not be listed: code is a CloudError code, error says why in the reader's language.
+ */
+@Serializable
+data class ExtensionCloudProviderProblem(
+    val extension: String = "",
+    val provider: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    @SerialName("provider_name") val providerName: String = "",
+    val code: String = "",
+    val error: ExtensionCloudMessage = ExtensionCloudMessage(""),
+)
+
+/**
+ * GET /api/v1/extensions/-/cloud/instances: every enabled provider's instances together, the bound ones naming their
+ * computer. A provider that failed is in problems and the others' instances are still listed; partial when a provider
+ * said its own list may be incomplete.
+ */
+@Serializable
+data class ExtensionCloudHosts(
+    val hosts: List<ExtensionCloudHost> = emptyList(),
+    val problems: List<ExtensionCloudProviderProblem> = emptyList(),
+    val partial: Boolean? = null,
+)
+
+/**
+ * A computer bound to an instance: machine_id ↔ (extension, provider, account, instance). The rest is what the hub
+ * last read of it, kept so the computers' list draws a badge without asking a program: provider_name, vendor,
+ * display_name, state and public_ip as of seen_at.
+ */
+@Serializable
+data class ExtensionCloudBinding(
+    @SerialName("machine_id") val machineId: ExtensionCloudMachineID = ExtensionCloudMachineID(""),
+    val extension: String = "",
+    val provider: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    val account: ExtensionCloudAccountID = ExtensionCloudAccountID(""),
+    val instance: ExtensionCloudInstanceID = ExtensionCloudInstanceID(""),
+    @SerialName("bound_at") val boundAt: String = "",
+    @SerialName("provider_name") val providerName: String? = null,
+    val vendor: String? = null,
+    @SerialName("display_name") val displayName: String? = null,
+    val state: ExtensionCloudInstanceState? = null,
+    @SerialName("public_ip") val publicIp: String? = null,
+    @SerialName("seen_at") val seenAt: String? = null,
+)
+
+/**
+ * GET /api/v1/extensions/-/cloud/bindings: every binding, by machine id. No program is asked.
+ */
+@Serializable
+data class ExtensionCloudBindings(
+    val bindings: List<ExtensionCloudBinding> = emptyList(),
+)
+
+/**
+ * PUT /api/v1/machines/{mid}/cloud: bind the computer to this instance (replacing its binding). The instance must be
+ * one the provider answers now, and bound to no other computer.
+ */
+@Serializable
+data class ExtensionCloudBindRequest(
+    val extension: String = "",
+    val provider: ExtensionCloudProviderID = ExtensionCloudProviderID(""),
+    val account: ExtensionCloudAccountID = ExtensionCloudAccountID(""),
+    val instance: ExtensionCloudInstanceID = ExtensionCloudInstanceID(""),
+)
+
+/**
+ * Where a start-and-reconnect is: starting (waiting for the instance to run), reconnecting (it runs: the computer's
+ * node is being connected again), done (the computer is connected), failed (error says why; the instance may still be
+ * running). A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCloudRecoveryPhaseSerializer::class)
+sealed interface ExtensionCloudRecoveryPhase {
+    val raw: String
+
+    data object Starting : ExtensionCloudRecoveryPhase { override val raw: String = "starting" }
+    data object Reconnecting : ExtensionCloudRecoveryPhase { override val raw: String = "reconnecting" }
+    data object Done : ExtensionCloudRecoveryPhase { override val raw: String = "done" }
+    data object Failed : ExtensionCloudRecoveryPhase { override val raw: String = "failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCloudRecoveryPhase
+
+    companion object {
+        val ALL: List<ExtensionCloudRecoveryPhase> = listOf(ExtensionCloudRecoveryPhase.Starting, ExtensionCloudRecoveryPhase.Reconnecting, ExtensionCloudRecoveryPhase.Done, ExtensionCloudRecoveryPhase.Failed)
+
+        fun of(raw: String): ExtensionCloudRecoveryPhase = when (raw) {
+            "starting" -> ExtensionCloudRecoveryPhase.Starting
+            "reconnecting" -> ExtensionCloudRecoveryPhase.Reconnecting
+            "done" -> ExtensionCloudRecoveryPhase.Done
+            "failed" -> ExtensionCloudRecoveryPhase.Failed
+            else -> ExtensionCloudRecoveryPhase.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCloudRecoveryPhaseSerializer : KSerializer<ExtensionCloudRecoveryPhase> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCloudRecoveryPhase", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCloudRecoveryPhase {
+        val raw = decoder.decodeString()
+        val value = ExtensionCloudRecoveryPhase.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCloudRecoveryPhase) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A start-and-reconnect the manager is running or last ran for a computer. It lives in the manager's memory: after
+ * its restart there is none, and the instance's state and the computer's own Reconnect say the rest. ip_changed: the
+ * instance came back with another public address than the binding last had.
+ */
+@Serializable
+data class ExtensionCloudRecovery(
+    val phase: ExtensionCloudRecoveryPhase = ExtensionCloudRecoveryPhase.Unknown(""),
+    @SerialName("started_at") val startedAt: String = "",
+    val error: ExtensionCloudMessage? = null,
+    @SerialName("ip_changed") val ipChanged: Boolean? = null,
+)
+
+/**
+ * GET /api/v1/machines/{mid}/cloud: the computer's binding and, when the provider answered, its host now. bound
+ * false: no binding, nothing else. problem: the provider could not be asked or failed (the binding still stands),
+ * with a CloudError code. recovery: a start-and-reconnect in progress or just ended.
+ */
+@Serializable
+data class ExtensionCloudMachine(
+    val bound: Boolean = false,
+    val binding: ExtensionCloudBinding? = null,
+    val host: ExtensionCloudHost? = null,
+    val problem: ExtensionCloudProviderProblem? = null,
+    val recovery: ExtensionCloudRecovery? = null,
+)
+
+/**
+ * POST /api/v1/machines/{mid}/cloud/actions, an app's request on the instance the computer is bound to. id names a
+ * custom action. confirm: a person agreed to exactly this action (needed for safety confirm and destructive, else
+ * confirmation_required). acknowledge: the instance's id typed or shown back (needed for destructive, else
+ * acknowledgement_required). name: a new snapshot's name. reconnect (start only): once the instance runs, connect the
+ * computer's node again (CloudRecovery).
+ */
+@Serializable
+data class ExtensionCloudActionRequest(
+    val action: ExtensionCloudActionKind = ExtensionCloudActionKind.Unknown(""),
+    val id: ExtensionCloudCustomActionID? = null,
+    val confirm: Boolean? = null,
+    val acknowledge: String? = null,
+    val name: String? = null,
+    val reconnect: Boolean? = null,
+)
+
+/**
+ * The actions route's answer: status done or accepted (a refusal is a CloudError), the host after it when the program
+ * said, the snapshot it made, the url to open (console), the provider's one line (message) and the
+ * start-and-reconnect it began (recovery).
+ */
+@Serializable
+data class ExtensionCloudActionOutcome(
+    val status: ExtensionCloudActionStatus = ExtensionCloudActionStatus.Unknown(""),
+    val host: ExtensionCloudHost? = null,
+    val snapshot: ExtensionCloudSnapshot? = null,
+    val url: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    val message: String? = null,
+    val recovery: ExtensionCloudRecovery? = null,
+)
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/snapshots: the bound instance's snapshots, newest first.
+ */
+@Serializable
+data class ExtensionCloudSnapshots(
+    val snapshots: List<ExtensionCloudSnapshot> = emptyList(),
+)
+
+/**
+ * One audited change: a bind, an unbind or an action asked of an instance, with who asked (actor: a device, or the
+ * assistant for a tool call a person approved) and how it ended (outcome: done, accepted, refused, failed). Never a
+ * credential, an address or a provider's words.
+ */
+@Serializable
+data class ExtensionCloudAuditEntry(
+    val at: String = "",
+    val extension: String = "",
+    val event: String = "",
+    val actor: String = "",
+    @SerialName("machine_id") val machineId: ExtensionCloudMachineID? = null,
+    val provider: ExtensionCloudProviderID? = null,
+    val instance: ExtensionCloudInstanceID? = null,
+    val action: String? = null,
+    val safety: String? = null,
+    val outcome: String? = null,
+)
+
+/**
+ * GET /api/v1/machines/{mid}/cloud/audit: what was asked of the computer's instances, newest first.
+ */
+@Serializable
+data class ExtensionCloudAudit(
+    val audit: List<ExtensionCloudAuditEntry> = emptyList(),
+)
+
+/**
+ * A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no such
+ * computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
+ * confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
+ * not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
+ * provider_off, deadline, no_database.
+ */
+@Serializable
+data class ExtensionCloudError(
+    val error: ExtensionCloudMessage = ExtensionCloudMessage(""),
+    val code: String = "",
+    val safety: ExtensionCloudSafety? = null,
+    val detail: String? = null,
+    @SerialName("machine_id") val machineId: ExtensionCloudMachineID? = null,
+)
+
+/**
+ * A computer's id at the hub. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCodeIntelMachineID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * What a symbol is, in the provider's own word (function, method, struct, class, interface, variable, constant,
+ * field…): a label to show and pick an icon by, not a closed set. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionCodeIntelSymbolKind(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * Whether a language's server is there on the computer: ok, missing (its program is not installed: binary names it)
+ * or disabled (the user switched it off). A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
+ */
+@Serializable(with = ExtensionCodeIntelLanguageStatusSerializer::class)
+sealed interface ExtensionCodeIntelLanguageStatus {
+    val raw: String
+
+    data object Ok : ExtensionCodeIntelLanguageStatus { override val raw: String = "ok" }
+    data object Missing : ExtensionCodeIntelLanguageStatus { override val raw: String = "missing" }
+    data object Disabled : ExtensionCodeIntelLanguageStatus { override val raw: String = "disabled" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCodeIntelLanguageStatus
+
+    companion object {
+        val ALL: List<ExtensionCodeIntelLanguageStatus> = listOf(ExtensionCodeIntelLanguageStatus.Ok, ExtensionCodeIntelLanguageStatus.Missing, ExtensionCodeIntelLanguageStatus.Disabled)
+
+        fun of(raw: String): ExtensionCodeIntelLanguageStatus = when (raw) {
+            "ok" -> ExtensionCodeIntelLanguageStatus.Ok
+            "missing" -> ExtensionCodeIntelLanguageStatus.Missing
+            "disabled" -> ExtensionCodeIntelLanguageStatus.Disabled
+            else -> ExtensionCodeIntelLanguageStatus.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCodeIntelLanguageStatusSerializer : KSerializer<ExtensionCodeIntelLanguageStatus> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCodeIntelLanguageStatus", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCodeIntelLanguageStatus {
+        val raw = decoder.decodeString()
+        val value = ExtensionCodeIntelLanguageStatus.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCodeIntelLanguageStatus) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Why a provider did not answer, as its program returns it in the error's code: invalid (the question is malformed,
+ * or a file outside every repository came without repo), not_found (no such file), forbidden (the provider does not
+ * read this path: outside the repositories it was set up with, or a secret), unsupported (no language it knows has
+ * this file), stale (the file changed since the viewer read it: data is CodeIntelStaleData), machine_offline (the
+ * computer is not connected), unavailable (anything else that may pass). A value this app does not know decodes to
+ * Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCodeIntelErrorCodeSerializer::class)
+sealed interface ExtensionCodeIntelErrorCode {
+    val raw: String
+
+    data object Invalid : ExtensionCodeIntelErrorCode { override val raw: String = "invalid" }
+    data object NotFound : ExtensionCodeIntelErrorCode { override val raw: String = "not_found" }
+    data object Forbidden : ExtensionCodeIntelErrorCode { override val raw: String = "forbidden" }
+    data object Unsupported : ExtensionCodeIntelErrorCode { override val raw: String = "unsupported" }
+    data object Stale : ExtensionCodeIntelErrorCode { override val raw: String = "stale" }
+    data object MachineOffline : ExtensionCodeIntelErrorCode { override val raw: String = "machine_offline" }
+    data object Unavailable : ExtensionCodeIntelErrorCode { override val raw: String = "unavailable" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCodeIntelErrorCode
+
+    companion object {
+        val ALL: List<ExtensionCodeIntelErrorCode> = listOf(ExtensionCodeIntelErrorCode.Invalid, ExtensionCodeIntelErrorCode.NotFound, ExtensionCodeIntelErrorCode.Forbidden, ExtensionCodeIntelErrorCode.Unsupported, ExtensionCodeIntelErrorCode.Stale, ExtensionCodeIntelErrorCode.MachineOffline, ExtensionCodeIntelErrorCode.Unavailable)
+
+        fun of(raw: String): ExtensionCodeIntelErrorCode = when (raw) {
+            "invalid" -> ExtensionCodeIntelErrorCode.Invalid
+            "not_found" -> ExtensionCodeIntelErrorCode.NotFound
+            "forbidden" -> ExtensionCodeIntelErrorCode.Forbidden
+            "unsupported" -> ExtensionCodeIntelErrorCode.Unsupported
+            "stale" -> ExtensionCodeIntelErrorCode.Stale
+            "machine_offline" -> ExtensionCodeIntelErrorCode.MachineOffline
+            "unavailable" -> ExtensionCodeIntelErrorCode.Unavailable
+            else -> ExtensionCodeIntelErrorCode.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCodeIntelErrorCodeSerializer : KSerializer<ExtensionCodeIntelErrorCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCodeIntelErrorCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCodeIntelErrorCode {
+        val raw = decoder.decodeString()
+        val value = ExtensionCodeIntelErrorCode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCodeIntelErrorCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A stale error's data: the file's revision now, for the viewer to read it again.
+ */
+@Serializable
+data class ExtensionCodeIntelStaleData(
+    val revision: String = "",
+)
+
+/**
+ * One language a provider knows on a computer, and whether its server is there.
+ */
+@Serializable
+data class ExtensionCodeIntelLanguage(
+    val lang: String = "",
+    val status: ExtensionCodeIntelLanguageStatus = ExtensionCodeIntelLanguageStatus.Unknown(""),
+    /**
+     * The server program it runs, or would run once installed.
+     */
+    val binary: String? = null,
+)
+
+/**
+ * code_intel.status's parameters: whether the provider works on this computer.
+ */
+@Serializable
+data class ExtensionCodeIntelStatusParams(
+    val contribution: ExtensionCodeIntelligenceContributionID = ExtensionCodeIntelligenceContributionID(""),
+    val machine: ExtensionCodeIntelMachineID = ExtensionCodeIntelMachineID(""),
+    @SerialName("ui_lang") val uiLang: String? = null,
+)
+
+/**
+ * code_intel.status's answer: available false says the provider does not work on this computer now; languages are the
+ * ones it knows there, roots the folders it reads.
+ */
+@Serializable
+data class ExtensionCodeIntelStatusResult(
+    val available: Boolean = false,
+    val languages: List<ExtensionCodeIntelLanguage>? = null,
+    val roots: List<String>? = null,
+)
+
+/**
+ * The parameters of code_intel.definition, implementation, references and hover: a place in a file. path is absolute;
+ * repo is the repository it belongs to when the provider cannot tell from path (a file of a toolchain reached by an
+ * earlier answer: send that answer's repo back); revision the viewer's FileContent.revision.
+ */
+@Serializable
+data class ExtensionCodeIntelPositionParams(
+    val contribution: ExtensionCodeIntelligenceContributionID = ExtensionCodeIntelligenceContributionID(""),
+    val machine: ExtensionCodeIntelMachineID = ExtensionCodeIntelMachineID(""),
+    val path: String = "",
+    val repo: String? = null,
+    val line: Int = 0,
+    val col: Int = 0,
+    val revision: String? = null,
+    @SerialName("ui_lang") val uiLang: String? = null,
+)
+
+/**
+ * code_intel.symbols's parameters: a whole file, with repo and revision as in CodeIntelPositionParams.
+ */
+@Serializable
+data class ExtensionCodeIntelFileParams(
+    val contribution: ExtensionCodeIntelligenceContributionID = ExtensionCodeIntelligenceContributionID(""),
+    val machine: ExtensionCodeIntelMachineID = ExtensionCodeIntelMachineID(""),
+    val path: String = "",
+    val repo: String? = null,
+    val revision: String? = null,
+    @SerialName("ui_lang") val uiLang: String? = null,
+)
+
+/**
+ * A place an answer points at: path absolute; repo the repository it is in (empty outside every repository, such as a
+ * toolchain's sources); rel the path within repo; preview the line's text, at most 300 characters.
+ */
+@Serializable
+data class ExtensionCodeIntelLocation(
+    val path: String = "",
+    val repo: String? = null,
+    val rel: String? = null,
+    val line: Int = 0,
+    val col: Int = 0,
+    val preview: String? = null,
+)
+
+/**
+ * The answer of code_intel.definition, implementation and references: at most 200 places; word the name asked about;
+ * no_server the language whose server is not installed (not an error: the viewer offers to install it); warming true
+ * when the language's server just started and may not know the answer yet (the viewer asks once more a moment later).
+ */
+@Serializable
+data class ExtensionCodeIntelLocationsResult(
+    val locations: List<ExtensionCodeIntelLocation> = emptyList(),
+    val word: String? = null,
+    @SerialName("no_server") val noServer: String? = null,
+    val warming: Boolean? = null,
+)
+
+/**
+ * code_intel.hover's answer: text says what the name is (at most 16 000 characters), Markdown when markdown is true;
+ * word, no_server and warming as in CodeIntelLocationsResult. An empty text says nothing is known.
+ */
+@Serializable
+data class ExtensionCodeIntelHoverResult(
+    val text: String = "",
+    val markdown: Boolean? = null,
+    val word: String? = null,
+    @SerialName("no_server") val noServer: String? = null,
+    val warming: Boolean? = null,
+)
+
+/**
+ * One entry of a file's outline: depth 0 is top level, 1 inside it and so on; container the enclosing symbol's name.
+ */
+@Serializable
+data class ExtensionCodeIntelSymbol(
+    val name: String = "",
+    val kind: ExtensionCodeIntelSymbolKind = ExtensionCodeIntelSymbolKind(""),
+    val detail: String? = null,
+    val container: String? = null,
+    val line: Int = 0,
+    val col: Int = 0,
+    val depth: Int = 0,
+)
+
+/**
+ * code_intel.symbols's answer: at most 500 symbols in the file's order; no_server and warming as in
+ * CodeIntelLocationsResult.
+ */
+@Serializable
+data class ExtensionCodeIntelSymbolsResult(
+    val symbols: List<ExtensionCodeIntelSymbol> = emptyList(),
+    @SerialName("no_server") val noServer: String? = null,
+    val warming: Boolean? = null,
+)
+
+/**
+ * Why GET /api/v1/machines/{mid}/code-intel/status answered available false: no_provider (no code_intelligence
+ * provider is on), not_on_machine (the provider's program does not run on this computer), offline (the computer is
+ * not connected), failed (the provider did not answer). A value this app does not know decodes to Unknown with the
+ * raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCodeIntelUnavailableReasonSerializer::class)
+sealed interface ExtensionCodeIntelUnavailableReason {
+    val raw: String
+
+    data object NoProvider : ExtensionCodeIntelUnavailableReason { override val raw: String = "no_provider" }
+    data object NotOnMachine : ExtensionCodeIntelUnavailableReason { override val raw: String = "not_on_machine" }
+    data object Offline : ExtensionCodeIntelUnavailableReason { override val raw: String = "offline" }
+    data object Failed : ExtensionCodeIntelUnavailableReason { override val raw: String = "failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCodeIntelUnavailableReason
+
+    companion object {
+        val ALL: List<ExtensionCodeIntelUnavailableReason> = listOf(ExtensionCodeIntelUnavailableReason.NoProvider, ExtensionCodeIntelUnavailableReason.NotOnMachine, ExtensionCodeIntelUnavailableReason.Offline, ExtensionCodeIntelUnavailableReason.Failed)
+
+        fun of(raw: String): ExtensionCodeIntelUnavailableReason = when (raw) {
+            "no_provider" -> ExtensionCodeIntelUnavailableReason.NoProvider
+            "not_on_machine" -> ExtensionCodeIntelUnavailableReason.NotOnMachine
+            "offline" -> ExtensionCodeIntelUnavailableReason.Offline
+            "failed" -> ExtensionCodeIntelUnavailableReason.Failed
+            else -> ExtensionCodeIntelUnavailableReason.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCodeIntelUnavailableReasonSerializer : KSerializer<ExtensionCodeIntelUnavailableReason> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCodeIntelUnavailableReason", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCodeIntelUnavailableReason {
+        val raw = decoder.decodeString()
+        val value = ExtensionCodeIntelUnavailableReason.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCodeIntelUnavailableReason) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * What GET /api/v1/machines/{mid}/code-intel/status answers, always with 200: whether the file viewer offers code
+ * intelligence for this computer's files, from which provider, what it answers (capabilities), the languages it knows
+ * there and the folders it reads. available false carries reason.
+ */
+@Serializable
+data class ExtensionCodeIntelState(
+    val available: Boolean = false,
+    val reason: ExtensionCodeIntelUnavailableReason? = null,
+    val extension: String? = null,
+    val contribution: ExtensionCodeIntelligenceContributionID? = null,
+    val name: String? = null,
+    val capabilities: List<ExtensionCodeIntelCapability>? = null,
+    val languages: List<ExtensionCodeIntelLanguage>? = null,
+    val roots: List<String>? = null,
+)
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/definition, implementation, references and hover: a place in a
+ * file, as in CodeIntelPositionParams.
+ */
+@Serializable
+data class ExtensionCodeIntelQuery(
+    val path: String = "",
+    val repo: String? = null,
+    val line: Int = 0,
+    val col: Int = 0,
+    val revision: String? = null,
+)
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/symbols: a whole file, as in CodeIntelFileParams.
+ */
+@Serializable
+data class ExtensionCodeIntelFileQuery(
+    val path: String = "",
+    val repo: String? = null,
+    val revision: String? = null,
+)
+
+/**
+ * The code of a code-intel route's error: invalid (400), code_intel_unavailable (404: no provider is on or ready),
+ * code_intel_not_on_machine (404), code_intel_machine_offline (409), code_intel_forbidden (403: the provider does not
+ * read this path; the viewer quietly offers nothing), code_intel_not_found (404), code_intel_unsupported (422),
+ * code_intel_stale (409: revision is the file's now), code_intel_timeout (504), code_intel_failed (502). A value this
+ * app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionCodeIntelRouteErrorCodeSerializer::class)
+sealed interface ExtensionCodeIntelRouteErrorCode {
+    val raw: String
+
+    data object Invalid : ExtensionCodeIntelRouteErrorCode { override val raw: String = "invalid" }
+    data object CodeIntelUnavailable : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_unavailable" }
+    data object CodeIntelNotOnMachine : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_not_on_machine" }
+    data object CodeIntelMachineOffline : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_machine_offline" }
+    data object CodeIntelForbidden : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_forbidden" }
+    data object CodeIntelNotFound : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_not_found" }
+    data object CodeIntelUnsupported : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_unsupported" }
+    data object CodeIntelStale : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_stale" }
+    data object CodeIntelTimeout : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_timeout" }
+    data object CodeIntelFailed : ExtensionCodeIntelRouteErrorCode { override val raw: String = "code_intel_failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionCodeIntelRouteErrorCode
+
+    companion object {
+        val ALL: List<ExtensionCodeIntelRouteErrorCode> = listOf(ExtensionCodeIntelRouteErrorCode.Invalid, ExtensionCodeIntelRouteErrorCode.CodeIntelUnavailable, ExtensionCodeIntelRouteErrorCode.CodeIntelNotOnMachine, ExtensionCodeIntelRouteErrorCode.CodeIntelMachineOffline, ExtensionCodeIntelRouteErrorCode.CodeIntelForbidden, ExtensionCodeIntelRouteErrorCode.CodeIntelNotFound, ExtensionCodeIntelRouteErrorCode.CodeIntelUnsupported, ExtensionCodeIntelRouteErrorCode.CodeIntelStale, ExtensionCodeIntelRouteErrorCode.CodeIntelTimeout, ExtensionCodeIntelRouteErrorCode.CodeIntelFailed)
+
+        fun of(raw: String): ExtensionCodeIntelRouteErrorCode = when (raw) {
+            "invalid" -> ExtensionCodeIntelRouteErrorCode.Invalid
+            "code_intel_unavailable" -> ExtensionCodeIntelRouteErrorCode.CodeIntelUnavailable
+            "code_intel_not_on_machine" -> ExtensionCodeIntelRouteErrorCode.CodeIntelNotOnMachine
+            "code_intel_machine_offline" -> ExtensionCodeIntelRouteErrorCode.CodeIntelMachineOffline
+            "code_intel_forbidden" -> ExtensionCodeIntelRouteErrorCode.CodeIntelForbidden
+            "code_intel_not_found" -> ExtensionCodeIntelRouteErrorCode.CodeIntelNotFound
+            "code_intel_unsupported" -> ExtensionCodeIntelRouteErrorCode.CodeIntelUnsupported
+            "code_intel_stale" -> ExtensionCodeIntelRouteErrorCode.CodeIntelStale
+            "code_intel_timeout" -> ExtensionCodeIntelRouteErrorCode.CodeIntelTimeout
+            "code_intel_failed" -> ExtensionCodeIntelRouteErrorCode.CodeIntelFailed
+            else -> ExtensionCodeIntelRouteErrorCode.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionCodeIntelRouteErrorCodeSerializer : KSerializer<ExtensionCodeIntelRouteErrorCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionCodeIntelRouteErrorCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionCodeIntelRouteErrorCode {
+        val raw = decoder.decodeString()
+        val value = ExtensionCodeIntelRouteErrorCode.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionCodeIntelRouteErrorCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A code-intel route's error body: message is one line for people, code what the app acts on, revision the file's
+ * current revision with code_intel_stale.
+ */
+@Serializable
+data class ExtensionCodeIntelError(
+    val message: String = "",
+    val code: ExtensionCodeIntelRouteErrorCode = ExtensionCodeIntelRouteErrorCode.Unknown(""),
+    val revision: String? = null,
+)
+
+object WebBundleLimits {
+    const val FILE_BYTES_MOST = 2097152
+    const val FILES_MOST = 256
+    const val PAGE_BYTES_MOST = 2097152
+    const val PAYLOAD_BYTES_MOST = 13631488
+    const val ACTION_BYTES_MOST = 16384
+    const val QUERY_REQUEST_BYTES_MOST = 65536
+    const val QUERY_RESPONSE_BYTES_MOST = 524288
+}

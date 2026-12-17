@@ -2,9 +2,9 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
-import { buildSpaces } from "./agent-groups";
+import { buildAgentGroups, buildSpaces } from "./agent-groups";
 import { buildRepoMachineTree } from "./agent-repos";
-import { activityOrder, byUpdated, latestOf, machineTreeByUpdate, projectsByUpdate, repoMachinesByUpdate, sortDate, spacesByUpdate, useActivityDates } from "./agent-sort";
+import { activityOrder, byUpdated, latestOf, machineTreeByUpdate, projectsByUpdate, repoMachinesByUpdate, sortDate, spacesByUpdate, useActivityDates, useActivityPhases, useActivityRanks } from "./agent-sort";
 import { buildMachineTree } from "./herdr-tree";
 import type { AgentState, Machine, Session } from "./types";
 
@@ -149,6 +149,67 @@ describe("the clock held while the sidebar is in use", () => {
     expect(out.current).toEqual(["c", "b", "a"]); // a new session has no held time: its own
     render(touched, false);
     expect(out.current).toEqual(["a", "b"]);
+    act(() => root.unmount());
+  });
+});
+
+describe("the hub's space order (#19150)", () => {
+  it("orders a computer's spaces as the hub says, pinned ones still first and unnamed ones after", async () => {
+    const { priorityTrees } = await import("./agent-sort");
+    const all = [
+      session("working", "working", 9, { space_id: "s1", space_name: "工作", space_index: 0, slot_id: "t1", slot_index: 0, state_since: date(9) }),
+      session("unread", "unread", 1, { space_id: "s2", space_name: "未看", space_index: 1, slot_id: "t2", slot_index: 0 }),
+      session("idle", "idle", 5, { space_id: "s3", space_name: "空闲", space_index: 2, slot_id: "t3", slot_index: 0 }),
+      session("new", "idle", 7, { space_id: "s4", space_name: "新的", space_index: 3, slot_id: "t4", slot_index: 0 }),
+    ];
+    const names = (tree: ReturnType<typeof buildMachineTree>) => tree.find((m) => m.machine.id === "machine-a")!.spaces.map((sp) => sp.name);
+    // the hub's rule puts an unread space before a working one (the iPhone's); s4 came after its last read
+    const hub = new Map([["machine-a/s2", 0], ["machine-a/s1", 1], ["machine-a/s3", 2]]);
+    expect(names(priorityTrees(undefined, undefined, hub).machineTree(buildMachineTree(machines, all)))).toEqual(["未看", "工作", "空闲", "新的"]);
+    // without the hub's order the client's own ranking stands (unread first by the hub's rank, #19617)
+    expect(names(priorityTrees().machineTree(buildMachineTree(machines, all)))[0]).toBe("未看");
+    // a pinned space stays first whatever the hub's place for it
+    const pinned = buildMachineTree(machines, all, { pins: { sessions: [], spaces: ["machine-a/空闲"] } });
+    expect(names(priorityTrees(undefined, undefined, hub).machineTree(pinned))).toEqual(["空闲", "未看", "工作", "新的"]);
+  });
+});
+
+describe("By status held while the sidebar is in use (the user, 2026-12-11)", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  type Drawn = { section?: string; ids: string[]; states: (string | undefined)[] }[];
+  function Probe({ sessions, frozen, out }: { sessions: Session[]; frozen: boolean; out: { current: Drawn } }) {
+    const dates = useActivityDates(sessions, frozen);
+    const phases = useActivityPhases(sessions, frozen);
+    const ranks = useActivityRanks(sessions, frozen);
+    out.current = buildAgentGroups(sessions, machines, "state", undefined, activityOrder(dates).byUpdated, undefined, { phaseOf: phases, rankOf: ranks })
+      .map((g) => ({ section: g.state, ids: ids(g.sessions), states: g.sessions.map((s) => s.state) }));
+    return null;
+  }
+  it("keeps each row in its section and place, its dot showing the new state, and moves it once let go", () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const out = { current: [] as Drawn };
+    const render = (sessions: Session[], frozen: boolean) => act(() => root.render(createElement(Probe, { sessions, frozen, out })));
+    render([session("a", "working", 1), session("b", "working", 2)], false);
+    expect(out.current).toEqual([{ section: "working", ids: ["b", "a"], states: ["working", "working"] }]);
+    // a comes to need the user and b reports again: nothing moves while held, a's row says so
+    const now = [session("a", "needs_you", 3), session("b", "working", 4)];
+    render(now, true);
+    expect(out.current).toEqual([{ section: "working", ids: ["b", "a"], states: ["working", "needs_you"] }]);
+    render(now, false);
+    expect(out.current.map((g) => [g.section, g.ids])).toEqual([["needs_you", ["a"]], ["working", ["b"]]]);
+    act(() => root.unmount());
+  });
+
+  it("brings a row held in Idle, drawn folded, up at once when it comes to need the user: never hidden", () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const out = { current: [] as Drawn };
+    const render = (sessions: Session[], frozen: boolean) => act(() => root.render(createElement(Probe, { sessions, frozen, out })));
+    render([session("quiet", "idle", 1), session("w", "working", 2)], false);
+    render([session("quiet", "needs_you", 3), session("w", "idle", 4)], true);
+    // w stays in Working (held); quiet leaves the folded Idle at once
+    expect(out.current.map((g) => [g.section, g.ids])).toEqual([["needs_you", ["quiet"]], ["working", ["w"]]]);
     act(() => root.unmount());
   });
 });

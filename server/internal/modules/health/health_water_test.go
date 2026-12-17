@@ -169,17 +169,19 @@ func TestHealthWaterReminderAccessAndFailures(t *testing.T) {
 	}
 }
 
+func deviceCount(n int) *int { return &n }
+
 func TestHealthWaterTickCatchupRestartAndDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		result       NotifyResult
 		err          error
 	}{
-		{"delivered", "", NotifyResult{OK: true, Devices: new(1)}, nil},
+		{"delivered", "", NotifyResult{OK: true, Devices: deviceCount(1)}, nil},
 		{"held", "held", NotifyResult{OK: true, Held: true, Reason: "ln_mode"}, nil},
 		{"queued", "queued", NotifyResult{OK: true, Queued: true}, nil},
-		{"kept", "kept", NotifyResult{OK: true, Devices: new(0), Kept: 1}, nil},
-		{"filtered", "filtered", NotifyResult{OK: true, Devices: new(0), Reason: "filtered"}, nil},
+		{"kept", "kept", NotifyResult{OK: true, Devices: deviceCount(0), Kept: 1}, nil},
+		{"filtered", "filtered", NotifyResult{OK: true, Devices: deviceCount(0), Reason: "filtered"}, nil},
 		{"old result", "unconfirmed", NotifyResult{OK: true}, nil},
 		{"rejected", "rejected", NotifyResult{}, nil},
 		{"unreachable", "unreachable", NotifyResult{}, errors.New("synthetic unavailable")},
@@ -236,7 +238,7 @@ func TestHealthWaterTickDoesNotSendOnStorageFailure(t *testing.T) {
 
 func TestHealthWaterConcurrentActionsAndScheduler(t *testing.T) {
 	st, f := &intakeTestStore{}, newFakeHub()
-	f.notifyResult = NotifyResult{OK: true, Devices: new(1)}
+	f.notifyResult = NotifyResult{OK: true, Devices: deviceCount(1)}
 	s := newServiceOn(t, f, st)
 	setSettings(t, s, func(v *Settings) { v.Timezone = "UTC" })
 	c := defaultHealthIntakeSettings()
@@ -299,6 +301,52 @@ func TestHealthWaterGoalToastAndSnoozeWindow(t *testing.T) {
 	p := scheduleWater(c, waterReminderState{Snooze: now.Add(30 * time.Minute)}, nil, now, time.UTC)
 	if p.Reason != "closed" || !p.Next.Equal(waterTestTime("2026-11-17T09:00:00Z")) {
 		t.Fatalf("late snooze did not move to next window: %+v", p)
+	}
+}
+
+func TestHealthWaterStaleAndExpiredSnooze(t *testing.T) {
+	c := waterTestDefaults()
+	c.Interval = 60
+	now := waterTestTime("2026-11-16T10:20:00Z")
+	rows := []assistantwire.HealthIntakeRow{{At: waterTestTime("2026-11-16T10:15:00Z"), Kind: "water", Amount: 250}}
+	plan := scheduleWater(c, waterReminderState{
+		Last:   waterTestTime("2026-11-16T09:55:00Z"),
+		Snooze: waterTestTime("2026-11-16T10:10:00Z"),
+	}, rows, now, time.UTC)
+	if want := waterTestTime("2026-11-16T11:15:00Z"); !plan.Next.Equal(want) {
+		t.Errorf("scheduleWater with drink newer than snooze = %v, want %v", plan.Next, want)
+	}
+
+	st := &intakeTestStore{}
+	s := newServiceOn(t, newFakeHub(), st)
+	past := time.Now().Add(-10 * time.Minute).UTC()
+	if err := st.PutSetting(context.Background(), waterReminderKey, waterReminderState{Snooze: past}); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if w := waterActionHTTP(s, "synthetic-expired-snooze", "snooze", "", "full"); w.Code != 200 {
+		t.Fatalf("snooze action: %d %s", w.Code, w.Body)
+	}
+	gotState, err := s.waterReminderState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState.Snooze.Before(before.Add(30 * time.Minute)) {
+		t.Errorf("expired snooze was not advanced: got %v, want >= %v", gotState.Snooze, before.Add(30*time.Minute))
+	}
+
+	impSvc, _, _ := importHarness(t)
+	recent := waterTestTime("2026-11-16T10:00:00Z")
+	if err := impSvc.store().PutSetting(context.Background(), waterReminderKey, waterReminderState{Last: recent}); err != nil {
+		t.Fatal(err)
+	}
+	doWaterImport(t, impSvc, 200)
+	imported, err := impSvc.waterReminderState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !imported.Last.Equal(recent) || !imported.Snooze.IsZero() {
+		t.Errorf("import overwrote newer reminder timing with stale snooze: %+v", imported)
 	}
 }
 

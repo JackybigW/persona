@@ -95,12 +95,12 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 		return err
 	}
 	n.mu.Lock()
-	proc := n.procs[id]
+	proc := n.processes.Session(id)
 	n.mu.Unlock()
 	if proc != nil && proc.agent == "codex" && proc.cx != nil {
 		return proc.cx.setSpeed(ctx, tier)
 	}
-	c, thread, ok := n.codexEffortThread(id)
+	c, thread, ok := n.codexEffortThreadCtx(ctx, id)
 	if !ok {
 		return n.setTerminalSpeed(ctx, id, tier)
 	}

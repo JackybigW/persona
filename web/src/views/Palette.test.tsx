@@ -11,6 +11,7 @@ import type { Session } from "../lib/types";
 import { placeHits } from "../lib/palette";
 import { ShortcutHelp } from "./ShortcutHelp";
 import { ShortcutSettings } from "./settings/ShortcutSettings";
+import { iconNodes } from "../ui/icon-library/Icon";
 
 // the modules read the colour scheme and this browser's settings when they load
 vi.hoisted(() => {
@@ -60,7 +61,7 @@ describe("the palette's command mode", () => {
     expect(html).toContain("输入命令…");
     expect(html).toContain("显示 / 隐藏右侧面板");
     expect(html).toMatch(/打开设置<\/span>.*?<kbd[^>]*>Ctrl<\/kbd><kbd[^>]*>,<\/kbd>/);
-    expect(html).toMatch(/折叠侧边栏的全部分组<\/span>.*?>Ctrl<\/kbd>.*?>Alt<\/kbd>.*?>Shift<\/kbd>.*?>↑<\/kbd>/);
+    expect(html).toMatch(/折叠侧边栏全部分组<\/span>.*?>Ctrl<\/kbd>.*?>Alt<\/kbd>.*?>Shift<\/kbd>.*?>↑<\/kbd>/);
     for (const heading of ["全局", "会话页", "侧边栏"]) expect(html).toContain(`uppercase">${heading}</div>`);
     // a command nothing handles here is not listed
     expect(html).not.toContain("终端 ⇄ 对话");
@@ -104,7 +105,7 @@ describe("设置 › 快捷键", () => {
     expect(html).toContain("命令面板");
     expect(html).toContain("全部恢复默认");
     expect(html).toContain("前往会话或标签页");
-    expect(html).toContain("切到第 1–9 台电脑");
+    expect(html).toContain("切换到第 1–9 台电脑");
     // nothing is rebound: no per-row "Reset to default"
     expect(html).not.toContain("的默认快捷键");
   });
@@ -146,6 +147,21 @@ describe("a page's words", () => {
       await initI18n("zh-Hans");
     }
   });
+  it("find the Meetings page for starting one, in either language (the iPhone's Start Meeting)", async () => {
+    const places = [
+      { key: "meetings", title: t("sidebar.nav_meetings"), icon: "users" as const, to: { name: "home" } as const, words: placeWords("meetings") },
+      { key: "kb", title: t("sidebar.nav_kb"), icon: "list" as const, to: { name: "home" } as const, words: placeWords("kb") },
+    ];
+    expect(placeHits(places, "开始会议").map((h) => h.key)).toEqual(["p:meetings"]);
+    expect(placeHits(places, "会议")[0]?.key).toBe("p:meetings");
+    await initI18n("en");
+    try {
+      expect(placeHits(places, "start meeting").map((h) => h.key)).toEqual(["p:meetings"]);
+      expect(placeHits(places, "minutes").map((h) => h.key)).toEqual(["p:meetings"]);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
 });
 
 // A Persona chat's line under its title said "Persona · ~/.persona/assistant", the same folder for every chat and an
@@ -158,7 +174,7 @@ describe("a Persona chat in the search", () => {
       const html = render("");
       expect(html).toContain(t("sidebar.main_chat"));
       expect(html).not.toContain(">Assistant name</span>");
-      expect(html).toContain('M3 10.5 12 3l9 7.5');
+      expect(html).toContain(iconNodes("house")?.[0]?.[1].d); // the home symbol
       expect(render(t("sidebar.main_chat"))).toContain(t("sidebar.main_chat"));
     } finally { Object.assign(getState(), { assistant: kept }); }
   });
@@ -182,6 +198,64 @@ describe("a Persona chat in the search", () => {
       expect(html).toMatch(/群里的发布计划<\/span>(?:(?!<\/button>).)*>Persona<\/span>/s);
     } finally {
       Object.assign(getState(), { assistant: kept });
+    }
+  });
+  it("badges archived Agent hits in search results", () => {
+    const archived: Session = {
+      machine_id: "m1",
+      session_id: "arch-1",
+      title: "Quarterly release",
+      cwd: "/work/repo",
+      status: "offline",
+      state: "offline",
+      agent: "codex",
+      archived: true,
+      updated_at: "2026-11-10T09:00:00Z",
+    };
+    const kept = getState().sessions;
+    Object.assign(getState(), { sessions: { m1: [archived] } });
+    try {
+      vi.stubGlobal("document", { body: {} });
+      openPalette("jump");
+      setPaletteQuery("Quarterly");
+      const html = renderToStaticMarkup(
+        <Palette
+          open
+          onClose={() => {}}
+          onNewAgent={() => {}}
+          query="Quarterly"
+          sessions={[archived]}
+          machines={[{ id: "m1", name: "Workstation", online: true }]}
+          assistant={null}
+          interactions={[]}
+          inboxItems={[]}
+          runtimeSearch={{
+            query: "Quarterly",
+            hits: [{ session: archived, score: 99 }],
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+            error: "",
+            moreError: "",
+            hasMore: false,
+            total: 1,
+            expired: false,
+            supported: true,
+            retryable: true,
+            enabled: true,
+            fallback: false,
+            Notice: undefined,
+            mergeHits: undefined,
+            retry: () => {},
+            more: () => {},
+          }}
+        />,
+      );
+      expect(html).toContain("Quarterly release");
+      expect(html).toContain("data-archived-badge");
+      expect(html).toContain(t("palette.archived"));
+    } finally {
+      Object.assign(getState(), { sessions: kept });
     }
   });
 });

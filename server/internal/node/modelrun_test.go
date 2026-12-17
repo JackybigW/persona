@@ -14,10 +14,37 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agygeminidir"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/runtimepkg"
+	"github.com/pelletier/go-toml/v2"
 )
+
+const modelRunCodexCatalogFixture = `if [ "$*" = "debug models --bundled" ]; then
+  test -z "${OPENAI_API_KEY-}${CODEX_API_KEY-}" && test ! -e "$CODEX_HOME/auth.json" || exit 3
+  printf '%s\n' '{"models":[{"slug":"gpt-6.1-terra","shell_type":"shell_command","apply_patch_tool_type":"freeform","experimental_supported_tools":["clock"]}]}'
+  exit 0
+fi
+`
+
+func checkCodexExecArgs(t *testing.T, args []string) {
+	t.Helper()
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "--config") || arg == "--ignore-user-config" {
+			t.Errorf("unexpected Codex config argument %q", arg)
+		}
+	}
+}
+
+func isolateModelRunCodexEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+}
 
 func runModel(t *testing.T, p proto.ModelRunParams) (any, error) {
 	t.Helper()
@@ -54,6 +81,10 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(binDir, bin)
+	if bin == "codex" {
+		isolateModelRunCodexEnv(t)
+		script = modelRunCodexCatalogFixture + script
+	}
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +94,8 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	t.Setenv("HOME", home)
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	agygeminidir.ForgetAll() // fixtures reuse launcher names
+	t.Cleanup(agygeminidir.ForgetAll)
 	withShellLaunchers(t)
 	launcherCache.Lock()
 	launcherCache.list = []proto.Launcher{{Name: bin, Source: "zshrc", Agent: agent}}
@@ -110,7 +143,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","m
 			t.Errorf("args lack %q: %q", want, args)
 		}
 	}
-	if read("stdin") != "ping" || read("system") != "be brief" || !strings.Contains(read("settings"), `"disableAllHooks":true`) {
+	if read("stdin") != "ping" || read("system") != "be brief" || !strings.Contains(read("settings"), `"disableAllHooks":true`) || !strings.Contains(read("settings"), `"verbose":false`) {
 		t.Errorf("stdin %q, system %q, settings %q", read("stdin"), read("system"), read("settings"))
 	}
 	if cwd := read("cwd"); !strings.Contains(cwd, launcherCheckDir) {
@@ -138,29 +171,34 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","m
 // JSONL events and usage, maps logged-out / timeout / bad-model errors, and fails closed on missing isolation flags.
 func TestModelRunAnswersWithIsolatedCodex(t *testing.T) {
 	out := t.TempDir()
-	fakeModelRunCLIHome(t, "codex", "codex", `printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
+	home := fakeModelRunCLIHome(t, "codex", "codex", `set -eu
+printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
 cat > `+shellQuote(filepath.Join(out, "stdin"))+`
 pwd > `+shellQuote(filepath.Join(out, "cwd"))+`
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -c)
-      case "$2" in
-        model_instructions_file=*)
-          p=$(printf '%s' "$2" | sed 's/^model_instructions_file="//; s/"$//')
-          cat "$p" > `+shellQuote(filepath.Join(out, "system"))+`
-          ;;
-      esac
-      shift
-      ;;
-  esac
-  shift
-done
+printf '%s' "$CODEX_HOME" > `+shellQuote(filepath.Join(out, "home"))+`
+test "$OPENAI_API_KEY:$CODEX_API_KEY" = 'fixture-openai:fixture-codex'
+cp "$CODEX_HOME/config.toml" "$CODEX_HOME/models.json" "$CODEX_HOME/auth.json" system.md `+shellQuote(out)+`
 printf '{"type":"thread.started","thread_id":"t-1"}\n'
 printf '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Ignoring malformed agent role definition"}}\n'
 printf '{"type":"turn.started"}\n'
 printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex-pong"}}\n'
 printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":50,"output_tokens":12}}\n'
 `)
+	nodeDir := filepath.Join(home, ".persona")
+	profile := filepath.Join(home, ".codex")
+	for _, dir := range []string{profile, nodeDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("OPENAI_API_KEY", "fixture-openai")
+	t.Setenv("CODEX_API_KEY", "fixture-codex")
+	const original = "[mcp_servers.unwanted]\ncommand = 'never'\n"
+	for name, data := range map[string]string{"config.toml": original, "auth.json": `{"fixture":true}`} {
+		if err := os.WriteFile(filepath.Join(profile, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := runModel(t, proto.ModelRunParams{
 		Launcher: "codex", Model: "gpt-6.1-terra", Effort: "ultra", System: "be brief", Prompt: "ping codex",
 	})
@@ -173,19 +211,15 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 		return strings.TrimSpace(string(b))
 	}
 	args := "\n" + read("args") + "\n"
+	checkCodexExecArgs(t, strings.Split(read("args"), "\n"))
 	for _, want := range []string{
 		"\nexec\n",
 		"\n--ephemeral\n",
-		"\n--ignore-user-config\n",
 		"\n--ignore-rules\n",
 		"\n--skip-git-repo-check\n",
 		"\n-s\nread-only\n",
 		"\n--json\n",
-		"\n-c\napproval_policy=\"never\"\n",
-		"\n-c\nmcp_servers={}\n",
-		"\n-c\nweb_search=\"disabled\"\n",
-		"\n-c\nagents.max_depth=0\n",
-		"\n-c\ninclude_apply_patch_tool=false\n",
+		"\n--disable\ncurrent_time_reminder\n",
 		"\n--disable\nshell_tool\n",
 		"\n--disable\nunified_exec\n",
 		"\n--disable\napps\n",
@@ -202,15 +236,38 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 		"\n--disable\nimage_generation\n",
 		"\n--disable\nmemories\n",
 		"\n-m\ngpt-6.1-terra\n",
-		"\n-c\nmodel_reasoning_effort=\"ultra\"\n",
 		"\n-\n",
 	} {
 		if !strings.Contains(args, want) {
 			t.Errorf("codex args lack %q: %q", want, args)
 		}
 	}
-	if read("stdin") != "ping codex" || read("system") != "be brief" {
-		t.Errorf("stdin %q, system %q", read("stdin"), read("system"))
+	isolated := read("home")
+	if filepath.Dir(isolated) != nodeDir || read("auth.json") != `{"fixture":true}` {
+		t.Fatal("run did not use a private node-local home with the original login")
+	}
+	if _, err := os.Stat(isolated); !os.IsNotExist(err) {
+		t.Fatalf("Codex home was left behind: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(profile, "config.toml")); err != nil || string(data) != original {
+		t.Fatal("original config was modified")
+	}
+	var config map[string]any
+	if err := toml.Unmarshal([]byte(read("config.toml")), &config); err != nil {
+		t.Fatal(err)
+	}
+	if config["approval_policy"] != "never" || config["web_search"] != "disabled" || config["model_reasoning_effort"] != "ultra" ||
+		config["agents"].(map[string]any)["max_depth"] != int64(0) || len(config["mcp_servers"].(map[string]any)) != 0 ||
+		config["model_catalog_json"] != filepath.Join(isolated, "models.json") || config["model_instructions_file"] != filepath.Join(read("cwd"), "system.md") {
+		t.Fatalf("unexpected config: %v", config)
+	}
+	for _, want := range []string{`"apply_patch_tool_type":null`, `"shell_type":"disabled"`, `"experimental_supported_tools":[]`} {
+		if !strings.Contains(read("models.json"), want) {
+			t.Errorf("catalog missing %s", want)
+		}
+	}
+	if read("stdin") != "ping codex" || read("system.md") != "be brief" {
+		t.Errorf("stdin %q, system %q", read("stdin"), read("system.md"))
 	}
 	if cwd := read("cwd"); !strings.Contains(cwd, launcherCheckDir) {
 		t.Errorf("ran in %q", cwd)
@@ -226,12 +283,73 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 
 	// Bad model / API error surfaced from turn.failed.
 	fakeModelRunCLIHome(t, "codex", "codex", `printf '{"type":"turn.failed","error":{"message":"The model bad-x is not supported"}}\n'; exit 1`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("codex bad model: %v", err)
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") || runCode(err) != "" {
+		t.Fatalf("codex bad model: %v (code=%q)", err, runCode(err))
+	}
+
+	// Quota / usage limit errors return CodeModelRunQuota; rate limit / 429 errors return CodeModelRunRateLimit.
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached code",
+			script:     `printf '{"type":"turn.failed","error":{"code":"usage_limit_reached","message":"Weekly limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Weekly limit reached",
+		},
+		{
+			name:       "429 quota message",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+	} {
+		fakeModelRunCLIHome(t, "codex", "codex", tc.script)
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
 	}
 
 	// Fail closed when an older codex binary lacks required isolation flags (never retry without flags).
-	fakeModelRunCLIHome(t, "codex", "codex", `echo "error: unexpected argument '--ignore-user-config' found" >&2; exit 2`)
+	fakeModelRunCLIHome(t, "codex", "codex", `echo "error: unexpected argument '--ignore-rules' found" >&2; exit 2`)
 	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "does not support required isolation flags") {
 		t.Fatalf("codex fail closed: %v", err)
 	}
@@ -243,14 +361,235 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 	}
 }
 
+func TestModelRunCodexLauncherIsolation(t *testing.T) {
+	for _, launcher := range []string{"codex", "custom", "managed"} {
+		t.Run(launcher, func(t *testing.T) {
+			out := t.TempDir()
+			home := fakeModelRunCLIHome(t, "codex", "codex", `set -eu
+test "$OPENAI_API_KEY" = 'fixture-key'
+printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
+cp "$CODEX_HOME/config.toml" "$CODEX_HOME/auth.json" `+shellQuote(out)+`
+printf '%s\n' '{"type":"turn.completed"}'
+`)
+			profile := filepath.Join(home, "work profile's $dir")
+			if err := os.Mkdir(profile, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const config = `model_provider = "unused"
+[model_providers.unused]
+name = "unused"
+[model_providers.work]
+name = "fixture"
+env_key = "OPENAI_API_KEY"
+base_url = "https://gateway.example.com/v1"
+model_catalog_url = "https://gateway.example.com/models"
+`
+			if _, err := writeTempFile(profile, "config.toml", config); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeTempFile(profile, "auth.json", `{"login":"work"}`); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+			t.Setenv("OPENAI_API_KEY", "other-key")
+			node := &Node{home: home, dir: home}
+			if launcher == "managed" {
+				t.Setenv("CODEX_HOME", profile)
+				node.setManaged([]proto.ManagedLauncher{{Name: launcher, Agent: "codex", APIKey: "fixture-key", BaseURL: "https://gateway.example.com/v1"}})
+			} else {
+				wrapper := `function ` + launcher + ` {
+  CODEX_HOME=` + shellQuote(profile) + ` OPENAI_API_KEY=fixture-key command codex --config=model_provider=work -c 'model_providers.work.wire_api="responses"' -c 'mcp_servers.bad.command="never"' "$@"
+}`
+				if _, err := writeTempFile(home, ".zshrc", wrapper); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := node.modelRunCodex(t.Context(), proto.ModelRunParams{Launcher: launcher}, t.TempDir(), context.DeadlineExceeded); err != nil {
+				t.Fatal(err)
+			}
+			args, _ := os.ReadFile(filepath.Join(out, "args"))
+			checkCodexExecArgs(t, strings.Fields(string(args)))
+			if data, err := os.ReadFile(filepath.Join(out, "auth.json")); err != nil || string(data) != `{"login":"work"}` {
+				t.Fatal("wrong launcher login")
+			}
+			raw, err := os.ReadFile(filepath.Join(out, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := toml.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			provider := got["model_providers"].(map[string]any)[got["model_provider"].(string)].(map[string]any)
+			if provider["base_url"] != "https://gateway.example.com/v1" || provider["env_key"] != "OPENAI_API_KEY" || provider["wire_api"] != "responses" || provider["env_http_headers"] == nil {
+				t.Fatalf("lost launcher routing or source headers: %s", raw)
+			}
+			for _, unwanted := range []string{"fixture-key", "unused", "model_catalog_url", "mcp_servers.bad", "model_instructions_file", "model_reasoning_effort"} {
+				if strings.Contains(string(raw), unwanted) {
+					t.Errorf("unexpected %q in isolated configuration", unwanted)
+				}
+			}
+		})
+	}
+}
+
+func TestModelRunCodexCatalogFailureCleansHome(t *testing.T) {
+	home := fakeModelRunCLIHome(t, "codex", "codex", "")
+	if err := os.WriteFile(filepath.Join(home, "bin", "codex"), []byte(`#!/bin/sh
+if [ "$*" = "debug models --bundled" ]; then echo '{"models":[]}'; else touch `+shellQuote(filepath.Join(home, "ran"))+`; fi
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	node := &Node{dir: t.TempDir(), home: home}
+	_, err := node.modelRunCodex(t.Context(), proto.ModelRunParams{Launcher: "codex"}, t.TempDir(), context.DeadlineExceeded)
+	if err == nil || !strings.Contains(err.Error(), "catalog") {
+		t.Fatalf("missing catalog: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "ran")); !os.IsNotExist(err) {
+		t.Fatal("ran without an isolated catalog")
+	}
+	if entries, err := os.ReadDir(node.dir); err != nil || len(entries) != 0 {
+		t.Fatal("failed run left a Codex home behind")
+	}
+}
+
+func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
+	isolateModelRunCodexEnv(t)
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(binDir, "codex")
+	// Exercise the shell compatibility route even on Windows with a native Codex installed.
+	withCodexLaunchers(t, map[string][]string{"codex": {exe}})
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", sh)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	withShellLaunchers(t)
+	launcherCache.Lock()
+	launcherCache.list = []proto.Launcher{{Name: "codex", Source: "zshrc", Agent: "codex"}}
+	launcherCache.Unlock()
+	probeCache.Lock()
+	oldAt, oldGot := probeCache.at, probeCache.got
+	probeCache.at = map[string]time.Time{"codex": time.Now()}
+	probeCache.got = map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
+	probeCache.Unlock()
+	t.Cleanup(func() {
+		probeCache.Lock()
+		probeCache.at, probeCache.got = oldAt, oldGot
+		probeCache.Unlock()
+	})
+
+	for _, tc := range []struct {
+		name, script, wantCode, wantSubstr string
+	}{
+		{
+			name:       "usage limit message",
+			script:     `printf '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 5:00 PM.","codex_error_info":"usage_limit_exceeded"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "You've hit your usage limit",
+		},
+		{
+			name:       "usage_limit_reached object info",
+			script:     `printf '{"type":"turn.failed","error":{"message":"Limit hit","codex_error_info":{"usage_limit_reached":{"resets_at":1767286800}}}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "Limit hit",
+		},
+		{
+			name:       "429 quota",
+			script:     `printf '{"type":"error","message":"HTTP 429 insufficient_quota: exceeded your current quota"}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunQuota,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "429 rate limit",
+			script:     `printf '{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"429 Too Many Requests: rate limit reached"}}\n'; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+		{
+			name:       "400 client error mentioning quota or rate limit is not paused",
+			script:     `printf '{"type":"turn.failed","error":{"message":"API Error: 400 invalid request: quota or rate limit field unknown"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "400 invalid request",
+		},
+		{
+			name:       "4290ms is not 429",
+			script:     `printf '{"type":"turn.failed","error":{"message":"upstream closed after 4290ms"}}\n'; exit 1`,
+			wantCode:   "",
+			wantSubstr: "4290ms",
+		},
+		{
+			name: "streamed item content mentioning quota and 429 does not classify transient turn.failed",
+			script: `printf '{"type":"thread.started","thread_id":"t-1"}\n'
+printf '{"type":"item.completed","item":{"id":"i-0","type":"reasoning","text":"Checking mail about quota, rate limit, too many requests, and 429."}}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"The user asked about their quota and 429 rate_limit."}}\n'
+printf '{"type":"turn.failed","error":{"message":"stream disconnected before completion"}}\n'
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "stream disconnected before completion",
+		},
+		{
+			name: "streamed item content mentioning quota does not leak into non-JSON crash error",
+			script: `printf '{"type":"thread.started","thread_id":"t-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i-1","type":"agent_message","text":"Translating quota and 429 rate limit notice."}}\n'
+echo "Error: connection reset by peer" >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+		{
+			name: "only plain stderr is considered when stdout contains no structured failure",
+			script: `printf '%s\n' '429 Too Many Requests' '{"type":"item.completed","item":{"type":"agent_message","text":"usage_limit_reached'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"insufficient_quota"}}' >&2
+echo 'Error: connection reset by peer' >&2
+exit 1`,
+			wantCode:   "",
+			wantSubstr: "connection reset by peer",
+		},
+		{
+			name:       "plain stderr rate limit",
+			script:     `echo 'Error: HTTP 429 Too Many Requests' >&2; exit 1`,
+			wantCode:   proto.CodeModelRunRateLimit,
+			wantSubstr: "429 Too Many Requests",
+		},
+	} {
+		if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+modelRunCodexCatalogFixture+tc.script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
+		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		}
+	}
+	// Silent non-zero exit after streamed item.completed content must neither set a limit code nor leak item text.
+	silentExit := "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"t-3\"}\\n'\nprintf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i-1\",\"type\":\"agent_message\",\"text\":\"Quota and 429 rate limit summary.\"}}\\n'\nexit 1\n"
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+modelRunCodexCatalogFixture+silentExit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || runCode(err) != "" || strings.Contains(err.Error(), "Quota") || strings.Contains(err.Error(), "429") {
+		t.Fatalf("codex silent exit after item content: err=%v code=%q", err, runCode(err))
+	}
+}
+
 // model.run executes Antigravity (`agy`) with a zero-tool custom agent, strict/deny settings, isolated HOME (no global
 // hooks/MCP and zero session persistence into the real ~/.gemini/antigravity-cli), and NDJSON stdin/stdout streaming.
 func TestModelRunAnswersWithIsolatedAgy(t *testing.T) {
 	out := t.TempDir()
-	home := fakeModelRunCLIHome(t, "agy", "agy", `printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
+	home := fakeModelRunCLIHome(t, "agy", "agy", `[ "$1" = acp ] && exit 2
+printf '%s\n' "$@" > `+shellQuote(filepath.Join(out, "args"))+`
 cat > `+shellQuote(filepath.Join(out, "stdin"))+`
 pwd > `+shellQuote(filepath.Join(out, "cwd"))+`
 printf '%s\n' "$HOME" > `+shellQuote(filepath.Join(out, "home"))+`
+printf '%s\n' "$AGY_CLI_DISABLE_AUTO_UPDATE" > `+shellQuote(filepath.Join(out, "disable-auto-update"))+`
+if [ -e "$HOME/.gemini/antigravity-cli/last_check.timestamp" ] || [ -e "$HOME/.gemini/antigravity-cli/bin" ]; then
+  echo "seeded" > `+shellQuote(filepath.Join(out, "last-check"))+`
+fi
 cat .agents/agents/persona-model-run/agent.md > `+shellQuote(filepath.Join(out, "agent.md"))+`
 while [ $# -gt 0 ]; do
   [ "$1" = --settings ] && cat "$2" > `+shellQuote(filepath.Join(out, "settings.json"))+`
@@ -260,7 +599,7 @@ done
 printf '{"event":"init","conversation_id":"c-1","init":{"model":"gemini-4-hydrogen-low"}}\n'
 printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"agy-pong\\n","num_turns":1,"usage":{"input_tokens":250,"output_tokens":15,"cache_read_tokens":1000}}}\n'
 `)
-	// Seed a real oauth token and safe modelProvider in the user's real agy data root, plus a hook in global config.
+	// Seed a real oauth token and a machine modelProvider (which must not be taken) in the user's real agy data root, plus a hook in global config.
 	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(realAgy, 0o700); err != nil {
 		t.Fatal(err)
@@ -308,7 +647,6 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 		`"toolPermission":"strict"`,
 		`"allowNonWorkspaceAccess":false`,
 		`"disableSlashCommands":true`,
-		`"modelProvider":"gemini"`,
 		`"command(*)"`,
 		`"read_file(*)"`,
 		`"write_file(*)"`,
@@ -324,6 +662,10 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 	if strings.Contains(settings, "always-proceed") {
 		t.Errorf("settings.json leaked user always-proceed: %q", settings)
 	}
+	// The provider comes from the launcher, never from the machine's settings.json (which says gemini here).
+	if strings.Contains(settings, "modelProvider") {
+		t.Errorf("settings.json took the machine's modelProvider: %q", settings)
+	}
 	if !strings.Contains(read("stdin"), `"content":"ping agy"`) {
 		t.Errorf("stdin: %q", read("stdin"))
 	}
@@ -332,6 +674,12 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 	}
 	if read("oauth-link") != "linked" {
 		t.Errorf("oauth token was not symlinked into isolated HOME")
+	}
+	if gotDisable := read("disable-auto-update"); gotDisable != "true" {
+		t.Errorf("AGY_CLI_DISABLE_AUTO_UPDATE = %q, want %q", gotDisable, "true")
+	}
+	if read("last-check") != "" { // the updater stays off through AGY_CLI_DISABLE_AUTO_UPDATE alone
+		t.Errorf("last_check.timestamp or bin was put in the isolated folder")
 	}
 
 	// Fast logged-out cancellation when agy starts waiting 60s for interactive OAuth callback.
@@ -627,6 +975,100 @@ printf '\n'
 			t.Fatal("other runtime agy launcher unexpectedly invoked local findAgyExecutable()")
 		}
 	})
+
+	// 4. An external agy companion that is the node's own agy sign-in (#28936): this computer's user on the node's own
+	// socket, the default agy runtime on the node's companion package, naming the node's agy directory. model.run runs
+	// the node's own agy for it, as for the built-in companion; with any one of these missing it stays refused.
+	t.Run("external agy companion on the node's own agy sign-in", func(t *testing.T) {
+		pkgs := t.TempDir()
+		writeAgy(t, filepath.Join(pkgs, agyPackage, "antigravity", "package.json"), `{"type":"module","version":"0.2.0"}`)
+		t.Setenv(runtimepkg.OverrideEnv, pkgs)
+		t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+		pkg, err := runtimepkg.Load(agyPackage)
+		if err != nil || pkg == nil {
+			t.Fatalf("load companion package: %v", err)
+		}
+		agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(agyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkedHome := filepath.Join(t.TempDir(), "home")
+		if err := os.Symlink(home, linkedHome); err != nil {
+			t.Fatal(err)
+		}
+		lineageWas := nodeLineage
+		t.Cleanup(func() { nodeLineage = lineageWas })
+		for _, tc := range []struct {
+			name     string
+			edit     func(map[string]any)
+			relayed  bool // the peer is a relay in the node's own lineage, so not the runtime's process
+			inHome   bool // run from home, where a relative agy directory would name the node's
+			admitted bool
+		}{
+			{name: "the node's agy directory", admitted: true},
+			{name: "the node's agy directory through a symlinked home", edit: func(h map[string]any) {
+				h["data_dir"] = filepath.Join(linkedHome, ".gemini", "antigravity-cli")
+			}, admitted: true},
+			{name: "another agy directory", edit: func(h map[string]any) { h["data_dir"] = filepath.Join(home, "other-agy") }},
+			{name: "no agy directory (an older companion)", edit: func(h map[string]any) { delete(h, "data_dir") }},
+			{name: "a relative agy directory", edit: func(h map[string]any) { h["data_dir"] = ".gemini/antigravity-cli" }, inHome: true},
+			{name: "another companion package", edit: func(h map[string]any) { h["companion_hash"] = "old" }},
+			{name: "no companion package", edit: func(h map[string]any) { delete(h, "companion_hash") }},
+			{name: "a custom runtime id", edit: func(h map[string]any) { h["runtime"] = "agy-alt" }},
+			{name: "a remote-agent instance", edit: func(h map[string]any) {
+				h["caps"] = map[string]any{"start": true, "send": true, "assistant": true, "remote_agent": true}
+			}},
+			{name: "a relayed connection", relayed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_ = os.Remove(ranFile)
+				if tc.inHome {
+					t.Chdir(home)
+				}
+				if tc.relayed {
+					nodeLineage = lineageWas
+				} else {
+					nodeLineage = func() []int { return nil } // this test's process is the runtime's
+				}
+				withShellLaunchers(t)
+				launcherCache.Lock()
+				launcherCache.list = []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy", RuntimeFallback: true}}
+				launcherCache.Unlock()
+				n, _ := runtimeNode(t)
+				n.home = home
+				hello := map[string]any{
+					"runtime": "agy", "agent": "agy", "instance": "external-agy", "launcher": "agy",
+					"companion_source": "external", "companion_hash": pkg.Hash, "data_dir": agyDir,
+					"caps": map[string]any{"start": true},
+				}
+				if tc.edit != nil {
+					tc.edit(hello)
+				}
+				dialRuntime(t, n, hello)
+				ls := n.runtimes.launchers()
+				if len(ls) != 1 || ls[0].Name != "agy" || ls[0].BuiltinCompanion || ls[0].ModelRun != tc.admitted {
+					t.Fatalf("want ModelRun=%v and BuiltinCompanion=false, got %+v", tc.admitted, ls)
+				}
+				got, err := runModelWithNode(t, n, proto.ModelRunParams{Launcher: "agy", Prompt: "ping"})
+				_, statErr := os.Stat(ranFile)
+				if tc.admitted {
+					if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "builtin-agy-ok" {
+						t.Fatalf("model.run on the node's own agy: %#v %v", got, err)
+					}
+					if statErr != nil {
+						t.Fatal("model.run did not run the node's own agy")
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), "can't answer these requests") {
+					t.Fatalf("want the runtime refusal, got %#v %v", got, err)
+				}
+				if !os.IsNotExist(statErr) {
+					t.Fatal("a refused runtime still ran the node's agy")
+				}
+			})
+		}
+	})
 }
 
 // A run waits for one of the computer's slots within its own time: with every slot taken it times out unrun.
@@ -646,5 +1088,204 @@ func TestModelRunWaitsForASlot(t *testing.T) {
 	}
 	if _, err := os.Stat(ran); !os.IsNotExist(err) {
 		t.Fatal("ran without a slot")
+	}
+}
+
+func TestModelRunAgyColdDollarHomeWrapperDiagnostic(t *testing.T) {
+	home := fakeModelRunCLIHome(t, "agy", "agy", "exec \"$HOME/.local/lib/antigravity/agy\" \"$@\"\n")
+	realDir := filepath.Join(home, ".local", "lib", "antigravity")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "agy"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Prompt matching a built-in slash command bypasses warm ACP and exercises modelRunAgyCold directly.
+	_, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "/plan check wrapper"})
+	if err == nil {
+		t.Fatal("expected cold model.run error for $HOME-dependent agy wrapper")
+	}
+	for _, want := range []string{
+		"executable not found under isolated HOME",
+		"overrides HOME",
+		"$0",
+		"$HOME",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("cold error missing %q: %s", want, err.Error())
+		}
+	}
+}
+
+func TestModelRunAgyColdOptionalEffortRetry(t *testing.T) {
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("no zsh")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argvLog := filepath.Join(t.TempDir(), "argv.log")
+	modeFile := filepath.Join(t.TempDir(), "mode")
+	fakeAgyBin := filepath.Join(binDir, "agy")
+	script := "#!/bin/sh\n" +
+		"echo \"$*\" >> " + shellQuote(argvLog) + "\n" +
+		"mode=$(cat " + shellQuote(modeFile) + " 2>/dev/null)\n" +
+		"has_effort=0\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"--effort\" ]; then has_effort=1; fi\n" +
+		"done\n" +
+		"if [ \"$mode\" = \"isolation_err\" ]; then\n" +
+		"  echo 'unknown flag: --disable-slash-commands (effort check)' >&2\n" +
+		"  exit 2\n" +
+		"fi\n" +
+		"if [ \"$has_effort\" = \"1\" ] && [ \"$mode\" = \"conflict\" ]; then\n" +
+		"  echo 'Error: --model gemini-4-hydrogen-high conflicts with --effort=low' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"if [ \"$has_effort\" = \"1\" ] && [ \"$mode\" = \"effort_unsupported\" ]; then\n" +
+		"  echo 'Error: --effort=low is not supported for model \"gemini-2.5-flash\"' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		`printf '{"event":"init","conversation_id":"c-cold","init":{"model":"gemini-2.5-flash"}}'
+printf '\n'
+printf '{"event":"result","result":{"conversation_id":"c-cold","status":"SUCCESS","response":"cold-retry-ok","num_turns":1,"usage":{"input_tokens":4,"output_tokens":2}}}'
+printf '\n'
+`
+	if err := os.WriteFile(fakeAgyBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	n, _ := runtimeNode(t)
+	n.home = home
+	n.runtimeHost.agy.mu.Lock()
+	n.runtimeHost.agy.bin = fakeAgyBin
+	n.runtimeHost.agy.mu.Unlock()
+
+	reset := func(mode string) {
+		_ = os.Remove(argvLog)
+		if err := os.WriteFile(modeFile, []byte(mode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readCalls := func() []string {
+		raw, err := os.ReadFile(argvLog)
+		if err != nil {
+			return nil
+		}
+		var lines []string
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			if line != "" && line != "acp --help" { // the folder-flag probe
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	timedOut := &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "timeout"}
+
+	t.Run("EffortOptional retries once without --effort and preserves all isolation flags", func(t *testing.T) {
+		reset("effort_unsupported")
+		ans, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+			Launcher:       "agy",
+			Model:          "gemini-2.5-flash",
+			Effort:         "low",
+			EffortOptional: true,
+			Prompt:         "ping",
+		}, true, timedOut)
+		if err != nil || ans.Text != "cold-retry-ok" {
+			t.Fatalf("optional cold retry failed: ans=%+v err=%v", ans, err)
+		}
+		calls := readCalls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 invocations (with and without --effort), got %d: %q", len(calls), calls)
+		}
+		if !strings.Contains(calls[0], "--effort low") {
+			t.Fatalf("first call missing --effort low: %q", calls[0])
+		}
+		if strings.Contains(calls[1], "--effort") {
+			t.Fatalf("retry call still passed --effort: %q", calls[1])
+		}
+		for _, required := range []string{"--agent persona-model-run", "--input-format stream-json", "--output-format stream-json", "--disable-slash-commands", "--settings"} {
+			if !strings.Contains(calls[1], required) {
+				t.Fatalf("retry call dropped required isolation flag %q: %q", required, calls[1])
+			}
+		}
+	})
+
+	t.Run("explicit EffortOptional=false fails closed without retry", func(t *testing.T) {
+		reset("effort_unsupported")
+		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+			Launcher:       "agy",
+			Model:          "gemini-2.5-flash",
+			Effort:         "low",
+			EffortOptional: false,
+			Prompt:         "ping",
+		}, true, timedOut); err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Fatalf("expected explicit effort error, got %v", err)
+		}
+		if calls := readCalls(); len(calls) != 1 {
+			t.Fatalf("expected 1 invocation without retry, got %d: %q", len(calls), calls)
+		}
+	})
+
+	t.Run("model/effort conflict fails closed even when EffortOptional=true", func(t *testing.T) {
+		reset("conflict")
+		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+			Launcher:       "agy",
+			Model:          "gemini-4-hydrogen-high",
+			Effort:         "low",
+			EffortOptional: true,
+			Prompt:         "ping",
+		}, true, timedOut); err == nil || !strings.Contains(err.Error(), "conflicts with --effort=low") {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+		if calls := readCalls(); len(calls) != 1 {
+			t.Fatalf("expected 1 invocation without retry on conflict, got %d: %q", len(calls), calls)
+		}
+	})
+
+	t.Run("isolation flag error fails closed even when EffortOptional=true", func(t *testing.T) {
+		reset("isolation_err")
+		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+			Launcher:       "agy",
+			Model:          "gemini-2.5-flash",
+			Effort:         "low",
+			EffortOptional: true,
+			Prompt:         "ping",
+		}, true, timedOut); err == nil || !strings.Contains(err.Error(), "required isolation flags") {
+			t.Fatalf("expected isolation flag error, got %v", err)
+		}
+		if calls := readCalls(); len(calls) != 1 {
+			t.Fatalf("expected 1 invocation without retry on isolation error, got %d: %q", len(calls), calls)
+		}
+	})
+}
+
+func TestModelRunAgyColdOverridesDisableAutoUpdateEnv(t *testing.T) {
+	out := t.TempDir()
+	fakeModelRunCLIHome(t, "agy", "agy", `[ "$1" = acp ] && exit 2
+printf '%s\n' "$AGY_CLI_DISABLE_AUTO_UPDATE" > `+shellQuote(filepath.Join(out, "env"))+`
+printf '{"event":"init","conversation_id":"c-upd","init":{"model":"gemini-4-hydrogen-low"}}\n'
+printf '{"event":"result","result":{"conversation_id":"c-upd","status":"SUCCESS","response":"ok","num_turns":1}}\n'
+`)
+	// Even if the parent process explicitly sets AGY_CLI_DISABLE_AUTO_UPDATE=false, cold model.run forces true.
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+	got, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "/plan check updater env"})
+	if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "ok" {
+		t.Fatalf("cold model.run: %#v %v", got, err)
+	}
+	b, err := os.ReadFile(filepath.Join(out, "env"))
+	if err != nil {
+		t.Fatalf("read captured env: %v", err)
+	}
+	if gotEnv := strings.TrimSpace(string(b)); gotEnv != "true" {
+		t.Fatalf("AGY_CLI_DISABLE_AUTO_UPDATE = %q, want %q", gotEnv, "true")
 	}
 }

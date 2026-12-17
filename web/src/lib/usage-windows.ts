@@ -2,8 +2,13 @@
 // machines' agents are signed in to with how much of each window (5h, 7d …) is used. Pure helpers here cover
 // countdowns, sample age and what the sidebar in views/UsageBars.tsx shows.
 import { useSyncExternalStore } from "react";
-import { formatDate, formatRelative, t as tr } from "../i18n";
-import { api, ApiError } from "./api";
+import { formatDate, t as tr } from "../i18n";
+import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } from "./api";
+import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
+import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
+import { isBalanceAccount, liveAccounts } from "./usage-live";
+
+export { isBalanceAccount, isWarn, liveAccounts, SAMPLE_MAX_AGE_MS, sampleAge, WARN_PERCENT, windowMinutes } from "./usage-live";
 
 export interface UsageWindow {
   label: string;
@@ -31,6 +36,7 @@ export interface UsageAccount {
   id: string;
   provider: string;
   name: string;
+  account_label?: string;
   plan?: string;
   windows: UsageWindow[];
   /** A remaining amount, for a provider with no rate-limit window (the official DeepSeek launcher). Such an account
@@ -42,9 +48,16 @@ export interface UsageAccount {
   stale_at?: string;
   /** Where the numbers came from (#2595): an agent's files on one of the computers, and/or account-pool gateways by name. */
   local?: boolean;
+  /** Present only for values read from a saved Codex session. Older hubs omit the field. */
+  reading_source?: "rollout";
+  /** A local collector named this account's email or plan: the dialog asks GET /api/v1/usage/windows/details for them
+   *  (docs/server/usage-windows.md "Account details"). The values never enter this shared answer. */
+  has_account_details?: boolean;
   sources?: string[];
   /** The computers (by name) that read it (#1907); an older hub only says `local`. */
   machines?: string[];
+  /** Per-machine local launcher names whose readings backed this account (e.g. `{"m1": ["agy", "agy-alt"]}`). */
+  machine_launchers?: Record<string, string[]>;
   /** Why a gateway's numbers are old: "error" (it could not read this account just now) or, when its own last read
    *  failed, "rejected" (the key was turned away), "unreachable" or "failed" (docs/server/usage-windows.md). */
   problem?: string;
@@ -54,12 +67,9 @@ export interface UsageAccount {
   notice?: string;
 }
 
-/** Samples older than this are dropped (a source that went quiet for days says nothing about now). */
-export const SAMPLE_MAX_AGE_MS = 3 * 24 * 3600_000;
-/** From this used percentage a bar turns to the caution colour (kept for ultracode quota warnings). */
-export const WARN_PERCENT = 80;
-/** Remaining headroom thresholds (percentage points above protection reserve R): green >= 20, orange >= 5, red < 5. */
-export const REMAINING_OK_HEADROOM = 20;
+/** Remaining headroom thresholds (percentage points above protection reserve R): green from the alert level the user
+ *  chose (lib/sidebar-usage.ts, 20 by default), orange from 5, red below 5. */
+export const REMAINING_OK_HEADROOM = USAGE_ALERT_DEFAULT;
 export const REMAINING_WARN_HEADROOM = 5;
 const POLL_MS = 60_000;
 
@@ -73,20 +83,26 @@ export function remainingPercent(usedPercent: number): number {
   return roundPct(100 - clampPercent(usedPercent));
 }
 
+/** Used quota share clamped to [0, 100], rounded consistently with `remainingPercent`. */
+export function usedPercent(used: number): number {
+  return roundPct(clampPercent(used));
+}
+
 /** Protection reserve `R = 100 - protect_percent` on the remaining-quota scale, or null when unprotected. */
 export function protectReserve(protectPercent: number | undefined): number | null {
   if (typeof protectPercent !== "number" || !Number.isFinite(protectPercent) || protectPercent < 0 || protectPercent > 100) return null;
   return roundPct(100 - protectPercent);
 }
 
-/** Semantic tone from remaining percentage `r` and protection reserve `R` (0 when unprotected),
- *  classified by headroom `h = r - R`: green (--green) when h >= 20, orange (--orange) when 5 <= h < 20, red (--red) when h < 5. */
-export function remainingTone(remaining: number, reserve = 0): RemainingTone {
+/** Semantic tone from remaining percentage `r` and protection reserve `R` (0 when unprotected), classified by headroom
+ *  `h = r - R`: green (--green) when h >= the alert level `okAt` (the user's, 20 by default), orange (--orange) when
+ *  5 <= h < okAt, red (--red) when h < 5. A view drawing tones subscribes with useUsageAlertAt to follow a change. */
+export function remainingTone(remaining: number, reserve = 0, okAt = usageAlertAt()): RemainingTone {
   const r = Number.isFinite(remaining) ? remaining : 0;
   const R = Number.isFinite(reserve) && reserve > 0 ? reserve : 0;
   const h = roundPct(r - R);
   if (h < REMAINING_WARN_HEADROOM) return "red";
-  if (h < REMAINING_OK_HEADROOM) return "orange";
+  if (h < okAt) return "orange";
   return "green";
 }
 
@@ -152,13 +168,6 @@ export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWin
   return best!;
 }
 
-/** The window's length in minutes from its label ("5h", "7d", "45m"); the given minutes when the label is not one. */
-export function windowMinutes(w: Pick<UsageWindow, "label" | "window_minutes">): number {
-  const m = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(w.label.trim());
-  if (m) return Math.round(Number(m[1]) * { m: 1, h: 60, d: 1440, w: 10080 }[m[2].toLowerCase() as "m" | "h" | "d" | "w"]);
-  return w.window_minutes > 0 ? w.window_minutes : 0;
-}
-
 type Countdown = { kind: "due" | "clock" | "span"; text: string };
 
 /** When a window starts over: the span ("45m", "2d 3h", "5d" with no hours left over; each language's own units, "2 天 3 小时"),
@@ -189,40 +198,6 @@ export function resetLabel(resetsAt: string | undefined, now = Date.now()): stri
   if (!c) return "";
   if (c.kind === "due") return c.text;
   return c.kind === "clock" ? tr("usage.reset_at", { time: c.text }) : tr("usage.reset_in", { countdown: c.text });
-}
-
-/** How long ago a sample was taken ("12 seconds ago"); coarser past a minute. "" for a time that is not one. */
-export function sampleAge(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "";
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  const ago = (n: number, unit: Intl.RelativeTimeFormatUnit) => formatRelative(-n, unit, { numeric: "always" });
-  if (s < 60) return ago(s, "second");
-  if (s < 3600) return ago(Math.floor(s / 60), "minute");
-  if (s < 86400) return ago(Math.floor(s / 3600), "hour");
-  return ago(Math.floor(s / 86400), "day");
-}
-
-/** The accounts worth showing: samples within three days, windows that have not reset, accounts that still have one;
- *  each stale once its `stale_at` has passed, however long ago the hub said it (#1905: the last answer is kept while
- *  refreshes fail, and its own stale mark was the hub's at that moment). */
-export function liveAccounts(accounts: UsageAccount[], now = Date.now()): UsageAccount[] {
-  const out: UsageAccount[] = [];
-  for (const a of accounts) {
-    const sampled = Date.parse(a.sampled_at);
-    if (Number.isFinite(sampled) && now - sampled > SAMPLE_MAX_AGE_MS) continue;
-    const windows = a.windows.filter((w) => !w.resets_at || Date.parse(w.resets_at) > now);
-    const staleAt = a.stale_at ? Date.parse(a.stale_at) : NaN;
-    const stale = Boolean(a.stale) || (Number.isFinite(staleAt) && now >= staleAt);
-    if (windows.length || isBalanceAccount(a) || Boolean(a.notice?.trim() || a.headline?.trim())) out.push({ ...a, windows, ...(stale ? { stale } : {}) });
-  }
-  return out;
-}
-
-/** A prepaid-balance account (#11825): it has a balance, or is a DeepSeek account with no window whose first read
- *  failed. A DeepSeek account that does report windows stays an ordinary bar account. */
-export function isBalanceAccount(a: UsageAccount): boolean {
-  return a.balance !== undefined || (a.provider === "deepseek" && a.windows.length === 0);
 }
 
 /** The used percentage of an account's fullest window. A per-model allowance does not count while the plan's own windows
@@ -256,6 +231,15 @@ export const windowKey = (w: UsageWindow) =>
 export function canonicalUsageProvider(provider: string): string {
   const id = provider.trim().toLowerCase();
   return id === "agy" ? "antigravity" : id;
+}
+
+export function isHistoricalCodexReading(a: UsageAccount): boolean {
+  return a.reading_source === "rollout" && a.stale === true && canonicalUsageProvider(a.provider) === "codex";
+}
+
+/** The hub's public Codex row ID survives quota resets. Saved session readings can describe an unidentified source. */
+export function canAliasUsageAccount(a: UsageAccount): boolean {
+  return Boolean(a.id) && canonicalUsageProvider(a.provider) === "codex" && a.reading_source !== "rollout";
 }
 
 /** The sidebar takes the two accounts with lowest headroom `h = r - R`, with stale accounts last. Rank whole
@@ -421,6 +405,96 @@ export function usePinnedUsageAccounts(): readonly string[] {
   return useSyncExternalStore(subscribePinned, getPinnedSnapshot, getPinnedSnapshot);
 }
 
+/** Display scale for subscription usage percentages: remaining headroom (default) or used share. */
+export type UsagePercentScale = "remaining" | "used";
+/** Browser-local storage key for the Remaining / Used display toggle (display-only, shared by sidebar strip and popover). */
+export const USAGE_PERCENT_SCALE_KEY = "persona.usage.percentScale";
+
+export function parseUsagePercentScale(raw: string | null): UsagePercentScale {
+  return raw === "used" ? "used" : "remaining";
+}
+
+let scaleRaw: string | null | undefined;
+let scaleCache: UsagePercentScale = "remaining";
+let scaleVolatile = false;
+const scaleListeners = new Set<() => void>();
+let stopScaleSync: (() => void) | undefined;
+
+function readScaleRaw(): { ok: true; value: string | null } | { ok: false } {
+  try {
+    if (typeof localStorage === "undefined") return { ok: false };
+    return { ok: true, value: localStorage.getItem(USAGE_PERCENT_SCALE_KEY) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function getUsagePercentScale(): UsagePercentScale {
+  if (scaleVolatile) return scaleCache;
+  const res = readScaleRaw();
+  if (!res.ok) return scaleCache;
+  if (res.value === scaleRaw) return scaleCache;
+  scaleRaw = res.value;
+  scaleCache = parseUsagePercentScale(res.value);
+  return scaleCache;
+}
+
+function notifyScale(): void {
+  for (const l of scaleListeners) l();
+}
+
+/** Persist the user's chosen Remaining / Used display scale in this browser (default "remaining" stores nothing). */
+export function setUsagePercentScale(next: UsagePercentScale): UsagePercentScale {
+  const normalized: UsagePercentScale = next === "used" ? "used" : "remaining";
+  const raw = normalized === "remaining" ? null : normalized;
+  let persisted = false;
+  let storageFailed = false;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (raw) localStorage.setItem(USAGE_PERCENT_SCALE_KEY, raw);
+      else localStorage.removeItem(USAGE_PERCENT_SCALE_KEY);
+      persisted = true;
+    }
+  } catch {
+    storageFailed = true;
+  }
+  scaleVolatile = !persisted && (normalized !== "remaining" || storageFailed);
+  scaleRaw = persisted ? raw : undefined;
+  scaleCache = normalized;
+  notifyScale();
+  return scaleCache;
+}
+
+export function resetUsagePercentScale(): UsagePercentScale {
+  return setUsagePercentScale("remaining");
+}
+
+function subscribeScale(listener: () => void) {
+  scaleListeners.add(listener);
+  if (!stopScaleSync && typeof addEventListener === "function") {
+    const onStorage = (e: StorageEvent) => {
+      if ((e.key === null || e.key === USAGE_PERCENT_SCALE_KEY) && !scaleVolatile) {
+        const res = readScaleRaw();
+        if (res.ok && res.value !== scaleRaw) notifyScale();
+      }
+    };
+    addEventListener("storage", onStorage);
+    stopScaleSync = () => removeEventListener("storage", onStorage);
+  }
+  return () => {
+    scaleListeners.delete(listener);
+    if (scaleListeners.size === 0) {
+      stopScaleSync?.();
+      stopScaleSync = undefined;
+    }
+  };
+}
+
+/** Browser-local Remaining / Used display scale shared by UsageBars, UsagePopover, and UsagePanel. */
+export function useUsagePercentScale(): UsagePercentScale {
+  return useSyncExternalStore(subscribeScale, getUsagePercentScale, getUsagePercentScale);
+}
+
 /** Whether an account can be pinned to the collapsed sidebar strip (has usage windows or a prepaid balance). */
 export function isPinnableUsageAccount(a: UsageAccount): boolean {
   return isBalanceAccount(a) || a.windows.length > 0;
@@ -435,9 +509,11 @@ export type SidebarUsageItem =
  *  when pinned IDs match at least one live pinnable account or window, show those matched items in pinned order;
  *  otherwise fall back to the default automatic ranking (`topAccounts(live)` followed by live balance accounts). */
 export function selectSidebarUsageItems(
-  live: UsageAccount[],
+  readings: UsageAccount[],
   pinnedIds: readonly string[],
+  attentionOnly = false,
 ): { items: SidebarUsageItem[]; custom: boolean } {
+  const live = readings.filter((a) => !isHistoricalCodexReading(a));
   if (pinnedIds.length > 0) {
     const byId = new Map(live.map((a) => [a.id, a]));
     const items: SidebarUsageItem[] = [];
@@ -457,13 +533,57 @@ export function selectSidebarUsageItems(
     }
     if (items.length > 0) return { items, custom: true };
   }
+  const automatic = attentionOnly ? live.filter(sidebarUsageAccountNeedsAttention) : live;
   return {
     items: [
-      ...topAccounts(live).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
-      ...live.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
+      ...topAccounts(automatic).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
+      ...automatic.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
     ],
     custom: false,
   };
+}
+
+/** Whether this account's own row earns the sidebar: degraded source, text notice, a balance that needs attention, or
+ *  usage outside the calm headroom band. Historical-only readings are premises of the card, not rows. */
+export function sidebarUsageAccountNeedsAttention(a: UsageAccount): boolean {
+  if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+  if (isBalanceAccount(a)) {
+    const amount = a.balance ? Number(a.balance.amount) : NaN;
+    return !Number.isFinite(amount) || amount <= 0;
+  }
+  if (!a.windows.length) return false;
+  const tightest = tightestRemaining(a);
+  return remainingTone(tightest.remaining, tightest.reserve) !== "green";
+}
+
+/** Whether the sidebar card earns its room: an account or pinned window has left the green headroom band, or a prepaid
+ *  balance is empty or unreadable. The bands are the remaining-quota tones (remainingTone: the user's alert level and
+ *  `REMAINING_WARN_HEADROOM`) relative to each window's protection reserve, not a second threshold. */
+export function sidebarUsageNeedsAttention(
+  accounts: UsageAccount[],
+  pinnedIds: readonly string[] = [],
+  now = Date.now(),
+): boolean {
+  const live = liveAccounts(accounts, now);
+  const { items, custom } = selectSidebarUsageItems(live, pinnedIds, true);
+  if (custom && items.length > 0) return true;
+  if (items.some((item) => {
+    const a = item.account;
+    if (item.kind === "balance") {
+      const amount = a.balance ? Number(a.balance.amount) : NaN;
+      return !Number.isFinite(amount) || amount <= 0;
+    }
+    if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+    if (item.kind === "window") {
+      return remainingTone(remainingPercent(item.window.used_percent), protectReserve(item.window.protect_percent) ?? 0) !== "green";
+    }
+    const tightest = tightestRemaining(a);
+    return remainingTone(tightest.remaining, tightest.reserve) !== "green";
+  })) return true;
+  // Notice/headline extensions and a historical-only Codex reading have no ranked item, but UsageBars draws them directly.
+  return live.some((a) => Boolean(a.notice?.trim() || a.headline?.trim() || a.problem)) ||
+    (!live.some((a) => !isHistoricalCodexReading(a) && Boolean(a.windows.length || isBalanceAccount(a))) &&
+      live.some(isHistoricalCodexReading));
 }
 
 /** Choose which live accounts appear in the collapsed sidebar strip (account-level projection of `selectSidebarUsageItems`). */
@@ -480,8 +600,6 @@ export function selectSidebarUsageAccounts(
   }
   return { bars, balances, custom };
 }
-
-export const isWarn = (percent: number) => percent >= WARN_PERCENT;
 
 export interface UnconnectedProvider {
   id: string;
@@ -506,29 +624,84 @@ function publishUsage(accounts: UsageAccount[], ready = usageReady, hidden = usa
   for (const listener of listeners) listener();
 }
 
+/** What POST /api/v1/usage/windows/refresh answers: the ordinary answer plus `details`, the same accounts as the
+ *  details route names them (docs/server/usage-windows.md "Refresh now"). */
+export interface UsageRefresh {
+  accounts: UsageAccount[];
+  hidden_providers?: string[];
+  can_refresh?: boolean;
+  details?: UsageAccount[];
+}
+
+// The poll and Refresh now share one sequence: the newest request decides, whichever kind it is.
+let sequence = 0;
+/** The hub's manager answers Refresh now: its last answer said `can_refresh` (an older one does not). */
+let refreshable = false;
+export const usageCanRefresh = () => refreshable;
+/** The Refresh now in flight, for the credential it was made with: the poll leaves the windows to it meanwhile. */
+let refreshing: { owner: string } | undefined;
+
+function take(r: UsageRefresh) {
+  refreshable = r.can_refresh === true;
+  if (listeners.size) publishUsage(r.accounts ?? emptyAccounts, true, r.hidden_providers?.map(canonicalUsageProvider) ?? noProviders);
+}
+
+/** A Refresh now starts (lib/usage-refresh.ts, which only the usage dialog loads): the poll waits for it, its answer
+ *  counts while it is still the newest request for this credential, and `take` puts that answer in the store. */
+export function startUsageRefresh(owner: string) {
+  const mine = ++sequence;
+  const hold = { owner };
+  refreshing = hold;
+  return {
+    current: () => sequence === mine && owner === credentialOwner(),
+    take,
+    end: () => {
+      if (refreshing === hold) refreshing = undefined;
+    },
+  };
+}
+
 function pollUsage() {
   let dead = false;
-  // The tab coming back to the front can overlap the poll. Only the newest reply counts.
-  let seq = 0;
+  let activeOwner = credentialOwner();
+  // The tab coming back to the front can overlap the poll or a refresh. Only the newest reply counts.
   const load = () => {
-    if (document.visibilityState !== "visible") return;
-    const mine = ++seq;
-    const current = () => !dead && mine === seq;
-    api<{ accounts?: UsageAccount[]; hidden_providers?: string[] }>("/usage/windows")
-      .then((r) => current() && publishUsage(r.accounts ?? emptyAccounts, true, r.hidden_providers?.map(canonicalUsageProvider) ?? noProviders))
+    if (dead || !isFirstScreenGateOpen()) return;
+    const prev = activeOwner;
+    const owner = credentialOwner();
+    if (owner !== prev || document.visibilityState !== "visible" || refreshing?.owner === owner) return;
+    const mine = ++sequence;
+    const current = () => !dead && mine === sequence && owner === credentialOwner();
+    api<UsageRefresh>("/usage/windows")
+      .then((r) => current() && take(r))
       .catch((e: unknown) => {
         if (!current()) return;
         const missing = e instanceof ApiError && e.status === 404;
+        if (missing) refreshable = false;
         publishUsage(missing ? emptyAccounts : usageAccounts.slice(), missing ? false : usageReady, missing ? noProviders : usageHidden);
       });
   };
-  load();
+  const onCred = () => {
+    if (dead) return;
+    const next = credentialOwner();
+    if (next === activeOwner) return;
+    activeOwner = next;
+    sequence++;
+    refreshing = undefined;
+    refreshable = false;
+    publishUsage(emptyAccounts, false, noProviders);
+    if (getToken()) load();
+  };
+  const stopCred = subscribeCredentialOwner(onCred);
+  if (isFirstScreenGateOpen()) load();
+  else void afterFirstMessages().then(load);
   const timer = setInterval(load, POLL_MS);
   document.addEventListener("visibilitychange", load);
   return () => {
     dead = true;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", load);
+    stopCred();
   };
 }
 
@@ -540,6 +713,9 @@ function subscribeUsage(listener: () => void) {
     if (listeners.size === 0) {
       stopPolling?.();
       stopPolling = undefined;
+      sequence++;
+      refreshing = undefined;
+      refreshable = false;
       usageAccounts = emptyAccounts;
       usageHidden = noProviders;
       usageReady = false;
@@ -547,9 +723,12 @@ function subscribeUsage(listener: () => void) {
   };
 }
 
+const unsubscribed = () => () => {};
+const readEmptyAccounts = () => emptyAccounts;
+
 /** The sidebar and Agent status lines share one poll, including while switching chats. */
-export function useUsageWindows(): UsageAccount[] {
-  return useSyncExternalStore(subscribeUsage, () => usageAccounts, () => emptyAccounts);
+export function useUsageWindows(enabled = true): UsageAccount[] {
+  return useSyncExternalStore(enabled ? subscribeUsage : unsubscribed, enabled ? () => usageAccounts : readEmptyAccounts, readEmptyAccounts);
 }
 
 /** The canonical providers the owner hid from the usage bars, so the strip leaves them out everywhere (#13179). */

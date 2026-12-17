@@ -33,18 +33,18 @@ internal fun AssistantPendingConversation(
     /** The empty state's line instead of 「…连上后继续发送」 (an offline manager takes nothing: docs/assistant/managers.md). */
     emptyDetail: String? = null,
 ) {
-    val glass = PersonaTheme.style == AppStyle.Glass
     LazyColumn(modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = pagePadding, end = pagePadding,
             top = contentPadding.calculateTopPadding() + 12.dp.dense, bottom = contentPadding.calculateBottomPadding() + 16.dp.dense),
         verticalArrangement = Arrangement.spacedBy(12.dp.dense)) {
         if (demo) item { AssistantDemoNotice() }
-        item { StatusLine(assistantStatus(session, messages, receipts = receipts)) }
+        val status = pendingConversationStatus(session, messages, receipts)
+        if (resolveStatusLine(status) != null) item { StatusLine(status) }
         if (messages.isEmpty()) item {
             JEmptyState(stringResource(R.string.assistant_pending_empty_title), emptyDetail ?: stringResource(R.string.assistant_pending_empty_detail))
         }
-        // Glass: the day over the first message, as the conversation will have it once it starts (iOS `DayLine` over a first message).
-        if (messages.isNotEmpty() && glass) item(key = "pending-day") {
+        // The day over the first message across every style, as the conversation will have it once it starts (iOS `DayLine`).
+        if (messages.isNotEmpty()) item(key = "pending-day") {
             DayLine(messages.mapNotNull { it.createdAt }.minOrNull()?.let { java.time.Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault()).toLocalDate() }
                 ?: java.time.LocalDate.now(), Modifier.testTag("assistant-pending-day"))
         }
@@ -54,11 +54,9 @@ internal fun AssistantPendingConversation(
                 // A forward (#3901) shows as its card and note, as the conversation will show it, not as its block.
                 if (persona.feature.chat.carriesForward(message.text)) persona.feature.chat.PendingForwardBubble(message.text, message.clientMessageId)
                 else UserBubble(message.text)
-                if (receipts.any { it.clientMessageId == message.clientMessageId && it.processing })
-                    Text(stringResource(persona.core.designsystem.R.string.designsystem_message_processing),
-                        style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                val pending = message.state.pendingStatus()
+                if (pending != null) PendingBadge(pending)
                 else if (receipts.any { it.clientMessageId == message.clientMessageId && it.state == "sending" }) PendingBadge(PendingStatus.Sending)
-                else message.state.pendingStatus()?.let { PendingBadge(it) }
                 // A refused message says why and offers Retry, not a bubble waiting for ever: a start the hub refused
                 // for a missing step also gets that step's button (docs/assistant/onboarding.md 4.4).
                 if (message.state == DeliveryState.Refused) RefusalCard(message.error, onRefusal, onRetry?.let { retry -> { retry(message) } })

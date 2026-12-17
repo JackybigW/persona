@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -26,37 +27,44 @@ func (d *Devices) Request(ctx context.Context, method string, params json.RawMes
 		return nil
 	}
 	switch method {
-	case devicewire.MethodCall, devicewire.MethodFileCall, devicewire.MethodRetireCall:
-		var p devicewire.NodeCall
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		if method == devicewire.MethodRetireCall && p.Method != nodeproto.StopIfIdle {
-			return nil, true, &rpc.Error{Code: "invalid_params", Message: "devices.retire_call requires session.stop_if_idle"}
-		}
-		out, err := d.Call(ctx, p)
-		return out, true, err
+	case devicewire.MethodTerminalOutput:
+		return handleDeviceRequest(devicewire.TerminalOutputMethod, decode, func(p devicewire.TerminalOutputCall) (devicewire.TerminalOutputGranted, error) {
+			return d.terminalOutput(ctx, p)
+		})
+	case devicewire.MethodCall:
+		return handleDeviceRequest(devicewire.CallMethod, decode, func(p devicewire.NodeCall) (json.RawMessage, error) {
+			return d.Call(ctx, p)
+		})
+	case devicewire.MethodFileCall:
+		return handleDeviceRequest(devicewire.FileCallMethod, decode, func(p devicewire.NodeCall) (json.RawMessage, error) {
+			return d.Call(ctx, p)
+		})
+	case devicewire.MethodRetireCall:
+		return handleDeviceRequest(devicewire.RetireCallMethod, decode, func(p devicewire.NodeCall) (json.RawMessage, error) {
+			if p.Method != nodeproto.StopIfIdle {
+				return nil, &rpc.Error{Code: "invalid_params", Message: "devices.retire_call requires session.stop_if_idle"}
+			}
+			return d.Call(ctx, p)
+		})
+	case devicewire.MethodReadCall:
+		return handleDeviceRequest(devicewire.ReadCallMethod, decode, func(p devicewire.NodeCall) (json.RawMessage, error) {
+			if !devicewire.IsReadCallMethod(p.Method) {
+				return nil, &rpc.Error{Code: "invalid_params", Message: "devices.read_call requires a read-only node method"}
+			}
+			return d.Call(ctx, p)
+		})
 	case devicewire.MethodHoldStart:
-		var p devicewire.HoldStartRequest
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		out, err := d.holdStart(ctx, p)
-		return out, true, err
+		return handleDeviceRequest(devicewire.HoldStartMethod, decode, func(p devicewire.HoldStartRequest) (devicewire.HoldStartReply, error) {
+			return d.holdStart(ctx, p)
+		})
 	case devicewire.MethodAccept:
-		var p devicewire.Accept
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		return map[string]any{}, true, d.Accept(ctx, p)
+		return handleDeviceRequest(devicewire.AcceptMethod, decode, func(p devicewire.Accept) (buswire.None, error) {
+			return buswire.None{}, d.Accept(ctx, p)
+		})
 	case devicewire.MethodReconnect:
-		var p struct {
-			MachineID string `json:"machine_id"`
-		}
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		return map[string]any{}, true, d.Reconnect(p.MachineID)
+		return handleDeviceRequest(devicewire.ReconnectMethod, decode, func(p devicewire.ReconnectRequest) (buswire.None, error) {
+			return buswire.None{}, d.Reconnect(p.MachineID)
+		})
 	case devicewire.MethodMachinesPut:
 		return handleDeviceRequest(devicewire.MachinesPutMethod, decode, func(p devicewire.MachinePut) (buswire.None, error) {
 			return buswire.None{}, d.putMachine(ctx, p.Entry)
@@ -81,20 +89,23 @@ func (d *Devices) Request(ctx context.Context, method string, params json.RawMes
 			return buswire.None{}, d.setEngineHosts(ctx, p.MachineID, p.Choice.Hosts, p.Choice.Default)
 		})
 	case devicewire.MethodUpdateNodes:
-		go d.updateNodes(context.WithoutCancel(ctx))
-		return map[string]any{}, true, nil
+		return handleDeviceRequest(devicewire.UpdateNodesMethod, decode, func(buswire.None) (buswire.None, error) {
+			go d.updateNodes(context.WithoutCancel(ctx))
+			return buswire.None{}, nil
+		})
 	case devicewire.MethodUsageGatewayAccounts:
-		return d.UsageGatewayAccounts(), true, nil
+		return handleDeviceRequest(devicewire.UsageGatewayAccountsMethod, decode, func(buswire.None) (proto.GatewayAccounts, error) {
+			return d.UsageGatewayAccounts(), nil
+		})
 	case devicewire.MethodPairConnector:
-		var p devicewire.PairConnector
-		if err := decode(&p); err != nil {
-			return nil, true, err
-		}
-		addr, version, err := d.PairConnector(ctx, p)
-		if err != nil {
-			return nil, true, err
-		}
-		return map[string]any{"address": addr, "version": version}, true, nil
+		return handleDeviceRequest(devicewire.PairConnectorMethod, decode, func(p devicewire.PairConnector) (devicewire.PairConnectorReply, error) {
+			addr, version, err := d.PairConnector(ctx, p)
+			return devicewire.PairConnectorReply{Address: addr, Version: version}, err
+		})
+	case devicewire.MethodSSHProbe:
+		return handleDeviceRequest(devicewire.SSHProbeMethod, decode, func(p devicewire.SSHProbeRequest) (devicewire.SSHProbeReply, error) {
+			return devicewire.SSHProbeReply{Outcome: probeSSH(ctx, p, runSSHProbe)}, nil
+		})
 	}
 	return nil, false, nil
 }
@@ -102,8 +113,11 @@ func (d *Devices) Request(ctx context.Context, method string, params json.RawMes
 // handleDeviceRequest checks a handler against its descriptor and keeps Request's lenient decoder.
 func handleDeviceRequest[P, R any](_ buswire.Method[P, R], decode func(any) error, run func(P) (R, error)) (any, bool, error) {
 	var p P
-	if err := decode(&p); err != nil {
-		return nil, true, err
+	// Methods without parameters historically ignored the payload entirely.
+	if _, unused := any(p).(buswire.None); !unused {
+		if err := decode(&p); err != nil {
+			return nil, true, err
+		}
 	}
 	out, err := run(p)
 	if err != nil {
@@ -119,6 +133,7 @@ func (d *Devices) Event(name string, params json.RawMessage) bool {
 		var p bus.DeviceCredential
 		if json.Unmarshal(params, &p) == nil && p.ID != "" {
 			d.heldCredentialRevoked(p.ID)
+			d.netCredentialRevoked(p.ID)
 		}
 	case devicewire.EventNotify:
 		var p devicewire.NodeEvent
@@ -173,6 +188,24 @@ func (d *Devices) hubConnected(ctx context.Context, m *Machine, at time.Time) (r
 	return &out, false
 }
 
+func (m *Machine) configureConnectedNode(ctx context.Context, peer *rpc.Peer, at time.Time, initial bool) bool {
+	m.configureMu.Lock()
+	reply, theirs := m.d.hubConnected(ctx, m, at)
+	switch {
+	case theirs:
+		reply = nil
+	case initial || reply != nil:
+		reply = m.d.withOwn(ctx, m.cfg.ID, reply)
+	default:
+		m.configureMu.Unlock()
+		return false
+	}
+	err := m.configureNode(ctx, peer, reply, !theirs)
+	m.configureMu.Unlock()
+	m.callAfterNodeConfigure(ctx, peer, reply, !theirs)
+	return err == nil
+}
+
 // withOwn adds the manager's own part of a connection (Options.Own) to the hub's reply (nil: the hub is not there).
 func (d *Devices) withOwn(ctx context.Context, machine string, hub *devicewire.ConnectedReply) *devicewire.ConnectedReply {
 	if d.opts.Own == nil {
@@ -217,9 +250,7 @@ func (d *Devices) rehook(ctx context.Context) {
 					return
 				}
 			}
-			if reply, _ := d.hubConnected(ctx, m, at); reply != nil {
-				m.configureNode(ctx, peer, d.withOwn(ctx, m.cfg.ID, reply), true)
-			}
+			m.configureConnectedNode(ctx, peer, at, false)
 		}()
 	}
 }
@@ -286,6 +317,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	route("GET /api/v1/machines/{mid}/codex/{sid}/takeover", d.prepareCodexTakeover)
+	route("GET /api/v1/machines/{mid}/claude/{sid}/takeover", claudeTakeover.prepare)
 	route("GET /api/v1/sessions/{mid}/{sid}/skills", d.getSessionSkills)
 	route("GET /api/v1/sessions/{mid}/{sid}/mode-changes", d.getModeChanges)
 	route("POST /api/v1/sessions/{mid}/{sid}/start/continue", d.postStartContinue)
@@ -296,6 +328,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route(devicewire.HeldStartRetryRoute, d.postHeldStartRetry)
 	route(devicewire.HeldStartDeleteRoute, d.deleteHeldStart)
 	route("POST /api/v1/machines/{mid}/codex/{sid}/takeover", d.commitCodexTakeover)
+	route("POST /api/v1/machines/{mid}/claude/{sid}/takeover", claudeTakeover.commit)
 	route("PUT /api/v1/machines/{mid}/engine", d.putEngine)
 	route("GET /api/v1/machines/{mid}/herdr", d.getHerdr)
 	route("PUT /api/v1/machines/{mid}/herdr", d.putHerdr)
@@ -304,6 +337,8 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("PUT /api/v1/machines/{mid}/herdr/sessions/blocked", d.putHerdrSessionsBlocked)
 	route("GET /api/v1/machines/{mid}/botmux", d.getBotmux)
 	route("PUT /api/v1/machines/{mid}/botmux", d.putBotmux)
+	route("GET /api/v1/machines/{mid}/orca-chat-starts", d.getOrcaChatStarts)
+	route("PUT /api/v1/machines/{mid}/orca-chat-starts", d.putOrcaChatStarts)
 	route("GET /api/v1/machines/{mid}/health/reports", d.listHealthReports)
 	route("DELETE /api/v1/machines/{mid}/health/reports/{name}", d.deleteHealthReport)
 	route("POST /api/v1/machines/{mid}/deploy", func(w http.ResponseWriter, r *http.Request, m *Machine) {
@@ -318,10 +353,17 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("POST /api/v1/machines/{mid}/cleanup", d.postCleanup)
 	d.usageMapRoutes(route)
 	route("GET /api/v1/machines/{mid}/claude-dirs", d.getClaudeDirs)
+	route("GET /api/v1/machines/{mid}/agy-profiles", d.agyProfiles)
+	route("POST /api/v1/machines/{mid}/agy-profiles", d.agyProfiles)
+	route("PATCH /api/v1/machines/{mid}/agy-profiles", d.agyProfiles)
+	route("DELETE /api/v1/machines/{mid}/agy-profiles", d.agyProfiles)
+	route("GET /api/v1/machines/{mid}/codex-dirs", d.getCodexDirs)
 	route("GET /api/v1/machines/{mid}/agent-dirs/hidden", d.getHiddenAgentDirs)
 	route("PUT /api/v1/machines/{mid}/agent-dirs/hidden", d.putHiddenAgentDirs)
 	route("GET /api/v1/machines/{mid}/claude-live-replies", d.getLiveReplies)
 	route("PUT /api/v1/machines/{mid}/claude-live-replies", d.putLiveReplies)
+	route("GET /api/v1/machines/{mid}/live-replies", d.getLiveRepliesGeneral)
+	route("PUT /api/v1/machines/{mid}/live-replies", d.putLiveRepliesGeneral)
 	route("GET /api/v1/machines/{mid}/clipboard", d.getClipboard)
 	route("PUT /api/v1/machines/{mid}/clipboard", d.putClipboard)
 	route("GET /api/v1/machines/{mid}/clipboard/settings", d.getClipboardSettings)
@@ -333,11 +375,16 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.metricsRoutes(mux)
 	d.usageRoutes(mux)
 	d.usageHistoryRoutes(mux)
+	d.usageDayRoutes(mux)
 	d.usageProjectRoutes(mux)
+	d.usageDirectionRoutes(mux)
 	d.usageWindowRoutes(mux)
 	d.adminUsageRoutes(mux)
+	d.contentSearchRoutes(mux)
 	d.shareRoutes(mux)
+	d.personaSessionFilterRoutes(mux, route)
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)
+	route("PUT /api/v1/machines/{mid}/codex-dirs/blocked", d.putCodexDirsBlocked)
 	mux.Handle("/", next)
 	return mux
 }

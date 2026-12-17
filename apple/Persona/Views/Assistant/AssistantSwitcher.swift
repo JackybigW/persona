@@ -1,16 +1,15 @@
 import SwiftUI
 
-// The assistant switcher (docs/assistant/managers.md "Clients"): whenever the hub supplies a roster with an installed
-// current assistant, including a single assistant, the sidebar's header names it (the interface's word for a manager)
-// with whether it is online and where it runs, and opens the hub's assistants as a list: one row each with its state, the
-// current one checked, the default marked only when there are several installed assistants, one still installing with its
-// code's time left, and beside every other one than the current how much waits for the user there (`AssistantBadges`: its
-// agents waiting and its inbox's Needs You), then New Assistant and Manage Assistants… (Settings › Assistants). A
-// single-assistant roster therefore has one row without Default, followed by those two actions. The built-in assistant
-// has no row while the hub marks it `hidden` (#9055). The header's face carries a mark while another assistant has
-// something waiting. Picking one makes it the current assistant on this device (`AppModel.selectAssistantManager`, kept
-// for each hub across launches); picking one still installing shows how to install it. Without a roster, or without an
-// installed current assistant, the sidebar keeps the old Persona header.
+// The assistant header (docs/assistant/managers.md "Clients"): whenever the hub supplies a roster with an installed
+// current assistant, the sidebar names it (the interface's word for a manager) with whether it is online and where it
+// runs. One installed assistant is a static title; with several, the title opens the hub's assistants as a list: one row
+// each with its state, the current one checked, the default marked, one still installing with its code's time left, and
+// beside every other one than the current how much waits for the user there (`AssistantBadges`: its agents waiting and
+// its inbox's Needs You), then New Assistant and Manage Assistants… (Settings › Assistants). The built-in assistant has
+// no row while the hub marks it `hidden` (#9055). The header's face carries a mark while another assistant has something
+// waiting. Picking one makes it the current assistant on this device (`AppModel.selectAssistantManager`, kept for each hub
+// across launches); picking one still installing shows how to install it. Without a roster, or without an installed
+// current assistant, the sidebar keeps the old Persona header.
 //
 // With several hubs (docs/protocol/multi-hub.md, #12594) the list starts with them: one row per group, the current hub
 // checked, then the current hub's assistants under its name, so the switcher picks "hub › its assistants" in one place.
@@ -20,8 +19,10 @@ import SwiftUI
 /// What the switcher says and how it marks an assistant, kept apart from the views to test.
 enum AssistantSwitcherText {
     /// Under a name: online and where it runs, offline and when it last synced, or installing and its code's time left.
-    static func line(_ m: HubManager, now: Date) -> String {
-        if m.installing == nil, m.online, let host = m.host, !host.isEmpty { return String(localized: "Online · \(host)") }
+    static func line(_ m: HubManager, now: Date, computerNames: ManagerComputerNames = .init()) -> String {
+        if m.installing == nil, m.online, let host = computerNames.name(for: m), !host.isEmpty {
+            return String(localized: "Online · \(host)")
+        }
         return ManagersText.status(m, now: now).text
     }
 
@@ -45,8 +46,9 @@ enum AssistantSwitcherText {
 
     /// What VoiceOver says for a row: the name, its line, what marks it, and how much waits there (`waiting`; the
     /// current one's row shows none).
-    static func spoken(_ m: HubManager, now: Date, current: Bool, isDefault: Bool, waiting: Int = 0) -> String {
-        var parts = [m.name, line(m, now: now)]
+    static func spoken(_ m: HubManager, now: Date, current: Bool, isDefault: Bool, waiting: Int = 0,
+                       computerNames: ManagerComputerNames = .init()) -> String {
+        var parts = [m.name, line(m, now: now, computerNames: computerNames)]
         if isDefault { parts.append(String(localized: "Default [Prompt Composer 844b8c]")) }
         if current { parts.append(String(localized: "Current")) }
         if !current, waiting > 0 { parts.append(AssistantBadges.spoken(waiting)) }
@@ -55,8 +57,9 @@ enum AssistantSwitcherText {
 
     /// What VoiceOver says for the header: the current assistant and its line, and that another one has something
     /// waiting while the mark shows.
-    static func spokenHeader(_ m: HubManager, now: Date, othersWaiting: Bool) -> String {
-        var parts = [m.name, line(m, now: now)]
+    static func spokenHeader(_ m: HubManager, now: Date, othersWaiting: Bool,
+                             computerNames: ManagerComputerNames = .init()) -> String {
+        var parts = [m.name, line(m, now: now, computerNames: computerNames)]
         if othersWaiting { parts.append(String(localized: "Another assistant has something waiting for you")) }
         return parts.joined(separator: ", ")
     }
@@ -84,16 +87,15 @@ enum AssistantSwitcherText {
     static func assistantsHeading(hub: String) -> String { String(localized: "Assistants on \(hub)") }
 
     /// Settings' full scope title and the current assistant's line; its header draws no other-assistant waiting dot.
-    static func spokenSettingsHeader(title: String, manager m: HubManager, now: Date) -> String {
-        [title, line(m, now: now)].joined(separator: ", ")
+    static func spokenSettingsHeader(title: String, manager m: HubManager, now: Date,
+                                     computerNames: ManagerComputerNames = .init()) -> String {
+        [title, line(m, now: now, computerNames: computerNames)].joined(separator: ", ")
     }
 }
 
-/// An assistant's avatar in the switcher's list: its name's first letter on a solid disc in its color, with its state's
-/// dot at the disc's foot, as on every client. The letter and the dot's ring are the list's own surface color (`surface`):
-/// white on the disc in light mode, and dark on the lighter dark-mode colors, where white would not read. `fade`: an
-/// offline row's (`Theme.Fade.offline`).
-struct AssistantMonogram: View {
+/// The default assistant wears the selected Persona face. Other assistants show their initial. The surface sets the
+/// initial's ink and the status dot's ring, and offline avatars are faded.
+struct AssistantRosterAvatar: View {
     var manager: HubManager
     var defaultID: String
     var now: Date
@@ -102,19 +104,24 @@ struct AssistantMonogram: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let color = AssistantSwitcherText.color(manager, defaultID: defaultID)
-        // The disc grows with the text as the rows do (`scaledFrame`); its letter stops growing first, so it stays inside.
-        Monogram(name: manager.name, size: Theme.Size.wellL * Theme.sizeScale(typeSize), fill: color.opacity(fade), ink: surface,
-                 font: Theme.Font.bodyStrong)
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-            .overlay(alignment: .bottomTrailing) {
-                AssistantStateDot(tone: ManagersText.status(manager, now: now).tone, ring: surface, fade: fade)
+        let size = Theme.Size.wellL * Theme.sizeScale(typeSize)
+        Group {
+            if manager.id == defaultID {
+                PersonaAvatar(size: size).opacity(fade)
+            } else {
+                let color = AssistantSwitcherText.color(manager, defaultID: defaultID)
+                Monogram(name: manager.name, size: size, fill: color.opacity(fade), ink: surface, font: Theme.Font.bodyStrong)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
-            .accessibilityHidden(true)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            AssistantStateDot(tone: ManagersText.status(manager, now: now).tone, ring: surface, fade: fade)
+        }
+        .accessibilityHidden(true)
     }
 }
 
-/// An assistant's state at the foot of its avatar (the Persona face in the header, a row's disc): green online, gray
+/// An assistant's state at the foot of its avatar: green online, gray
 /// offline, orange while it is still being installed, ringed in the color of what it sits on (`ring`) so it stands apart
 /// from the avatar. Settings › Assistants keeps `managerDot` beside its words.
 struct AssistantStateDot: View {
@@ -153,6 +160,58 @@ struct AssistantWaitingDot: View {
     }
 }
 
+/// The sidebar's header with exactly one installed assistant: the same face, name and state as the switcher, without a
+/// control that has nothing to switch to. A second installed assistant replaces it with `AssistantSwitcherHeader`; adding
+/// one stays reachable in Settings › Assistants.
+struct AssistantStaticHeader: View {
+    @Environment(AppModel.self) private var model
+    var manager: HubManager
+    var nameFont: Font
+    var faceGap = Theme.Space.m
+
+    var body: some View {
+        let status = AssistantSwitcherText.line(manager, now: .now, computerNames: model.managerComputerNames)
+        HStack(spacing: faceGap) {
+            PersonaAvatar(size: Theme.Size.avatar)
+                .overlay(alignment: .bottomTrailing) {
+                    AssistantStateDot(tone: ManagersText.status(manager, now: .now).tone)
+                }
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                Text(manager.name)
+                    .font(nameFont)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.s) {
+                        Text(status)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        HubSwitcher(compact: true)
+                    }
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(status)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.8)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HubSwitcher(compact: true, fitsWidth: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scaledFrame(minHeight: Theme.Size.tapTarget)
+        .accessibilityIdentifier("assistant-title")
+    }
+}
+
 /// The sidebar's header by default: the Persona face (the one picked in Appearance), the current assistant's name with
 /// an arrow, and its state. Settings uses `identityStyle` for its named scope heading with the same popover. A tap
 /// opens the list.
@@ -188,6 +247,7 @@ struct AssistantSwitcherHeader: View {
     var body: some View {
         // Read here, not in the label alone: the spoken name says it too.
         let othersWaiting = model.othersWaiting
+        let computerNames = model.managerComputerNames
         Button { listShown.toggle() } label: {
             HStack(spacing: faceGap) {
                 switch identityStyle {
@@ -200,11 +260,12 @@ struct AssistantSwitcherHeader: View {
                             Text(manager.name).font(nameFont).foregroundStyle(Color.primary).lineLimit(1).minimumScaleFactor(0.7)
                             ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
                         }
-                        Text(AssistantSwitcherText.line(manager, now: .now)).font(Theme.Font.label).foregroundStyle(.secondary)
+                        Text(AssistantSwitcherText.line(manager, now: .now, computerNames: computerNames))
+                            .font(Theme.Font.label).foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 case let .settings(title, defaultID):
-                    AssistantMonogram(manager: manager, defaultID: defaultID, now: .now, surface: Theme.pageBackground)
+                    AssistantRosterAvatar(manager: manager, defaultID: defaultID, now: .now, surface: Theme.pageBackground)
                     Text(title).font(nameFont).foregroundStyle(Color.primary).lineLimit(1).minimumScaleFactor(0.7)
                 }
                 if showsSwitchLabel {
@@ -217,7 +278,7 @@ struct AssistantSwitcherHeader: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(spokenHeader(othersWaiting: othersWaiting))
+        .accessibilityLabel(spokenHeader(othersWaiting: othersWaiting, computerNames: computerNames))
         .accessibilityHint("Switches assistants")
         .accessibilityAddTraits(.isHeader)
         .accessibilityIdentifier(switchIdentifier)
@@ -248,12 +309,12 @@ struct AssistantSwitcherHeader: View {
         #endif
     }
 
-    private func spokenHeader(othersWaiting: Bool) -> String {
+    private func spokenHeader(othersWaiting: Bool, computerNames: ManagerComputerNames) -> String {
         switch identityStyle {
         case .sidebar:
-            return AssistantSwitcherText.spokenHeader(manager, now: .now, othersWaiting: othersWaiting)
+            return AssistantSwitcherText.spokenHeader(manager, now: .now, othersWaiting: othersWaiting, computerNames: computerNames)
         case let .settings(title, _):
-            return AssistantSwitcherText.spokenSettingsHeader(title: title, manager: manager, now: .now)
+            return AssistantSwitcherText.spokenSettingsHeader(title: title, manager: manager, now: .now, computerNames: computerNames)
         }
     }
 
@@ -320,6 +381,7 @@ private struct AssistantSwitcherList: View {
     var manage: () -> Void
 
     var body: some View {
+        let computerNames = model.managerComputerNames
         // The rows' "code expires in n min" and "last synced …" move on without a push.
         TimelineView(.periodic(from: .now, by: 15)) { clock in
             VStack(spacing: 0) {
@@ -338,7 +400,8 @@ private struct AssistantSwitcherList: View {
                     ScrollView {
                         VStack(spacing: 0) {
                             ForEach(AssistantSwitcherText.rows(roster)) { m in
-                                row(m, roster: roster, current: m.id == current, waiting: badges[m.id] ?? 0, now: clock.date)
+                                row(m, roster: roster, current: m.id == current, waiting: badges[m.id] ?? 0,
+                                    now: clock.date, computerNames: computerNames)
                             }
                         }
                     }
@@ -360,7 +423,8 @@ private struct AssistantSwitcherList: View {
     private var width: CGFloat { Theme.Size.box300 * Theme.sizeScale(typeSize) }
 
     /// `waiting`: what waits for the user at it (`AppModel.assistantBadges`), shown beside any but the current one.
-    private func row(_ m: HubManager, roster: ManagerRoster, current: Bool, waiting: Int, now: Date) -> some View {
+    private func row(_ m: HubManager, roster: ManagerRoster, current: Bool, waiting: Int, now: Date,
+                     computerNames: ManagerComputerNames) -> some View {
         // Default only beside another one: with one assistant there is nothing to tell apart.
         let isDefault = m.id == roster.defaultID && m.installing == nil && roster.isMulti
         // An offline one's whole row is greyed, not off: its pages show what was last read of it. In the colors, not the
@@ -368,14 +432,15 @@ private struct AssistantSwitcherList: View {
         let fade = m.installing == nil && !m.online ? Theme.Fade.offline : 1
         return Button { pick(m) } label: {
             HStack(spacing: Theme.Space.m) {
-                AssistantMonogram(manager: m, defaultID: roster.defaultID, now: now, fade: fade)
+                AssistantRosterAvatar(manager: m, defaultID: roster.defaultID, now: now, fade: fade)
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     NameWithChips {
                         Text(m.name).font(Theme.Font.bodyStrong).foregroundStyle(Color.primary.opacity(fade)).lineLimit(1)
                     } chips: {
                         if isDefault { Chip(text: String(localized: "Default [Prompt Composer 844b8c]"), look: .tint(Theme.accent)).opacity(fade) }
                     }
-                    Text(AssistantSwitcherText.line(m, now: now)).font(Theme.Font.label).foregroundStyle(Color.secondary.opacity(fade))
+                    Text(AssistantSwitcherText.line(m, now: now, computerNames: computerNames))
+                        .font(Theme.Font.label).foregroundStyle(Color.secondary.opacity(fade))
                         .lineLimit(1)
                 }
                 Spacer(minLength: Theme.Space.s)
@@ -391,7 +456,8 @@ private struct AssistantSwitcherList: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(AssistantSwitcherText.spoken(m, now: now, current: current, isDefault: isDefault, waiting: waiting))
+        .accessibilityLabel(AssistantSwitcherText.spoken(m, now: now, current: current, isDefault: isDefault,
+                                                        waiting: waiting, computerNames: computerNames))
         .accessibilityAddTraits(current ? .isSelected : [])
         .accessibilityIdentifier("assistant-switcher-row-\(m.id)")
     }
@@ -483,8 +549,8 @@ struct AssistantOfflineNotice: View {
     var body: some View {
         // Laid out as `EmptyStateView`, with the assistant's avatar where that has its symbol.
         VStack(spacing: Theme.Space.l) {
-            AssistantMonogram(manager: manager, defaultID: model.managerRoster?.defaultID ?? ManagerRoster.assistant, now: .now,
-                              surface: surface, fade: Theme.Fade.offline)
+            AssistantRosterAvatar(manager: manager, defaultID: model.managerRoster?.defaultID ?? ManagerRoster.assistant, now: .now,
+                                  surface: surface, fade: Theme.Fade.offline)
             Text(Self.title(manager)).font(Theme.Font.title).multilineTextAlignment(.center)
             Text(Self.message(manager))
                 .font(Theme.Font.secondary)

@@ -132,7 +132,63 @@ import PersonaWire
         model.markSeen([key("a"), key("b")])
         #expect(model.seenThisVisit.isEmpty, "the one read before goes with the batch")
         #expect(model.shownThisVisit == [key("c"): .unread], "and the batch's unread one is not held once seen")
-        #expect(model.session(key("b"))?.needsSeen() == false)
+        #expect(model.seenMark(key("b")) != nil, "sent; the row is the hub's until its next list (no optimistic state)")
+    }
+
+    /// The list can show the rest of the batch as unread again between the hub's pushes (#22027).
+    @Test func markAllAsSeenLetsItsRowsGoThroughSeparatePushes() {
+        let b = session("b", state: "unread"), c = session("c", state: "unread")
+        let (model, folder) = makeModel(.stay, [session("a", state: "unread"), b, c])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.noteShownUnseen([key("a"): .unread, key("b"): .unread, key("c"): .unread])
+        model.markSeen([key("a"), key("b")])
+        let aSeen = session("a", state: "idle")
+        model.applySessions([machine: [aSeen, b, c]])
+        model.noteShownUnseen([key("b"): .unread, key("c"): .unread])
+        model.applySessions([machine: [aSeen, session("b", state: "idle"), c]])
+        #expect(model.seenThisVisit.isEmpty)
+        #expect(model.shownThisVisit == [key("c"): .unread])
+    }
+
+    /// Under Unread, a push for one row in the batch can update the matches while another row still shows as unread.
+    @Test func unreadFilterKeepsFreshMatchesAfterMarkAllAsSeen() {
+        let b = session("b", state: "unread")
+        let (model, folder) = makeModel(.stay, [session("a", state: "unread"), b, session("c", state: "idle")])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.markSeen([key("a"), key("b")])
+        let aSeen = session("a", state: "idle")
+        let c = session("c", state: "unread", updated: 110)
+        model.applySessions([machine: [aSeen, b, c]])
+        let kept = AgentListProjection.keptAfterMatchingChange([], matching: [b.key, c.key],
+                                                               batchSeenPending: model.batchSeenPending)
+        #expect(kept == [c.key])
+
+        let cSeen = session("c", state: "idle", updated: 110)
+        model.applySessions([machine: [aSeen, session("b", state: "idle"), cSeen]])
+        #expect(!model.batchSeenPending.contains(b.key))
+        model.applySessions([machine: [aSeen, session("b", state: "unread", updated: 120), cSeen]])
+        let keptAgain = AgentListProjection.keptAfterMatchingChange(kept, matching: [b.key],
+                                                                    batchSeenPending: model.batchSeenPending)
+        #expect(keptAgain == [b.key, c.key])
+    }
+
+    /// A fresh finish can stay again, even if the hub's list skipped the working state (#22027).
+    @Test func newWorkCanStayAfterMarkAllAsSeen() {
+        let b = session("b", state: "unread")
+        let (model, folder) = makeModel(.stay, [session("a", state: "unread"), b])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.noteShownUnseen([key("a"): .unread, key("b"): .unread])
+        model.markSeen([key("a"), key("b")])
+        model.applySessions([machine: [session("a", state: "working", updated: 110), b]])
+        model.applySessions([machine: [session("a", state: "idle", updated: 120, justFinished: true),
+                                       session("b", state: "unread", updated: 120)]])
+        model.noteShownUnseen([key("a"): .justFinished, key("b"): .unread])
+        for id in ["a", "b"] {
+            model.visibleSession = key(id)
+            model.markSeen(key(id))
+            model.visibleSession = nil
+        }
+        #expect(model.seenThisVisit == [key("a"): .justFinished, key("b"): .unread])
     }
 
     /// A space's Mark All as Seen (its ⋯, and a repository's) passes all of its rows: a row read there before and held
@@ -147,7 +203,7 @@ import PersonaWire
         #expect(space.sessions.count == 2, "both in one space")
         model.markSeen(space.sessions.map(\.key))
         #expect(model.seenThisVisit.isEmpty && model.shownThisVisit.isEmpty, "both leave")
-        #expect(model.session(key("unread"))?.needsSeen() == false)
+        #expect(model.seenMark(key("unread")) != nil, "sent; the row is the hub's until its next list (no optimistic state)")
     }
 
     /// The counts know only the hub's state: rows read and held in place leave them at once, as any read row does. The
@@ -167,6 +223,9 @@ import PersonaWire
         #expect(finished() == 6)
         for id in ids.prefix(5) { model.markSeen(key(id)) }
         #expect(model.seenThisVisit.count == 5, "the five read rows are held in Unread")
+        #expect(finished() == 6, "no optimistic state: the counts wait for the hub")
+        // The hub's next list says the five are seen.
+        model.applySessions([machine: ids.map { session($0, state: ids.prefix(5).contains($0) ? "idle" : "unread") }])
         #expect(finished() == 1, "the widget's finished rows drop by the five read")
         var settings = AgentListProjection.Settings(grouping: "state")
         settings.heldSeen = model.seenThisVisit
@@ -221,7 +280,7 @@ import PersonaWire
         #expect(projection.unread == [open.key], "Mark All as Seen takes only what is still unread")
     }
 
-    // MARK: The shared cases (spec/fixtures/sort/next)
+    // MARK: The shared cases (spec/fixtures/sort/held.json)
 
     /// Each case's input as iOS's projection takes it (the shadow tests' converter, plus `held_seen`).
     private func nativeInput(_ fixture: ProjectionFixture) throws -> AgentListProjection.Input {
@@ -251,8 +310,8 @@ import PersonaWire
     }
 
     @Test func swiftReplaysTheVisitCases() throws {
-        let fixtures = try ProjectionFixture.cases(in: "sort/next", operation: "agents_list")
-        #expect(fixtures.count >= 5)
+        let fixtures = try ProjectionFixture.cases(in: "sort", operation: "agents_list").filter { $0.name.hasPrefix("held_set_") }
+        #expect(fixtures.count >= 6)
         for fixture in fixtures {
             let input = try nativeInput(fixture)
             let settings = fixture.input["settings"]
@@ -270,10 +329,29 @@ import PersonaWire
             }
             #expect(native.unread == (expected["unread_shown"]?.array?.compactMap(\.string) ?? []), "\(fixture.name): unread_shown")
             let groups = expected["groups"]?.array ?? []
+            // iOS goes first with the five phases (#15397, P5b): a By Status list's sections are the view's phases, while
+            // these shared cases still pin the six-state sections. Its rows and the rows held as Seen are the same.
+            if input.settings.grouping == "state" {
+                func paths(_ key: String) -> Set<String> { Set(groups.flatMap { $0[key]?.array?.compactMap(\.string) ?? [] }) }
+                #expect(Set(native.groups.flatMap(\.rows)) == paths("rows"), "\(fixture.name): rows")
+                #expect(native.groups.allSatisfy { g in AgentListOrder.stateKeys.contains { "state/" + $0 == g.id } || g.id == "pinned" },
+                        "\(fixture.name): the five phases' sections")
+                let heldSeen = native.groups.flatMap(\.rows).filter { path in
+                    SessionKey(path: path).flatMap { projection.sessionsByKey[$0] }.map(order.isHeldSeen) == true
+                }
+                #expect(Set(heldSeen) == paths("held_seen"), "\(fixture.name): held_seen")
+                continue
+            }
             #expect(native.groups.map(\.id) == groups.compactMap { $0.text("id") }, "\(fixture.name): groups")
             for (group, want) in zip(native.groups, groups) {
-                #expect(group.rows == (want["rows"]?.array?.compactMap(\.string) ?? []), "\(fixture.name): \(group.id) rows")
-                #expect(group.visibleRows == (want["visible_rows"]?.array?.compactMap(\.string) ?? []), "\(fixture.name): \(group.id) visible_rows")
+                // The same rows, in the view's rank (P5b): these shared cases still pin the six-state order inside a group
+                // (Unread before Working): the core's legacy sort sections, kept for the native replays until they move to `view`.
+                let wantRows = want["rows"]?.array?.compactMap(\.string) ?? []
+                #expect(Set(group.rows) == Set(wantRows), "\(fixture.name): \(group.id) rows")
+                let ranks = group.rows.compactMap { SessionKey(path: $0).flatMap { projection.sessionsByKey[$0] }.map(order.rank) }
+                #expect(ranks == ranks.sorted(), "\(fixture.name): \(group.id) rows by the view's rank")
+                #expect(Set(group.visibleRows) == Set(want["visible_rows"]?.array?.compactMap(\.string) ?? []),
+                        "\(fixture.name): \(group.id) visible_rows")
                 #expect(group.folded == want["folded"]?.bool, "\(fixture.name): \(group.id) folded")
                 if let counts = want["state_counts"]?.object {
                     #expect(group.stateCounts == counts.mapValues { $0.int ?? -1 }, "\(fixture.name): \(group.id) state_counts")

@@ -74,7 +74,11 @@ func ReadInputPreviews(ctx context.Context, p proto.InputPreviewRequest, history
 			if err != nil {
 				return proto.InputPreviews{}, err
 			}
-			out.Inputs = append(out.Inputs, UserInputPreviewsFor(items, positions[:end])...)
+			if p.Highlights {
+				out.Inputs = append(out.Inputs, UserInputPreviewsForWithHighlights(items, positions[:end])...)
+			} else {
+				out.Inputs = append(out.Inputs, UserInputPreviewsFor(items, positions[:end])...)
+			}
 		}
 		positions = positions[end:]
 	}
@@ -139,9 +143,14 @@ func (f *File) navigationItems(ctx context.Context, from, through int) ([]proto.
 				return
 			}
 			for _, it := range items {
-				if !f.tree.hidden[uuidOf(it.ID)] {
-					out = append(out, LightItem(it))
+				u := uuidOf(it.ID)
+				if f.tree != nil && f.tree.hidden[u] {
+					continue
 				}
+				if f.tree != nil && f.tree.withdrawn[u] {
+					it.Withdrawn = true
+				}
+				out = append(out, LightItem(it))
 			}
 		}); err != nil {
 			return nil, err
@@ -150,44 +159,11 @@ func (f *File) navigationItems(ctx context.Context, from, through int) ([]proto.
 	return append(out, f.items[f.before(from):f.before(through+1)]...), nil
 }
 
-// ensureColdInputStructure reads just the missing prefix using structural decoders. It is installed only after a
-// complete scan, leaving the ordinary tail and its parser state intact. Callers hold f.mu.
+// ensureColdInputStructure installs the user inputs of the cold prefix (lines 1..f.base), decoded structurally and
+// installed only after a complete scan, leaving the ordinary tail and its parser state intact. The scan runs outside
+// f.mu and survives a cancelled request (cold_scan.go). Callers hold f.mu; it is released while the scan runs.
 func (f *File) ensureColdInputStructure(ctx context.Context) error {
-	if err := ctx.Err(); err != nil || f.base == 0 || f.coldInputs != nil {
-		return err
-	}
-	fh, err := f.openNavigationFile()
-	if err != nil {
-		return err
-	}
-	defer fh.Close()
-	prefix, tree := &coldInputStructure{}, f.freshTree()
-	meta := Meta{Sidechain: f.meta.Sidechain, Codex: f.win.codex}
-	if err := readNavigationLines(ctx, fh, f.win, 1, f.base, func(seq int, line []byte) {
-		items := navigationInputLine(seq, line, &meta)
-		if tl := meta.tree; tl.uuid != "" && !tl.sidechain && !meta.Sidechain && !meta.Codex {
-			rec := tl.rec(items)
-			rec.raw = nil
-			tree.add(rec)
-		}
-		meta.tree = treeLine{}
-		for i := range items {
-			if items[i].Role == "user" && items[i].Kind == proto.KindText {
-				items[i] = LightItem(items[i])
-			}
-		}
-		prefix.inputs = append(prefix.inputs, inputGroups(items, nil)...)
-	}); err != nil {
-		return err
-	}
-	if f.tree != nil {
-		for _, rec := range f.tree.recs {
-			tree.add(rec)
-		}
-	}
-	f.items = withoutLines(f.items, tree.hidden)
-	f.tree, f.coldInputs = tree, prefix
-	return nil
+	return f.ensureColdStructure(ctx, coldScanInputs)
 }
 
 func (f *File) openNavigationFile() (*os.File, error) {
@@ -247,12 +223,29 @@ func navigationInputLine(seq int, line []byte, meta *Meta) []proto.Item {
 		h.Type == "attachment" && h.Attachment != nil && h.Attachment.Type == "queued_command" {
 		return ParseLine(seq, line, meta)
 	}
-	meta.tree = treeLine{uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain, assistant: h.Type == "assistant",
-		system: h.Type == "system", turnEnd: h.Type == "system" && h.Subtype == "turn_duration"}
+	meta.tree = treeLine{
+		uuid:      h.UUID,
+		parent:    h.ParentUUID,
+		sidechain: h.IsSidechain,
+		assistant: h.Type == "assistant",
+		system:    h.Type == "system",
+		turnEnd:   h.Type == "system" && h.Subtype == "turn_duration",
+		compact:   h.Type == "system" && h.Subtype == "compact_boundary",
+		ts:        h.Timestamp,
+	}
 	return nil
 }
 
 func codexNavigationInput(seq int, line []byte, meta *Meta) []proto.Item {
+	if len(bytes.TrimSpace(line)) == 0 {
+		return nil
+	}
+	if !bytes.Contains(line, []byte("item_completed")) &&
+		!bytes.Contains(line, []byte("history_mutation")) &&
+		!bytes.Contains(line, []byte("task_started")) &&
+		!bytes.Contains(line, []byte(`\u`)) {
+		return nil
+	}
 	// Keep the duplicate-ID state across compacted records without decoding their tool bodies.
 	var h struct {
 		Type    string `json:"type"`
@@ -265,7 +258,7 @@ func codexNavigationInput(seq int, line []byte, meta *Meta) []proto.Item {
 			} `json:"item"`
 		} `json:"payload"`
 	}
-	if len(bytes.TrimSpace(line)) == 0 || unmarshalLine(line, &h) != nil {
+	if unmarshalLine(line, &h) != nil {
 		return nil
 	}
 	if h.Type == "history_mutation" || h.Type == "event_msg" && h.Payload.Type == "task_started" {

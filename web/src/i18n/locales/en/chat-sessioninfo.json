@@ -1,6 +1,5 @@
 {
   "group_run": "Run",
-  "model": "Model",
   "launcher": "Launcher",
   "effort": "Thinking effort",
   "version": "Version",
@@ -18,6 +17,15 @@
   "machine": "Machine",
   "branch": "Branch",
   "transcript": "Transcript",
+  "group_archive": "Archive",
+  "archive_status": "Status",
+  "archived_value": "Archived",
+  "archived_by": "Source",
+  "archived_at": "Archived",
+  "archive_reason": "Reason",
+  "archive_todo": "Task",
+  "archive_session": "Chat",
+  "archive_source_unknown": "Not recorded",
   "info_title": "Session info",
   "copy_session_id": "Copy session ID",
   "open_in_lark": "Open in Lark",
@@ -29,5 +37,8 @@
   "always_empty": "No saved permissions.",
   "always_unknown": "Unnamed permission",
   "always_revoke": "Revoke",
-  "always_retry": "Retry"
+  "always_retry": "Retry",
+  "picked_model": "Picked model",
+  "answered_by": "Answered by",
+  "context_window": "Context window"
 }

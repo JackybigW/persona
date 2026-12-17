@@ -20,6 +20,9 @@ type inboxStore interface {
 	PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
 	// InboxItems hands each open item, and each one done since doneSince, to each (raw is valid only during the call).
 	InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	// StoredInboxSources names every source retained, including completed items older than InboxItems holds.
+	StoredInboxSources(ctx context.Context) ([]string, error)
+	StoredInboxSourceLabels(ctx context.Context) ([]db.InboxSourceLabel, error)
 	DoneInboxItems(ctx context.Context, q db.InboxDoneQuery) ([]db.InboxRow, error)
 	DoneInboxDays(ctx context.Context, zone string, connectors bool) ([]db.InboxDay, error)
 	DoneInboxItemsByID(ctx context.Context, ids []string) ([][]byte, error)
@@ -194,6 +197,12 @@ func (s *Service) saveInboxUndo(ctx context.Context, changed []*InboxItem, undo 
 // (inbox_list_memo.go): first, before waiting for another save, so a GET meanwhile lists what memory holds; as the rows
 // are taken; and after finish, which may undo a change.
 func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, prepare func(*InboxItem) *InboxItem, finish func(map[string]bool)) map[string]bool {
+	return s.saveInboxRows(ctx, changed, nil, prepare, finish)
+}
+
+func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxItem, prepare func(*InboxItem) *InboxItem, finish func(map[string]bool)) map[string]bool {
+	visible := len(changed)
+	changed = append(changed, silent...)
 	b := &s.inbox
 	_, post := ctx.Value(inboxPostConversation{}).([2]string)
 	if len(changed) == 0 {
@@ -229,12 +238,12 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 		if post {
 			row.arrived(now) // the staged post, never the previously committed row
 		}
-		if !it.externalChecking && len(it.externalMoves) != 0 {
+		if i < visible && !it.externalChecking && len(it.externalMoves) != 0 {
 			events[it.ID] = slices.Clone(it.externalMoves)
 		}
 		raw, _ := json.Marshal(row)
 		rows = append(rows, db.InboxRow{ID: row.ID, Data: raw, UpdatedAt: row.UpdatedAt, DoneAt: row.DoneAt})
-		if i < 50 { // a first round's hundreds: the plugin reads the inbox if it wants them all
+		if i < min(visible, 50) { // a first round's hundreds: the plugin reads the inbox if it wants them all
 			told = append(told, assistantwire.InboxChangedItem{ID: it.ID, Source: it.Source, Kind: it.Kind, Title: it.Title})
 		}
 	}
@@ -263,16 +272,18 @@ func (s *Service) saveInboxPrepared(ctx context.Context, changed []*InboxItem, p
 		b.mu.Unlock()
 	}
 	b.saving.Unlock()
+	if visible > 0 {
+		flushInboxHardBrakes(ctx, s, changed[:visible], failed)
+	}
 	if len(failed) > 0 {
 		// What was not stored is not announced: the apps would otherwise drop items the database still holds open.
 		told = slices.DeleteFunc(told, func(i assistantwire.InboxChangedItem) bool { return failed[i.ID] })
 	}
-	s.inboxChanged(ctx, told)
+	if visible > 0 {
+		s.inboxChanged(ctx, told)
+	}
 	if len(events) > 0 {
-		select {
-		case b.externalWake <- struct{}{}:
-		default:
-		}
+		s.wakeExternalInbox()
 	}
 	return failed
 }
@@ -335,6 +346,13 @@ func (s *Service) putInboxRows(ctx context.Context, st inboxStore, rows []db.Inb
 	return failed
 }
 
+func (s *Service) wakeExternalInbox() {
+	select {
+	case s.inbox.externalWake <- struct{}{}:
+	default:
+	}
+}
+
 // inboxChanged tells the hub what changed (EventInboxChanged): it tells the extensions and the apps.
 func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxChangedItem) {
 	if items == nil {
@@ -345,8 +363,8 @@ func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxC
 }
 
 // inboxTeller is tellInboxNeedsYou's state, under inboxBook.needsYouMu: a teller runs (telling), and the inbox changed
-// since it last counted (again). A teller reads s.hub only under needsYouMu too, so a test can swap the hub while one
-// runs (setHub); nothing else changes it after New.
+// since it last counted (again). The teller reads s.hub through currentHub() (under s.hubMu), so a test can swap the
+// hub while one runs (setHub); nothing else changes it after New.
 type inboxTeller struct{ telling, again bool }
 
 // tellInboxNeedsYou tells the hub how many open items are in "Needs you" (EventInboxNeedsYou), for the roster's
@@ -368,8 +386,8 @@ func (s *Service) tellInboxNeedsYou() {
 		return
 	}
 	b.needsYou.telling = true
-	hub := s.hub
 	b.needsYouMu.Unlock()
+	hub := s.currentHub()
 	go func() {
 		for {
 			n := 0
@@ -390,8 +408,8 @@ func (s *Service) tellInboxNeedsYou() {
 				return
 			}
 			b.needsYou.again = false
-			hub = s.hub
 			b.needsYouMu.Unlock()
+			hub = s.currentHub()
 		}
 	}()
 }

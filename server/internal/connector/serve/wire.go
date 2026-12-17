@@ -15,26 +15,28 @@ import (
 
 // Methods the hub calls.
 const (
-	MInit        = "init" // InitParams → Manifest: build the connector and start it
-	MManifest    = "manifest"
-	MStatus      = "status"
-	MLoginStep   = "login.step"
-	MLogout      = "logout"
-	MChanges     = "archive.changes"
-	MCollect     = "inbox.collect"
-	MReply       = "inbox.reply"
-	MCatalog     = "catalog.list"
-	MCatalogCall = "catalog.call"
-	MTools       = "tools.list"
-	MCall        = "tools.call"
-	MActions     = "actions.list"
-	MDescribe    = "actions.describe"
-	MDo          = "actions.do" // only once the hub's gate let it through
-	MRecall      = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
-	MRecallCan   = "recall.can"
-	MRecallDo    = "recall.do" // only once the user agreed on their own full device
-	MThread      = "thread.page"
-	MMedia       = "thread.media"
+	MInit            = "init" // InitParams → Manifest: build the connector and start it
+	MManifest        = "manifest"
+	MStatus          = "status"
+	MLoginStep       = "login.step"
+	MLogout          = "logout"
+	MChanges         = "archive.changes"
+	MCollect         = "inbox.collect"
+	MReply           = "inbox.reply"
+	MCatalog         = "catalog.list"
+	MCatalogCall     = "catalog.call"
+	MTools           = "tools.list"
+	MCall            = "tools.call"
+	MActions         = "actions.list"
+	MDescribe        = "actions.describe"
+	MDo              = "actions.do" // only once the hub's gate let it through
+	MRecall          = "recall"     // legacy recall: kept for programs and hubs before recall.can / recall.do
+	MRecallCan       = "recall.can"
+	MRecallDo        = "recall.do"        // only once the user agreed on their own full device
+	MOutboundPrepare = "outbound.prepare" // read-only preflight before an outbound approval card
+	MOutboundSend    = "outbound.send"    // only after explicit owner approval on the chosen option
+	MThread          = "thread.page"
+	MMedia           = "thread.media"
 	// The knowledge base's items (connector.Items) and an archived message's attachment (connector.ArchiveMedia).
 	MItems        = "items.list"
 	MDocTitle     = "items.doc_title"
@@ -73,6 +75,7 @@ const (
 	// The knowledge base (connector.KnowledgeBase): PostsPutParams → PostsPutResult, PostsPendingParams →
 	// PostsPendingResult, ArchiveChatsParams → ArchiveChatsResult.
 	MPostsPut      = "posts.put"
+	MItemsPut      = "items.put" // ItemsPutParams → ItemsPutResult: push documents/meetings/events into the item store
 	MPostsComments = "posts.comments"
 	MPostsPending  = "posts.pending"
 	MArchiveChats  = "archive.chats"
@@ -144,10 +147,20 @@ type Manifest struct {
 	Unlisted     []string `json:"unlisted,omitempty"`
 	// ConfirmAlways: see connector.Manifest.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies: see connector.Manifest.
+	WritePolicies []connector.WritePolicy `json:"write_policies,omitempty"`
+	// VisibleWrites, HandlePrefixes, Autolinks: see connector.Manifest.
+	VisibleWrites  []connector.VisibleWritePolicy `json:"visible_writes,omitempty"`
+	HandlePrefixes []string                       `json:"handle_prefixes,omitempty"`
+	Autolinks      []string                       `json:"autolinks,omitempty"`
+	PollSeconds    int                            `json:"poll_seconds,omitempty"`
+	Kinds          []string                       `json:"kinds,omitempty"`
 	// ArchiveSources: connector.Manifest.ArchiveSources.
 	ArchiveSources []string `json:"archive_sources,omitempty"`
+	// HistoryPageLimit caps archive.history reads. Zero leaves sizing to the profile.
+	HistoryPageLimit int `json:"history_page_limit,omitempty"`
+	// HistoryFill: connector.Manifest.HistoryFill, the history read mode the program currently uses.
+	HistoryFill string `json:"history_fill,omitempty"`
 	// MetaDescription: connector.Manifest.MetaDescription.
 	MetaDescription string `json:"meta_description,omitempty"`
 	// CLI: connector.Manifest.CLI.
@@ -280,8 +293,16 @@ type (
 
 // The history queries go on the wire as they are (with the contribution under the plugin protocol).
 type (
-	HistoryParams        = connectorwire.HistoryQuery        // archive.history's
-	HistoryAnchorsParams = connectorwire.HistoryAnchorsQuery // history.anchors'
+	HistoryParams         = connectorwire.HistoryQuery        // archive.history's
+	HistoryAnchorsParams  = connectorwire.HistoryAnchorsQuery // history.anchors'
+	OutboundPrepareParams = connectorwire.OutboundPrepare     // outbound.prepare's
+	OutboundPrepareResult = connectorwire.OutboundPrepareResult
+	OutboundSendParams    = connectorwire.OutboundSend // outbound.send's
+	OutboundSendResult    = connectorwire.OutboundSendResult
+	// connector.items.put's params and acknowledgment are the contract types (the items share kbwire.Item with
+	// ItemsResult); aliased here so the proc layer and conformance hold them as serve wire types.
+	ItemsPutParams = connectorwire.ItemsPutParams
+	ItemsPutResult = connectorwire.ItemsPutResult
 )
 
 // Error codes a program answers with (rpc.Error.Code), for callers that act on the kind of failure.
@@ -308,16 +329,20 @@ const (
 // ItemOf is a connector's manifest as a contribution to the connectors extension point.
 func ItemOf(m Manifest) extension.ConnectorItem {
 	return extension.ConnectorItem{ID: m.ID, Name: m.Name, Capabilities: m.Capabilities, Hosts: m.Hosts, AgentTools: m.AgentTools,
-		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
-		MetaDescription: m.MetaDescription, CLI: m.CLI}
+		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, WritePolicies: m.WritePolicies,
+		VisibleWrites: m.VisibleWrites, HandlePrefixes: m.HandlePrefixes, Autolinks: m.Autolinks,
+		PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
+		HistoryPageLimit: m.HistoryPageLimit, MetaDescription: m.MetaDescription, CLI: m.CLI}
 }
 
 // ManifestOf is c's manifest on the wire.
 func ManifestOf(c connector.Connector) Manifest {
 	cm := c.Manifest()
 	m := Manifest{Protocol: Protocol, ID: c.ID(), Name: c.Name(), Capabilities: []string{}, Hosts: cm.Hosts, AgentTools: cm.AgentTools,
-		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
-		ArchiveSources: cm.ArchiveSources, MetaDescription: cm.MetaDescription, CLI: cm.CLI}
+		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, WritePolicies: cm.WritePolicies,
+		VisibleWrites: cm.VisibleWrites, HandlePrefixes: cm.HandlePrefixes, Autolinks: cm.Autolinks,
+		PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
+		ArchiveSources: cm.ArchiveSources, HistoryFill: cm.HistoryFill, HistoryPageLimit: min(max(cm.HistoryPageLimit, 0), connectorwire.HistoryMost), MetaDescription: cm.MetaDescription, CLI: cm.CLI}
 	for _, cp := range cm.Capabilities {
 		m.Capabilities = append(m.Capabilities, string(cp))
 	}
@@ -327,8 +352,9 @@ func ManifestOf(c connector.Connector) Manifest {
 // Of is the connector.Manifest a program sent (a proxy's: it answers for the program).
 func (m Manifest) Of() connector.Manifest {
 	out := connector.Manifest{Hosts: m.Hosts, AgentTools: m.AgentTools, Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways,
+		WritePolicies: m.WritePolicies, VisibleWrites: m.VisibleWrites, HandlePrefixes: m.HandlePrefixes, Autolinks: m.Autolinks,
 		Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
-		MetaDescription: m.MetaDescription, CLI: m.CLI, Proxy: true}
+		HistoryFill: m.HistoryFill, HistoryPageLimit: min(max(m.HistoryPageLimit, 0), connectorwire.HistoryMost), MetaDescription: m.MetaDescription, CLI: m.CLI, Proxy: true}
 	for _, cp := range m.Capabilities {
 		out.Capabilities = append(out.Capabilities, connector.Capability(cp))
 	}

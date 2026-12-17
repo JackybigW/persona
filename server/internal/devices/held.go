@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // heldStore keeps the held messages (db.DB); a store without it holds none: a send fails as before.
@@ -346,11 +347,11 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
+	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
 		return true
 	}
 	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline
+	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -601,6 +602,12 @@ func localizeHeldReason(lang i18n.Lang, reason string) string {
 		return i18n.T(lang, "rpc-errors.not_delivered")
 	case i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"):
 		return i18n.T(lang, "rpc-errors.not_delivered_finished")
+	}
+	for _, key := range []string{"rpc-errors.not_delivered_botmux_owner_unresolved", "rpc-errors.not_delivered_botmux_owner_mismatch",
+		"rpc-errors.not_delivered_botmux_owner_refused"} {
+		if reason == i18n.T(i18n.Default, key) {
+			return i18n.T(lang, key)
+		}
 	}
 	if lang == i18n.ZhHans {
 		return reason
@@ -898,10 +905,15 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 	h := &d.held
 	defer func() {
 		h.mu.Lock()
+		revoke := false
 		if r := h.rowLocked(machine, seq); r != nil {
 			r.checking = false
+			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut
 		}
 		h.mu.Unlock()
+		if revoke {
+			d.heldFailRevoked(ctx)
+		}
 		d.heldChanged(machine)
 	}()
 	cctx, cancel := context.WithTimeout(ctx, heldCheckWait)
@@ -912,12 +924,14 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 		h.mu.Lock()
 		r := h.rowLocked(machine, seq)
 		tries := 0
+		revoked := false
 		if r != nil {
 			r.failedReads++
 			tries = r.failedReads
+			revoked = r.CredentialID != "" && h.revoked[r.CredentialID]
 		}
 		h.mu.Unlock()
-		if tries >= heldCheckTries {
+		if tries >= heldCheckTries && !revoked {
 			d.heldUnconfirmed(ctx, machine, session, seq, retried)
 		}
 		return false, false
@@ -932,7 +946,13 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session st
 	}
 	if state != proto.EchoSeen {
 		if retried {
-			d.heldUnconfirmed(ctx, machine, session, seq, true)
+			h.mu.Lock()
+			r := h.rowLocked(machine, seq)
+			revoked := r != nil && r.CredentialID != "" && h.revoked[r.CredentialID]
+			h.mu.Unlock()
+			if !revoked {
+				d.heldUnconfirmed(ctx, machine, session, seq, true)
+			}
 		}
 		return true, false
 	}
@@ -962,7 +982,7 @@ func heldEchoState(ctx context.Context, m *Machine, session, id string) (proto.S
 		return proto.EchoUnknown, errOffline
 	}
 	var status proto.SessionEchoStatus
-	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: session, ClientMsgID: id}, &status)
+	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: wireids.SessionID(session), ClientMsgID: wireids.ClientMsgID(id)}, &status)
 	if err != nil && !errors.Is(err, errEchoStatusUnsupported) {
 		return proto.EchoUnknown, err
 	}
@@ -1030,7 +1050,7 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx, cancel := context.WithTimeout(ctx, heldSendTimeout)
 	defer cancel()
 	if p.Caller != nil && p.Caller.CredentialID != "" {
-		id := p.Caller.CredentialID
+		id := string(p.Caller.CredentialID)
 		d.held.mu.Lock()
 		revoked := d.held.revoked[id]
 		d.held.mu.Unlock()
@@ -1054,8 +1074,8 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx = i18n.With(context.WithValue(cctx, heldDeliveryKey{}, try), l)
 	_, err := d.callNode(cctx, p)
 	switch {
-	case !try.called && ctx.Err() != nil:
-		return heldNotSent, "" // the manager stopping before the node was asked: it waits again
+	case !try.called && (ctx.Err() != nil || errors.Is(err, errLaneNotDispatched)):
+		return heldNotSent, "" // stopped or lane-wait timed out before the node was asked: it waits again
 	case !try.called:
 		return heldRefused, heldReason(l, err)
 	case try.err == nil:
@@ -1112,11 +1132,17 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	}
 	var data struct {
 		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
 	}
 	_ = json.Unmarshal(re.Data, &data)
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
+		if data.Retryable {
+			return heldNotSent, ""
+		}
+		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
 	case data.Delivered == "unknown", re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||
@@ -1660,7 +1686,7 @@ func (d *Devices) heldUnshare(ctx context.Context, r *heldRow, receipt *devicewi
 	if store == nil || receipt == nil {
 		return
 	}
-	_ = store.SettleShareSubmission(ctx, receipt.Submission.ID, receipt.MachineID, r.SessionID, "failed")
+	_ = store.SettleShareSubmission(ctx, string(receipt.Submission.ID), receipt.MachineID, r.SessionID, "failed")
 }
 
 // heldRPCError is a Retry's or Delete's error for the assistant's routes: coded, in ctx's language.

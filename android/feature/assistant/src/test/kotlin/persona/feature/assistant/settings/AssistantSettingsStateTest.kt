@@ -3,9 +3,14 @@ package persona.feature.assistant.settings
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
+import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
+import persona.core.contracts.api.MemoryCard
+import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.MemoryFile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -40,7 +45,7 @@ class AssistantSettingsStateTest {
                 "2026-10-30T08:00:00Z"),
             MemoryFile("weekly.md", "---\nname: weekly\ntype: \"user\"\n---\n周报先给草稿。", "2026-10-31T09:00:00Z"),
         )
-        val saved = mutableListOf<Pair<String, String>>()
+        val saved = mutableListOf<Pair<String, MemoryEdit>>()
         val deleted = mutableListOf<String>()
         var fail = false
         var updateAnswer: ((AssistantConfigUpdate) -> AssistantConfig)? = null
@@ -73,14 +78,35 @@ class AssistantSettingsStateTest {
                 persistentOwnerActionCards = update.persistentOwnerActionCards ?: config.persistentOwnerActionCards,
                 ownerReplyApprovalPhrases = update.ownerReplyApprovalPhrases ?: config.ownerReplyApprovalPhrases,
                 dashboards = update.dashboards ?: config.dashboards,
+                autoSupervisionMode = update.autoSupervisionMode ?: config.autoSupervisionMode,
+                autoSupervisionMessages = when {
+                    update.autoSupervisionMode != null -> update.autoSupervisionMode != AutoSupervisionMode.Off
+                    update.autoSupervisionMessages != null -> update.autoSupervisionMessages
+                    else -> config.autoSupervisionMessages
+                },
+                memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: config.memoryExtensionStandingBytes,
+                memoryDreaming = update.memoryDreaming ?: config.memoryDreaming,
+                orchestrationPolicy = update.orchestrationPolicy ?: config.orchestrationPolicy,
+                promptRuntimeSlim = update.promptRuntimeSlim ?: config.promptRuntimeSlim,
+                promptContextDedup = update.promptContextDedup ?: config.promptContextDedup,
+                promptWorkerSlim = update.promptWorkerSlim ?: config.promptWorkerSlim,
+                scheduleConclusionRelay = update.scheduleConclusionRelay ?: config.scheduleConclusionRelay,
+                scheduleLauncherFallback = update.scheduleLauncherFallback ?: config.scheduleLauncherFallback,
+                interjectBackground = update.interjectBackground ?: config.interjectBackground,
             )
             return updateAnswer?.invoke(update) ?: config
         }
         override suspend fun memory(): List<MemoryFile> { check(!fail) { "assistant machine is offline" }; return memory }
-        override suspend fun saveMemory(name: String, content: String) {
+        override suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile {
             check(!fail) { "write failed" }
-            saved += name to content
-            memory = memory.map { if (it.name == name) it.copy(content = content) else it }
+            saved += name to edit
+            val original = memory.first { it.name == name }
+            val entry = requireNotNull(original.card)
+            val revised = original.copy(card = entry.copy(
+                title = edit.title ?: entry.title, category = edit.category ?: entry.category, body = edit.body ?: entry.body,
+            ))
+            memory = memory.map { if (it.name == name) revised else it }
+            return revised
         }
         override suspend fun deleteMemory(name: String) {
             check(!fail) { "delete failed" }
@@ -543,7 +569,6 @@ class AssistantSettingsStateTest {
         // Newest first, titled from the index, the index itself kept apart.
         assertEquals(listOf("weekly.md", "morning.md"), memory.entries?.map { it.file.name })
         assertEquals(listOf("周报", "早报格式"), memory.entries?.map { it.title })
-        assertEquals("MEMORY.md", memory.index?.name)
         val morning = memory.entries!!.last()
         assertEquals("早报一屏以内", morning.description)
         assertEquals("反馈", morning.typeLabel)
@@ -552,16 +577,27 @@ class AssistantSettingsStateTest {
         assertEquals("from the index line when the front matter has none", "先给草稿", weekly.description)
         assertEquals("用户", weekly.typeLabel)
 
-        val edited = morning.file.content.replace("结论先行", "先说结论")
-        assertTrue(state.saveMemory("morning.md", edited))
-        assertEquals(listOf("morning.md" to edited), api.saved)
-        assertEquals("早报一屏以内，先说结论。", state.state.value.memory.entries!!.first { it.file.name == "morning.md" }.body)
+        assertNull(morning.file.card?.revision)
+        api.memory = api.memory.map { file ->
+            if (file.name == "morning.md") file.copy(content = "", card = MemoryCard(
+                title = morning.title, body = morning.body, category = morning.type, description = morning.description,
+                revision = "before", editMetadata = true,
+            )) else file
+        }
+        state.loadMemory()
+        val edit = MemoryEdit(revision = "before", title = "新的早报格式", body = "早报一屏以内，先说结论。")
+        assertTrue(state.saveMemory("morning.md", edit))
+        assertEquals(listOf("morning.md" to edit), api.saved)
+        val changed = state.state.value.memory.entries!!.first { it.file.name == "morning.md" }
+        assertEquals(edit.body, changed.body)
+        assertEquals(edit.title, changed.title)
+        assertEquals("feedback", changed.type)
         assertEquals("记忆已更新", state.state.value.notice?.shown)
         assertFalse(state.state.value.notice!!.error)
 
         api.fail = true
-        assertFalse(state.saveMemory("morning.md", "won't land"))
-        assertEquals("没保存上，修改的内容还在，请重试。", state.state.value.notice?.shown)
+        assertFalse(state.saveMemory("morning.md", MemoryEdit("before", body = "won't land")))
+        assertEquals("write failed", state.state.value.notice?.shown)
         assertFalse(state.deleteMemory("weekly.md"))
         assertEquals(2, state.state.value.memory.entries?.size)
 
@@ -587,9 +623,9 @@ class AssistantSettingsStateTest {
 
     @Test fun memoryFilesParseWithAndWithoutFrontMatter() {
         val plain = parseMemory(MemoryFile("plain-note.md", "只有正文\n第二行"))
-        assertEquals("plain-note", plain.title)
+        assertEquals("plain note", plain.title)
         assertNull(plain.description)
-        assertNull(plain.typeLabel)
+        assertEquals("未分类", plain.typeLabel)
         assertEquals("只有正文\n第二行", plain.body)
         val unterminated = parseMemory(MemoryFile("open.md", "---\nname: open\n正文"))
         assertEquals("open", unterminated.title)
@@ -718,5 +754,398 @@ class AssistantSettingsStateTest {
         api.updateAnswer = null
         state.setOwnerApprovalPhrases(listOf("发", "Agree"))
         assertEquals(listOf("发", "Agree"), state.state.value.config?.ownerReplyApprovalPhrases)
+    }
+
+    @Test fun autoSupervisionModeWritesOnlyModeAndRejectsUnconfirmedEcho() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(
+                manager = "assistant",
+                autoSupervisionMode = AutoSupervisionMode.All,
+                autoSupervisionMessages = true,
+            )
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(AutoSupervisionMode.All, state.state.value.config?.effectiveSupervisionMode)
+
+        state.setAutoSupervisionMode(AutoSupervisionMode.Outcomes)
+        assertEquals(listOf(AssistantConfigUpdate(autoSupervisionMode = AutoSupervisionMode.Outcomes)), api.updates)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps the confirmed value and reports the unconfirmed notice.
+        api.updateAnswer = { api.config.copy(autoSupervisionMode = AutoSupervisionMode.Outcomes) }
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_auto_supervision_mode_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", autoSupervisionMode = AutoSupervisionMode.Off) }
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Hub refusal keeps the confirmed value and surfaces the error.
+        api.updateAnswer = null
+        api.fail = true
+        state.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(AutoSupervisionMode.Outcomes, state.state.value.config?.effectiveSupervisionMode)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun autoSupervisionModeFallsBackToLegacyBooleanOnOlderHubAndIsNoOpWhenAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val legacyApi = FakeApi().apply {
+            config = config.copy(autoSupervisionMessages = true)
+        }
+        val legacyState = AssistantSettingsState(legacyApi, Zone())
+        legacyState.load()
+        // Outcomes is not supported by a legacy boolean-only hub.
+        legacyState.setAutoSupervisionMode(AutoSupervisionMode.Outcomes)
+        assertTrue(legacyApi.updates.isEmpty())
+
+        legacyState.setAutoSupervisionMode(AutoSupervisionMode.Off)
+        assertEquals(listOf(AssistantConfigUpdate(autoSupervisionMessages = false)), legacyApi.updates)
+        assertEquals(AutoSupervisionMode.Off, legacyState.state.value.config?.effectiveSupervisionMode)
+    }
+
+    @Test fun standingMemoryBytesWritesBytesConfirmsEchoAndRejectsUnconfirmedOrAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setStandingMemoryBytes(StandingMemoryBytes.Kb8)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", memoryExtensionStandingBytes = StandingMemoryBytes.Kb4)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(StandingMemoryBytes.Kb4, state.state.value.config?.memoryExtensionStandingBytes)
+
+        // Unknown choice is refused client-side before hitting the hub.
+        state.setStandingMemoryBytes(StandingMemoryBytes.Unknown(32768))
+        assertTrue(api.updates.isEmpty())
+
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb8)
+        assertEquals(listOf(AssistantConfigUpdate(memoryExtensionStandingBytes = StandingMemoryBytes.Kb8)), api.updates)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps 8 KB and sets error notice.
+        api.updateAnswer = { api.config.copy(memoryExtensionStandingBytes = StandingMemoryBytes.Kb8) }
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb16)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_standing_memory_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Refusal leaves 8 KB unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setStandingMemoryBytes(StandingMemoryBytes.Kb16)
+        assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun memoryDreamingConfirmsEchoAndRejectsUnconfirmedOrAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setMemoryDreaming(true)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", memoryDreaming = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(false, state.state.value.config?.memoryDreaming)
+
+        state.setMemoryDreaming(true)
+        assertEquals(listOf(AssistantConfigUpdate(memoryDreaming = true)), api.updates)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps true and sets error notice.
+        api.updateAnswer = { api.config.copy(memoryDreaming = true) }
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_memory_dreaming_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", memoryDreaming = false) }
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal leaves true unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun orchestrationPolicyConfirmsEchoAndRejectsUnconfirmedUnknownRetiredOrAbsent() = runTest {
+        @Suppress("DEPRECATION")
+        val legacy = OrchestrationPolicy.ModelLed
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Autonomous)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(OrchestrationPolicy.Autonomous, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // Unknown values and the retired model_led are never written.
+        state.setOrchestrationPolicy(OrchestrationPolicy.Unknown("bogus"))
+        state.setOrchestrationPolicy(legacy)
+        state.chooseOrchestrationPolicy(legacy)
+        assertTrue(api.updates.isEmpty())
+
+        // Valid switch writes only orchestration_policy and updates on confirmed echo.
+        state.setOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(listOf(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Guided)), api.updates)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps Guided and sets error notice.
+        api.updateAnswer = { api.config.copy(orchestrationPolicy = OrchestrationPolicy.Guided) }
+        state.setOrchestrationPolicy(OrchestrationPolicy.Autonomous, confirmAutonomous = true)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_orchestration_policy_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", orchestrationPolicy = OrchestrationPolicy.Autonomous) }
+        state.setOrchestrationPolicy(OrchestrationPolicy.Autonomous, confirmAutonomous = true)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal leaves Guided unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setOrchestrationPolicy(OrchestrationPolicy.Autonomous, confirmAutonomous = true)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun autonomousPolicyRequiresConfirmationAllowsOneTapDowngradeAndDegradesOnOldHub() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+
+        // Direct setOrchestrationPolicy(Autonomous) without confirmAutonomous=true is refused locally.
+        state.setOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        assertTrue(api.updates.isEmpty())
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // chooseOrchestrationPolicy(Autonomous) opens confirmation dialog and sends zero writes.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        assertTrue(state.state.value.pendingAutonomousConfirmation)
+        assertTrue(api.updates.isEmpty())
+
+        // Cancel clears pending confirmation without writing.
+        state.cancelAutonomousConfirmation()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertTrue(api.updates.isEmpty())
+
+        // Confirm writes confirmAutonomous=true and transitions to Autonomous.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        state.confirmAutonomousPolicy()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertEquals(
+            listOf(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Autonomous, confirmAutonomous = true)),
+            api.updates,
+        )
+        assertEquals(OrchestrationPolicy.Autonomous, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // One-tap downgrade Autonomous -> Guided writes directly without confirmAutonomous.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Guided), api.updates.last())
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // Older hub rejecting autonomous fails gracefully without corrupting state.
+        api.fail = true
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        state.confirmAutonomousPolicy()
+        assertFalse(state.state.value.pendingAutonomousConfirmation)
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun promptSlimWritesOnlyItsFieldConfirmsEchoAndRollsBackOnRefusal() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided,
+                promptRuntimeSlim = false, promptContextDedup = false, promptWorkerSlim = true, scheduleConclusionRelay = false,
+                scheduleLauncherFallback = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.ConclusionRelay, true))
+        assertEquals(listOf(AssistantConfigUpdate(scheduleConclusionRelay = true)), api.updates)
+        assertEquals(true, state.state.value.config?.scheduleConclusionRelay)
+        api.updates.clear()
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.LauncherFallback, true))
+        assertEquals(listOf(AssistantConfigUpdate(scheduleLauncherFallback = true)), api.updates)
+        assertEquals(true, state.state.value.config?.scheduleLauncherFallback)
+        api.updates.clear()
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.RuntimeSlim, true))
+        assertEquals(listOf(AssistantConfigUpdate(promptRuntimeSlim = true)), api.updates)
+        assertEquals(true, state.state.value.config?.promptRuntimeSlim)
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.ContextDedup, true))
+        assertEquals(AssistantConfigUpdate(promptContextDedup = true), api.updates.last())
+        assertTrue(state.setPromptSlim(PromptSlimSwitch.WorkerSlim, false))
+        assertEquals(AssistantConfigUpdate(promptWorkerSlim = false), api.updates.last())
+        val config = requireNotNull(state.state.value.config)
+        assertEquals(Triple(true, true, false), Triple(config.promptRuntimeSlim, config.promptContextDedup, config.promptWorkerSlim))
+
+        // Same value: nothing is sent.
+        assertFalse(state.setPromptSlim(PromptSlimSwitch.RuntimeSlim, true))
+        assertEquals(3, api.updates.size)
+
+        // Refusal rolls the switch back and shows an error.
+        api.fail = true
+        assertFalse(state.setPromptSlim(PromptSlimSwitch.RuntimeSlim, false))
+        assertEquals(true, state.state.value.config?.promptRuntimeSlim)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun promptSlimIsReadOnlyWhereAutonomousTurnedItOnAndIgnoredOnAnOlderHub() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Autonomous,
+                promptRuntimeSlim = true, promptContextDedup = true, promptWorkerSlim = true, scheduleConclusionRelay = true,
+                scheduleLauncherFallback = true)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        for (switch in PromptSlimSwitch.entries) assertFalse(state.setPromptSlim(switch, false))
+        assertTrue(api.updates.isEmpty())
+
+        // A hub before #29028 lets the saved value win under Autonomous: a switch it reports off is still written.
+        val savedWinsApi = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Autonomous,
+                promptRuntimeSlim = false, promptContextDedup = true, promptWorkerSlim = false)
+        }
+        val savedWins = AssistantSettingsState(savedWinsApi, Zone())
+        savedWins.load()
+        assertFalse(savedWins.setPromptSlim(PromptSlimSwitch.ContextDedup, false))
+        assertTrue(savedWins.setPromptSlim(PromptSlimSwitch.RuntimeSlim, true))
+        assertEquals(listOf(AssistantConfigUpdate(promptRuntimeSlim = true)), savedWinsApi.updates)
+
+        val olderApi = FakeApi().apply { config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided) }
+        val older = AssistantSettingsState(olderApi, Zone())
+        older.load()
+        for (switch in PromptSlimSwitch.entries) assertFalse(older.setPromptSlim(switch, true))
+        assertTrue(olderApi.updates.isEmpty())
+    }
+
+    @Test fun switchingFromAnOlderHubsModelLedWritesOnlyThePolicyAndKeepsPromptSlimValues() = runTest {
+        @Suppress("DEPRECATION")
+        val legacy = OrchestrationPolicy.ModelLed
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = legacy,
+                promptRuntimeSlim = false, promptContextDedup = true, promptWorkerSlim = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(legacy, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // Autonomous from model_led still asks first and sends nothing until confirmed.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        assertTrue(state.state.value.pendingAutonomousConfirmation)
+        assertTrue(api.updates.isEmpty())
+        state.cancelAutonomousConfirmation()
+
+        // Conservative (guided) from model_led saves in one tap, with only orchestration_policy in the body.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(listOf(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Guided)), api.updates)
+        val config = requireNotNull(state.state.value.config)
+        assertEquals(OrchestrationPolicy.Guided, config.effectiveOrchestrationPolicy)
+        assertEquals(Triple(false, true, false), Triple(config.promptRuntimeSlim, config.promptContextDedup, config.promptWorkerSlim))
+
+        // Confirmed Autonomous sends only orchestration_policy + confirm_autonomous.
+        state.chooseOrchestrationPolicy(OrchestrationPolicy.Autonomous)
+        state.confirmAutonomousPolicy()
+        assertEquals(
+            AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.Autonomous, confirmAutonomous = true),
+            api.updates.last(),
+        )
+    }
+
+    @Test fun interjectBackgroundConfirmsEchoAndRollsBackOnRefusalOrMismatch() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setInterjectBackground(true)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", interjectBackground = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(false, state.state.value.config?.interjectBackground)
+
+        state.setInterjectBackground(true)
+        assertEquals(listOf(AssistantConfigUpdate(interjectBackground = true)), api.updates)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo rolls back to true and shows error notice.
+        api.updateAnswer = { api.config.copy(interjectBackground = true) }
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_follow_up_behavior_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also rolls back without keeping unconfirmed state.
+        api.updateAnswer = { api.config.copy(manager = "other", interjectBackground = false) }
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal rolls back to true and reports error notice.
+        api.updateAnswer = null
+        api.fail = true
+        state.setInterjectBackground(false)
+        assertEquals(true, state.state.value.config?.interjectBackground)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun followUpBehaviorCopyCoversAssistantAndAgentsInAllLocales() {
+        val locales = listOf(
+            Triple(java.util.Locale.ENGLISH, "Assistant", "Agents"),
+            Triple(java.util.Locale.SIMPLIFIED_CHINESE, "助手", "Agent"),
+            Triple(java.util.Locale.JAPANESE, "アシスタント", "エージェント"),
+        )
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        for ((locale, assistantWord, agentWord) in locales) {
+            val cfg = android.content.res.Configuration(app.resources.configuration).apply { setLocale(locale) }
+            val localized = app.createConfigurationContext(cfg).resources
+            val caption = localized.getString(persona.feature.assistant.R.string.assistant_settings_follow_up_behavior_caption)
+            assertTrue("Expected '$assistantWord' in ${locale.language} caption: $caption", caption.contains(assistantWord))
+            assertTrue("Expected '$agentWord' in ${locale.language} caption: $caption", caption.contains(agentWord))
+        }
     }
 }

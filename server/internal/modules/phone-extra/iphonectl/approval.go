@@ -170,7 +170,8 @@ func (r Rules) Check(step Step, t Touch, screen *Screen) Verdict {
 		app = screen.App
 	}
 	switch {
-	case step.Action == ActLaunch && listed(r.SelfApps, step.App):
+	case (step.Action == ActLaunch || step.Action == ActTerminate) &&
+		(listed(r.SelfApps, step.App) || r.self(app) && app.BundleID != "" && listed([]string{app.BundleID}, step.App)):
 		v.Refused = "Persona's own app is where the owner approves steps: the automation never operates it"
 		return v
 	case touches(step.Action) && r.self(app):
@@ -298,6 +299,18 @@ func (r Rules) checkTyping(v *Verdict, step Step, t Touch, screen *Screen, app A
 	case screen != nil && hasSecureField(screen):
 		// Nothing says where the keyboard is, and a password field is on screen: it may be the one.
 		v.need(Password, "a secure field is on screen and none is known to have the keyboard")
+	}
+	// A tap on a child element inside a secure or password-labeled field focuses that enclosing field.
+	for _, e := range t.Under {
+		if field != nil && e.N == field.N {
+			continue
+		}
+		switch {
+		case e.secure():
+			v.need(Password, "secure field "+describe(e.Element))
+		case !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value), Password):
+			v.need(Password, "field "+describe(e.Element))
+		}
 	}
 	if strings.ContainsAny(step.Text, "\n\r") && r.messaging(app) {
 		v.need(SendMessage, "line break typed in "+app.String())

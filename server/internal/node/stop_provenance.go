@@ -37,7 +37,7 @@ func (s *stateFile) clearStopAfterAssistantInput(id string, previousStopAt int64
 
 // A new running observation invalidates the previous stopped-session capability.
 func (n *Node) observedRunning(id string) {
-	release, ok := n.recovery.tryLock(id)
+	release, ok := n.execution().Recovery().TryTake(id)
 	if !ok {
 		return // Never clear a user stop while its close/quit is still in progress.
 	}
@@ -48,8 +48,15 @@ func (n *Node) observedRunning(id string) {
 func (n *Node) recordRunning(id string) {
 	now := time.Now()
 	n.uncertainResumes.seen(id)
+	n.mu.Lock()
+	delete(n.freshForks, id) // a branch seen running has run, whichever way it started (a Resume as well as a message)
+	n.mu.Unlock()
 	n.state.update(id, func(v *sessionState) bool {
 		changed := false
+		if v.FreshFork {
+			v.FreshFork = false
+			changed = true
+		}
 		if v.StopCause != proto.StopUnknown {
 			v.StopCause = proto.StopUnknown
 			v.StopCauseAt = max(now.UnixNano(), v.StopCauseAt+1)
@@ -138,7 +145,7 @@ func (n *Node) noteGatewayRunning(s *proto.Session) {
 	if kind == "" || (s.TurnErrorKind != "" && s.TurnErrorKind != kind) || s.UpdatedAt.IsZero() || s.UpdatedAt.After(time.Now()) {
 		return
 	}
-	release, ok := n.recovery.tryLock(s.SessionID)
+	release, ok := n.execution().Recovery().TryTake(s.SessionID)
 	if !ok {
 		return
 	}
@@ -169,7 +176,7 @@ func (n *Node) noteGatewayStop(s *proto.Session) {
 	default:
 		return
 	}
-	release, ok := n.recovery.tryLock(s.SessionID)
+	release, ok := n.execution().Recovery().TryTake(s.SessionID)
 	if !ok {
 		return
 	}

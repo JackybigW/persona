@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
-	_ "github.com/nwverse/persona/server/internal/modules/all" // the real lark module behind botport.SyncService
 )
 
 // larkSyncExtStore combines extensionStore (extension records, secrets, settings) with larkSyncMemStore (cursors,
@@ -168,6 +167,10 @@ func (f *larkEventOpen) serve(w http.ResponseWriter, r *http.Request) {
 	case p == "/open-apis/drive/v1/files":
 		larkEventData(w, map[string]any{"files": []any{}})
 	case p == "/open-apis/wiki/v2/spaces":
+		larkEventData(w, map[string]any{"items": []any{}})
+	case p == "/open-apis/search/v2/doc_wiki/search":
+		larkEventData(w, map[string]any{"res_units": []any{}})
+	case p == "/open-apis/minutes/v1/minutes/search":
 		larkEventData(w, map[string]any{"items": []any{}})
 	case strings.HasPrefix(p, "/open-apis/contact/v3/users/"):
 		id := strings.TrimPrefix(p, "/open-apis/contact/v3/users/")
@@ -322,6 +325,7 @@ func TestLarkMessagesEventsReachOnlyAuthorizedExtensions(t *testing.T) {
 			var permissions map[string]any
 			_ = json.Unmarshal([]byte(tc.permissions), &permissions)
 			permissions["launcher_keys"] = true
+			permissions = withAttention(permissions) // the agent.finished sentinel
 			manifest["permissions"] = permissions
 			manifest["contributes"].(map[string]any)["events"] = []any{map[string]any{
 				"id":        "lark",

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -190,13 +191,13 @@ func (s *Service) guardRefusal(ctx context.Context, machine, session, tool strin
 }
 
 // guardTools narrows an actual tool list with the same decision as guardRefusal, and lists page only to a conversation
-// that may write dashboards (pages_tool.go, whose calls check again). Empty targets (the registry's whole list) are
-// unchanged.
+// that may write dashboards (views/pages_tool.go, whose calls check again). Empty targets (the registry's whole list)
+// are unchanged.
 func (s *Service) guardTools(ctx context.Context, machine, session string, tools []proto.Tool) []proto.Tool {
 	if machine == "" && session == "" {
 		return tools
 	}
-	tools = s.pageToolListed(ctx, machine, session, tools)
+	tools = s.viewsComp().PageToolListed(ctx, machine, session, tools)
 	denied := s.guardDeniedForDiscovery(ctx, machine, session)
 	if len(denied) == 0 {
 		return tools
@@ -212,9 +213,20 @@ func (s *Service) guardTools(ctx context.Context, machine, session string, tools
 
 // ToolsFor is the assistant's own tool list for one conversation.
 func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto.Tool {
+	visibility := s.toolVisibilityDecision(ctx, machine, session, true)
+	if visibility.Mode == assistantwire.ToolVisibilityFailClosed {
+		return []proto.Tool{}
+	}
 	tools := append(s.Tools(ctx), s.healthTools(ctx, machine, session)...)
+	if _, guest, err := s.guestOf(ctx, machine, session); err == nil && !guest {
+		replies, _ := s.channelReplyTools(ctx, machine, session)
+		tools = append(tools, replies...)
+	}
 	tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
-	return append(s.guardTools(ctx, machine, session, tools), s.spaceTools(ctx, machine, session)...)
+	tools = append(tools, s.externalWatchTools(ctx, machine, session)...)
+	tools = append(tools, s.ownerConversationTools(ctx, machine, session)...)
+	tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
+	return visibility.Filter(append(s.guardTools(ctx, machine, session, tools), s.spaceTools(ctx, machine, session)...), compat.MCPToolIdentity)
 }
 
 // rejectDuplicateGuardKeys validates every object occurrence before RawMessage decoding can discard an earlier
@@ -449,11 +461,14 @@ func (s *Service) guardDiscoveryCursor(ctx context.Context, machine, session str
 	if space := s.agentCallerSpace(ctx, machine, session); space != "" {
 		base += ":space=" + space
 	}
-	if _, err := s.pageCallerOf(ctx, machine, session, true); err == nil {
-		base += ":page" // the conversation writes dashboards (pages_tool.go); one that comes to, or stops, lists again
+	if _, err := s.viewsComp().PageCallerOf(ctx, machine, session, true); err == nil {
+		base += ":page" // the conversation writes dashboards (views/pages_tool.go); one that comes to, or stops, lists again
 	}
 	if s.externalSourceToolCaller(ctx, machine, session) {
 		base += ":external-sources"
+	}
+	if s.homeTerminalListed(ctx, machine, session) {
+		base += ":home-terminal" // a conversation's start noted it is not the owner's (an aside's): it lists again
 	}
 	denied := s.guardDeniedForDiscovery(ctx, machine, session)
 	if len(denied) == 0 {
@@ -520,7 +535,7 @@ func (s *Service) dispatchGuardRoutes() {
 			apierr.Write(w, http.StatusInternalServerError, i18n.Err("assistant-dispatch_guard.save_failed"))
 			return
 		}
-		s.mcpChanges.notify() // existing sessions must not keep a list made before this policy change
+		s.mcpChanges.Notify() // existing sessions must not keep a list made before this policy change
 		if guard.Targets == nil {
 			guard.Targets = []DispatchGuardTarget{}
 		}

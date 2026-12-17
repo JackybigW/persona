@@ -3,11 +3,13 @@ package db
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,10 +34,55 @@ func prepareLogicalSwitch(t *testing.T, d *DB) ConversationSwitch {
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", op.OperationID, json.RawMessage(`{"summary":"fake compaction result"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, conversationlog.Segment{ID: "second", MachineID: "target-machine", SessionID: "target-chat", Engine: "codex", SourceHistory: "source-two"}, 100); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, switchTestTarget("second", "target-chat", "source-two"), SegmentRoute{}, 100); err != nil {
 		t.Fatal(err)
 	}
 	return op
+}
+
+func switchTestTarget(segment, session, history string) logwire.Segment {
+	return logwire.Segment{ID: segment, MachineID: "target-machine", SessionID: session, Engine: "codex", SourceHistory: history}
+}
+
+func TestLastAutoFreshSegmentRequiresAcceptedVisibleOperation(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	const machine, session = "root-machine", "root-chat"
+	legacy := prepareLogicalSwitch(t, d)
+	check := func(floor, active int, old []string, want int) {
+		t.Helper()
+		if got, err := d.LastAutoFreshSegment(ctx, machine, session, floor, active, old); err != nil || got != want {
+			t.Fatalf("last automatic section = %d, %v, want %d", got, err, want)
+		}
+	}
+	if err := d.ActivateConversationSegment(ctx, machine, session, legacy.OperationID, 1); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 2, []string{legacy.OperationID}, 0)
+	if ok, err := d.AcceptIdleConversationSwitch(ctx, machine, session, legacy.OperationID, 1); err != nil || !ok {
+		t.Fatalf("accept old operation = %v, %v", ok, err)
+	}
+	check(0, 2, nil, 0)
+	check(0, 2, []string{legacy.OperationID}, 2)
+	check(2, 2, []string{legacy.OperationID}, 0)
+
+	op := ConversationSwitch{OperationID: "automatic", ExpectedEpoch: 2, SourceSegment: "second", Request: json.RawMessage(`{"auto_fresh_segment":true}`)}
+	if err := d.BeginConversationSwitch(ctx, machine, session, op); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PrepareConversationSegment(ctx, machine, session, op.OperationID, switchTestTarget("third", "third-chat", "source-three"), SegmentRoute{}, 120); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ActivateConversationSegment(ctx, machine, session, op.OperationID, 2); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 3, nil, 0)
+	if ok, err := d.AcceptIdleConversationSwitch(ctx, machine, session, op.OperationID, 2); err != nil || !ok {
+		t.Fatalf("accept marked operation = %v, %v", ok, err)
+	}
+	check(0, 3, []string{legacy.OperationID}, 3)
+	check(0, 3, nil, 3)
+	check(3, 3, nil, 0)
 }
 
 func TestLogicalConversationActivationCASAcrossDatabaseConnections(t *testing.T) {
@@ -84,8 +131,8 @@ func TestLogicalConversationActivationCASAcrossDatabaseConnections(t *testing.T)
 	if c.Segments[0].ClosePending {
 		t.Fatal("source closed before the first accepted turn")
 	}
-	if err := d.WithConversationEpoch(t.Context(), c.MachineID, c.SessionID, 1, func(*LogicalConversation) error { t.Fatal("stale writer executed"); return nil }); !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
-		t.Fatal(err)
+	if l, _, err := d.AcquireConversationLease(t.Context(), ConversationLeaseRequest{Machine: c.MachineID, Session: c.SessionID, Epoch: 1, Kind: LeaseSend, Holder: "test", TTL: time.Minute}); l != nil || !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
+		t.Fatalf("stale writer got a lease: %+v %v", l, err)
 	}
 	if err := d.ResolveConversationSwitch(t.Context(), c.MachineID, c.SessionID, op.OperationID, "accepted", ""); err != nil {
 		t.Fatal(err)
@@ -126,7 +173,7 @@ func TestLogicalConversationFirstTurnRejectionRestoresSourceAtNewEpoch(t *testin
 	if err := d.BeginConversationSwitch(ctx, c.MachineID, c.SessionID, op); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, c.MachineID, c.SessionID, op.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "next-chat", Engine: "agy"}, 110); err != nil {
+	if err := d.PrepareConversationSegment(ctx, c.MachineID, c.SessionID, op.OperationID, logwire.Segment{ID: "third", MachineID: "target-machine", SessionID: "next-chat", Engine: "agy"}, SegmentRoute{}, 110); err != nil {
 		t.Fatal(err)
 	}
 	c, err = d.LogicalConversation(ctx, c.MachineID, c.SessionID)
@@ -204,7 +251,7 @@ func TestLogicalConversationIdleAcceptanceKeepsHandoffForNextInput(t *testing.T)
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", next.OperationID, json.RawMessage(`{"summary":"second summary"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "third-chat", Engine: "claude"}, 120); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, logwire.Segment{ID: "third", MachineID: "target-machine", SessionID: "third-chat", Engine: "claude"}, SegmentRoute{}, 120); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, 2); err != nil {
@@ -223,7 +270,7 @@ func TestLogicalConversationIdleAcceptanceKeepsHandoffForNextInput(t *testing.T)
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", last.OperationID, json.RawMessage(`{"summary":"third summary"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, conversationlog.Segment{ID: "fourth", MachineID: "target-machine", SessionID: "fourth-chat", Engine: "codex"}, 130); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, logwire.Segment{ID: "fourth", MachineID: "target-machine", SessionID: "fourth-chat", Engine: "codex"}, SegmentRoute{}, 130); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, 3); err != nil {
@@ -350,8 +397,8 @@ func TestLogicalConversationOverflowAndInteractionFence(t *testing.T) {
 	if err := d.BeginConversationSwitch(ctx, "m", "s", op); err != nil {
 		t.Fatal(err)
 	}
-	target := conversationlog.Segment{ID: "two", MachineID: "m2", SessionID: "s2", Engine: "pi"}
-	if err := d.PrepareConversationSegment(ctx, "m", "s", "op", target, conversationlog.MaxLogicalSeq); !errors.Is(err, conversationlog.ErrSequenceOverflow) {
+	target := logwire.Segment{ID: "two", MachineID: "m2", SessionID: "s2", Engine: "pi"}
+	if err := d.PrepareConversationSegment(ctx, "m", "s", "op", target, SegmentRoute{}, logread.MaxLogicalSeq); !errors.Is(err, logread.ErrSequenceOverflow) {
 		t.Fatalf("overflow accepted: %v", err)
 	}
 	c, err := d.LogicalConversation(ctx, "m", "s")
@@ -402,9 +449,10 @@ func TestLogicalInteractionReservationSurvivesRestartWithoutBlockingForever(t *t
 		t.Fatal(err)
 	}
 	ix := proto.Interaction{ID: "reserved-card", MachineID: "physical", SessionID: "private", Kind: "permission", CreatedAt: time.Now(), Summary: "raw title", NoExpiry: true}
-	if err := d.WithConversationEpoch(ctx, "m", "s", 1, func(*LogicalConversation) error {
-		return d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1)
-	}); err != nil {
+	if _, err := d.CheckConversationEpoch(ctx, "m", "s", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := d.InteractionRecord(ctx, ix.ID)
@@ -461,6 +509,38 @@ func TestLogicalUnpublishedApprovalDoesNotRemainPending(t *testing.T) {
 	}
 	if err = d.BeginConversationSwitch(ctx, "m", "s", ConversationSwitch{OperationID: "switch", ExpectedEpoch: 1, SourceSegment: "one", Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("unpublished reservation blocked switching: %v", err)
+	}
+}
+
+func TestPutConversationInteractionReactivatesMatchingRouteAndFencesConflict(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "m", "s", "one", "claude", "h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "s", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishConversationInteraction(ctx, "card"); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || pending {
+		t.Fatalf("after finish: pending=%v err=%v, want false", pending, err)
+	}
+	// A mismatched epoch/segment conflict must fail without flipping pending back to true.
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "other-seg", 2); !errors.Is(err, ErrConversationEpoch) {
+		t.Fatalf("conflicting route err = %v, want ErrConversationEpoch", err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || pending {
+		t.Fatalf("after conflicting upsert: pending=%v err=%v, want false", pending, err)
+	}
+	// Re-reserving the exact same route and epoch reactivates pending = true.
+	if err := d.PutConversationInteraction(ctx, "card", "m", "s", "m", "s", 1); err != nil {
+		t.Fatalf("matching route re-reserve err = %v", err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT pending FROM conversation_interaction_routes WHERE interaction_id=$1`, "card").Scan(&pending); err != nil || !pending {
+		t.Fatalf("after matching re-reserve: pending=%v err=%v, want true", pending, err)
 	}
 }
 
@@ -611,6 +691,46 @@ func TestConcurrentAdoptionThroughPhysicalAliasesCreatesOnlyOneRoot(t *testing.T
 	var roots int
 	if err := d.pool.QueryRow(t.Context(), `SELECT count(*) FROM logical_conversations WHERE session_id='same-chat'`).Scan(&roots); err != nil || roots != 1 {
 		t.Fatalf("roots=%d err=%v", roots, err)
+	}
+}
+
+// Registration-time adoption can race with a list, a topic action and a history retry. Same identity and history
+// must produce one root and one active segment, and a later repeated call must not add another.
+func TestConcurrentAdoptionOfSameSpaceConversationIsIdempotent(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	const callers = 8
+	start := make(chan struct{})
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- d.AdoptConversationAliases(ctx, "server", "space-chat", "segment-first", "claude", "generation", nil)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent adopt: %v", err)
+		}
+	}
+	if err := d.AdoptConversationAliases(ctx, "server", "space-chat", "segment-second", "claude", "generation", nil); err != nil {
+		t.Fatalf("repeat adopt: %v", err)
+	}
+	var roots, segments int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM logical_conversations WHERE machine_id='server' AND session_id='space-chat'`).Scan(&roots); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_segments WHERE logical_machine='server' AND logical_session='space-chat'`).Scan(&segments); err != nil {
+		t.Fatal(err)
+	}
+	if roots != 1 || segments != 1 {
+		t.Fatalf("roots=%d segments=%d, want 1 and 1", roots, segments)
 	}
 }
 
@@ -822,5 +942,92 @@ func TestClaimConversationInputSkipsLockWithoutPendingInput(t *testing.T) {
 	row, err := d.ClaimConversationInput(ctx, "root-machine", "root-chat", 2)
 	if err != nil || row == nil || row.ClientMsgID != "queued-1" {
 		t.Fatalf("claim after lock release: row=%+v err=%v", row, err)
+	}
+}
+
+func TestLogicalConversationSQLTimestampExtraction(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+
+	insertItem := func(machine, session, itemID string, seq int, payload []byte) {
+		t.Helper()
+		if _, err := d.pool.Exec(ctx, `INSERT INTO conversation_histories(machine_id,session_id,history,tail_seq) VALUES($1,$2,'h-test',0) ON CONFLICT DO NOTHING`, machine, session); err != nil {
+			t.Fatalf("insert history %s/%s: %v", machine, session, err)
+		}
+		_, err := d.pool.Exec(ctx, `INSERT INTO conversation_items(machine_id,session_id,item_id,seq,position,payload,complete,source_bytes)
+		 VALUES($1,$2,$3,$4,0,$5,true,$6)`, machine, session, itemID, seq, payload, len(payload))
+		if err != nil {
+			t.Fatalf("insert item %s/%s: %v", session, itemID, err)
+		}
+	}
+
+	// 1. Large (~60 KiB) root payload with valid RFC3339Nano timestamp.
+	wantLarge := time.Date(2026, 12, 4, 12, 59, 29, 109_000_000, time.UTC)
+	if err := d.AdoptConversation(ctx, "m-ts", "s-large", "seg-1", "claude", "h-large"); err != nil {
+		t.Fatal(err)
+	}
+	largePayload := []byte(`{"id":"big","ts":"2026-12-04T12:59:29.109Z","text":"` + strings.Repeat("x", 60000) + `"}`)
+	insertItem("m-ts", "s-large", "i-1", 1, largePayload)
+
+	// 2. Invalid/non-object/non-string/NUL-escaped payloads must not fail the SQL query.
+	for _, tc := range []struct {
+		session string
+		payload []byte
+	}{
+		{"s-bad-json", []byte(`not-json`)},
+		{"s-array", []byte(`[1,2,3]`)},
+		{"s-num-ts", []byte(`{"ts":12345}`)},
+		{"s-nul-escape", []byte(`{"ts":"2026-12-04T12:59:29.109Z","text":"has \u0000 nul"}`)},
+		{"s-sentinel", []byte(`{"ts":"0001-01-01T00:00:00Z"}`)},
+	} {
+		if err := d.AdoptConversation(ctx, "m-ts", tc.session, "seg-"+tc.session, "claude", "h-"+tc.session); err != nil {
+			t.Fatal(err)
+		}
+		insertItem("m-ts", tc.session, "i-1", 1, tc.payload)
+	}
+
+	// 3. Segment item timestamp newer than root item timestamp wins.
+	op := prepareLogicalSwitch(t, d)
+	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, 1); err != nil {
+		t.Fatal(err)
+	}
+	wantSeg := time.Date(2026, 12, 10, 8, 30, 0, 0, time.UTC)
+	insertItem("root-machine", "root-chat", "i-root", 1, []byte(`{"ts":"2026-12-01T00:00:00Z"}`))
+	insertItem("target-machine", "target-chat", "i-seg", 1, []byte(`{"ts":"2026-12-10T08:30:00Z"}`))
+
+	gotLarge, err := d.LogicalConversation(ctx, "m-ts", "s-large")
+	if err != nil || gotLarge == nil {
+		t.Fatalf("LogicalConversation(s-large): %v, %v", gotLarge, err)
+	}
+	if !gotLarge.UpdatedAt.Equal(wantLarge) {
+		t.Fatalf("s-large UpdatedAt = %v, want %v", gotLarge.UpdatedAt, wantLarge)
+	}
+
+	gotSwitched, err := d.LogicalConversation(ctx, "root-machine", "root-chat")
+	if err != nil || gotSwitched == nil {
+		t.Fatalf("LogicalConversation(root-chat): %v, %v", gotSwitched, err)
+	}
+	if !gotSwitched.UpdatedAt.Equal(wantSeg) {
+		t.Fatalf("root-chat UpdatedAt = %v, want segment ts %v", gotSwitched.UpdatedAt, wantSeg)
+	}
+
+	all, err := d.LogicalConversations(ctx)
+	if err != nil {
+		t.Fatalf("LogicalConversations(): %v", err)
+	}
+	bySession := map[string]LogicalConversation{}
+	for _, c := range all {
+		bySession[c.SessionID] = c
+	}
+	if got := bySession["s-large"].UpdatedAt; !got.Equal(wantLarge) {
+		t.Fatalf("bulk s-large UpdatedAt = %v, want %v", got, wantLarge)
+	}
+	if got := bySession["root-chat"].UpdatedAt; !got.Equal(wantSeg) {
+		t.Fatalf("bulk root-chat UpdatedAt = %v, want %v", got, wantSeg)
+	}
+	for _, zeroSession := range []string{"s-bad-json", "s-array", "s-num-ts", "s-nul-escape", "s-sentinel"} {
+		if c, ok := bySession[zeroSession]; !ok || !c.UpdatedAt.IsZero() {
+			t.Fatalf("bulk %s: ok=%v UpdatedAt=%v, want ok=true zero time", zeroSession, ok, c.UpdatedAt)
+		}
 	}
 }

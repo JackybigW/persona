@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The decision table (docs/design/proposals/todos-redesign.md 6.3): the first row that holds places the to-do, except
@@ -23,7 +25,9 @@ import (
 // Someday; a zero time is none.
 type placement struct {
 	assistantwire.TodoSummary
+	boardSection         string
 	wait                 *assistantwire.TodoWait
+	blocker              *assistantwire.TodoActiveBlocker
 	deadline, wake, back time.Time
 }
 
@@ -49,17 +53,89 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
 	p := read(f, now).place()
-	p.NextChangeAt = nextChange(f, now, p.TodoSummary)
+	if f.Canonical == nil && p.Reason != assistantwire.TodoReasonQueued {
+		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
+	}
+	if until := f.DecisionLaterUntil; until.After(now) {
+		p.NextChangeAt = earliest(p.NextChangeAt, until)
+	}
 	return p
 }
 
-// place is the placement the rows and the steps give, without next_change_at.
+// place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
-	return r.withSteps(r.own())
+	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
+		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
+		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, wait.Reason)
+		return p
+	}
+	if r.f.Canonical != nil {
+		// The stored execution phase still holds the request. While it is deferred, use the independent live
+		// signals to place the row. This keeps a run's own question and a separate approval actionable.
+		if r.f.Canonical.ExecutionState == "waiting_owner" && r.f.DecisionLaterUntil.After(r.now) {
+			facts := *r.f
+			facts.Canonical = nil
+			return read(&facts, r.now).legacyPlace()
+		}
+		return r.canonicalPlace()
+	}
+	return r.legacyPlace()
 }
 
-// own places the to-do by its own facts, rows 1 to 14.
-func (r *reading) own() placement {
+// legacyPlace is the old-client view and the upgrade path for rows with no materialized state.
+func (r *reading) legacyPlace() placement {
+	// A gate, a blocker, a wait or a queued start below fills a row in To do; only a row with none of them may be led
+	// by a step's finished work.
+	held := r.f.RepoGate != nil || len(r.f.BlockerWaits) > 0 || r.f.ledgerWait() != nil || !r.f.StartQueuedAt.IsZero()
+	p := r.withSteps(r.legacyOwn(), !held)
+	if p.Section != assistantwire.TodoListSectionTodo {
+		return p
+	}
+	// A gate, a blocker or the to-do's own external wait fills an otherwise idle row before it is ranked or rolled up
+	// to a parent.
+	switch {
+	case r.f.RepoGate != nil:
+		p.Reason = assistantwire.TodoReasonPrOpen
+		p.Line = line(assistantwire.TodoLineKeyPrOpen)
+		p.wait = copyWait(*r.f.RepoGate)
+	case len(r.f.BlockerWaits) > 0:
+		b := r.f.BlockerWaits[0]
+		p.Reason = assistantwire.TodoReasonParked
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, b.WaitingOn)
+		if remaining := len(r.f.BlockerWaits) - 1; remaining > 0 {
+			p.Line = withArg(p.Line, "remaining", strconv.Itoa(remaining))
+		}
+		p.wait = copyWait(b)
+		if len(r.f.ActiveBlockers) > 0 {
+			p.blocker = &r.f.ActiveBlockers[0]
+		}
+	case r.f.StartQueuedAt.IsZero() && r.f.ledgerWait() != nil: // a queued start goes on: it reads queued
+		p.wait = r.f.ledgerWait()
+		p.Reason = assistantwire.TodoReasonParked
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, p.wait.Reason)
+	default:
+		if p.Reason == assistantwire.TodoReasonRest && !r.f.StartQueuedAt.IsZero() {
+			return r.queued(p)
+		}
+		return p
+	}
+	p.Phase, p.Section, p.Inactive = assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, time.Time{}
+	return p
+}
+
+func (r *reading) queued(p placement) placement {
+	p.Reason = assistantwire.TodoReasonQueued
+	p.Since = utc(r.f.StartQueuedAt)
+	if p.Since.IsZero() {
+		p.Since = utc(r.f.UpdatedAt)
+	}
+	p.Inactive = time.Time{}
+	return p
+}
+
+// legacyOwn places a to-do whose persisted state is not used by this client.
+func (r *reading) legacyOwn() placement {
 	if p, ok := r.closedWork(); ok { // rows 6, 7
 		return p
 	}
@@ -68,11 +144,13 @@ func (r *reading) own() placement {
 	}
 	for _, row := range []func() (placement, bool){
 		r.runAsks,           // row 2
+		r.externalRunAsks,   // row 2, for a bound external run that waits on the owner
 		r.ownerDecides,      // row 3
 		r.stoppedUnfinished, // row 2's unattended-stop fallback; explicit owner asks keep their own reason
 		r.canWait,           // row 4
 		r.working,           // row 5
 		r.parked,            // row 8
+		r.structuredWait,    // row 8, from a runtime report or provider observation
 		r.finishedRecent,    // row 9
 		r.waiting,           // row 10
 		r.finishedSeen,      // row 11
@@ -87,7 +165,7 @@ func (r *reading) own() placement {
 
 // at is a placement in phase, section and reason, seen when the owner looked at it since its last activity (the
 // closed rows compare with the close instead).
-func (r *reading) at(phase, section, reason string) placement {
+func (r *reading) at(phase assistantwire.TodoPhase, section assistantwire.TodoListSection, reason assistantwire.TodoReason) placement {
 	return placement{TodoSummary: assistantwire.TodoSummary{Phase: phase, Section: section, Reason: reason,
 		Seen: r.seenSince(r.last), CanWait: section == assistantwire.TodoListSectionCanWait}}
 }
@@ -104,8 +182,8 @@ func (r *reading) supervised() bool {
 }
 
 // line is a line 2 with the arguments that have a value (name, value pairs); an empty args map is left out.
-func line(key string, args ...string) *assistantwire.TodoLine {
-	l := &assistantwire.TodoLine{Key: key}
+func line(key assistantwire.TodoLineKey, args ...string) *assistantwire.TodoLine {
+	l := &assistantwire.TodoLine{Key: string(key)}
 	for i := 0; i+1 < len(args); i += 2 {
 		if args[i+1] == "" {
 			continue
@@ -172,15 +250,15 @@ func (r *reading) closedWork() (placement, bool) {
 // outcome is how a closed to-do ended (row 7's reasons) and its line. A cancellation is read off the ledger, as the
 // web reads it: the list sends a cancelled to-do's done_by as review, and its ledger says cancelled. done_by review
 // with any other ledger state is an accepting review; an owner's close of a once cancelled task is the owner's.
-func (r *reading) outcome() (string, *assistantwire.TodoLine) {
+func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) {
 	f := r.f
 	cancelled := f.CancelledAt != nil || f.DoneBy == doneByCancelled ||
-		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled
+		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled || f.cancelledStart()
 	switch {
-	case f.StartError != "": // only a superseded failed start is closed with its error
-		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded)
-	case cancelled:
+	case cancelled: // a cancellation wins over everything else, a superseded failed start's too (SOP rule 0)
 		return assistantwire.TodoReasonCanceled, line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
+	case f.StartError != "": // the other failed start closed with its error is a superseded one
+		return assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded, "todo_id", f.SupersededBy, "todo_title", f.SupersededByTitle)
 	case f.DoneBy == doneByReported:
 		return assistantwire.TodoReasonReported, line(assistantwire.TodoLineKeyReported)
 	}
@@ -262,7 +340,7 @@ func (r *reading) runAsks() (placement, bool) {
 		return p, true
 	}
 	if !r.supervised() {
-		if rn, ok := firstRun(r.runs, runInterrupted); ok {
+		if rn, ok := activeInterruptedRun(r.runs); ok {
 			p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonInterrupted)
 			p.Line, p.Since = line(assistantwire.TodoLineKeyInterrupted, "run", rn.title()), utc(rn.since())
 			r.withOwnAsk(&p)
@@ -313,11 +391,12 @@ func (r *reading) stoppedTurn() (run, time.Time, bool) {
 }
 
 func (r *reading) stoppedUnfinished() (placement, bool) {
-	if r.f.Unreached || r.settled() || reviewState(r.f) == reviewParked {
+	if r.f.Unreached || r.settled() || reviewState(r.f) == reviewParked || r.runtimeWait() != nil {
 		return placement{}, false
 	}
 	rn, since, ok := r.stoppedTurn()
-	if !ok || rn.kind == runWaits || rn.reportStatus() == proto.CloseoutDone || since.IsZero() || r.now.Sub(since) <= stoppedFollowupAfter {
+	if !ok || rn.kind == runWaits || rn.s.Work.Deferred || rn.reportStatus() == proto.CloseoutDone ||
+		since.IsZero() || r.now.Sub(since) <= stoppedFollowupAfter {
 		return placement{}, false
 	}
 	text := rn.s.Work.Wait
@@ -342,11 +421,12 @@ func runAsk(rn run) assistantwire.OwnerAsk {
 	a := assistantwire.OwnerAsk{
 		ID:   "run:" + rn.link.MachineID + "/" + rn.link.SessionID + "@" + listed(rn.since()),
 		Kind: assistantwire.OwnerAskKindQuestion, Home: assistantwire.OwnerAskHomeRun, Text: text,
-		Run: &assistantwire.TodoRunRef{MachineID: rn.link.MachineID, SessionID: rn.link.SessionID, Title: rn.title()},
+		Run: assistantwire.TodoRunRefOf(rn.link.MachineID, rn.link.SessionID),
 	}
+	a.Run.Title = rn.title()
 	risk := assistantwire.OwnerAskRiskOpen
 	if c := rn.card; c != nil {
-		a.Kind, a.Interaction = cardKind(c), c.ID
+		a.Kind, a.Interaction = cardKind(c), wireids.InteractionID(c.ID)
 		if _, ok := c.OneTapQuestion(); ok {
 			risk = assistantwire.OwnerAskRiskSafe
 		}
@@ -411,15 +491,24 @@ func (p *placement) addAsk(a assistantwire.OwnerAsk, src *Ask) {
 // done), unless the owner chose Don't handle on its round.
 func (r *reading) decisionAsk() *Ask {
 	a := openAsk(r.f)
-	if a == nil || r.dismissed() || (a.Outcome != outcomeDecide && a.Outcome != outcomeCannot) {
+	if a == nil || r.decisionHidden() || (a.Outcome != outcomeDecide && a.Outcome != outcomeCannot) {
 		return nil
 	}
 	return a
 }
 
-// dismissed: the owner chose Don't handle on the decision round, so it no longer waits on them.
-func (r *reading) dismissed() bool {
-	return r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != ""
+// blockedAsk is the to-do's own decision whose recorded answer the Agent's computer refused before anything was typed
+// (#25490): it waits on the owner again until answered again, though the persisted state moved on when it was answered.
+func (r *reading) blockedAsk() *Ask {
+	if a := r.decisionAsk(); a != nil && a.Delivery == deliveryBlocked {
+		return a
+	}
+	return nil
+}
+
+// decisionHidden applies only to the to-do's own request. Its runs and delivery can still need the owner.
+func (r *reading) decisionHidden() bool {
+	return r.f.DecisionLaterUntil.After(r.now) || (r.f.DecisionReview != nil && r.f.DecisionReview.DismissalID != "")
 }
 
 // ownAsk is the to-do's own decision as an ask at home on the to-do, its id and round the moment it was asked, its
@@ -432,7 +521,7 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 	round := listed(a.AskedAt)
 	out := assistantwire.OwnerAsk{ID: DecisionAskID(a.AskedAt), Kind: assistantwire.OwnerAskKindDecision,
 		Home: assistantwire.OwnerAskHomeTodo, Round: round, Text: a.Question, Recommend: a.Recommend,
-		Options: a.Options, CanWait: r.canWaitAsk(a)}
+		Options: a.Options, CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
 	if a.Default == defaultTaken && a.Deadline != nil {
 		out.DefaultAt = utc(*a.Deadline)
 	}
@@ -442,24 +531,20 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 // canWaitDecision: a decision that can wait for the briefing.
 func canWaitDecision(a *Ask) bool { return a.Outcome == outcomeDecide && a.ForBriefing }
 
-// canWaitAsk reports whether decision ask a stays in the Can wait fold at r.now.
-// Under todos_v2, non-critical can_wait decisions age into active Needs you after the configured SLA
+// canWaitAsk reports whether decision ask a retains deferred urgency at r.now.
+// Owner decisions are always visible; they lose deferred urgency after the configured SLA
 // (default 48h; disabled when CanWaitSLADisabled is true).
 func (r *reading) canWaitAsk(a *Ask) bool {
 	if !canWaitDecision(a) {
 		return false
 	}
-	if r.f.TodosV2 && !a.AskedAt.IsZero() {
-		if d, ok := canWaitSLADuration(r.f); ok && !r.now.Before(a.AskedAt.Add(d)) {
-			return false
-		}
-	}
-	return true
+	duration, enabled := canWaitSLADuration(r.f)
+	return !enabled || r.now.Before(a.AskedAt.Add(duration))
 }
 
-// pendingReviewWaiting reports whether f is in pending_review without an open owner ask under todos_v2.
+// pendingReviewWaiting reports whether f is in pending_review without an open owner ask.
 func (r *reading) pendingReviewWaiting() bool {
-	return r.f.TodosV2 && reviewState(r.f) == reviewPending && !r.settled() && openAsk(r.f) == nil
+	return reviewState(r.f) == reviewPending && !r.settled() && openAsk(r.f) == nil
 }
 
 // ---- row 3: the owner decides ----
@@ -473,7 +558,7 @@ func (r *reading) ownerDecides() (placement, bool) {
 	a := r.decisionAsk()
 	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides)
 	switch {
-	case a == nil && (r.dismissed() || state != reviewNeedsUser):
+	case a == nil && (r.decisionHidden() || state != reviewNeedsUser):
 		if d := r.f.Delivery; d != nil && d.Owner {
 			p.Line, p.Since = line(assistantwire.TodoLineKeyDecision, "text", d.Gate), utc(d.At)
 			return p, true
@@ -513,11 +598,12 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait: a decision marked for the briefing (Persona may take its recommendation at its deadline), or a run that
-// ended on a plain-text question; listed under Needs you's fold, not counted.
+// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
+// A run awaiting a plain-text reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if a, src := r.ownAsk(); src != nil && a.CanWait {
-		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait)
+		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait)
+		p.CanWait = true
 		p.Line = line(assistantwire.TodoLineKeyDecision, "text", a.Text, "recommend", a.Recommend)
 		if !a.DefaultAt.IsZero() {
 			p.Line = line(assistantwire.TodoLineKeyDecisionDefault, "text", a.Text, "recommend", a.Recommend, assistantwire.TodoLineArgDefaultAt, stamp(a.DefaultAt))
@@ -534,12 +620,40 @@ func (r *reading) canWait() (placement, bool) {
 	return placement{}, false
 }
 
+// externalRunAsks: the bound external run waits on the owner (#16160 status waiting), after the to-do's own runs'
+// asks. Needs you · agent_asks with the runner's summary as its line; the card itself is answered in the runner.
+// Like canonicalPlace, it reads the binding only while local execution is idle: a local run that works, starts or
+// runs in the background keeps the to-do in Working (row 5). The to-do's own open decision stays on the row, as on
+// every other Needs-you row (withOwnAsk).
+func (r *reading) externalRunAsks() (placement, bool) {
+	if !externalRunWaits(r.f) || r.localRunActive() {
+		return placement{}, false
+	}
+	p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks)
+	r.externalRunAsk(&p)
+	r.withOwnAsk(&p)
+	return p, true
+}
+
+// localRunActive: one of the to-do's own runs works, starts or runs in the background now (the legacy reading of a
+// local execution axis that is not idle).
+func (r *reading) localRunActive() bool {
+	return slices.ContainsFunc(r.runs, func(rn run) bool {
+		return rn.kind == runRunning || rn.kind == runPersona || rn.kind == runStarting || rn.kind == runBackground
+	})
+}
+
 // ---- row 5: someone works on it ----
 
 // working: Persona or an Agent works on it now, else a run starts, else one works in the background or the hub
 // retries its moment's model failure; within each kind the first such run in the list's order (the newest link first)
-// decides. queued needs the start's admission queue, which the plan keeps and the list does not carry yet.
+// decides. The admission queue is handled by legacyPlace.
 func (r *reading) working() (placement, bool) {
+	if externalRunActive(r.f) {
+		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning)
+		r.externalRunWorkLine(&p)
+		return p, true
+	}
 	for _, rn := range r.runs {
 		if rn.kind != runRunning && rn.kind != runPersona {
 			continue
@@ -558,8 +672,8 @@ func (r *reading) working() (placement, bool) {
 	}
 	for _, k := range []struct {
 		kind   runKind
-		reason string
-		key    string
+		reason assistantwire.TodoReason
+		key    assistantwire.TodoLineKey
 	}{
 		{runStarting, assistantwire.TodoReasonStarting, assistantwire.TodoLineKeyStarting},
 		{runBackground, assistantwire.TodoReasonBackground, assistantwire.TodoLineKeyBackground},
@@ -572,14 +686,15 @@ func (r *reading) working() (placement, bool) {
 	}
 	if r.pendingReviewWaiting() {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)
+		p.boardSection = string(assistantwire.TodoBoardSectionKeyPendingReview)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyPersonaWorking), utc(pendingReviewSince(r.f))
 		return p, true
 	}
 	// A supervised task whose agent stopped on a model error (e.g. 503) is its supervisor's to recover or escalate,
 	// just like a supervised failed start: keep it in Working / persona_working unless the task is already settled,
 	// parked, or awaiting optional owner verification (user_check).
-	if r.supervised() && !r.settled() && reviewState(r.f) != reviewParked && reviewState(r.f) != reviewUserCheck {
-		if rn, ok := firstRun(r.runs, runInterrupted); ok {
+	if r.supervised() && !r.settled() && reviewState(r.f) != reviewParked && reviewState(r.f) != reviewUserCheck && r.runtimeWait() == nil {
+		if rn, ok := activeInterruptedRun(r.runs); ok {
 			p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)
 			p.Line, p.Since = line(assistantwire.TodoLineKeyInterrupted, "run", rn.title()), utc(rn.since())
 			return p, true
@@ -598,17 +713,44 @@ func (r *reading) parked() (placement, bool) {
 	if sv == nil || sv.State != reviewParked || sv.Parked == nil {
 		return placement{}, false
 	}
+	if at := sv.Parked.FollowUpAt; !at.IsZero() && !r.now.Before(at) && sv.Parked.Handoff == nil {
+		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides)
+		p.Line = line(assistantwire.TodoLineKeyDecision, "text", sv.Parked.Reason)
+		p.Since = utc(at)
+		p.wait = buildParkedWait(sv)
+		return p, true
+	}
 	reason := assistantwire.TodoReasonParked
 	if sv.Parked.WaitingOn == parkSomeoneElse {
 		reason = assistantwire.TodoReasonSomeoneElse
 	}
 	p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, reason)
-	p.Line = line(assistantwire.TodoLineKeyParked, "reason", sv.Parked.Reason, assistantwire.TodoLineArgUntil, stamp(sv.Parked.Until))
+	p.wait = buildParkedWait(sv)
+	label := sv.Parked.Reason
+	if sv.Parked.TargetTodo != nil && p.wait.Kind == assistantwire.TodoWaitKindTodoHandoff {
+		label = p.wait.WaitingOn
+	}
+	p.Line = line(assistantwire.TodoLineKeyParked, "reason", label, assistantwire.TodoLineArgUntil, stamp(sv.Parked.Until))
 	if rv := latestReview(sv); rv != nil && rv.Verdict == reviewParked {
 		p.Since = utc(rv.At)
 	}
-	p.wait = buildParkedWait(sv)
 	p.wake = sv.Parked.Until
+	return p, true
+}
+
+func (r *reading) structuredWait() (placement, bool) {
+	w := r.runtimeWait()
+	if w == nil {
+		return placement{}, false
+	}
+	p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
+	p.wait = buildRuntimeWait(w, r.f.RuntimeAt, r.f.ActiveBlockers)
+	label := p.wait.Reason
+	if p.wait.Kind == assistantwire.TodoWaitKindTodoHandoff && label == "" {
+		label = p.wait.WaitingOn
+	}
+	p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, label, assistantwire.TodoLineArgUntil, stamp(p.wait.Until))
+	p.Since, p.wake = p.wait.Since, p.wait.Until
 	return p, true
 }
 
@@ -639,6 +781,9 @@ func (r *reading) finish() (time.Time, *assistantwire.TodoLine, bool) {
 		}
 		return at, line(assistantwire.TodoLineKeyFinished, "run", rn.title()), true
 	}
+	if run := f.ExternalRun; run != nil && run.Status == assistantwire.TodoExternalRunStatusDone {
+		return run.UpdatedAt, line(assistantwire.TodoLineKeyFinished, "run", run.Source), true
+	}
 	if rn, ok := firstRun(r.runs, runUnread); ok {
 		return rn.since(), line(assistantwire.TodoLineKeyFinished, "run", rn.title()), true
 	}
@@ -651,6 +796,11 @@ func (r *reading) finish() (time.Time, *assistantwire.TodoLine, bool) {
 	}
 	if a := openAsk(f); a != nil && (a.Outcome == "" || a.Outcome == outcomeDone) {
 		return a.AskedAt, line(assistantwire.TodoLineKeyFinished), true
+	}
+	// Left to the owner to verify with no ask to say so: finished only once its supervisor accepted it, read as the
+	// canonical list reads it (awaitsUserCheck). Until then it is still the work's, and a parent goes on working.
+	if review := latestReview(f.Supervision); reviewState(f) == reviewUserCheck && review != nil && review.Verdict == reviewAccepted {
+		return cmp.Or(review.At, f.Supervision.UpdatedAt), line(assistantwire.TodoLineKeyAccepted), true
 	}
 	return time.Time{}, nil, false
 }
@@ -724,8 +874,8 @@ func (r *reading) waiting() (placement, bool) {
 		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonSomeoneElse)
 		p.Line, p.Since = line(assistantwire.TodoLineKeyRunWaits, "run", rn.title(), "on", waitsOn(*rn.s)), utc(rn.since())
 		// When the hub looks next ranks it; that moment passing changes nothing by itself, as a park's end does not.
-		if w := rn.s.Work.WakeAt; w != nil {
-			p.wake = *w
+		if w := rn.s.Work.WakeAt; !w.IsZero() {
+			p.wake = w
 		}
 		p.wait = buildRunWaitsWait(rn)
 		return p, true
@@ -755,12 +905,18 @@ func (r *reading) someday() (placement, bool) {
 // conversation handed it out) with no due date ahead, never an open concern, or any failed start, that nothing moved
 // for 48 hours; never while a computer one of its runs is on did not answer.
 func (r *reading) rest() placement {
-	f := r.f
 	p := r.at(assistantwire.TodoPhaseTodo, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest)
-	failed := f.StartError != ""
+	r.externalRunEndLine(&p)
+	r.markInactive(&p)
+	return p
+}
+
+func (r *reading) markInactive(p *placement) {
+	f := r.f
+	failed := f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed"
 	linked := slices.ContainsFunc(f.Agents, func(a Agent) bool { return a.DismissedAt == nil })
 	if f.Unreached || !failed && (f.Kind == kindConcern || !linked && f.Origin == "") {
-		return p
+		return
 	}
 	from := r.last.Add(inactiveAfter)
 	if due, ok := dueEnd(f); ok && !failed && due.After(from) {
@@ -768,8 +924,9 @@ func (r *reading) rest() placement {
 	}
 	if !r.now.Before(from) {
 		p.Inactive = utc(r.last)
+	} else if f.Canonical != nil {
+		p.NextChangeAt = utc(from)
 	}
-	return p
 }
 
 // ---- steps ----
@@ -777,7 +934,7 @@ func (r *reading) rest() placement {
 // stepOrder: the sections a step carries its parent into, the most urgent first. A step's Can wait comes after live
 // work: it is listed, not counted (proposal 3.4 row 1b, 3.7), so it never pulls a parent that works or waits into the
 // fold, and lifts only a parent in To do, Just finished or Someday.
-var stepOrder = []string{assistantwire.TodoListSectionNeedsYou, assistantwire.TodoListSectionWorking,
+var stepOrder = []assistantwire.TodoListSection{assistantwire.TodoListSectionNeedsYou, assistantwire.TodoListSectionWorking,
 	assistantwire.TodoListSectionWaiting, assistantwire.TodoListSectionCanWait}
 
 // part is the parent's own placement (step nil) or one of its open steps'.
@@ -792,8 +949,10 @@ type part struct {
 // step, and has no Inactive mark. A row in Needs you or Can wait lists the asks of the parent and of every open step
 // there, the leading part's first, then Needs you's before Can wait's, the oldest first: a step is never a row of its
 // own, so its asks are on its parent's, each id saying whose it is. seen compares with the latest activity of the parts
-// on the row. A closed parent stays done.
-func (r *reading) withSteps(own placement) placement {
+// on the row. A closed parent stays done. With finished, a parent in To do that no step leads is led by a step whose
+// finished work is still to look at (finishedWork), the rule canonicalStepRollup keeps for a parent with a stored state:
+// a parent that never had one, such as a project that only holds subtasks, is read here (#27864).
+func (r *reading) withSteps(own placement, finished bool) placement {
 	f := r.f
 	if len(f.Steps) == 0 {
 		return own
@@ -801,20 +960,10 @@ func (r *reading) withSteps(own placement) placement {
 	own.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
 	var steps []part
 	for i := range f.Steps {
-		s := &f.Steps[i]
-		if s.closed() {
+		if f.Steps[i].closed() {
 			own.Steps.Done++
 		} else if !f.closed() {
-			step := s
-			if r.f.TodosV2 {
-				cp := *s
-				cp.TodosV2 = true
-				cp.PendingReviewSLAHours = r.f.PendingReviewSLAHours
-				cp.PendingReviewSLADisabled = r.f.PendingReviewSLADisabled
-				cp.CanWaitSLAHours = r.f.CanWaitSLAHours
-				cp.CanWaitSLADisabled = r.f.CanWaitSLADisabled
-				step = &cp
-			}
+			step := f.stepWithSLA(i)
 			sr := read(step, r.now)
 			steps = append(steps, part{placement: sr.place(), step: step, last: sr.last})
 		}
@@ -822,7 +971,11 @@ func (r *reading) withSteps(own placement) placement {
 	// The parts on the row: the one that leads it, then, on a row that lists asks, the others that are in Needs you or
 	// Can wait.
 	parts := []part{{placement: own, last: r.last}}
-	if i := leadingStep(own.Section, steps); i >= 0 {
+	i := leadingStep(own.Section, steps)
+	if i < 0 && finished && own.Section == assistantwire.TodoListSectionTodo {
+		i = slices.IndexFunc(steps, finishedWork)
+	}
+	if i >= 0 {
 		parts[0] = steps[i]
 	}
 	lead := parts[0]
@@ -876,7 +1029,7 @@ func withArg(l *assistantwire.TodoLine, name, value string) *assistantwire.TodoL
 
 // leadingStep is the index of the step that leads its parent's row: the first in the most urgent of stepOrder's
 // sections (the oldest step on a tie), when that is ahead of the parent's own section; -1 when none is.
-func leadingStep(own string, steps []part) int {
+func leadingStep(own assistantwire.TodoListSection, steps []part) int {
 	lead, best := -1, len(stepOrder)
 	for i, s := range steps {
 		if k := slices.Index(stepOrder, s.Section); k >= 0 && k < best {
@@ -893,8 +1046,16 @@ func leadingStep(own string, steps []part) int {
 	return lead
 }
 
+// finishedWork: a step whose finished work is still to look at, as its stored state reads it (Just finished, on the
+// board's pending review; canonicalStepRollup's rank 2). A step with no stored state never reads so, so the legacy
+// rollup of legacy rows is unchanged.
+func finishedWork(s part) bool {
+	return s.Section == assistantwire.TodoListSectionJustFinished &&
+		s.boardSection == string(assistantwire.TodoBoardSectionKeyPendingReview)
+}
+
 // holdsAsks: a section whose rows list asks.
-func holdsAsks(section string) bool {
+func holdsAsks(section assistantwire.TodoListSection) bool {
 	return section == assistantwire.TodoListSectionNeedsYou || section == assistantwire.TodoListSectionCanWait
 }
 
@@ -908,7 +1069,7 @@ func latestOf(parts []part) time.Time {
 }
 
 // sectionIndex is the section's place in the list's order; an unknown section goes last.
-func sectionIndex(section string) int {
+func sectionIndex(section assistantwire.TodoListSection) int {
 	if i := slices.Index(assistantwire.TodoListSections, section); i >= 0 {
 		return i
 	}
@@ -931,6 +1092,26 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 	return time.Time{}
 }
 
+// NextReadBoundary also includes time changes that affect wait details without changing the summary, and the start
+// of a due day, when the board's due buckets move the to-do from later into today (DueMoments).
+func NextReadBoundary(facts *Facts, now time.Time) time.Time {
+	var next time.Time
+	if supervision := facts.Supervision; supervision != nil {
+		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
+			next = parked.FollowUpAt
+		}
+	}
+	if _, day, _, ok := DueMoments(facts); ok && day.After(now) && (next.IsZero() || day.Before(next)) {
+		next = day
+	}
+	for _, at := range moments(facts, now) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	return next
+}
+
 // moments are the ends after now of every window the rules read for f and its steps: a failed start's 48 hours,
 // closed or seen work's 24 hours, a PR's freshness, a usage limit's reset and grace, a scheduled retry's wake and
 // grace, Someday's return, and the 48 hours to the Inactive mark or the end of a due day.
@@ -941,7 +1122,8 @@ func moments(f *Facts, now time.Time) []time.Time {
 			out = append(out, t)
 		}
 	}
-	if rn, since, ok := read(f, now).stoppedTurn(); ok && rn.reportStatus() != proto.CloseoutDone && !since.IsZero() {
+	if rn, since, ok := read(f, now).stoppedTurn(); ok && rn.kind != runWaits && !rn.s.Work.Deferred &&
+		rn.reportStatus() != proto.CloseoutDone && !since.IsZero() {
 		add(since.Add(stoppedFollowupAfter).Add(time.Nanosecond))
 	}
 	add(f.UpdatedAt.Add(failedStartFor))
@@ -964,7 +1146,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		if reset := usageLimitReset(s); reset != nil {
 			add(reset.Add(usageLimitGrace))
 		}
-		if w := s.Work; w != nil && w.On == proto.WaitTransient && w.WakeAt != nil {
+		if w := s.Work; w != nil && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			add(w.WakeAt.Add(retryGrace))
 		}
 	}
@@ -972,36 +1154,25 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(*u)
 		add(u.Add(inactiveAfter))
 	}
+	add(f.DecisionLaterUntil)
 	add(lastActivity(f, now).Add(inactiveAfter))
 	if due, ok := dueEnd(f); ok {
 		add(due)
 	}
-	if f.TodosV2 {
-		if reviewState(f) == reviewPending {
-			if since := pendingReviewSince(f); !since.IsZero() {
-				if d, ok := pendingReviewSLADuration(f); ok {
-					add(since.Add(d))
-				}
-			}
-		}
-		if a := openAsk(f); a != nil && canWaitDecision(a) && !a.AskedAt.IsZero() {
-			if d, ok := canWaitSLADuration(f); ok {
-				add(a.AskedAt.Add(d))
+	if reviewState(f) == reviewPending {
+		if since := pendingReviewSince(f); !since.IsZero() {
+			if duration, ok := pendingReviewSLADuration(f); ok {
+				add(since.Add(duration))
 			}
 		}
 	}
-	for i := range f.Steps {
-		if f.TodosV2 {
-			cp := f.Steps[i]
-			cp.TodosV2 = true
-			cp.PendingReviewSLAHours = f.PendingReviewSLAHours
-			cp.PendingReviewSLADisabled = f.PendingReviewSLADisabled
-			cp.CanWaitSLAHours = f.CanWaitSLAHours
-			cp.CanWaitSLADisabled = f.CanWaitSLADisabled
-			out = append(out, moments(&cp, now)...)
-		} else {
-			out = append(out, moments(&f.Steps[i], now)...)
+	if ask := openAsk(f); ask != nil && canWaitDecision(ask) {
+		if duration, ok := canWaitSLADuration(f); ok {
+			add(ask.AskedAt.Add(duration))
 		}
+	}
+	for i := range f.Steps {
+		out = append(out, moments(f.stepWithSLA(i), now)...)
 	}
 	return out
 }

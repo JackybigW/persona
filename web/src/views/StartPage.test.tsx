@@ -2,7 +2,7 @@
 // The start page in the drawn app (#9071): the sidebar gives way to the main chat when the page this load opened on is
 // not there once the hub has said which pages there are, and Settings › General › Start page lists the pages, saves a
 // choice to the hub and says why a chosen page does not open.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../ui/atoms", async (original) => ({ ...(await original<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 import { toast } from "../ui/atoms";
 import { ApiError, errorText } from "../lib/api";
@@ -36,6 +36,7 @@ const TODAY = "p:example-today/today";
 const todayPlace = { extension: "example-today", extension_name: "Example Today", id: "today", title: "Today", placement: "nav_page", icon: "calendar" };
 const otherPlace = { extension: "example-notes", extension_name: "Notes", id: "notes", title: "Notes", placement: "nav_page" };
 let places: unknown[];
+let placesByManager: Record<string, unknown[] | (() => Promise<unknown[]>)> | null;
 let navigation: { start?: string } | "missing";
 let puts: unknown[];
 let starredIndex: Promise<number> | undefined;
@@ -49,6 +50,7 @@ beforeEach(() => {
   localStorage.setItem("persona.starredMessages", "1"); // Starred is off until switched on in Settings
   history.replaceState(null, "", "/");
   places = [todayPlace, otherPlace];
+  placesByManager = null;
   navigation = {};
   puts = [];
   starredIndex = undefined;
@@ -61,7 +63,24 @@ beforeEach(() => {
         const status = starredIndex ? await starredIndex : 404;
         return Response.json(status === 200 ? { refs: [], can_write: true } : { error: "starred index unavailable" }, { status });
       }
-      if (url.pathname === "/api/v1/extensions/-/ui") return Response.json({ ui: places });
+      if (url.pathname === "/api/v1/managers" && placesByManager) {
+        return Response.json({
+          default: "assistant",
+          managers: [
+            { id: "assistant", name: "Home", online: true, builtin: true },
+            { id: "work", name: "Work", online: true },
+          ],
+        });
+      }
+      if (url.pathname === "/api/v1/extensions/-/ui") {
+        if (placesByManager) {
+          const manager = new Headers(init?.headers).get("X-Persona-Manager") ?? "assistant";
+          const entry = placesByManager[manager] ?? [];
+          const list = typeof entry === "function" ? await entry() : entry;
+          return Response.json({ ui: list });
+        }
+        return Response.json({ ui: places });
+      }
       if (url.pathname === "/api/v1/navigation") {
         if (navigation === "missing") return Response.json({ error: "not found" }, { status: 404 });
         if (init?.method === "PUT") {
@@ -84,8 +103,6 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-// Each test imports the sidebar (or the settings group) afresh (resetModules): cold, under a full parallel run, the first
-// took more than vitest's 5 s, so the describes allow 30 s, as SidebarCollapse.test.tsx does.
 /** A fresh load with `stored` as this browser's copy: opened as the app opens, then `ui` drawn and the hub's hello. */
 async function open(stored: string | undefined, ui: "sidebar" | "settings", features = ["extensions", "extension_ui_slots"]) {
   if (stored !== undefined) localStorage.setItem("persona.startPage", stored);
@@ -118,7 +135,21 @@ async function open(stored: string | undefined, ui: "sidebar" | "settings", feat
   return { act, page, router, store, hello, flush };
 }
 
-describe("opening on a page that is not there", { timeout: 30_000 }, () => {
+// Cold-transform the i18n/StartPage/Sidebar graph outside the per-test 5s budget (docs/lessons/testing.md); each test still resets modules and re-imports.
+beforeAll(async () => {
+  await Promise.all([
+    import("../i18n"),
+    import("react"),
+    import("react-dom/client"),
+    import("../lib/start-page"),
+    import("../lib/store"),
+    import("../lib/router"),
+    import("./Sidebar"),
+    import("./settings/StartPage"),
+  ]);
+}, 60_000);
+
+describe("opening on a page that is not there", () => {
   it("gives way to the main chat once the hub lists the extension pages without it", async () => {
     places = [otherPlace];
     const { hello } = await open(TODAY, "sidebar");
@@ -174,9 +205,38 @@ describe("opening on a page that is not there", { timeout: 30_000 }, () => {
     await hello();
     expect(location.pathname).toBe("/routines");
   });
+
+  it("waits for the selected assistant's extension slots instead of deciding from the default assistant", async () => {
+    let releaseWork!: (list: unknown[]) => void;
+    const workPending = new Promise<unknown[]>((resolve) => { releaseWork = resolve; });
+    placesByManager = {
+      assistant: [todayPlace],
+      work: () => workPending,
+    };
+    localStorage.setItem("persona.currentManager", "work");
+    const { hello, flush } = await open(TODAY, "sidebar");
+    await hello();
+    // While work's slot read is still in flight, stay on the extension start page.
+    expect(location.pathname).toBe("/extension/example-today/today");
+    // Once work answers without Today (even though default assistant has it), fall back to main chat.
+    releaseWork([otherPlace]);
+    await flush();
+    expect(location.pathname).toBe("/");
+  });
+
+  it("stays on an extension start page when the selected assistant has it even if default does not", async () => {
+    placesByManager = {
+      assistant: [otherPlace],
+      work: [todayPlace],
+    };
+    localStorage.setItem("persona.currentManager", "work");
+    const { hello } = await open(TODAY, "sidebar");
+    await hello();
+    expect(location.pathname).toBe("/extension/example-today/today");
+  });
 });
 
-describe("Settings › General › Start page", { timeout: 30_000 }, () => {
+describe("Settings › General › Start page", () => {
   const select = () => host.querySelector<HTMLSelectElement>("select")!;
   const options = () => [...select().options].map((o) => ({ value: o.value, text: o.textContent, disabled: o.disabled }));
 
@@ -189,7 +249,7 @@ describe("Settings › General › Start page", { timeout: 30_000 }, () => {
     expect(list.map((o) => o.value)).toContain("home");
     expect(list.map((o) => o.value)).not.toContain("settings");
     expect(list.find((o) => o.value === TODAY)?.text).toBe("Today · Example Today");
-    expect(host.textContent).toContain("你的所有设备都会跟着变。");
+    expect(host.textContent).toContain("将在你的所有设备间同步。");
   });
 
   it("saves a choice to the hub", async () => {
@@ -225,14 +285,14 @@ describe("Settings › General › Start page", { timeout: 30_000 }, () => {
     const { hello } = await open("p:gone/page", "settings");
     await hello();
     expect(select().value).toBe("p:gone/page");
-    expect(options().at(-1)).toEqual({ value: "p:gone/page", text: "现在用不了的页面", disabled: true });
-    expect(host.textContent).toContain("选的页面现在用不了，在它回来之前，Persona 打开时显示主对话。");
+    expect(options().at(-1)).toEqual({ value: "p:gone/page", text: "当前不可用的页面", disabled: true });
+    expect(host.textContent).toContain("你选择的页面当前不可用，在其恢复前，Persona 将默认打开主对话。");
   });
 
   it("says the choice stays in this browser on a hub without the route", async () => {
     navigation = "missing";
     const { hello } = await open(undefined, "settings");
     await hello();
-    expect(host.textContent).toContain("只存在这个浏览器里");
+    expect(host.textContent).toContain("仅保存在当前浏览器；此 Persona 服务器暂不支持跨设备同步。");
   });
 });

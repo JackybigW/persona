@@ -1,21 +1,52 @@
-Ask the user one or more multiple-choice questions on their iPhone (a card in this conversation plus a push notification) and wait for the answers. Use it to confirm anything risky (sending messages / email for them, deleting, changing live systems) or to let them pick between options. AskUserQuestion does not work here; use this. They can also type a free-form answer. Waits up to 2 hours; if the user writes in this conversation instead of picking an option, the question is withdrawn and the tool returns at once, with their message following. If nobody answers in time, the question becomes a to-do that waits for the user's call (in their to-do list and the next briefing), and their answer comes to this conversation later as a new message. With a deadline (each question then recommends one of its options): if nobody answers by it and you marked it reversible, the recommended options are taken by default and recorded on the question's to-do; one that cannot be undone is only reminded again and keeps waiting. With wait false the card goes up the same way but the call returns at once: end the turn without guessing the answer; it comes later as a new message quoting the question and the answer (or saying the card was closed unanswered, or expired and became a to-do). Use wait false only where your instructions say to; a confirmation this same turn needs (approving a message before it is sent) keeps the default. A waiting call holds this turn, so anything else sent to this conversation waits behind it: once such a message waits and the question has been up for a couple of minutes, the call returns without the answer and the card stays up as with wait false; end the turn then.{{template "shared/mcp_language" .}}
+{{if .Sota}}Multiple-choice only. internal=execution; owner needs why_owner/owner_action (+prior_decision, new_context, recommend for decisions). No secrets/inferred consent. Await receipt; end turn if wait=false. Never default external/spending/personal/irreversible actions. Acceptance/visual checks: task_review(needs_user)+visual_evidence+todo_id (output checks refused).{{else}}Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
   "type": "object",
   "required": ["questions"],
   "properties": {
+    "todo_id": {
+      "type": "string"
+    },
+    "decision_scope": {
+      "type": "string",
+      "enum": ["internal", "owner"]
+    },
+    "why_owner": {
+      "type": "string",
+      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
+      "description": "Owner reason"
+    },
+    "owner_action": {
+      "type": "string",
+      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"],
+      "description": "Owner action; no credentials"
+    },
+    "prior_decision": {
+      "type": "string",
+      "description": "Prior stance/date or none"
+    },
+    "new_context": {
+      "type": "string",
+      "description": "Change or gap since prior decision"
+    },
     "wait": {
       "type": "boolean",
-      "description": "default true: hold this turn until the user answers. false: put the card up and return at once; the answer arrives later as a new message in this conversation"
+      "description": "false: return now"
     },
     "deadline": {
       "type": "string",
-      "description": "optional: until when the questions wait, a duration (\"30m\", \"4h\") or an RFC 3339 time, 1 minute to 30 days ahead; needs reversible and a recommend on every question"
+      "description": "{{if .Sota}}Delay/RFC3339{{else}}1m–30d duration/RFC3339; needs reversible+recommend{{end}}"
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether going ahead with the recommended options can be undone later. false for deleting, sending anything to other people, spending money or changing production: those are never taken by default"
+      "description": "{{if .Sota}}true for defaults; false for external/delete/spend/prod{{else}}true allows default; false for delete/external/spend/prod{{end}}"
+    },
+    "context_view": {
+      "type": "object",
+      "description": "{{if .Sota}}Read-only view + fallback{{else}}Read-only view ≤32 KiB + text fallback; no HTML/inputs{{end}}",
+      "required": ["fallback"],
+      "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
     "questions": {
       "type": "array",
@@ -26,18 +57,28 @@ Ask the user one or more multiple-choice questions on their iPhone (a card in th
         "required": ["question", "options"],
         "properties": {
           "question": {
-            "type": "string"
+            "type": "string",
+            "description": "{{if eq .Lang "ja"}}1〜2文の見出し（回答キー）{{else if eq .Lang "en"}}1–2 sentence headline (answer key){{else}}1–2句标题（答案键）{{end}}"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "{{if eq .Lang "ja"}}複数行の下書き・理由（UTF-8≤16KiB、NUL不可）{{else if eq .Lang "en"}}Multiline draft/rationale (≤16 KiB UTF-8, no NUL){{else}}多行草稿/理由（UTF-8≤16KiB，禁NUL）{{end}}"
+          },
+          "body_format": {
+            "type": "string",
+            "description": "{{if eq .Lang "ja"}}markdown 装飾、他は純テキスト{{else if eq .Lang "en"}}markdown formats; else plain text{{else}}markdown 排版，其余纯文本{{end}}"
           },
           "header": {
             "type": "string",
-            "description": "short label, ≤12 chars"
+            "description": "≤12 chars"
           },
           "multiSelect": {
             "type": "boolean"
           },
           "recommend": {
             "type": "string",
-            "description": "the label of the option you recommend; required with deadline"
+            "description": "Option label"
           },
           "options": {
             "type": "array",
@@ -52,6 +93,10 @@ Ask the user one or more multiple-choice questions on their iPhone (a card in th
                 },
                 "description": {
                   "type": "string"
+                },
+                "grants_execute": {
+                  "type": "boolean",
+                  "description": "{{if .Sota}}true only on explicit owner choice to continue a read-only task writably; never spending/outward/irreversible{{else}}true only on explicit owner choice for read-only task writable continuation (records strict continuation-gate execute grant; spending/personal unlock/outward/irreversible still need Start/approval){{end}}"
                 }
               }
             }

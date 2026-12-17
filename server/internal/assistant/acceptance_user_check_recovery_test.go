@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -11,7 +13,7 @@ import (
 )
 
 type userCheckPassStore struct {
-	*db.DB
+	DB               *db.DB
 	closeCalls       atomic.Int32
 	ledgerWrites     atomic.Int32
 	acceptanceWrites atomic.Int32
@@ -61,6 +63,7 @@ func TestUserCheckRecoversMissingPassAsk(t *testing.T) {
 }
 
 func TestUserCheckReopenRollsBackWithLedgerFailure(t *testing.T) {
+	freshDatabases(t) // adds a trigger that refuses a write
 	for _, path := range []string{"edit", "reopen"} {
 		t.Run(path, func(t *testing.T) {
 			ctx := t.Context()
@@ -207,9 +210,9 @@ func TestUserCheckPassWaitsForItsOwnRound(t *testing.T) {
 	}
 }
 
-func (d *userCheckPassStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, guard func() error) (*db.TodoRow, bool, error) {
+func (d *userCheckPassStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, at time.Time, ledger *db.TodoSupervisionRow, notice *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
 	d.closeCalls.Add(1)
-	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, guard)
+	return d.DB.ReviewTodo(ctx, id, reason, accepted, at, ledger, notice, expected, guard)
 }
 
 func (d *userCheckPassStore) PutTodoSupervision(ctx context.Context, row db.TodoSupervisionRow) error {
@@ -248,7 +251,7 @@ func TestUserCheckRecoversEveryPersistedPassStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &userCheckPassStore{DB: todoTestDB(t)}
-			s, f, todo := acceptedForUserCheckOn(t, store)
+			s, f, todo := acceptedForUserCheckOn(t, overrideDB(store.DB, store))
 			s.accept.mu.Lock()
 			s.accept.asks[todo.ID].AcceptedAt = time.Now().UTC()
 			err := s.saveAcceptErrLocked(ctx)
@@ -280,13 +283,13 @@ func TestUserCheckRecoversEveryPersistedPassStep(t *testing.T) {
 			store.acceptanceWrites.Store(0)
 			store.stageWrites.Store(0)
 
-			restarted := newServiceOn(t, f, store)
+			restarted := newServiceOn(t, f, overrideDB(store.DB, store))
 			restarted.verifySupervisedAsks(ctx)
 			restarted.verifySupervisedAsks(ctx)
 			if got := todoNow(restarted, todo.ID); got.DoneAt == nil || got.Supervision.State != reviewAccepted || !got.stageVerified {
 				t.Fatalf("persisted Pass not fully recovered: done=%v ledger=%q stage=%q verified=%v", got.DoneAt, got.Supervision.State, got.Stage, got.stageVerified)
 			}
-			row, err := store.GetTodo(ctx, todo.ID)
+			row, err := store.DB.GetTodo(ctx, todo.ID)
 			if err != nil || row.DoneAt == nil || row.DoneBy != db.DoneByReview {
 				t.Fatalf("completion not durable: %+v, %v", row, err)
 			}
@@ -324,7 +327,7 @@ func TestUserCheckRecoversEveryPersistedPassStep(t *testing.T) {
 			if result, err := restarted.acceptTry(ctx, todo.ID, ""); err != nil || result.taken {
 				t.Fatalf("completed Pass taken twice: %+v, %v", result, err)
 			}
-			again := newServiceOn(t, f, store)
+			again := newServiceOn(t, f, overrideDB(store.DB, store))
 			again.verifySupervisedAsks(ctx)
 			if got := todoNow(again, todo.ID); got.Supervision.State != reviewAccepted || got.Stage != "verify" || !got.stageVerified {
 				t.Fatalf("recovered verification was not durable: %+v", got)
@@ -341,7 +344,7 @@ func TestUserCheckRetriesFailedPassLedgerBeforeVerification(t *testing.T) {
 	needsLarkLayer(t)
 	ctx := context.Background()
 	store := &userCheckPassStore{DB: todoTestDB(t)}
-	s, f, todo := acceptedForUserCheckOn(t, store)
+	s, f, todo := acceptedForUserCheckOn(t, overrideDB(store.DB, store))
 	updated := updatedCards(f)
 	store.failLedger.Store(true)
 	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, errAcceptStore) {
@@ -358,7 +361,7 @@ func TestUserCheckRetriesFailedPassLedgerBeforeVerification(t *testing.T) {
 	store.closeCalls.Store(0)
 	store.acceptanceWrites.Store(0)
 	store.stageWrites.Store(0)
-	restarted := newServiceOn(t, f, store)
+	restarted := newServiceOn(t, f, overrideDB(store.DB, store))
 	restarted.verifySupervisedAsks(ctx)
 	if got := todoNow(restarted, todo.ID); got.Supervision.State != reviewUserCheck || got.stageVerified {
 		t.Fatalf("failed restart skipped the pending ledger write: %+v", got)

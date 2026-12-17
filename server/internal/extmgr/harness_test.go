@@ -18,8 +18,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -32,6 +35,17 @@ import (
 
 // newTestManager is a Manager on a short temporary data directory with a fake hub.
 func newTestManager(t *testing.T) *Manager {
+	t.Helper()
+	off := modapi.OptInModules()
+	for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if program.EnabledByDefault {
+			off = append(off, program.Module)
+		}
+	}
+	return newTestManagerWithModules(t, moduleswitch.Off(off...))
+}
+
+func newTestManagerWithModules(t *testing.T, modules moduleswitch.Set) *Manager {
 	t.Helper()
 	dir := shortTempDir(t)
 	cfg := &Config{Listen: ":18660", Token: "test-master-token-" + randomHex(4), PublicURL: "http://hub.example:18660", dir: dir}
@@ -51,7 +65,7 @@ func newTestManager(t *testing.T) *Manager {
 		over = true
 		logMu.Unlock()
 	})
-	h := New(Options{Dir: dir, Config: cfg, Hub: th, Logf: logf})
+	h := New(Options{Dir: dir, Config: cfg, Hub: th, Logf: logf, Modules: modules})
 	h.logger = log.New(io.Discard, "", 0)
 	h.version = "test"
 	th.h = h
@@ -68,6 +82,9 @@ func newTestManager(t *testing.T) *Manager {
 	}
 	h.apiMux = http.NewServeMux()
 	close(h.started)
+	// No lark-cli probe in the background (lark_docs.go): the machine's lark-cli is not the test's; a test that wants
+	// one asks (probeLarkDocs).
+	h.larkDocs.at = time.Now()
 	tm := &testModels{launchers: map[string][2]string{}}
 	tm.usable.Store(true)
 	testModelsOf.Store(h, tm)
@@ -103,6 +120,8 @@ func (tm *testModels) launcher(name, base, key string) {
 func (tm *testModels) answer(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 	var out any
 	switch method {
+	case assistantwire.MethodOutboundPrivacy:
+		out = assistantwire.OutboundPrivacyResult{Clear: true}
 	case assistantwire.MethodModelsUsable:
 		out = map[string]any{"usable": tm.usable.Load()}
 	case assistantwire.MethodModelsLauncherHTTP:
@@ -374,8 +393,14 @@ func (h *Manager) routes() http.Handler {
 				set(extwire.HeaderPaired, "1")
 			}
 		}
+		set(extwire.HeaderHub, "owner-hub")
 		set(extwire.HeaderLang, string(i18n.FromRequest(r).Or(h.userLang())))
 		set(extwire.HeaderRemote, remoteIP(r).String())
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/-/auth/loopback") && remoteIP(r).IsLoopback() && r.TLS == nil {
+			if origin, ok := extwire.LoopbackOriginFromHost(r.Host); ok {
+				set(extwire.HeaderLoopbackOrigin, origin)
+			}
+		}
 		r.Header.Del("Authorization") // the hub's credentials stay with the hub (relayToManager)
 		r.Header.Del("Cookie")
 		q := r.URL.Query()
@@ -450,6 +475,24 @@ func (s *memStore) PutSetting(_ context.Context, key string, v any) error {
 	}
 	s.settings[key] = raw
 	return nil
+}
+
+func (s *memStore) UpdateSetting(_ context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.settings[key]
+	next, err := edit(current)
+	switch {
+	case err != nil:
+		return nil, err
+	case next == nil:
+		return current, nil
+	}
+	if s.settings == nil {
+		s.settings = map[string]json.RawMessage{}
+	}
+	s.settings[key] = next
+	return next, nil
 }
 
 // fakeAssistant is the assistant in the manager's process, for the tests that need one: what it was asked (method →

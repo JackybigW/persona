@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -45,7 +46,10 @@ type Plan struct {
 	// the proxy's, ProxySocket).
 	Pkg, Data, Run string
 	// Tools are its command-line programs (manifest.tools), read-only; "" when it has none.
-	Tools       string
+	Tools string
+	// Grants (macOS) are the extra paths the owner let it read and the helpers it may run (ResolveGrant, #31778);
+	// none for every extension the owner granted nothing.
+	Grants      []GrantedPath
 	ProxySocket string
 	// ProxyURL (macOS) is the hub's proxy on loopback with the extension's credential; its port is the only one the
 	// profile lets the program reach (Darwin).
@@ -54,6 +58,9 @@ type Plan struct {
 	Self string
 	// MemoryMB and CPUPercent cap it (Linux, with a systemd user scope).
 	MemoryMB, CPUPercent int
+	// OOMScoreAdj raises Linux /proc/self/oom_score_adj before bwrap starts (0: unset, 1..1000: positive eviction priority).
+	// Applied prior to bwrap so the child inherits it across bwrap's read-only /proc bind mount.
+	OOMScoreAdj int
 	// Scope: wrap it in systemd-run --user --scope for the caps.
 	Scope bool
 	// Env is the hub's environment, for what systemd-run needs to reach the user's manager.
@@ -267,7 +274,7 @@ func bwrapNamespaces() []string {
 func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 	args := []string{"--die-with-parent"}
 	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
+	for _, d := range sandboxSystemDirs() {
 		args = append(args, "--ro-bind-try", d, d)
 	}
 	args = append(args,
@@ -290,6 +297,57 @@ func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 // certificates, time zones) a program needs; never the user's home.
 var systemDirs = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix/store"}
 
+// boundSystemDirs is the part of systemDirs a Linux sandbox binds on the machine whose root directory is root ("/"
+// outside tests), and the entries it leaves out, each as "<entry> -> <real path>". bwrap follows a symlinked source, so
+// an entry that is a link brings its whole target in under the system name: with /opt -> /data on a data disk that also
+// holds home directories, a sandbox could read them at /opt/home/<user> (#31217). So an entry is bound when it is not
+// a link (or is missing: --ro-bind-try skips it), or when its real path is, or is inside, a system directory, as
+// merged-usr's /bin -> usr/bin is. Any other link is left out, and so is a dangling one (there is nothing to bind).
+func boundSystemDirs(root string) (bound, skipped []string) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+	for _, d := range systemDirs {
+		p := filepath.Join(root, d)
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			bound = append(bound, d)
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realRoot, real)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			skipped = append(skipped, d+" -> "+real)
+			continue
+		}
+		if in := filepath.Join("/", rel); slices.ContainsFunc(systemDirs, func(s string) bool { return in == s || strings.HasPrefix(in, s+"/") }) {
+			bound = append(bound, d)
+		} else {
+			skipped = append(skipped, d+" -> "+in)
+		}
+	}
+	return bound, skipped
+}
+
+// loggedSystemDirSkips holds the skips sandboxSystemDirs has logged, so each is logged once per run.
+var loggedSystemDirSkips sync.Map
+
+// sandboxSystemDirs is boundSystemDirs on this machine; the first time a link is left out it says so in the log, so the
+// owner can see why a program under it is missing in the sandbox.
+func sandboxSystemDirs() []string {
+	bound, skipped := boundSystemDirs("/")
+	for _, s := range skipped {
+		if _, seen := loggedSystemDirSkips.LoadOrStore(s, true); !seen {
+			log.Printf("extension sandbox: not binding %s: a symlinked system directory whose target is not a system directory "+
+				"(it could hold home directories), so programs under it are unavailable to extensions", s)
+		}
+	}
+	return bound
+}
+
 // Linux is the command line that runs plan in bubblewrap (in a systemd scope with plan.Scope), and the environment it
 // adds. The program sees HTTP(S)_PROXY on its loopback (RunCommand carries it to plan.ProxySocket), HOME its data.
 func Linux(bwrap string, plan Plan) (string, []string, []string) {
@@ -298,7 +356,11 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 		launch = append(launch, "--development-limits")
 		launch = append(launch, plan.Development.args()...)
 	}
-	launch = append(launch, "--", plan.Command)
+	command := plan.Command
+	if command == plan.Self && !plan.Strict {
+		command = SelfPath
+	}
+	launch = append(launch, "--", command)
 	args := append(linuxSetup(plan), append([]string{"--"}, launch...)...)
 	args = append(args, plan.Args...)
 	proxy := "http://127.0.0.1:" + strconv.Itoa(ProxyPort)
@@ -306,13 +368,21 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	if plan.Strict {
 		env = ProxyEnv("")
 	} // the adapter explicitly addresses the fixed-identity broker
+	adj := ClampOOMScoreAdj(plan.OOMScoreAdj)
 	if !plan.Scope {
+		if adj > 0 && plan.Self != "" {
+			wrap := append([]string{RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--", bwrap}, args...)
+			return plan.Self, wrap, env
+		}
 		return bwrap, args, env
 	}
 	unit := fmt.Sprintf("persona-ext-%s-%d", plan.ID, time.Now().UnixNano())
 	launcher := []string{bwrap}
 	if plan.Strict {
 		launcher = []string{plan.Self, RunCommand, "--resource-check", strconv.Itoa(plan.MemoryMB), strconv.Itoa(plan.CPUPercent), unit + ".scope", "--", bwrap}
+	}
+	if adj > 0 && plan.Self != "" {
+		launcher = append([]string{plan.Self, RunCommand, "--oom-score-adj", strconv.Itoa(adj), "--"}, launcher...)
 	}
 	scope := []string{"--user", "--scope", "--quiet", "--collect", "--unit", unit,
 		"-p", "MemoryMax=" + strconv.Itoa(plan.MemoryMB) + "M", "-p", "MemorySwapMax=0",
@@ -324,6 +394,17 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 		}
 	}
 	return "systemd-run", append(scope, args...), env
+}
+
+// systemMounts are the namespaces and mounts every (not strict) Linux start makes before its own directories: the
+// system directories read-only, procfs, devices, and an empty /tmp and /run. ToolCheckArgs runs a machine's program
+// under the same ones before the hub reuses it (#31218).
+func systemMounts() []string {
+	args := bwrapNamespaces()
+	for _, d := range sandboxSystemDirs() {
+		args = append(args, "--ro-bind-try", d, d)
+	}
+	return append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run")
 }
 
 // linuxSetup is bwrap's options for plan, everything before the program: Linux runs the program after them, probe
@@ -343,12 +424,13 @@ func linuxSetup(plan Plan) []string {
 		}
 		return append(args, "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "XDG_RUNTIME_DIR", "--remount-ro", "/", "--chdir", "/tmp")
 	}
-	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
-		args = append(args, "--ro-bind-try", d, d)
+	args = append(args, systemMounts()...)
+	workDir := plan.Data
+	if plan.Pkg != "" {
+		args = append(args, "--ro-bind", plan.Pkg, plan.Pkg)
+		workDir = plan.Pkg
 	}
-	args = append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
-		"--ro-bind", plan.Pkg, plan.Pkg,
+	args = append(args,
 		"--bind", plan.Data, plan.Data,
 		"--bind", plan.Run, plan.Run,
 		"--ro-bind", plan.Self, SelfPath,
@@ -362,7 +444,7 @@ func linuxSetup(plan Plan) []string {
 		// The sandbox's own root (the directories made for the mounts) read-only too: only its data, run and /tmp take
 		// writes.
 		"--remount-ro", "/",
-		"--chdir", plan.Pkg)
+		"--chdir", workDir)
 	return args
 }
 
@@ -389,7 +471,7 @@ func toolsRule(tools string, real func(string) string) string {
 
 // Darwin is the command line that runs plan under sandbox-exec, and the environment it adds: no network but the hub's
 // proxy on loopback, no writing but its data and run directories, no reading the home directory but its package,
-// data and run directories.
+// data and run directories, and the paths the owner granted it (plan.Grants, read-only).
 func Darwin(plan Plan) (string, []string, []string) {
 	home, _ := os.UserHomeDir()
 	real := func(p string) string {
@@ -410,7 +492,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 	// directory, so without these every such path fails (execvp: Operation not permitted). Each link is allowed on
 	// its own (literal): reading it gives only where it points, and what is behind it is checked by its real path.
 	var links []string
-	for _, p := range []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools} {
+	paths := []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools}
+	for _, g := range plan.Grants {
+		paths = append(paths, g.path)
+	}
+	for _, p := range paths {
 		if p == "" {
 			continue
 		}
@@ -428,7 +514,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 		}
 		linkRule = "(allow file-read* " + strings.Join(lits, " ") + ")"
 	}
-	profile := strings.Join([]string{
+	programRead := `(literal ` + q(real(plan.Command)) + `)`
+	if plan.Pkg != "" {
+		programRead = `(subpath ` + q(real(plan.Pkg)) + `)`
+	}
+	rules := []string{
 		"(version 1)",
 		"(allow default)",
 		"(deny network-outbound)",
@@ -437,10 +527,13 @@ func Darwin(plan Plan) (string, []string, []string) {
 		"(deny file-write*)",
 		`(allow file-write* (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `) (subpath "/dev"))`,
 		`(deny file-read* (subpath ` + q(real(home)) + `))`,
-		`(allow file-read* (subpath ` + q(real(plan.Pkg)) + `) (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
+		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
 		linkRule,
-	}, "\n")
+	}
+	// The owner's grants come last and only allow reading (and running a granted helper): the network and write
+	// denials above stay whole.
+	profile := strings.Join(append(rules, grantRules(plan.Grants)...), "\n")
 	args := append([]string{"-p", profile, plan.Command}, plan.Args...)
 	env := append(ProxyEnv(plan.ProxyURL), "HOME="+plan.Data, "TMPDIR="+tmp)
 	return "/usr/bin/sandbox-exec", args, env
@@ -492,9 +585,14 @@ func linksOn(p string) []string {
 	return links
 }
 
+var verifyResources = VerifyResources
+
 // Run is RunCommand: carry the sandbox's loopback port to the proxy's socket, run the program with this process's
 // stdin, stdout and stderr, pass on the signals the hub sends, and exit as it does.
 func Run(args []string, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "--oom-score-adj" {
+		return runOOMScoreAdjExec(args[1:], stderr)
+	}
 	if len(args) > 0 && args[0] == "--development-exec" {
 		return runDevelopmentExec(args[1:], stderr)
 	}
@@ -507,17 +605,11 @@ func Run(args []string, stderr io.Writer) int {
 		if mErr != nil || cErr != nil {
 			return 2
 		}
-		if err := VerifyResources(memory, cpu, args[3]); err != nil {
+		if err := verifyResources(memory, cpu, args[3]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		cmd := exec.Command(args[5], args[6:]...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
+		return runSupervised(args[5], args[6:], stderr, stderr)
 	}
 	var sock, listen string
 	var dev []string
@@ -558,20 +650,38 @@ func Run(args []string, stderr io.Writer) int {
 	if dev != nil {
 		return runDevelopmentChild(append(dev, args...), SelfPath, stderr)
 	}
-	cmd := exec.Command(args[1], args[2:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(stderr, "sandbox: %v\n", err)
-		return 127
-	}
+	return runSupervised(args[1], args[2:], os.Stderr, stderr)
+}
+
+func runSupervised(name string, args []string, childStderr, errOut io.Writer) int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	cmd := exec.Command(name, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, childStderr
+	if err := cmd.Start(); err != nil {
+		signal.Stop(sigs)
+		fmt.Fprintf(errOut, "sandbox: %v\n", err)
+		return 127
+	}
+	proc := cmd.Process
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		for s := range sigs {
-			_ = cmd.Process.Signal(s)
+		defer wg.Done()
+		for {
+			select {
+			case s := <-sigs:
+				_ = proc.Signal(s)
+			case <-done:
+				return
+			}
 		}
 	}()
-	err = cmd.Wait()
+	err := cmd.Wait()
+	signal.Stop(sigs)
+	close(done)
+	wg.Wait()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if st, ok := exit.Sys().(syscall.WaitStatus); ok && st.Signaled() {
@@ -580,6 +690,7 @@ func Run(args []string, stderr io.Writer) int {
 		return exit.ExitCode()
 	}
 	if err != nil {
+		fmt.Fprintf(errOut, "sandbox: %v\n", err)
 		return 1
 	}
 	return 0

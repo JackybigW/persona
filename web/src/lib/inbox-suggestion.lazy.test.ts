@@ -17,9 +17,12 @@ describe("inbox-suggestion", () => {
     expect(read("./inbox-suggestion.ts")).not.toMatch(runtimeImport("\\./inbox-events"));
     const eventKeys = startup.filter((key) => key === "lib-inbox-events" || key.startsWith("lib-inbox-events."));
     expect(eventKeys.sort()).toEqual([
+      "lib-inbox-events.agent_continued",
       "lib-inbox-events.agent_started",
       "lib-inbox-events.filed",
       "lib-inbox-events.handed_back",
+      "lib-inbox-events.handed_off",
+      "lib-inbox-events.handoff_unavailable",
       "lib-inbox-events.instructed",
       "lib-inbox-events.rejected",
       "lib-inbox-events.sent",

@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -60,9 +59,9 @@ func TestInteractionStartupKeepsNewAndReclaimedCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	restarting := &DB{pool: pool}
+	restarting := &DB{pool: wrapPool(pool)}
 	kept, cancelled, err := restarting.ExpireStaleInteractions(ctx)
-	if err != nil || called != 1 || len(kept) != 1 || kept[0].ID != "already-resumable" || !slices.Equal(cancelled, []string{"stale"}) {
+	if err != nil || called != 1 || len(kept) != 1 || kept[0].ID != "already-resumable" || len(cancelled) != 1 || cancelled[0].ID != "stale" {
 		t.Fatalf("restart kept=%+v cancelled=%v concurrent updates=%d err=%v", kept, cancelled, called, err)
 	}
 	for _, id := range []string{"already-resumable", "reclaimed", "new-review", "new-question"} {
@@ -74,4 +73,37 @@ func TestInteractionStartupKeepsNewAndReclaimedCards(t *testing.T) {
 	if status, r, err := writer.InteractionOutcome(ctx, "answered"); err != nil || status != "dismissed" || r == nil || !r.Dismiss {
 		t.Fatalf("owner's answer = %q, %+v, %v", status, r, err)
 	}
+}
+
+func TestSkippedCodexQuestionFollowsCallOccurrenceAcrossCardIDs(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Date(2026, 11, 9, 10, 0, 0, 123, time.UTC)
+	ix := proto.Interaction{
+		ID: "cxq_original", MachineID: "computer", SessionID: "session", ToolUseID: "call_example",
+		Agent: "codex", Kind: proto.IxQuestion, ToolName: "request_user_input_async", CreatedAt: at,
+	}
+	check := func(ix proto.Interaction, want bool) {
+		t.Helper()
+		if got, err := d.SkippedCodexQuestion(ctx, ix); err != nil || got != want {
+			t.Fatalf("skip lookup for %+v = %t, %v, want %t", ix, got, err, want)
+		}
+	}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	check(ix, false)
+	if matched, _, err := d.FinishInteractionOccurrence(ctx, ix, "cancelled", &proto.Resolution{Cancel: true}); err != nil || !matched {
+		t.Fatalf("finish skip matched=%t, err=%v", matched, err)
+	}
+	remaining := ix
+	remaining.ID = "cxq_remaining"
+	check(remaining, true)
+	remaining.CreatedAt = at.Add(time.Nanosecond)
+	check(remaining, false)
+	remaining.CreatedAt, remaining.MachineID = at, "other-computer"
+	check(remaining, false)
+	remaining.MachineID, remaining.SessionID = ix.MachineID, "other-session"
+	check(remaining, false)
+	remaining.SessionID, remaining.ToolUseID = ix.SessionID, "other-call"
+	check(remaining, false)
 }

@@ -10,16 +10,20 @@ vi.hoisted(() => {
 });
 import { initI18n, t } from "../i18n";
 import { assistantEntries } from "../lib/assistant-entries";
+import { asBackgroundSupervisorCard } from "../lib/background-supervisor";
 import { directUserWaiting, directWaitingCount } from "../lib/direct-waiting";
 import { resetDirectionNames } from "../lib/direction-names";
 import { getFeedState, type TaskPlan } from "../lib/feed";
 import { resetManagerChoice } from "../lib/manager-choice";
+import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { refresh, refreshTodos, reset } from "../lib/store";
+import { refresh, refreshTodos, reset, useStore } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { OwnerAsk } from "../lib/todo-view-wire";
 import type { Interaction, Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
+import { SidebarRail } from "./SidebarRail";
+import { AssistantActionBar } from "./assistant/Tasks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -46,6 +50,7 @@ const flush = async () => {
 
 beforeEach(async () => {
   localStorage.clear();
+  writeSidebarConversationTreeEnabled(true);
   await initI18n("en");
   history.replaceState(null, "", "/overview");
   host = document.createElement("div");
@@ -67,6 +72,84 @@ afterEach(async () => {
 });
 
 describe("sidebar waiting counts and cross-surface agreement", () => {
+  it.each([
+    { approvalKind: "tool", ownerProposal: false },
+    { approvalKind: "owner-only", ownerProposal: true },
+  ])("shows a background supervisor $approvalKind approval once in Main and clears both counts after approval", async ({ ownerProposal }) => {
+    await initI18n("zh-Hans");
+    const supervisor: Session = { ...conv("bg-sup", "Claude Code"), origin: "task", state: "needs_you", status: "blocked", pending_interactions: 1 };
+    const approval: Interaction = {
+      id: "supervisor-approval", kind: "permission", tool_name: "ATS", machine_id: supervisor.machine_id,
+      session_id: supervisor.session_id, created_at: AT, summary: "Approve the review command", owner_proposal: ownerProposal,
+    };
+    const resolvePath = `/api/v1/interactions/${approval.id}/resolve`;
+    let pending = [approval];
+    const fetchHub = vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "http://hub.example.com").pathname;
+      if (path === "/api/v1/assistant") return Response.json({
+        machine_id: "hub", main: "main", background_supervisor: supervisor.session_id,
+        conversations: [conv("main", "Persona"), supervisor],
+      });
+      if (path === "/api/v1/machines") return Response.json({ machines: [{ id: "hub", name: "Hub", online: true }] });
+      if (path === "/api/v1/sessions") return Response.json({ sessions: [supervisor] });
+      if (path === "/api/v1/todos") return Response.json({ todos: [] });
+      if (path === "/api/v1/interactions") return Response.json({ interactions: pending });
+      if (path === resolvePath && init?.method === "POST") {
+        pending = [];
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchHub);
+
+    function MainActionBar() {
+      const ownAsks = useStore((s) => s.interactions.map((ix) => asBackgroundSupervisorCard(ix, "main", "hub")));
+      return <AssistantActionBar conversation="main" ownAsks={ownAsks} />;
+    }
+    await act(() => refresh());
+    act(() => root.render(<>
+      <Sidebar route={{ name: "persona", sid: "main" }} onSearch={() => {}} onNewAgent={() => {}} />
+      <MainActionBar />
+    </>));
+    await flush();
+
+    const badge = () => host.querySelector("[data-main-waiting]");
+    const needs = host.querySelector<HTMLButtonElement>('[data-assistant-actionbar] [data-tray-entry="needs"]')!;
+    const needsLabel = t("lib-state-labels.needs_you");
+    expect(badge()?.textContent).toBe(t("sidebar.main_chat") + t("sidebar.leader_needs_you", { count: 1 }));
+    expect(needs.textContent).toBe(`${needsLabel}1`);
+
+    await act(async () => needs.click());
+    await flush();
+    const row = '[data-needs-row="agent:hub/bg-sup"]';
+    const folded = host.querySelector<HTMLButtonElement>(`button${row}`)!;
+    expect(folded.textContent).toContain("后台督办");
+    expect(host.querySelector(`[data-own-ask="${approval.id}"]`)).toBeNull();
+    await act(async () => folded.click());
+    await flush();
+
+    const title = host.querySelector<HTMLButtonElement>(`${row} [data-needs-title]`)!;
+    expect(title.textContent).toBe("后台督办");
+    // one way there, not two (#23351): an opened Agent row opens from its title, and has no Open link of its own at
+    // its end the way a task row does
+    expect(host.querySelectorAll(`${row} [data-needs-open-entry]`)).toHaveLength(0);
+    history.replaceState(null, "", "/persona/main");
+    act(() => title.click());
+    expect(location.pathname).toBe("/persona/bg-sup");
+
+    const card = host.querySelector<HTMLElement>(`${row} [data-card="${approval.id}"]`)!;
+    expect(card.textContent).toContain("ATS");
+    const cardButton = (label: string) => [...card.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === label)!;
+    await act(async () => cardButton(t("chat-interactions.allow")).click());
+    await act(async () => cardButton(t("approval-impact.confirm")).click());
+    await flush();
+    const answers = fetchHub.mock.calls.filter(([url, init]) => String(url) === resolvePath && init?.method === "POST");
+    expect(answers.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ allow: true }]);
+    expect(host.querySelector(row)).toBeNull();
+    expect(needs.textContent).toBe(needsLabel);
+    expect(badge()).toBeNull();
+  }, 60_000); // the first test loads the sidebar's on-demand chunks cold (3–5 s here under load)
+
   it("sums only visible rows in the Persona chats header, excluding hidden directions, main plans, and folded recent rows", async () => {
     setRecentCount(5);
     const conversations: Session[] = [
@@ -93,7 +176,7 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
         // Present in tree.directions but omitted from assistant.conversations and not external -> hidden from visible list.
         { id: "dir-hidden", name: "Hidden", counts: { working: 0, needs_you: 5, stuck: 0, review: 0, planned: 0 }, running: true, tasks: [] },
         { id: "bg-sup", name: "Background", counts: { working: 0, needs_you: 3, stuck: 0, review: 0, planned: 0 }, running: false, tasks: [] },
-        { id: "main", name: "", secretary: true, counts: { working: 0, needs_you: 4, stuck: 0, review: 0, planned: 0 }, running: false, tasks: [] },
+        { id: "main", name: "", secretary: true, counts: { working: 0, needs_you: 4, stuck: 0, review: 0, planned: 0 }, running: true, tasks: [] },
       ],
     };
     vi.stubGlobal("fetch", vi.fn((url: string) => {
@@ -138,6 +221,17 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     act(() => recentToggle.click());
     await flush();
     expect(headerTally()).toBe(t("sidebar.leader_needs_you", { count: 3 }));
+
+    act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    const railMain = [...host.querySelectorAll("[data-sidebar-rail] a")]
+      .find((link) => link.getAttribute("aria-label") === t("sidebar.main_waiting_badge_title", { count: 4 }));
+    expect(railMain).toBeDefined();
+    expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).not.toBeNull();
+
+    act(() => { writeSidebarConversationTreeEnabled(false); });
+    expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).toBeNull();
+    expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 4 }));
   });
 
   it("keeps Overview, Main Chat, To-dos, visible directions, and section header aligned at 1 when 4 internal read-only permission cards are supervisor-held", async () => {
@@ -236,7 +330,8 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     // 2. Main Chat sidebar row (useMainWaiting) and bottom chip projection: 1
     const mainWaitingBadge = host.querySelector<HTMLElement>("[data-main-waiting]")!;
     expect(mainWaitingBadge?.getAttribute("data-main-waiting")).toBe("1");
-    expect(mainWaitingBadge?.textContent).toBe("1");
+    // the main chat row: its label, then the count
+    expect(mainWaitingBadge?.textContent).toBe(t("sidebar.main_chat") + t("sidebar.leader_needs_you", { count: 1 }));
     const entries = assistantEntries({ conversation: "main", main: "main", todos, sessions, interactions, plans: {}, feed: [], now: Date.parse(AT) });
     expect(directWaitingCount(directUserWaiting(entries.needsYou), [])).toBe(1);
 

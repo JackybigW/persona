@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,7 +58,10 @@ type dispatchA2AStart struct {
 	task  *a2aTask
 }
 
-func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch, now time.Time) (*dispatchA2AStart, bool, error) {
+// admitDispatchA2A answers a retry by requestID with its task, or admits a new dispatch and records it: one within the
+// caller's limits, to a computer that is online, which dispatchStartRefusal did not refuse (refused, worked out before
+// the lock so that no launcher list is read under it).
+func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch, now time.Time, refused error, surface string) (*dispatchA2AStart, bool, error) {
 	s.dispatch.admit.Lock()
 	defer s.dispatch.admit.Unlock()
 	digest := sha256.Sum256([]byte(prompt))
@@ -76,16 +81,19 @@ func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, req
 			}
 		}
 	}
-	if err := s.checkDispatchCapacity(ctx, from, now); err != nil {
+	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
 		return nil, false, err
 	}
 	if dev, ok := s.machineByName(ctx, target); !ok || !dev.Online && !dev.Reachable {
 		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
 	}
+	if refused != nil {
+		return nil, false, refused
+	}
 	return s.prepareDispatchA2A(ctx, from, target, requestID, prompt, launch)
 }
 
-func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now time.Time) error {
+func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now time.Time, surface string) error {
 	tasks, child, err := s.dispatchTasks(ctx, from)
 	if err != nil {
 		return err
@@ -96,7 +104,7 @@ func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now ti
 		if task.FromMachine != from.Machine || task.FromSession != from.Session {
 			continue
 		}
-		if task.a2a != nil && !a2aTerminal(task.a2a.State) || task.a2a == nil && s.dispatchWorking(ctx, task, now) {
+		if task.a2a != nil && !relaypriority.A2ATerminal(task.a2a.State) || task.a2a == nil && s.dispatchWorking(ctx, task, now) {
 			active++
 		}
 	}
@@ -105,8 +113,7 @@ func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now ti
 			"subagents are fine), a dispatched task does not dispatch; nothing was started")
 	}
 	if active >= limit {
-		return fmt.Errorf("%d tasks you dispatched are still working (the limit is %d): read them with dispatch_read and "+
-			"wait for one to stop; nothing was started", active, limit)
+		return errors.New(dispatchlimit.Message(active, limit, surface))
 	}
 	return nil
 }
@@ -126,7 +133,7 @@ func (s *Service) prepareDispatchA2A(ctx context.Context, from a2aRef, target, r
 	if requestID == "" {
 		requestID = randomHex(16)
 	}
-	if !a2aValidID(requestID) {
+	if !relaypriority.ValidA2AID(requestID) {
 		return nil, false, errA2AInvalid
 	}
 	launch.Dispatch, launch.Pending, launch.Subagent = true, true, true
@@ -136,7 +143,7 @@ func (s *Service) prepareDispatchA2A(ctx context.Context, from a2aRef, target, r
 			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: from.Machine, SourceSession: from.Session},
 		a2aBody: a2aBody{Wake: true, Launch: &launch},
 	}
-	task.append(a2aEvent{ID: requestID, Kind: "message", Text: a2aCleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: now})
+	task.append(a2aEvent{ID: requestID, Kind: "message", Text: relaypriority.CleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: now})
 	task.Body, err = json.Marshal(task.a2aBody)
 	if err != nil {
 		return nil, false, err
@@ -163,10 +170,14 @@ func (s *Service) finishDispatchA2A(ctx context.Context, start *dispatchA2AStart
 		}
 		return
 	}
+	why := session.StartError // a definite failure's reason, on the A2A task as the caller was told it
+	if launchErr != nil {
+		why = launchErr.Error()
+	}
 	for range 5 {
 		task, err := decodeA2A(start.store.A2AGet(ctx, start.task.ID))
 		if err == nil && task != nil && task.Launch.Pending {
-			err = s.a2aLaunched(ctx, start.store, task, session, launchErr != nil || session.StartError != "")
+			err = s.a2aLaunched(ctx, start.store, task, session, launchErr != nil || session.StartError != "", why)
 		}
 		if errors.Is(err, errA2AConflict) {
 			continue
@@ -179,7 +190,7 @@ func (s *Service) finishDispatchA2A(ctx context.Context, start *dispatchA2AStart
 }
 
 func dispatchA2AStatus(t *a2aTask) string {
-	if t.Disconnected && !a2aTerminal(t.State) {
+	if t.Disconnected && !relaypriority.A2ATerminal(t.State) {
 		return "computer offline"
 	}
 	switch t.State {

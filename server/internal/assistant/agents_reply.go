@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -131,7 +132,7 @@ func (s *Service) replyTick(now time.Time, after time.Duration) {
 	}
 	var looks []look
 	b := &s.reply
-	for _, m := range s.fleetMachines() {
+	for _, m := range s.strictFleetMachines() {
 		asks := false // whether one may ask, read in place: the list is not copied
 		if _, listed := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
 			asks = asks || mayAsk(c, triage)
@@ -259,7 +260,7 @@ func replyRelatedKey(sess proto.Session) string {
 
 // replyAlert is the reminder's title and text, in l: the agent's name, and what it asks.
 func replyAlert(l i18n.Lang, sess proto.Session) (head, body string) {
-	title := pushTitle(sess)
+	title := donealert.Title(sess)
 	if body = replyAsk(sess); body == "" {
 		body = workT(l, "reply_body")
 	}

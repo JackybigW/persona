@@ -3,6 +3,9 @@ package persona.core.designsystem
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsEnabled
@@ -13,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,7 +114,8 @@ class ComposerPartsTest {
         var enabled by mutableStateOf(true)
         rule.setContent {
             PersonaTheme(style = AppStyle.Brief, reduceMotion = true) {
-                QueueStrip("排队中 2 条 · Claude 忙完会依次处理", listOf("一", "二"), onItem = { picked += it }, busy = busy, enabled = enabled)
+                QueueStrip("排队中 2 条 · Claude 忙完会依次处理", listOf("一", "二"), onItem = { picked += it }, busy = busy, enabled = enabled,
+                    initiallyExpanded = true)
             }
         }
         rule.onNodeWithContentDescription("第 2 条：二").assertIsEnabled().performClick()
@@ -122,45 +127,68 @@ class ComposerPartsTest {
         rule.onNodeWithContentDescription("第 1 条：一").assertIsNotEnabled()
     }
 
-    // Glass is iOS QueueStrip: folded to its line by default, the line opens and folds it, and Send Now stays on the line.
-    @Test fun glassFoldsTheQueueToItsLineUntilTapped() {
+    // Every style shares QueueStrip's fold/expand toggle, Send Now action, and photo count summary (#20048).
+    @Test fun everyStyleFoldsTheQueueShowsSendNowAndPhotoCounts() {
+        var style by mutableStateOf(AppStyle.Glass)
         var busy by mutableStateOf(false)
+        var enabled by mutableStateOf(true)
+        var sendNow by mutableStateOf<String?>("立即发送")
         var sent = 0
-        rule.setContent {
-            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
-                QueueStrip("排队中 2 条 · Claude 忙完会依次处理", listOf("一", "二"), onItem = {}, busy = busy,
-                    sendNow = "立即发送", onSendNow = { sent++ })
-            }
-        }
-        rule.onNodeWithContentDescription("第 1 条：一").assertDoesNotExist()
-        rule.onNodeWithText("立即发送").performClick()
-        assertEquals(1, sent)
-        rule.onNodeWithContentDescription("第 1 条：一").assertDoesNotExist()
-        rule.onNodeWithContentDescription("排队中 2 条 · Claude 忙完会依次处理，已收起").performClick()
-        rule.onNodeWithContentDescription("第 2 条：二").assertIsEnabled()
-        rule.onNodeWithText("立即发送").assertHasClickAction()
-        // Busy: the spinner takes Send Now's place.
-        busy = true
-        rule.onNodeWithText("立即发送").assertDoesNotExist()
-        busy = false
-        rule.onNodeWithContentDescription("排队中 2 条 · Claude 忙完会依次处理，已展开").performClick()
-        rule.onNodeWithContentDescription("第 2 条：二").assertDoesNotExist()
-    }
-
-    // Brief and Board stay as they were (the alignment plan aligns Glass only): always open, no fold, no Send Now.
-    @Test fun briefAndBoardKeepTheQueueOpenWithoutSendNow() {
-        var style by mutableStateOf(AppStyle.Brief)
+        val spoken = "正在跑的命令会继续，回复会改由这条消息重新开始"
         rule.setContent {
             PersonaTheme(style = style, reduceMotion = true) {
-                QueueStrip("排队中 2 条 · Claude 忙完会依次处理", listOf("一", "二"), onItem = {}, sendNow = "立即发送", onSendNow = {})
+                QueueStrip(
+                    "排队中 2 条 · Claude 忙完会依次处理",
+                    listOf("一", "二"),
+                    onItem = {},
+                    busy = busy,
+                    enabled = enabled,
+                    sendNow = sendNow,
+                    sendNowDescription = spoken,
+                    onSendNow = { sent++ },
+                    photos = listOf(2, 0),
+                )
             }
         }
-        for (s in listOf(AppStyle.Brief, AppStyle.Board)) {
-            style = s
+        val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
+        for (s in AppStyle.entries) {
+            style = s; busy = false; enabled = true; sendNow = "立即发送"; sent = 0
             rule.waitForIdle()
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertDoesNotExist()
+            val button = rule.onNodeWithText("立即发送")
+            button.assertHasClickAction()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, spoken))
+            rule.onNodeWithText(spoken).assertDoesNotExist()
+            val touchBounds = button.fetchSemanticsNode().touchBoundsInRoot
+            assertTrue("$s Send now touch width (${touchBounds.width}) >= $minTouchPx", touchBounds.width >= minTouchPx - 0.5f)
+            assertTrue("$s Send now touch height (${touchBounds.height}) >= $minTouchPx", touchBounds.height >= minTouchPx - 0.5f)
+            button.performClick()
+            assertEquals("$s Send now click count", 1, sent)
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertDoesNotExist()
+            rule.onNodeWithContentDescription("排队中 2 条 · Claude 忙完会依次处理，已收起").performClick()
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertIsEnabled()
+            rule.onNodeWithText("2 张图片").assertExists()
             rule.onNodeWithContentDescription("第 2 条：二").assertIsEnabled()
+            rule.onNodeWithText("立即发送").assertHasClickAction()
+            // Busy: the spinner takes Send Now's place and locks rows.
+            busy = true
+            rule.waitForIdle()
             rule.onNodeWithText("立即发送").assertDoesNotExist()
-            rule.onNodeWithContentDescription("已收起", substring = true).assertDoesNotExist()
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertIsNotEnabled()
+            // Read-only (enabled = false) hides Send Now and locks rows in every style.
+            busy = false; enabled = false
+            rule.waitForIdle()
+            rule.onNodeWithText("立即发送").assertDoesNotExist()
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertIsNotEnabled()
+            // Null sendNow hides the button while keeping rows active.
+            enabled = true; sendNow = null
+            rule.waitForIdle()
+            rule.onNodeWithText("立即发送").assertDoesNotExist()
+            rule.onNodeWithContentDescription("第 1 条：一。2 张图片").assertIsEnabled()
+            sendNow = "立即发送"
+            rule.waitForIdle()
+            rule.onNodeWithContentDescription("排队中 2 条 · Claude 忙完会依次处理，已展开").performClick()
+            rule.onNodeWithContentDescription("第 2 条：二").assertDoesNotExist()
         }
     }
 

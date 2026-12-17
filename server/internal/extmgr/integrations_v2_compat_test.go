@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -208,11 +209,11 @@ func TestExtensionsSectionAndLegacyCoexistenceOnSameHub(t *testing.T) {
 	}
 
 	// Saving configuration on both extensions independently works and survives registry reload without cross-talk.
-	if code, out := call(t, mux, http.MethodPut, "/api/v1/extensions/modern-suite/-/config", master,
+	if code, out := putTestExtensionConfig(t, mux, "/api/v1/extensions/modern-suite/-/config", master,
 		`{"config":{"endpoint":"https://modern.example.com","thread_mode":"per_topic","triage_rules":"urgent","tuning":{"retries":4},"unsectioned_flag":true}}`); code != http.StatusOK {
 		t.Fatalf("PUT modern-suite config: %d %v", code, out)
 	}
-	if code, out := call(t, mux, http.MethodPut, "/api/v1/extensions/legacy-suite/-/config", master,
+	if code, out := putTestExtensionConfig(t, mux, "/api/v1/extensions/legacy-suite/-/config", master,
 		`{"config":{"webhook_url":"https://legacy.example.com/hook","poll_minutes":15,"enabled_tags":["ops"],"proxy":{"host":"proxy.example.com"}}}`); code != http.StatusOK {
 		t.Fatalf("PUT legacy-suite config: %d %v", code, out)
 	}
@@ -325,7 +326,7 @@ func TestChannelReceiveCoexistenceLegacyAndStructuredPayloads(t *testing.T) {
 	}
 
 	// Modern extension sends structured group/topic routing metadata alongside thread.
-	modernPayload := json.RawMessage(`{"contribution":"modernchat","message":{"id":"m_mod","text":"topic message","chat_id":"oc_g1","chat_kind":"topic","topic_id":"omt_42","thread":"oc_g1:omt_42"}}`)
+	modernPayload := json.RawMessage(`{"contribution":"modernchat","message":{"id":"m_mod","text":"topic message","chat_id":"oc_g1","chat_kind":"topic","topic_id":"omt_42","thread":"oc_g1:omt_42","default_tags":["topic"],"tier":"focus","machine_id":"worker","candidate_machines":["worker","spare"]}}`)
 	if _, err := w.h.extensionChannelCall("modern-chat", channel.MReceive, modernPayload); err != nil {
 		t.Fatalf("modern channel.receive: %v", err)
 	}
@@ -350,5 +351,9 @@ func TestChannelReceiveCoexistenceLegacyAndStructuredPayloads(t *testing.T) {
 	gotModern := byChannel["modernchat"]
 	if gotModern.ID != "m_mod" || gotModern.ChatID != "oc_g1" || gotModern.ChatKind != channel.ChatKindTopic || gotModern.TopicID != "omt_42" || gotModern.Thread != "oc_g1:omt_42" {
 		t.Fatalf("modern forwarded message = %+v", gotModern)
+	}
+	if !slices.Equal(gotModern.DefaultTags, []string{"topic"}) || gotModern.Tier != "focus" ||
+		gotModern.MachineID != "worker" || !slices.Equal(gotModern.CandidateMachines, []string{"worker", "spare"}) {
+		t.Fatalf("channel defaults were lost in forwarding: %+v", gotModern)
 	}
 }

@@ -55,6 +55,37 @@ data class AssistantSnapshot(
     val conversationOrder: List<String>? = null,
     /** Exact tag-filter entries/order; unsupported on a hub that omitted the field, automatic when its entries are null. */
     val conversationTagFilters: ConversationTagFilters = ConversationTagFilters.Unsupported,
+    /** Ordered sidebar conversation groups (#25940); unsupported when omitted by an older hub, unset when entries are null. */
+    val conversationGroups: ConversationGroupsSetting = ConversationGroupsSetting.Unsupported,
+    /** True only when the live hub and selected manager advertise atomic conditional group writes (`conversation_groups_conditional: true`). */
+    val conversationGroupsConditional: Boolean = false,
+    /** Chat timeline highlights flag (`timeline_highlights` on `GET /api/v1/assistant`, #18813); null when omitted by an older hub. */
+    val timelineHighlights: Boolean? = null,
+    /** Agents Highlights tab flag (`agents_highlights` on `GET /api/v1/assistant`, #18803); null when omitted by an older hub. */
+    val agentsHighlights: Boolean? = null,
+    /** Visual answers density (`visual_answers_density` on `GET /api/v1/assistant`); null when omitted by an older hub. */
+    val visualAnswersDensity: String? = null,
+    /** Borderless intelligent UI v1 Lab flag (`intelligent_ui_v1` on `GET /api/v1/assistant`); null when omitted by an older hub. */
+    val intelligentUiV1: Boolean? = null,
+    /** The selected assistant's collaboration roles trial. Null until confirmed or on an older hub. */
+    val collaborationRoles: Boolean? = null,
+    /** Assistant-scoped Tasks Kernel preference. Absent on older assistants. */
+    val tasksKernel: Boolean? = null,
+    /**
+     * Ordered ordinary pinned conversations for this manager (newest first, #31269).
+     * Independent of direction `leaders` and `preferences.pins.sessions`.
+     */
+    val conversationPins: List<ConversationPin> = emptyList(),
+    /** True only when the live hub and selected manager advertise `conversation_pins_supported: true` (#31269). */
+    val conversationPinsSupported: Boolean = false,
+    /** True only when the live hub and selected manager advertise `conversation_pins_orthogonal: true` (#32533). */
+    val conversationPinsOrthogonal: Boolean = false,
+    /**
+     * Server-authoritative count of unarchived Persona chats for this manager (`sidebar.unarchived_chat_count` on
+     * `GET /api/v1/assistant` and `assistant_settings` pushes, #26180). Explicit `0` is preserved; `null` when omitted
+     * by an older hub or before the current manager responds.
+     */
+    val sidebarUnarchivedChatCount: Int? = null,
 ) {
     /**
      * What each current leader's row shows (the tree's `running` and `counts.needs_you`, #4352, #6626), by conversation
@@ -66,6 +97,18 @@ data class AssistantSnapshot(
     /** Explicit outside metadata only; target fields without `external: true` never make a direction visible. */
     fun externalDirection(id: String): ExternalDirection? =
         if (directionTree != null) directionTree.direction(id)?.external else externalDirections[id]
+
+    val tasksKernelEnabled: Boolean get() = tasksKernel == true
+    /** Effective chat timeline highlights mode; absent/null on older hubs safely degrades to false. */
+    val timelineHighlightsEnabled: Boolean get() = timelineHighlights == true
+    /** Effective Agents Highlights tab mode; absent/null on older hubs safely degrades to false. */
+    val agentsHighlightsEnabled: Boolean get() = agentsHighlights == true
+    val collaborationRolesEnabled: Boolean get() = collaborationRoles == true
+    /** Effective Phase 1 intelligent UI v1 container mode; absent/null on older hubs safely degrades to false. */
+    val intelligentUiV1Enabled: Boolean get() = intelligentUiV1 == true
+    /** Effective visual answers density (`auto`, `compact`, `text_only`). */
+    val effectiveVisualAnswersDensity: VisualAnswersDensity
+        get() = VisualAnswersDensity.fromWire(visualAnswersDensity)
 }
 
 /** The assistant's spaces besides its own (docs/assistant/health.md): their names on the wire (`space`). */
@@ -87,4 +130,18 @@ interface AssistantRepository {
     suspend fun conversationTagFiltersUpdater(): suspend (ConversationTagFilters) -> Unit = {
         updateConversationTagFilters(it)
     }
+    /** Apply optimistic conversation group list changes or rollback without retargeting a manager switch. */
+    suspend fun updateConversationGroups(value: ConversationGroupsSetting) {}
+    suspend fun conversationGroupsUpdater(): suspend (ConversationGroupsSetting) -> Unit = {
+        updateConversationGroups(it)
+    }
+    /** Capture the selected assistant for optimistic ordinary-pin updates and failure rollback. */
+    suspend fun conversationPinsUpdater(): suspend (List<ConversationPin>) -> Unit = {}
+    /** Apply confirmed assistant settings from `GET`/`PUT /api/v1/assistant` to the matching assistant snapshot immediately. */
+    suspend fun applyAssistantConfig(owner: String, config: AssistantConfig) {}
+    /**
+     * Stage an archive or unarchive intent for [session] on the currently selected assistant, returning a completion
+     * callback invoked with `true` once the hub accepts the write or `false` to roll back on failure.
+     */
+    suspend fun beginConversationArchive(session: SessionKey, archived: Boolean): suspend (Boolean) -> Unit = {}
 }

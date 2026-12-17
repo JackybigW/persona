@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -88,22 +89,56 @@ func (d *DB) PurgeInboxItems(ctx context.Context, doneBefore time.Time) (int64, 
 // the start read a Sort node over every row.
 const inboxItemsSQL = `SELECT data FROM inbox_items WHERE done_at IS NULL OR done_at >= $1`
 
-// InboxItems hands each open item, and each one done since doneSince, to each, in no particular order; older done
-// items stay stored (as history, DoneInboxItems) until PurgeInboxItems. raw is the row's data in the driver's read
-// buffer, valid only during that call: each copies what it keeps (json.Unmarshal does), so the rows are never all
-// held as bytes at once. An error from each stops the read and is returned.
+// InboxItems reads each open item and each one done since doneSince as owned byte slices,
+// closes the underlying pgx.Rows to return the connection to the pool BEFORE invoking each,
+// and stops on the first error returned by each. Holding zero pool connections during the
+// callback prevents same-pool re-entry deadlocks under MaxConns=1 (#18578).
 func (d *DB) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
 	rows, err := d.pool.Query(ctx, inboxItemsSQL, doneSince)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	var items [][]byte
 	for rows.Next() {
-		if err := each(rows.RawValues()[0]); err != nil {
+		items = append(items, bytes.Clone(rows.RawValues()[0]))
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, raw := range items {
+		if err := each(raw); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
+}
+
+// StoredInboxSources lists the distinct source ids of every retained item, open and completed. The source index lets
+// Postgres answer without decoding item JSON or returning every history row; the assistant turns the ids into its
+// typed source-presence projection.
+func (d *DB) StoredInboxSources(ctx context.Context) ([]string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT source FROM inbox_items WHERE source IS NOT NULL ORDER BY source`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// InboxSourceLabel is a label attached to a retained Inbox source.
+type InboxSourceLabel struct {
+	Source string
+	Label  string
+}
+
+func (d *DB) StoredInboxSourceLabels(ctx context.Context) ([]InboxSourceLabel, error) {
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT source, data->>'source_label' FROM inbox_items
+		WHERE (data->>'source_label') <> '' AND source IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[InboxSourceLabel])
 }
 
 // DoneInboxItemsByID returns the done items stored under ids (the history, whether the manager holds them or not); an
@@ -125,6 +160,16 @@ type InboxDoneQuery struct {
 	Limit    int
 	// Connectors includes the connectors' items (an item with a connector block, GitHub's…).
 	Connectors bool
+	InboxSourceFilter
+}
+
+type InboxSourceFilter struct {
+	Source      string
+	SourceLabel string
+}
+
+func (f InboxSourceFilter) Matches(source, label string) bool {
+	return (f.Source == "" || f.Source == source) && (f.SourceLabel == "" || f.SourceLabel == label)
 }
 
 // The done items, newest first. The order and the cursor are (done_at, id), not done_at alone: a bulk action files
@@ -134,9 +179,11 @@ type InboxDoneQuery struct {
 const (
 	doneInboxItemsSQL = `SELECT id, data, updated_at, done_at FROM inbox_items
 	WHERE done_at IS NOT NULL AND ($1 OR json_typeof(data->'connector') IS DISTINCT FROM 'object')
+	AND ($3 = '' OR source = $3) AND ($4 = '' OR ((data->>'source_label') <> '' AND data->>'source_label' = $4))
 	ORDER BY done_at DESC, id DESC LIMIT $2`
 	doneInboxItemsBeforeSQL = `SELECT id, data, updated_at, done_at FROM inbox_items
 	WHERE (done_at, id) < ($3, $4) AND ($1 OR json_typeof(data->'connector') IS DISTINCT FROM 'object')
+	AND ($5 = '' OR source = $5) AND ($6 = '' OR ((data->>'source_label') <> '' AND data->>'source_label' = $6))
 	ORDER BY done_at DESC, id DESC LIMIT $2`
 )
 
@@ -172,9 +219,9 @@ func (d *DB) DoneInboxItems(ctx context.Context, q InboxDoneQuery) ([]InboxRow, 
 	var rows pgx.Rows
 	var err error
 	if q.Before.IsZero() {
-		rows, err = d.pool.Query(ctx, doneInboxItemsSQL, q.Connectors, q.Limit)
+		rows, err = d.pool.Query(ctx, doneInboxItemsSQL, q.Connectors, q.Limit, q.Source, q.SourceLabel)
 	} else {
-		rows, err = d.pool.Query(ctx, doneInboxItemsBeforeSQL, q.Connectors, q.Limit, q.Before, q.BeforeID)
+		rows, err = d.pool.Query(ctx, doneInboxItemsBeforeSQL, q.Connectors, q.Limit, q.Before, q.BeforeID, q.Source, q.SourceLabel)
 	}
 	if err != nil {
 		return nil, err

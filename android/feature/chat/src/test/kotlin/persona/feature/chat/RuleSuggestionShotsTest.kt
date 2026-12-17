@@ -43,7 +43,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import persona.core.contracts.AskOption
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.Interaction
@@ -104,7 +104,7 @@ class RuleSuggestionShotsTest {
         "open", suggestion = suggestion)
     private fun decision(suggestion: RuleSuggestion? = merge, forBriefing: Boolean = true) = Todo("t1", "Merge the importer fix", origin = "main",
         manager = "work", ask = TodoAsk("decide", "Needs your decision: merge the importer fix?", "Merge", askedAt,
-            question = "Merge the PR now?", options = listOf(AskOption("Merge", "The fix is on main today"), AskOption("Wait", "It stays open until you say so")),
+            question = "Merge the PR now?", options = listOf(TodoDecisionOption(label = "Merge", leadsTo = "The fix is on main today"), TodoDecisionOption(label = "Wait", leadsTo = "It stays open until you say so")),
             default = "never", forBriefing = forBriefing, suggestion = suggestion))
     private fun question(suggestion: RuleSuggestion? = delegate) = Interaction("q1", machineId = "example-node", sessionId = "agent1",
         kind = "question", questions = listOf(Question("Rerun the flaky test?", options = listOf(QuestionOption("Rerun"), QuestionOption("Skip")))),
@@ -213,7 +213,7 @@ class RuleSuggestionShotsTest {
             rule.onNodeWithText("Always creates a standing authorization: merge.", useUnmergedTree = true).assertIsDisplayed()
             rule.onNodeWithText("Only when: checks pass, no conflicts", useUnmergedTree = true).assertIsDisplayed()
             rule.onNodeWithText("Kept as your words: “Merge the PR now? → Yes”", useUnmergedTree = true).assertIsDisplayed()
-            rule.onNodeWithText("agents.delegate is turned on in the assistant's configuration file on the hub's computer", substring = true, useUnmergedTree = true).assertIsDisplayed()
+            rule.onNodeWithText("agents.delegate is turned on in the assistant's configuration file on the computer running the Persona server", substring = true, useUnmergedTree = true).assertIsDisplayed()
             rule.onAllNodesWithText("Always", useUnmergedTree = true).assertCountEquals(3)
             rule.onAllNodesWithText("Not now", useUnmergedTree = true).assertCountEquals(3)
             // the decision was held for the next briefing, and its card says so
@@ -245,7 +245,7 @@ class RuleSuggestionShotsTest {
             rule.onNodeWithTag("rule-made-$todoCard", useUnmergedTree = true).assertIsDisplayed()
             rule.onNodeWithText("in the assistant's profile under Standing Authorizations", substring = true, useUnmergedTree = true).assertIsDisplayed()
             rule.onNodeWithTag("rule-made-card:q1", useUnmergedTree = true).assertIsDisplayed()
-            rule.onNodeWithText("No rule was stored. To let Persona answer such questions first, turn on agents.delegate in the assistant's configuration file on the hub's computer.",
+            rule.onNodeWithText("No rule was stored. To let Persona answer such questions first, turn on agents.delegate in the assistant's configuration file on the computer running the Persona server.",
                 useUnmergedTree = true).assertIsDisplayed()
         }
         assertTrue(errors.isEmpty())

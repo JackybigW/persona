@@ -18,7 +18,7 @@ class SentToAgentsTest {
     private fun shown(feed: List<FeedItem>, now: Instant = t0) = SentToAgents.shown(feed, now, ZoneOffset.UTC).map { it.id }
 
     private fun item(id: String, kind: String, ref: String, afterMillis: Long, conversation: String = "c1", body: JsonElement? = null) =
-        FeedItem(id, conversation, t0.plusMillis(afterMillis).toString(), kind, ref, body)
+        FeedItem(id, conversation, t0.plusMillis(afterMillis).toString(), kind, ref, body = body)
 
     private fun persona(id: String, ref: String, afterMillis: Long, conversation: String = "c1", text: String = "x", interrupted: Boolean? = null) =
         item(id, "routed", ref, afterMillis, conversation, buildJsonObject {
@@ -82,5 +82,26 @@ class SentToAgentsTest {
         assertEquals("把内存降下来", SentToAgents.firstLine("\n  \n  把内存降下来  \n第二行"))
         assertEquals("", SentToAgents.firstLine(" \n\t"))
         assertEquals("one", SentToAgents.firstLine("one\r\ntwo"))
+    }
+
+    @Test fun relayedAnswerKeepsSentToAgentsAndBackgroundEventSemanticsUnchanged() {
+        val relayed = item("relayed", "routed", "t1", 100, body = buildJsonObject {
+            put("relay", JsonPrimitive("answer"))
+            put("answer", JsonPrimitive("Option B"))
+            put("text", JsonPrimitive("The user chose this option:\nOption B\n\nGo on with it."))
+        })
+        val feed = listOf(
+            item("card", "task", "t1", 0),
+            persona("handoff", "t1", 8),
+            relayed,
+            user("said", "t1", 200),
+        )
+        assertEquals(false, relayed.sentByPersona)
+        assertEquals(true, relayed.relayedAnswer)
+        assertEquals(setOf("handoff"), takenIn(feed))
+        assertEquals(listOf("card", "relayed", "said"), shown(feed))
+        assertEquals(listOf("handoff"), SentToAgents.sent(feed, "t1").map { it.id })
+        assertEquals(false, AssistantTaskCards.isBackgroundEvent(relayed, inline = false))
+        assertEquals(false, AssistantTaskCards.isBackgroundEvent(relayed, inline = true))
     }
 }

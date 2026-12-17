@@ -18,13 +18,17 @@ describe("which sessions can switch model", () => {
     expect(canSwitchModel(session({ agent: undefined }))).toBe(true);
   });
 
-  it("is not Codex, a runtime's, a Persona conversation, an app-server thread or an offline session", () => {
+  it("is not Codex, a runtime's, a Persona conversation, an app-server thread or a non-Claude offline session", () => {
     expect(canSwitchModel(undefined)).toBe(false);
     expect(canSwitchModel(session({ agent: "codex" }))).toBe(false);
+    expect(canSwitchModel(session({ agent: "codex", status: "offline" }))).toBe(false);
     expect(canSwitchModel(session({ agent: "traex" }))).toBe(false);
     expect(canSwitchModel(session({ assistant: true }))).toBe(false);
     expect(canSwitchModel(session({ source_kind: "codex_app_server", capabilities: { send: true } as Session["capabilities"] }))).toBe(false);
-    expect(canSwitchModel(session({ status: "offline" }))).toBe(false);
+    expect(canSwitchModel(session({ agent_surface: "desktop", status: "offline" }))).toBe(false);
+    // Stopped / offline Claude Code terminal sessions save their model for next start.
+    expect(canSwitchModel(session({ status: "offline" }))).toBe(true);
+    expect(canSwitchModel(session({ status: "offline", capabilities: { read: true, terminal: true } }))).toBe(true);
   });
 
   it("honors explicit runtime and Codex model capability and its launcher", () => {
@@ -43,15 +47,15 @@ describe("which sessions can switch model", () => {
     const agyTerm = session({ agent: "agy", pane_id: "herdr:w1:p1", capabilities: { send: true, modes: false, model: true } as Session["capabilities"] });
     expect(canSwitchModel(agyTerm)).toBe(true);
     expect(sessionLauncher(agyTerm)).toBe("agy");
-    expect(modelBusy({ ...agyTerm, status: "working" })).toContain("正在工作");
+    expect(modelBusy({ ...agyTerm, status: "working" })).toContain("正在处理中");
     expect(modelBusy({ ...agyTerm, status: "working", background_waiting: true })).toBe("");
-    expect(modelBusy({ ...agyTerm, state: "needs_you" })).toContain("正在工作");
+    expect(modelBusy({ ...agyTerm, state: "needs_you" })).toContain("正在处理中");
   });
 
   it("is busy while Claude works or waits on you, but Codex and plugin-backed Claude Desktop queue for the next step", () => {
     expect(modelBusy(session())).toBe("");
-    expect(modelBusy(session({ status: "working" }))).toContain("正在工作");
-    expect(modelBusy(session({ state: "needs_you" }))).toContain("正在工作");
+    expect(modelBusy(session({ status: "working" }))).toContain("正在处理中");
+    expect(modelBusy(session({ state: "needs_you" }))).toContain("正在处理中");
     expect(modelBusy(session({ agent: "codex", status: "working" }))).toBe("");
     expect(modelBusy(session({ agent: "codex", state: "needs_you" }))).toBe("");
     expect(

@@ -360,7 +360,7 @@ fun HubCard(
  * mark without a number (extensions' badges that are words, not counts).
  */
 @Immutable
-data class NavItem(val key: String, val label: String, val icon: PhIcon, val badge: Int = 0, val badgeText: String? = null, val dot: Boolean = false)
+data class NavItem(val key: String, val label: String, val icon: PhIcon, val badge: Int = 0, val badgeText: String? = null, val dot: Boolean = false, val groupId: String? = null, val groupTitle: String? = null, val iconHue: JHue? = null)
 
 /** Primary home navigation above the page; all auxiliary destinations belong to the sidebar. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -586,7 +586,7 @@ internal val LocalHomeNavigationActions = staticCompositionLocalOf { false }
 @Composable
 internal fun HomeNavigationActions(content: @Composable () -> Unit) {
     val interactive = PersonaTheme.style == AppStyle.Glass && LocalGlassSource.current != null &&
-        PersonaTheme.glass == GlassLevel.Liquid && !PersonaTheme.reduceMotion
+        glassChromeLevel == GlassLevel.Liquid && !PersonaTheme.reduceMotion
     CompositionLocalProvider(
         LocalHomeNavigationActions provides true,
         LocalRippleConfiguration provides if (interactive) HomeNavigationGlassRipple else LocalRippleConfiguration.current,
@@ -625,7 +625,7 @@ private fun GlassHomeSwitcher(
     val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
     val placed = LocalSlidingPillAnimate.current
     val interactive = placed && LocalGlassSource.current != null &&
-        PersonaTheme.glass == GlassLevel.Liquid && !PersonaTheme.reduceMotion
+        glassChromeLevel == GlassLevel.Liquid && !PersonaTheme.reduceMotion
     val pressSources = if (placed) {
         remember(items.map(NavItem::key)) { List(items.size) { MutableInteractionSource() } }
     } else {

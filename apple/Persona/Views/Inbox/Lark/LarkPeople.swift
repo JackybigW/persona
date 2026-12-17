@@ -21,6 +21,7 @@ struct LarkProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.feishuOpen) private var feishuOpen
     @Environment(\.larkAccount) private var account
+    @Environment(\.messagingSource) private var messagingSource
     @Environment(\.larkManager) private var manager
     @Environment(\.larkGroup) private var group
     var person: LarkPersonRef
@@ -69,7 +70,7 @@ struct LarkProfileView: View {
         .ignoresSafeArea(edges: .top)
         .task {
             await model.readMessagingSource(group: group, manager: manager) // a profile also opens outside its chat (a document)
-            guard let api = model.larkAPI(group: group, manager: manager, account: account) else { return }
+            guard let api = model.larkAPI(group: group, manager: manager, account: account, source: messagingSource) else { return }
             do { profile = try await api.larkProfile(person.id, feedID: person.feedID) } catch { self.error = error.localizedDescription }
         }
     }
@@ -126,7 +127,7 @@ struct LarkProfileView: View {
     private var messageButton: some View {
         Button {
             Task {
-                guard let api = model.larkAPI(group: group, manager: manager, account: account) else { return }
+                guard let api = model.larkAPI(group: group, manager: manager, account: account, source: messagingSource) else { return }
                 opening = true
                 defer { opening = false }
                 do {
@@ -167,11 +168,13 @@ struct LarkProfileView: View {
                 }
                 if all.count > 5 {
                     Divider()
+                    // Show All N / Show Less, N all the fields (3.10.1 `.all`, #23900), in Feishu's blue.
                     Button { withAnimation(Theme.Motion.standard) { showAll.toggle() } } label: {
-                        Text(showAll ? String(localized: "Collapse") : String(localized: "Show More")).font(Theme.Font.secondary).foregroundStyle(LarkColor.blue).lineLimit(1)
+                        DisclosureLabel(kind: .all(all.count), open: showAll, tint: LarkColor.blue)
                             .scaledFrame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityValue(showAll ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
                 }
             }
             .padding(.horizontal, Theme.Space.l)

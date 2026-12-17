@@ -32,6 +32,7 @@ class ModelChangesTest {
             line is ChatLine.Row && line.row.type == "reply" -> "answer"
             line is ChatLine.Work -> "work"
             line is ChatLine.UserImages -> "photos"
+            line is ChatLine.EmptyResponse -> "empty"
             else -> "other"
         }
     }
@@ -50,9 +51,10 @@ class ModelChangesTest {
         assertEquals(0, lines.count { it is ChatLine.ModelChange })
     }
 
-    @Test fun aContextSizeIsAnotherModel() {
+    @Test fun aContextSizeMarkerDoesNotDuplicateTheDisplayName() {
         val lines = marked(user(), answer("claude-opus-5-5"), user(), answer("claude-opus-5-5[1m]"))
-        assertEquals("Opus 5.5 1M", ModelChanges.replyModelName(lines.filterIsInstance<ChatLine.ModelChange>().single().to))
+        assertEquals(0, lines.count { it is ChatLine.ModelChange })
+        assertEquals("Opus 5.5", ModelChanges.replyModelName("claude-opus-5-5[1m]"))
     }
 
     @Test fun anUnknownModelNeitherMarksNorEndsTheRun() {
@@ -87,7 +89,7 @@ class ModelChangesTest {
         val second = user()
         val call = tool("glm-5.3")
         val lines = marked(first, opus, second, call, result(call))
-        assertEquals(listOf("user", "answer", "user", "model claude-opus-5-5 → glm-5.3", "work"), kinds(lines))
+        assertEquals(listOf("user", "answer", "user", "model claude-opus-5-5 → glm-5.3", "work", "empty"), kinds(lines))
     }
 
     @Test fun photosSentWithTheMessageStayBeforeTheDivider() {
@@ -119,7 +121,8 @@ class ModelChangesTest {
     @Test fun namesAsTheChatSaysThem() {
         assertEquals("Sonnet 4.5", ModelChanges.replyModelName("claude-sonnet-4-5-20250929"))
         assertEquals("Haiku 4.5", ModelChanges.replyModelName("us.anthropic.claude-haiku-4-5-20251001-v1:0"))
-        assertEquals("glm-5.1", ModelChanges.replyModelName("vendor/glm-5.1"))
+        assertEquals("GLM 5.1", ModelChanges.replyModelName("vendor/glm-5.1"))
+        assertEquals("Seed Lite", ModelChanges.replyModelName("model_api/seed-lite-20261124-1"))
         assertEquals("deepseek-v3", ModelChanges.bareModel("deepseek-v3"))
         assertEquals("claude-opus-5-5[1m]", ModelChanges.bareModel("claude-opus-5-5-20260101[1m]"))
     }

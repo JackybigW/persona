@@ -3,12 +3,13 @@ package assistant
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 type logicalPickStore interface {
 	logicalConversationStore
-	SetConversationPick(context.Context, string, string, int64, string, string, string) error
+	SetConversationPick(context.Context, string, string, int64, db.ConversationPick) error
 }
 
 func (s *Service) logicalExecutionMachine(ctx context.Context, machine, session string) string {
@@ -37,7 +38,7 @@ func (s *Service) logicalPickConversation(ctx context.Context, machine, session 
 	}
 	return c, nil
 }
-func (s *Service) logicalUpdatePick(ctx context.Context, session string, change func(modelPick, bool) (*modelPick, bool)) (bool, error) {
+func (s *Service) logicalUpdatePick(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
 	st, ok := s.store().(logicalPickStore)
 	if !ok {
 		return false, nil
@@ -54,30 +55,43 @@ func (s *Service) logicalUpdatePick(ctx context.Context, session string, change 
 		if !ok || a.Ordinal == 1 {
 			return false, nil
 		}
-		old := modelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort}
+		route := c.Route(a.ID)
+		old := models.ModelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Runtime: route.Runtime, Channel: route.Channel}
 		next, changed := change(old, true)
 		if !changed {
 			return true, nil
 		}
+		picked := next != nil
 		if next == nil {
-			next = &modelPick{MachineID: c.MachineID, Launcher: a.Launcher}
+			cfg := s.settings(ctx)
+			follows := cfg.Main != "" && session == cfg.Main && cfg.mainRouteMachine() == c.MachineID || s.supervisionRoleOf(ctx, session).IsLeader() || s.isBackground(ctx, session) || s.isTaskConversation(ctx, c.MachineID, session) || s.startedByTask(session) || s.models().FollowsDefaults(ctx, c.MachineID, session) || models.FollowDefaultsReset(ctx)
+			r := s.models().ResetLogicalPick(ctx, s.conversationModelPurpose(ctx, c.MachineID, session), follows, c.MachineID, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, func(l string) (string, error) {
+				t, err := s.logicalTarget(ctx, a.MachineID, l)
+				return t.Engine, err
+			})
+			next = &r
 		}
 		if next.MachineID != c.MachineID {
 			return true, db.ErrConversationEpoch
 		}
-		target, err := s.logicalTarget(ctx, a.MachineID, next.Launcher)
-		if err != nil {
+		if picked || next.Launcher != a.Launcher {
+			target, err := s.logicalTarget(ctx, a.MachineID, next.Launcher)
+			if err != nil {
+				return true, err
+			}
+			if target.Engine != a.Engine {
+				return true, logicalRefusal(ctx, "explicit_switch_required")
+			}
+		}
+		if err = st.SetConversationPick(ctx, c.MachineID, session, c.Epoch, db.ConversationPick{Switch: models.SwitchPick(ctx), Launcher: next.Launcher, Runtime: next.Runtime, Channel: next.Channel, Model: next.Model, Effort: next.Effort}); err != nil {
 			return true, err
 		}
-		engine := target.Engine
-		if engine != a.Engine {
-			return true, logicalRefusal(ctx, "explicit_switch_required")
-		}
-		if err = st.SetConversationPick(ctx, c.MachineID, session, c.Epoch, next.Launcher, next.Model, next.Effort); err != nil {
-			return true, err
+		if picked {
+			s.models().DropFollowMark(ctx, session) // a model picked again: it no longer follows the defaults
 		}
 		s.logicalChanged()
 		s.publish(ctx)
+		s.resumeSetupRelays(ctx, "", session, true)
 		return true, nil
 	}
 	return false, nil

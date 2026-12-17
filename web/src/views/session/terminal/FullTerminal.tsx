@@ -20,7 +20,7 @@ import { KeyBar } from "./KeyBar";
 import { saveKeyBar, savedKeyBar } from "./keybar-pref";
 import { PaneActions } from "./PaneActions";
 import { ShortcutsEditor } from "./Shortcuts";
-import { AppearanceRow, OptionsPopover } from "./TerminalOptions";
+import { AppearanceRow, OptionsPopover, RendererRow, TerminalLabsDialog } from "./TerminalOptions";
 import { UploadStatus } from "./UploadStatus";
 
 const nothing = () => () => {};
@@ -92,6 +92,7 @@ export function FullTerminal({
   const [keyBar, setKeyBar] = useState(savedKeyBar);
   const [editing, setEditing] = useState(false);
   const [options, setOptions] = useState<HTMLElement | null>(null);
+  const [labs, setLabs] = useState(false);
   const [find, dispatchFind] = useReducer(findReducer, FIND_CLOSED);
   const [menu, setMenu] = useState<{ x: number; y: number; selection: boolean } | null>(null);
   // the terminal's own light / dark (Terminal settings › Appearance): its screen takes that scheme's tokens
@@ -299,7 +300,7 @@ export function FullTerminal({
         )}
         {v && v.ready && (canReconnect(status) || status === "unsupported" || status === "forbidden") && (
           <div className="absolute inset-x-0 bottom-4 z-10 flex justify-center px-3" style={{ animation: "fade-up 180ms ease-out both" }}>
-            <div role="status" className="flex max-w-full items-center gap-2 rounded-control bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised">
+            <div role="status" className="flex max-w-full items-center gap-2 rounded-card bg-surface py-1.5 pr-1.5 pl-2.5 text-[12px] text-ink-2 shadow-raised">
               <Icon name="info" size={13} className="shrink-0 text-ink-3" />
               <span className="min-w-0 flex-1 truncate">{v.note || STATUS_LABEL[status]}</span>
               {canReconnect(status) ? (
@@ -316,11 +317,16 @@ export function FullTerminal({
         )}
       </div>
       {feed && v && v.ready && keyBar && <KeyBar feed={feed} v={v} onEditShortcuts={() => setEditing(true)} />}
-      {options && (
+      {options && v && (
         <OptionsPopover anchor={options} label={t("terminal-full.settings")} onClose={() => setOptions(null)}>
           <AppearanceRow />
+          <RendererRow v={v} onOpenLabs={() => {
+            setOptions(null);
+            setLabs(true);
+          }} />
         </OptionsPopover>
       )}
+      <TerminalLabsDialog open={labs} onClose={() => setLabs(false)} />
       {menu && (
         <Menu
           items={menuItems()}

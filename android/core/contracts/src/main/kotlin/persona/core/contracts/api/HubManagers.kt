@@ -1,10 +1,12 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.countsAsNeedsYou
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -41,6 +43,10 @@ interface HubManagers {
 
     /** `DELETE /api/v1/managers/{id}`: its token stops working at once (an installing one's code is void). */
     suspend fun delete(id: String)
+
+    /** `POST /api/v1/managers/{id}/restart`: requests a controlled restart of the named manager. */
+    suspend fun restart(id: String): ManagerRestartResult =
+        throw UnsupportedOperationException("Manager restart unavailable")
 }
 
 /** A manager name the hub accepts: 1 to 40 characters once trimmed. */
@@ -134,7 +140,12 @@ data class CurrentAssistant(
  */
 object AssistantManagerChoice {
     /** [manager] null: the default; [defaultId] is the roster's default (whose conversations the page lists then). */
-    data class Choice(val hubId: String? = null, val manager: String? = null, val defaultId: String = ManagerRoster.ASSISTANT_MANAGER) {
+    data class Choice(
+        val hubId: String? = null,
+        val manager: String? = null,
+        val defaultId: String = ManagerRoster.ASSISTANT_MANAGER,
+        val generation: Long = 0,
+    ) {
         /** The manager the page shows. */
         val shown: String get() = manager ?: defaultId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
 
@@ -148,20 +159,28 @@ object AssistantManagerChoice {
     /** Shows [manager] of [hubId]'s hub (null or the default: the default, with no header). */
     fun choose(hubId: String?, manager: String?, defaultId: String) {
         val id = manager?.takeIf { it.isNotBlank() && it != defaultId }
-        state.value = Choice(hubId, id, defaultId.ifBlank { ManagerRoster.ASSISTANT_MANAGER })
+        select(Choice(hubId, id, defaultId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }))
     }
 
     /** The switcher picked [manager] (null or the default: the default) of the hub it is on now. */
     fun pick(manager: String?) = state.value.let { choose(it.hubId, manager, it.defaultId) }
 
     /** Back to the default (another hub, unpaired, a test's end). */
-    fun reset() { state.value = Choice() }
+    fun reset() { select(Choice()) }
 
     /**
      * Now on [hubId]'s hub, its roster not read yet: the default, under that hub, so what its lists note before the
      * roster lands is kept under it (and found when its requests ask).
      */
-    fun atHub(hubId: String?) { state.value = Choice(hubId) }
+    fun atHub(hubId: String?) { select(Choice(hubId)) }
+
+    private fun select(next: Choice) {
+        state.update { previous ->
+            // A switch away and back must retire work from the first visit, even when a collector sees only the last pick.
+            val sameOwner = next.hubId == previous.hubId && next.shown == previous.shown
+            next.copy(generation = if (sameOwner) previous.generation else previous.generation + 1)
+        }
+    }
 
     // The things a merged list showed with their manager (an inbox item) and the conversations each manager's page
     // listed, by hub and path under /api/v1 (`inbox/<id>`, `assistant/conversations/<id>`): requests for one name its
@@ -234,6 +253,22 @@ data class HubManager(
     val hide: Boolean = false,
     /** That choice in effect now (the hub's word: [hide], not the default, owns no computer): the switcher leaves it out. */
     val hidden: Boolean = false,
+    /** This connected assistant publishes a canonical counts view (`counts` WS messages); absent while offline or on older builds. */
+    @SerialName("counts_view") val countsView: Boolean? = null,
+    /** Task Kernel contract read capability (`tasks_contracts_v1`); absent while offline or on older builds. */
+    @SerialName("tasks_contracts_v1") val tasksContractsV1: Boolean? = null,
+    /** Task Kernel write route capability (`tasks_write_routes_v1`); absent while offline or on older builds. */
+    @SerialName("tasks_write_routes_v1") val tasksWriteRoutesV1: Boolean? = null,
+    /** Task-to-Inbox governance capability (`tasks_inbox_v1`); absent while offline or on older builds. */
+    @SerialName("tasks_inbox_v1") val tasksInboxV1: Boolean? = null,
+    /** The selected manager accepts a server-side Core Tasks search query. */
+    @SerialName("tasks_search_v1") val tasksSearchV1: Boolean? = null,
+    /** Live module features published by this manager, independent of saved module switches. */
+    @SerialName("module_features") val moduleFeatures: Set<String>? = null,
+    /** Pure `/api/v1/assistant/capabilities` catalog support; absent (false) on older managers. */
+    @SerialName("capabilities_catalog_v1") val capabilitiesCatalogV1: Boolean = false,
+    /** Assistant integrations projection (`/api/v1/assistant/integrations`) support; absent (false) on older managers. */
+    @SerialName("integrations_projection_v1") val integrationsProjectionV1: Boolean = false,
 ) {
     val isInstalling: Boolean get() = !installing.isNullOrBlank()
 }
@@ -259,18 +294,21 @@ fun ManagerRoster.waiting(
     val tally = HashMap<String, Int>()
     // Each waiting agent once, under its manager: (manager, session).
     val agents = HashSet<Pair<String, persona.core.contracts.SessionKey>>()
+    // A session with the manager's view (#15397) counts once when the view counts it, its cards with it. Only an older
+    // manager's row without one (and a card on no listed session) still counts by its cards, as the web's managerBadges.
     requests.distinctBy { it.id to it.sessionKey }.filter { here(it.machineId) }.forEach { card ->
         val session = bySession[card.sessionKey]
         when {
             session == null -> if (counts(card)) tally.merge(shownUnder(card.manager), 1, Int::plus)
+            session.view != null -> Unit
             sessionCounts(session) && counts(card) -> agents += shownUnder(card.manager ?: session.manager) to session.key
         }
     }
-    // A session in Needs you with no card here (stuck on the computer's own prompt); one with a card is its cards'.
     val asked = requests.mapTo(HashSet()) { it.sessionKey }
     sessions.forEach { session ->
-        if (session.agentState == persona.core.contracts.AgentState.NeedsYou && session.key !in asked && here(session.machineId) &&
-            sessionCounts(session)) agents += shownUnder(session.manager) to session.key
+        val waits = if (session.view != null) session.countsAsNeedsYou
+            else session.agentState == persona.core.contracts.AgentState.NeedsYou && session.key !in asked
+        if (waits && here(session.machineId) && sessionCounts(session)) agents += shownUnder(session.manager) to session.key
     }
     agents.forEach { (manager, _) -> tally.merge(manager, 1, Int::plus) }
     managers.forEach { manager -> manager.inboxNeedsYou?.takeIf { it > 0 }?.let { tally.merge(manager.id, it, Int::plus) } }
@@ -290,6 +328,14 @@ data class ManagerCode(
 /** Ready-made install commands with the code in them; either may be missing. */
 @Serializable
 data class ManagerCommands(val service: String? = null, val docker: String? = null)
+
+/** `POST /api/v1/managers/{id}/restart`: controlled restart receipt for the named manager. */
+@Serializable
+data class ManagerRestartResult(
+    val ok: Boolean = false,
+    val manager: String = "",
+    val mode: String? = null,
+)
 
 /**
  * The manager the hub requests made inside it are for (an inbox item's, docs/assistant/managers.md "Clients"): the connection

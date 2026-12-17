@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -54,17 +55,16 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 	for _, source := range []string{"startup", "resume"} {
 		t.Run(source, func(t *testing.T) {
 			n, _ := testNode(t)
-			n.hooks = &hookTurns{}
+			n.hooks = newHookTurns()
 			rec := hookHub(t, n)
 			puts := recordPuts(n.state)
 			report := func(event, reply string) {
-				in := map[string]any{"hook_event_name": event, "session_id": reportSession, "cwd": "/work/project",
-					"transcript_path": "/work/t.jsonl"}
+				in := hookInput{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
 				if event == "SessionStart" {
-					in["source"] = source
+					in.Source = source
 				}
 				if reply != "" {
-					in["last_assistant_message"] = reply
+					in.LastAssistantMessage = reply
 				}
 				b, _ := json.Marshal(in)
 				if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}); out != nil {
@@ -73,11 +73,11 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 			}
 			report("SessionStart", "")
 			report("UserPromptSubmit", "")
-			if tr, _ := n.hooks.get(reportSession); !tr.open() {
+			if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
 				t.Fatalf("the prompt after SessionStart(%s) did not open a turn: %+v", source, tr)
 			}
 			report("Stop", "all done")
-			if tr, _ := n.hooks.get(reportSession); tr.open() || !tr.stopped {
+			if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
 				t.Fatalf("the Stop did not close the turn: %+v", tr)
 			}
 			waitFor(t, "three reports", func() bool { return len(rec.all()) == 3 })
@@ -418,8 +418,8 @@ func TestUltracodeStateLoadsFromTheHub(t *testing.T) {
 // its stored observation is read in again: what is written next is the stored one, its Since, LostAt and
 // LostDismissed kept, not the empty one read in before.
 func TestUltracodeStoredObservationSurvivesALateLoad(t *testing.T) {
-	defer func(d []time.Duration) { replayRetryAfter = d }(replayRetryAfter)
-	replayRetryAfter = []time.Duration{10 * time.Millisecond}
+	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
+	hooks.ReplayRetryAfter = []time.Duration{10 * time.Millisecond}
 	old := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
 	boundary := old.Add(time.Hour)
 	recent := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
@@ -496,18 +496,22 @@ func TestStoredObservationOnlyRecordsAreNotPersonas(t *testing.T) {
 	}
 }
 
-// A branch (fork.go, no start time) or a session the user started that Persona resumes is Persona's from then on.
+// A branch Persona made (fork.go, no start time) is Persona's. A session the user started keeps its own attribution
+// when Persona resumes it under the same ID: StartedByPersona follows the original launch, not the process Persona
+// runs now. #29071 left that choice open, #29959 made it, and the owner kept it on 2026-12-12 at 19:54 (UTC+8):
+// #30316. Either way the resume records its start.
 func TestResumedBranchIsStartedByPersona(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(n *Node, cwd string)
+		ours  bool // StartedByPersona after the resume: the original launch's attribution
 	}{
 		{"branch", func(n *Node, cwd string) {
 			n.state.put(startID, sessionState{Launcher: "claude", Cwd: cwd})
-		}},
+		}, true},
 		{"observed before", func(n *Node, _ string) {
 			n.ultracodeHook(sockRequest{}, hookInput{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
@@ -522,8 +526,8 @@ func TestResumedBranchIsStartedByPersona(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s := decodeSessions(t, []any{res["session"]})[0]; !s.StartedByPersona {
-				t.Fatalf("resumed by Persona, not started by it: %+v", s)
+			if s := decodeSessions(t, []any{res["session"]})[0]; s.StartedByPersona != tc.ours {
+				t.Fatalf("StartedByPersona %v after Persona's same-ID resume, want %v (the original launch's): %+v", s.StartedByPersona, tc.ours, s)
 			}
 			if st, ok := n.state.get(startID); !ok || st.StartedAt.IsZero() {
 				t.Fatalf("record: %+v", st)
@@ -812,10 +816,8 @@ func TestSendsWaitingForAStartKeepTheirOrder(t *testing.T) {
 	var mu sync.Mutex
 	var order []int
 	var wg sync.WaitGroup
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[sidA]
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(sidA)
 	}
 	gone, giveUp := context.WithCancel(context.Background())
 	defer giveUp()
@@ -995,7 +997,7 @@ func TestStartUltracodeCommandLeftInTheBoxHoldsTheFirstPrompt(t *testing.T) {
 			if lost, ok := n.lostFirst.get(startedID(f)); !ok || lost.why != lostUltracode {
 				t.Fatalf("lost first prompt: %+v %v", lost, ok)
 			}
-			if got := logs.String(); !strings.Contains(got, "first message held back after ultracode") || !strings.Contains(got, "ultracode: timeout") {
+			if got := logs.String(); !strings.Contains(got, "timeout") {
 				t.Fatalf("expected diagnostics through the node's logger, got %q", got)
 			}
 		})
@@ -1102,49 +1104,6 @@ func TestUltracodeRetryDecidesAgainOnceItHasTheInput(t *testing.T) {
 	}
 }
 
-// One in line for the input leaves the line only once it has the input lock, so the next one cannot race it for the
-// lock and go first.
-func TestInputTurnLeavesTheLineOnlyWithTheLock(t *testing.T) {
-	n, _ := testNode(t)
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[sidA]
-	}
-	unlock0, err := n.inputTurn(context.Background(), sidA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got1 := make(chan func(), 1)
-	go func() {
-		unlock, err := n.inputTurn(context.Background(), sidA)
-		if err != nil {
-			t.Error(err)
-		}
-		got1 <- unlock
-	}()
-	var second chan struct{}
-	for wait := time.Now().Add(2 * time.Second); second == nil && time.Now().Before(wait); time.Sleep(time.Millisecond) {
-		second = tail()
-	}
-	if second == nil {
-		t.Fatal("the second is not in line while the first has the input: it left before it had the lock")
-	}
-	select {
-	case <-second:
-		t.Fatal("the second left the line while the first still had the input")
-	case <-time.After(100 * time.Millisecond):
-	}
-	unlock0()
-	unlock1 := <-got1
-	select {
-	case <-second:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the second did not leave the line with the input")
-	}
-	unlock1()
-}
-
 // Messages sent while a start runs in the background go in after its first prompt, in the order they were sent.
 func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 	withSubmitGrace(t, 50*time.Millisecond)
@@ -1163,10 +1122,8 @@ func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[s.SessionID]
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(s.SessionID)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

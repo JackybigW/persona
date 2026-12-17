@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, attachSession } from "./api";
-import { isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, shellPath, sessionDeletable, sessionMenuActions, sourceSubtitle } from "./format";
+import { copyableSessionId, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, shellPath, sessionDeletable, sessionMenuActions, sourceSubtitle } from "./format";
 import type { Session, SessionCapabilities } from "./types";
 
 const legacy: Session = { machine_id: "m", session_id: "raw-thread", title: "", cwd: "/tmp/project", status: "working" };
@@ -29,7 +29,7 @@ describe("session capability contract", () => {
     expect(sourceSubtitle({ ...history, source_kind: "claude_bg", read_only_reason: "回复请在电脑上打开" })).toBe("Claude 后台 · 仅查看：回复请在电脑上打开");
     // The node's own "仅查看：" prefix is said once (#7803); a reason that is only the prefix falls back to the default.
     expect(sourceSubtitle({ ...history, source_kind: "codex_app_server", read_only_reason: "仅查看：这个子 Agent 由父 Agent 驱动" })).toBe("Codex 实时 · 仅查看：这个子 Agent 由父 Agent 驱动");
-    expect(sourceSubtitle({ ...history, source_kind: "codex_app_server", read_only_reason: "仅查看：" })).toBe("Codex 实时 · 仅查看：这个来源还不能发消息");
+    expect(sourceSubtitle({ ...history, source_kind: "codex_app_server", read_only_reason: "仅查看：" })).toBe("Codex 实时 · 仅查看：该来源暂不支持发送消息");
   });
 
   it("names Claude sessions outside Persona's terminals and lets them send only when the node says so", () => {
@@ -58,6 +58,8 @@ describe("session capability contract", () => {
     expect(sessionCan(runtime, "terminal")).toBe(false);
     expect(sessionCan(runtime, "close")).toBe(true);
     expect(sessionMenuActions(runtime)).toEqual(["stop", "close"]);
+    expect(sessionMenuActions({ ...runtime, background_working: true })).toEqual(["close"]);
+    expect(sessionMenuActions({ ...runtime, view: { phase: "working", reason: { kind: "background" }, rank: 0 } })).toEqual(["close"]);
     expect(sessionMenuActions({ ...runtime, status: "offline" })).toEqual([]);
     expect(sessionMenuActions({ ...legacy, capabilities: { terminal: true, interrupt: true, close: false } })).toEqual(["stop", "resume"]);
     expect(sessionCan({ ...runtime, capabilities: { terminal: true } }, "close")).toBe(true);
@@ -78,6 +80,31 @@ describe("session capability contract", () => {
     // an explicit refusal holds on a native row too
     expect(sessionCanRename({ ...legacy, capabilities: { read: true, send: true, terminal: true, rename: false } })).toBe(false);
     expect(sessionCanRename(undefined)).toBe(false);
+  });
+
+  it("offers rename for other terminal agents only when there is a tab", () => {
+    const terminal: Session = { ...legacy, agent: "gemini" };
+    expect(sessionCanRename({ ...terminal, slot_id: undefined, tab_id: undefined })).toBe(false);
+    expect(sessionCanRename({ ...terminal, slot_id: "tab" })).toBe(true);
+  });
+
+  it("copies AGY conversation UUIDs and resumes only bound terminal sessions", () => {
+    const uuid = "aaaaaaaa-0000-4000-8000-000000000001";
+    const pane = { ...legacy, agent: "agy", session_id: "agy-w6g-p6", pane_id: "w6g:p6" };
+    const bound = { ...pane, aliases: [`agy-${uuid}`, "agy-w1-p1"] };
+    expect(copyableSessionId(bound)).toBe(uuid);
+    expect(resumeCommand(bound)).toBe(`cd /tmp/project && agy --conversation ${uuid}`);
+    expect(sessionMenuActions(bound)).toContain("resume");
+    const companion = { ...legacy, agent: "agy", source_kind: "runtime", session_id: `agy-${uuid}`, aliases: [pane.session_id] };
+    expect(copyableSessionId(companion)).toBe(uuid);
+    expect(resumeCommand(companion)).toBe("");
+    for (const row of [pane, { ...pane, aliases: ["agy-w1-p1"] }]) {
+      expect(copyableSessionId(row)).toBe(pane.session_id);
+      expect(resumeCommand(row)).toBe("");
+      expect(sessionMenuActions(row)).not.toContain("resume");
+    }
+    expect(copyableSessionId(live)).toBe(live.session_id);
+    expect(copyableSessionId({ ...bound, agent: "claude" })).toBe(pane.session_id);
   });
 
   it("quotes the folder in the resume command, and gives only the command without one", () => {

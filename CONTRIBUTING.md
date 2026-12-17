@@ -27,7 +27,7 @@ Before any design decision, ask who it serves. See [the architecture](docs/serve
   - desktop: [`docs/desktop/desktop.md`](docs/desktop/desktop.md)
   - extensions and Agent runtimes: [`docs/extensions/extensions.md`](docs/extensions/extensions.md),
     [`docs/integrations/runtimes.md`](docs/integrations/runtimes.md)
-- Where things live: the "Layout" table in [`CLAUDE.md`](CLAUDE.md#layout); every maintained doc is in its "Docs index".
+- Where things live: the "Layout" table in [`docs/README.md`](docs/README.md#layout); every maintained doc is in its "Docs index".
 
 ## How a change gets in
 
@@ -44,8 +44,8 @@ and copyable `gh` commands: [`docs/operations/collaboration.md`](docs/operations
    `origin/main` (preferred over a rebase), and never force-push.
 5. **Open one PR per issue**, in English, with `Fixes #N` / `Closes #N` (or `Refs #N`) in the body, and fill in
    [the PR template](.github/pull_request_template.md). A PR that links no issue is closed until it does.
-6. **Merge after local verification passes.** Opening a PR runs no hosted CI, so the PR says what you ran and what you
-   didn't. With write access, merge through `scripts/hooks/merge-pr.sh <number>`; otherwise a maintainer merges.
+6. **Merge after local verification passes.** PR Fast Guards, Core UI Governance and the Android release compile cover
+   a subset of CI. Say what you ran locally and what you skipped. With write access, merge through `scripts/hooks/merge-pr.sh <number>`; otherwise a maintainer merges.
 
 ## Changing Persona Core
 
@@ -73,17 +73,19 @@ change: add tests freely. `python3 scripts/test/core_paths.py --tiers` counts th
 2. Add the label `core-change` to the PR.
 3. Fill in the section `## Why this must change the core` in the PR template: one or more real lines, not "n/a".
 4. Expect the owners' review. `.github/CODEOWNERS` requests it for core paths; whether it is *required* before a merge is
-   a branch setting the repository administrator controls.
+   a branch setting the repository administrator controls. Core changes get strict review (wire/protocol compatibility,
+   no module references, no UI dependency, typed core values, careful data-model changes).
 
-**Checks.** `scripts/hooks/core-change-check.py <PR number>` fails a PR that touches tier core without the label or the section, and
-lists the tier-core files it saw (panel-only PRs pass untouched); `scripts/hooks/merge-pr.sh` runs it before every merge. `scripts/test/test_core_paths.py`,
+**Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths. Editing the
+description or adding a label reruns the check. The local `scripts/hooks/core-change-check.py <PR number>` is advisory (#17195): it reports the tier-core files it saw and
+whether a label / reason section is present, but does not block a merge (panel-only PRs pass untouched); `scripts/hooks/merge-pr.sh` runs it before every merge. `scripts/test/test_core_paths.py`,
 `scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
 list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
 Run any of them locally with `python3 scripts/test/<name>.py`.
 
 ## Verifying your change
 
-Run the checks for every area you touched ("Build and verify" in [`CLAUDE.md`](CLAUDE.md#build-and-verify)). The portable
+Run the checks for every area you touched ([build and verify](docs/operations/development-workflow.md#build-and-verify)). The portable
 CI scripts run the same locally and on hosted runners:
 
 ```sh
@@ -118,6 +120,9 @@ couldn't run (a missing toolchain, no device) rather than leaving them out.
 - **UI uses only the design system's tokens and components**, and an existing screen's look doesn't change except for a
   bug fix or a requested change; a new look is a new style or theme color ([`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md)).
 - **Server logic goes into the managers**, not the hub ([`docs/server/architecture.md`](docs/server/architecture.md)).
+- **New assistant code goes into a module or its component package**, never a new file or `Service` field in the root
+  package `server/internal/assistant` ([`docs/server/architecture.md`](docs/server/architecture.md),
+  "The assistant root package").
 - Pitfalls others already hit are in [`docs/lessons/`](docs/lessons/README.md); read the file for your area first.
 
 ## Working with an AI Agent
@@ -127,5 +132,5 @@ instructions; point yours at it, and at this page for the workflow. The person w
 PR is responsible for the Agent's work.
 
 `AGENTS.md` is the same file through a symlink, for Agents that read that name instead, such as Codex
-(`scripts/test/test_agents_md.py` keeps it a link, so edit `CLAUDE.md`). Some of them load only the first 32 KiB, so the
-rules every Agent needs stay near the top of `CLAUDE.md`, ahead of its "Layout" table and "Docs index".
+(`scripts/test/test_agents_md.py` keeps it a link, so edit `CLAUDE.md`). Only the repository-wide gates and short navigation
+pointers stay there; detailed workflow, platform/UI, layout and documentation indexes live under `docs/`.

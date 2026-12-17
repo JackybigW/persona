@@ -10,6 +10,7 @@ import { Icon, type IconName } from "../../../ui/icons";
 import { LineBox } from "./LineBox";
 import { ShortcutsPopover } from "./Shortcuts";
 import { t } from "../../../i18n";
+import { useSidewaysRow } from "../../../ui/use-sideways-row";
 
 /** What the bar drives: the pane's feed, or the full surface's (both answer the same calls). */
 export interface KeyFeed {
@@ -24,9 +25,11 @@ export interface KeyFeed {
   pasteClipboard(): Promise<void>;
 }
 
-/** What the bar shows of it: keys go in only while `control` is "active". */
+/** What the bar shows of it: keys go in while `typing` (a terminal read by screen takes them through `/keys`, #19343),
+ *  or, for a surface that does not say, while `control` is "active". */
 export interface KeyView {
   control: string;
+  typing?: boolean;
   mods: Modifiers;
   selection: boolean;
 }
@@ -134,10 +137,17 @@ function ModifierKeyCap({ k, label, name, feed, state, disabled }: { k: Modifier
   );
 }
 
-export function KeyBar({ feed, v, onEditShortcuts }: { feed: KeyFeed; v: KeyView; onEditShortcuts: () => void }) {
+export function KeyBar({ feed, v, onEditShortcuts, shortcutDefaults }: {
+  feed: KeyFeed;
+  v: KeyView;
+  onEditShortcuts: () => void;
+  /** The saved commands shown while nobody edited them (the Terminal page's are a shell's). */
+  shortcutDefaults?: readonly string[];
+}) {
   const [shortcuts, setShortcuts] = useState(false);
   const [lineBox, setLineBox] = useState(false);
-  const off = v.control !== "active";
+  const keysRow = useSidewaysRow();
+  const off = !(v.typing ?? v.control === "active");
   const k = (name: string) => () => feed.pressKey(name);
   useEffect(() => {
     if (off) {
@@ -150,6 +160,7 @@ export function KeyBar({ feed, v, onEditShortcuts }: { feed: KeyFeed; v: KeyView
     <div className="relative shrink-0 border-t border-line bg-canvas px-1.5 py-1.5" title={off ? t("session-terminal-keybar.take_control_first") : undefined}>
       {shortcuts && (
         <ShortcutsPopover
+          defaults={shortcutDefaults}
           onPick={(text, run) => {
             feed.typeText(text, run);
             if (run) setShortcuts(false);
@@ -163,7 +174,7 @@ export function KeyBar({ feed, v, onEditShortcuts }: { feed: KeyFeed; v: KeyView
       )}
       {lineBox && <LineBox onSend={(line) => feed.typeText(line, true)} onClose={() => setLineBox(false)} />}
       <div role="toolbar" aria-label={t("session-terminal-keybar.title")} className="flex items-center gap-1">
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-none">
+        <div ref={keysRow} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-none">
           <ModifierKeyCap k="ctrl" label="Ctrl" name="Control" feed={feed} state={v.mods.ctrl} disabled={off} />
           <Key label="Esc" title="Esc" disabled={off} onPress={k("esc")} />
           <Key label="Tab" title="Tab" disabled={off} onPress={k("tab")} />

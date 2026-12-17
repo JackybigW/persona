@@ -14,6 +14,45 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+func TestSupervisedDeliveryEditsPreserveCommittedLinks(t *testing.T) {
+	store := open(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	const task = "supervised"
+	const pr = "https://github.com/example/web/pull/7"
+	if err := store.CreateTodo(ctx, db.TodoRow{ID: task, Title: "Deliver the fix", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := store.ImportTodoRepositoryLinkDetails(ctx, task, []repository.LinkInput{{URL: pr, Role: repository.LinkRoleDelivery}}, "explicit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := WithSupervisedLinkEdit(ctx)
+	repoID := before.Repositories[0].RepoID
+	reference := []repository.LinkInput{{URL: pr, Role: repository.LinkRoleReference}}
+	if _, _, err := store.ImportTodoRepositoryLinkDetails(model, task, reference, "explicit"); err == nil {
+		t.Fatal("add demoted the PR")
+	}
+	clear := repository.LinksInput{ExpectedRevision: &before.Revision, Links: []repository.LinkInput{}}
+	if _, err := store.SetTodoRepositoryLinks(model, task, repoID, clear); err == nil {
+		t.Fatal("link replacement removed the PR")
+	}
+	if _, err := store.SetTodoRepositories(model, task, repository.SetInput{ExpectedRevision: &before.Revision, ExpectedCatalogRevision: new(int64), Repositories: []repository.TaskInput{}}); err == nil {
+		t.Fatal("repository replacement removed the PR")
+	}
+	if current, err := store.TodoRepositories(ctx, task); err != nil || current.Revision != before.Revision {
+		t.Fatalf("rejected edit advanced the revision: %+v, %v", current, err)
+	}
+	edited, changed, err := store.ImportTodoRepositoryLinkDetails(model, task, []repository.LinkInput{{URL: pr, Title: "Updated title"}}, "explicit")
+	if err != nil || !changed {
+		t.Fatalf("ordinary edit: %v, %v", changed, err)
+	}
+	clear.ExpectedRevision = &edited.Revision
+	if _, err := store.SetTodoRepositoryLinks(ctx, task, repoID, clear); err != nil {
+		t.Fatalf("owner removal: %v", err)
+	}
+}
+
 func TestTodoRepositoriesAtomicRestartAndLegacyEdits(t *testing.T) {
 	d := open(t)
 	ctx := context.Background()
@@ -40,6 +79,11 @@ func TestTodoRepositoriesAtomicRestartAndLegacyEdits(t *testing.T) {
 	saved, err := d.TodoRepositories(ctx, row.ID)
 	if err != nil || len(saved.Repositories) != 1 || len(saved.Repositories[0].Links) != 2 {
 		t.Fatal(saved, err)
+	}
+	for _, link := range saved.Repositories[0].Links {
+		if link.Provenance != repository.LinkProvenanceExplicit {
+			t.Fatalf("creation did not bind delivery link %s", link.CanonicalURL)
+		}
 	}
 	title := "Renamed"
 	if _, err := d.EditTodo(ctx, row.ID, db.TodoEdit{Title: &title}, time.Now()); err != nil {
@@ -225,7 +269,7 @@ func TestTodoRepositoryImportCanonicalReceiptAfterRestart(t *testing.T) {
 	if err := d.CreateTodo(ctx, row); err != nil {
 		t.Fatal(err)
 	}
-	raw := "https://gitlab.example.com/team/api/merge_requests/7"
+	raw := "https://gitlab.com/Team/Api/merge_requests/7"
 	set, _, err := d.ImportTodoRepositoryLinks(ctx, row.ID, []string{raw}, "explicit")
 	if err != nil {
 		t.Fatal(err)
@@ -292,4 +336,46 @@ func TestTodoRepositoryConcurrentReportsAndInteractiveEdit(t *testing.T) {
 			t.Fatal("concurrent report lost", want, got)
 		}
 	}
+}
+
+func TestTodoRepositoryBindingOriginSurvivesStoreRoundTrip(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	const id = "workspace-binding-origin"
+	createLinkProvenanceTodo(t, d, id)
+	identity, err := repository.Parse("https://github.com/example/web", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := repository.Catalog{Revision: 1, Repositories: []repository.CatalogEntry{{Identity: identity, ID: "web"}}}
+	if err := d.PutSetting(ctx, repository.CatalogKey, catalog); err != nil {
+		t.Fatal(err)
+	}
+
+	_, changed, err := d.ImportTodoRepositoryLinkDetails(ctx, id, []repository.LinkInput{
+		{URL: "https://github.com/example/web/issues/7", Role: repository.LinkRoleReference},
+	}, "explicit")
+	if err != nil || !changed {
+		t.Fatalf("import reference: changed=%v err=%v", changed, err)
+	}
+
+	assertOrigin := func(want repository.RepositoryBindingOrigin) repository.TaskSet {
+		t.Helper()
+		set, err := d.TodoRepositories(ctx, id)
+		if err != nil || len(set.Repositories) != 1 || set.Repositories[0].RepoID != "web" ||
+			set.Repositories[0].BindingOrigin != want || len(set.Repositories[0].Links) != 1 ||
+			set.Repositories[0].Links[0].Role != repository.LinkRoleReference {
+			t.Fatalf("read stored repository, want origin %q: %+v (%v)", want, set, err)
+		}
+		return set
+	}
+	set := assertOrigin(repository.RepositoryBindingLink)
+	_, err = d.SetTodoRepositories(ctx, id, repository.SetInput{
+		ExpectedRevision: &set.Revision, ExpectedCatalogRevision: &catalog.Revision,
+		Repositories: []repository.TaskInput{{RepoID: "web"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOrigin(repository.RepositoryBindingExplicit)
 }

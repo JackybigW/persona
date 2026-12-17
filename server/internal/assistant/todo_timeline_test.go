@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -14,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/timeline"
+	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -182,7 +184,7 @@ func TestTodoTimelineOnTheItem(t *testing.T) {
 		}
 		var tl assistantwire.TodoTimeline
 		_ = json.Unmarshal(e.must("GET", "/api/v1/todos/"+id+"/timeline", "").Body.Bytes(), &tl)
-		paper, _ := json.Marshal(timeline.Latest(tl.Rounds, timeline.PaperRounds))
+		paper, _ := json.Marshal(history.Latest(tl.Rounds, 2))
 		if got, _ := json.Marshal(item.Rounds); !bytes.Equal(got, paper) {
 			t.Fatalf("the item's rounds:\n%s\nthe timeline's latest:\n%s", got, paper)
 		}
@@ -190,7 +192,7 @@ func TestTodoTimelineOnTheItem(t *testing.T) {
 			item.Results[0].URL != "https://github.com/o/garden/pull/7" {
 			t.Errorf("results: %+v", item.Results)
 		}
-		if r := item.Recap; r == nil || r.Round != want[len(want)-3] || r.Counts[assistantwire.TodoEntryTypeRun] != 1 {
+		if r := item.Recap; r == nil || r.Round != want[len(want)-3] || r.Counts[string(assistantwire.TodoEntryTypeRun)] != 1 {
 			t.Errorf("recap: %+v", item.Recap)
 		}
 		if again := e.must("GET", "/api/v1/todos/"+id, "").Body.Bytes(); !bytes.Equal(again, body) {

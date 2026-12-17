@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/mailwire"
 )
@@ -12,6 +13,11 @@ import (
 type Store interface {
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, v any) error
+}
+
+type connectorSettingsStore interface {
+	Store
+	UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
 }
 
 // secretStore keeps the connectors' credentials (connector_secrets).
@@ -27,8 +33,11 @@ type sendStore interface {
 	SettleSend(ctx context.Context, id, state string) error
 }
 
-// mailStore keeps the mail accounts (mail_accounts; mail seals their secrets itself).
+// mailStore keeps the account rows sealed under the manager key.
 type mailStore = mailwire.Store
 
-// Mail is the mail module (internal/modules/mail) as this code uses it; nil when the build has none (mailport).
-type Mail = mailwire.Service
+// Mail is the manager's client for the verified connector.
+type Mail interface {
+	mailwire.Service
+	BindRun(context.Context) (context.Context, context.CancelFunc, bool)
+}

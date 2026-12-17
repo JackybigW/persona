@@ -98,7 +98,7 @@ struct IntentsTests {
     }
 
     @Test func phrasesCarryTheAppName() {
-        #expect(IntentPhrases.fill(IntentPhrases.askClaude, appName: "Persona") == "用 Persona 问 Claude")
+        #expect(IntentPhrases.fill(IntentPhrases.askClaude, appName: "Persona") == "用 Persona 问 Agent")
         #expect(IntentPhrases.fill(IntentPhrases.status, appName: "Persona") == "Persona 状态")
         #expect(IntentPhrases.fill(IntentPhrases.approve, appName: "Persona") == "用 Persona 批准第一个")
         #expect(IntentPhrases.fill(IntentPhrases.addTodo, appName: "Persona") == "用 Persona 新建待办")
@@ -146,10 +146,10 @@ struct IntentsTests {
         #expect(IntentFailure.sentence(for: APIError(status: 500, message: "boom")) == "boom")
         #expect(IntentFailure.sentence(for: URLError(.timedOut), host: "hub:18660").contains("hub:18660"))
         let offline = IntentFailure.sentence(for: URLError(.cannotConnectToHost), host: "hub:18660")
-        #expect(offline.contains("连不上 hub"))
+        #expect(offline.contains("连不上 Persona 服务器"))
         #expect(offline.contains("VPN"))
         // A plain NSError from URLSession takes the same path as a URLError.
-        #expect(IntentFailure.sentence(for: NSError(domain: NSURLErrorDomain, code: -1004)).contains("连不上 hub"))
+        #expect(IntentFailure.sentence(for: NSError(domain: NSURLErrorDomain, code: -1004)).contains("连不上 Persona 服务器"))
         // Unknown errors keep their own message rather than being flattened.
         #expect(IntentFailure.sentence(for: IntentFailure.noPending) == IntentFailure.noPending.sentence)
     }
@@ -271,6 +271,15 @@ struct IntentsTests {
                         cards: [waitingCard("m", session: "muted", created: 1), waitingCard("u", session: "unknown", created: 2)],
                         visible: ["u"], first: "u"),
         ]
+    }
+
+    @Test func waitingCountsAndApprovesOnlyTheAuthoritativeCard() {
+        let original = waitingCard("original", session: "plain", created: 10)
+        var copy = waitingCard("copy", session: "persona", created: 1)
+        copy.mirrorOf = original.id
+        let waiting = IntentPicker.waiting([copy, original], sessions: waitingSessions, mutes: waitingMutes)
+        #expect(waiting.cards.map(\.id) == ["original"])
+        #expect(waiting.first?.id == "original")
     }
 
     @Test func waitingSkipsMutedAndQuietCards() {

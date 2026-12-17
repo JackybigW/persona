@@ -1,14 +1,12 @@
 package node
 
 import (
-	"cmp"
-	"fmt"
 	"log"
-	"slices"
-	"strings"
+	"maps"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -23,7 +21,7 @@ import (
 // liveAssistants is every headless assistant this process runs, whichever Node it reports to (AssistantsBusy).
 var liveAssistants sync.Map // *assistantProc -> struct{}
 
-// busyAssistant describes one live headless assistant blocking a resident reload or update.
+// busyAssistant describes one live headless assistant that is answering, compacting or waiting on background work.
 type busyAssistant struct {
 	id         string
 	busy       bool
@@ -31,6 +29,9 @@ type busyAssistant struct {
 	tasks      int
 }
 
+// busyAssistants lists the live headless assistants whose turn, compaction or background work is active. It is a
+// read-only activity inventory: the session-host handover never waits for these to clear before an update, because
+// the conversations live in detached hosts and are handed over at the exit.
 func busyAssistants() []busyAssistant {
 	var out []busyAssistant
 	liveAssistants.Range(func(k, _ any) bool {
@@ -50,80 +51,9 @@ func busyAssistants() []busyAssistant {
 	return out
 }
 
-func hasBusyBackgroundTasks(busy []busyAssistant) bool {
-	for _, b := range busy {
-		if b.tasks > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func busyIDSet(busy []busyAssistant) map[string]struct{} {
-	ids := make(map[string]struct{}, len(busy))
-	for _, b := range busy {
-		ids[b.id] = struct{}{}
-	}
-	return ids
-}
-
-func anyIDBusy(busy []busyAssistant, ids map[string]struct{}) bool {
-	for _, b := range busy {
-		if _, ok := ids[b.id]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// formatBusyAssistants returns a deterministic, privacy-safe summary of blocking conversations
-// (truncated conversation id and reason/task count only, never task descriptions or prompt text).
-func formatBusyAssistants(busy []busyAssistant) string {
-	sorted := append([]busyAssistant(nil), busy...)
-	slices.SortFunc(sorted, func(a, b busyAssistant) int {
-		if c := cmp.Compare(a.id, b.id); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.tasks, b.tasks); c != 0 {
-			return c
-		}
-		if a.busy != b.busy {
-			if a.busy {
-				return -1
-			}
-			return 1
-		}
-		if a.compacting != b.compacting {
-			if a.compacting {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	})
-	parts := make([]string, 0, len(sorted))
-	for _, b := range sorted {
-		var reasons []string
-		if b.busy {
-			reasons = append(reasons, "busy")
-		}
-		if b.compacting {
-			reasons = append(reasons, "compacting")
-		}
-		if b.tasks > 0 {
-			reasons = append(reasons, fmt.Sprintf("tasks=%d", b.tasks))
-		}
-		label := short(b.id)
-		if label == "" {
-			label = "unknown"
-		}
-		parts = append(parts, fmt.Sprintf("conv=%s (%s)", label, strings.Join(reasons, ", ")))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// AssistantsBusy: a conversation is answering or waiting on its background tasks or monitors; a resident node asked
-// to restart (SIGHUP, a deploy) waits until none is (cmd/personad runResident). Idle ones resume on the next message.
+// AssistantsBusy reports whether any live headless assistant is answering or waiting on its background tasks or
+// monitors. It is a read-only activity signal for diagnostics and tests; the update and reload paths no longer block
+// on it because runner-hosted conversations are handed over instead of being stopped.
 func AssistantsBusy() bool {
 	return len(busyAssistants()) > 0
 }
@@ -136,18 +66,23 @@ var (
 )
 
 // stopAll ends what is kept: the resident node itself is ending (stopAndWait).
+//
+// At a hot exit (ArmRunnerHandover) the runner-hosted conversations go to the next node process instead, through the
+// handover state machine (handOffRunners), before the cache pool closes: closing a runner's cache would stop its runner.
 func (k *assistantKeeper) stopAll() {
 	k.mu.Lock()
 	kept := k.procs
 	k.procs = map[string]*assistantProc{}
+	k.recoveryOwners = map[string]*recoverySource{}
 	warm := k.cacheWarm
 	k.mu.Unlock()
-	if warm != nil {
-		warm.close()
-	}
 	procs := make([]*assistantProc, 0, len(kept))
 	for _, p := range kept {
 		procs = append(procs, p)
+	}
+	procs = k.handOffRunners(procs)
+	if warm != nil {
+		warm.close()
 	}
 	if left := stopAndWait(procs); left > 0 {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
@@ -163,13 +98,17 @@ func stopAndWait(procs []*assistantProc) int {
 	var running []*assistantProc
 	for _, p := range procs {
 		p.stop()
-		if p.cmd != nil && p.cmd.Process != nil && p.exited != nil { // never started: nothing to wait for
+		if p.exited != nil && (p.runner != nil || p.cmd != nil && p.cmd.Process != nil) { // never started: nothing to wait for
 			running = append(running, p)
 		}
 	}
 	left := waitExited(running, keeperStopGrace)
 	for _, p := range left {
-		_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		if p.runner != nil {
+			_ = p.runner.signal(true)
+		} else {
+			_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		}
 	}
 	return len(waitExited(left, keeperKillWait))
 }
@@ -199,35 +138,54 @@ func waitExited(procs []*assistantProc, within time.Duration) (left []*assistant
 }
 
 // assistantKeeper holds the conversations between two connections of a resident node.
+type recoverySource struct {
+	mu         *sync.Mutex
+	recoveries map[string]*assistantTurnRecovery
+}
+
 type assistantKeeper struct {
 	cacheWarm      *assistantCachePool
 	mu             sync.Mutex
 	procs          map[string]*assistantProc
-	recoveryOwners map[string]*Node              // each session's previous Node, holding its recovery under that Node's mu
+	stoppedTasks   map[string]*assistantProc
+	recoveryOwners map[string]*recoverySource    // each kept process's previous Node, holding any recovery under its mu
 	fallbacks      map[string]*assistantFallback // the conversations' holds on a fallback (assistant_fallback_hold.go)
 	unavailable    map[string]time.Time          // models a recovery found the gateway does not serve, by launcher
+
+	policy   *execpolicy.Snapshot
+	launches execpolicy.Launches
+
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
 }
 
 func newAssistantKeeper() *assistantKeeper {
-	return &assistantKeeper{procs: map[string]*assistantProc{}, recoveryOwners: map[string]*Node{}}
+	return &assistantKeeper{procs: map[string]*assistantProc{}, recoveryOwners: map[string]*recoverySource{}}
 }
 
 // keep takes the conversations of a Node whose connection ended; the ones it cannot keep are returned, to be stopped.
 // Recovery stays in the old Node's closed map until adopt, so a result in the gap can still be queued without a data race.
-func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc, recoveries map[string]*assistantTurnRecovery) (stop []*assistantProc) {
+func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc) (stop []*assistantProc) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	// handOverAssistants holds owner.mu. Preserve recognition of existing gate and CLI commands, but none of their allows.
+	// A first failure can arrive between keep and adopt. Share the same
+	// recovery table even when the conversation had no failure at disconnect.
+	if owner.recoveries == nil {
+		owner.recoveries = map[string]*assistantTurnRecovery{}
+	}
+	source := &recoverySource{&owner.mu, owner.recoveries}
+	owner.policy.Invalidate()
+	snapshot := owner.policy.Snapshot()
+	k.policy = &snapshot
+	k.launches.Merge(owner.policy.Launches())
 	for id, p := range procs {
-		if (p.agent == "claude" || p.agent == "codex") && p.alive() {
+		if (p.agent == "claude" || p.agent == "codex" || p.agent == traexAgent) && p.attributable() {
 			k.procs[id] = p
-			if recoveries[id] != nil {
-				k.recoveryOwners[id] = owner
-			} else {
-				delete(k.recoveryOwners, id)
-			}
+			k.recoveryOwners[id] = source
 		} else {
+			k.rememberPendingTaskStopLocked(p)
+			keepLaunch(&k.launches, p)
 			stop = append(stop, p)
 			delete(k.recoveryOwners, id)
 		}
@@ -257,28 +215,27 @@ func (k *assistantKeeper) keepFallbacks(fallbacks map[string]*assistantFallback,
 	}
 }
 
-// carryRecovery records owner as the Node whose closed map holds p's recovery, while the keeper still holds p: true
-// when the next adopt will carry it. owner.mu is held (the order keep takes them in).
+// carryRecovery checks whether the next adoption will take p's recovery from owner's closed map. owner.mu is held.
 func (k *assistantKeeper) carryRecovery(p *assistantProc, owner *Node) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.procs[p.id] != p {
-		return false
-	}
-	k.recoveryOwners[p.id] = owner
-	return true
+	src := k.recoveryOwners[p.id]
+	return k.procs[p.id] == p && src != nil && src.mu == &owner.mu
 }
 
 // adopt hands what is kept to the Node serving the new connection, including the remaining per-model retry budget.
 func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	k.mu.Lock()
-	kept := k.procs
-	k.procs = map[string]*assistantProc{}
-	recoveryOwners := k.recoveryOwners
-	k.recoveryOwners = map[string]*Node{}
+	kept := maps.Clone(k.procs)
+	recoveryOwners := maps.Clone(k.recoveryOwners)
 	fallbacks, unavailable := k.fallbacks, k.unavailable
 	k.fallbacks, k.unavailable = nil, nil
+	snapshot := k.policy
+	k.policy = nil
 	k.mu.Unlock()
+	if snapshot != nil {
+		n.policy.Handover(*snapshot)
+	}
 	if len(unavailable) > 0 {
 		n.mu.Lock()
 		if n.unavailable == nil {
@@ -302,15 +259,28 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	var out []*assistantProc
 	var resume []adoptedFailure
 	for id, p := range kept {
-		if !p.alive() {
-			continue
-		}
 		previous := recoveryOwners[id]
-		if previous == n {
+		if previous != nil && previous.mu == &n.mu {
 			previous = nil // tests and embedders do not normally readopt into the same Node
 		}
 		if previous != nil {
 			previous.mu.Lock()
+		}
+		n.mu.Lock()
+		k.mu.Lock()
+		if k.procs[id] != p || !p.attributable() {
+			if k.procs[id] == p {
+				k.rememberPendingTaskStopLocked(p)
+				keepLaunch(&n.policy, p)
+				delete(k.procs, id)
+				delete(k.recoveryOwners, id)
+			}
+			k.mu.Unlock()
+			n.mu.Unlock()
+			if previous != nil {
+				previous.mu.Unlock()
+			}
+			continue
 		}
 		var r *assistantTurnRecovery
 		var pending *assistantPendingFailure
@@ -329,21 +299,23 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 				delete(previous.recoveries, id)
 			}
 		}
-		n.mu.Lock()
-		p.owner.Store(n)
-		n.procs[id] = p
-		if p.cx != nil {
-			n.akeys[p.cx.key] = p
+		installed := n.installAdoptedLocked(id, p, r)
+		if !installed {
+			k.rememberPendingTaskStopLocked(p)
+			keepLaunch(&n.policy, p)
 		}
-		if r != nil {
-			if n.recoveries == nil {
-				n.recoveries = map[string]*assistantTurnRecovery{}
-			}
-			n.recoveries[id] = r
-		}
+		delete(k.procs, id)
+		delete(k.recoveryOwners, id)
+		k.mu.Unlock()
 		n.mu.Unlock()
+		if !installed && r != nil {
+			previous.recoveries[id] = r // left where it was, as for a process found dead before the handover
+		}
 		if previous != nil {
 			previous.mu.Unlock()
+		}
+		if !installed {
+			continue
 		}
 		out = append(out, p)
 		if pending != nil && r != nil {
@@ -351,9 +323,42 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 		}
 	}
 	n.mu.Lock()
+	k.mu.Lock()
+	// Last, so a process that exited while this ran (forget) is in it too.
+	// The keeper's, from this process's own connections, goes first over what the new Node read from the record.
+	n.policy.Adopt(&k.launches)
+	k.mu.Unlock()
 	n.adoptedFailures = append(n.adoptedFailures, resume...)
 	n.mu.Unlock()
 	return out
+}
+
+// installAdoptedLocked makes n the owner of a kept process and puts it in n's tables, with r its turn recovery (nil
+// for none), unless it has exited meanwhile: false then, and nothing of it is in n's tables. n.mu is held.
+//
+// The process may exit at any point of adopt. Its exit (detachReaped) marks it reaped before it reads its owner, and
+// this reads reaped after storing the owner: either this sees it reaped and leaves it out, or the exit sees n and takes
+// it out of n's tables once n.mu is free. A dead process never stays in the process directory or the provisional index, where its pid, once the
+// system gives it to another process, would name the conversation (localAssistantRoots).
+func (n *Node) installAdoptedLocked(id string, p *assistantProc, r *assistantTurnRecovery) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.owner.Bind(n)
+	if !p.attributable() {
+		return false
+	}
+	var key string
+	if p.cx != nil {
+		key = p.cx.key
+	}
+	n.processes.Register(id, key, p)
+	if r != nil {
+		if n.recoveries == nil {
+			n.recoveries = map[string]*assistantTurnRecovery{}
+		}
+		n.recoveries[id] = r
+	}
+	return true
 }
 
 // adoptedFailure is a failed turn a handover carried, with its recovery and the result to resume it from.
@@ -388,8 +393,26 @@ func (k *assistantKeeper) forget(p *assistantProc) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.procs[p.id] == p {
+		k.rememberPendingTaskStopLocked(p)
+		keepLaunch(&k.launches, p)
 		delete(k.procs, p.id)
+		delete(k.recoveryOwners, p.id)
 	}
+}
+
+func (k *assistantKeeper) rememberPendingTaskStopLocked(p *assistantProc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.taskStopPending {
+		k.rememberTaskStopLocked(p)
+	}
+}
+
+func (k *assistantKeeper) rememberTaskStopLocked(p *assistantProc) {
+	if k.stoppedTasks == nil {
+		k.stoppedTasks = make(map[string]*assistantProc)
+	}
+	k.stoppedTasks[p.id] = p
 }
 
 // ownerOr is the Node a process reports to: the one serving the hub now if it was taken over, else n (which started
@@ -405,13 +428,18 @@ func (p *assistantProc) ownerOr(n *Node) *Node {
 // (which lost nothing it had been told, but this Node's state starts from what the hub has), and the text being
 // generated is sent again so an app that reconnects sees the answer go on where it was.
 func (n *Node) resumeAssistants(adopted []*assistantProc) {
+	n.persistAdoptedCodexTasks(adopted)
 	for _, p := range adopted {
 		p.mu.Lock()
 		tasks := append([]string(nil), p.tasks...)
 		text := p.partial.String()
 		busy := p.busy
 		p.mu.Unlock()
-		n.rememberTasks(p.id, tasks)
+		if p.cx != nil {
+			p.cx.scheduleTaskSync(false)
+		} else {
+			n.rememberTasks(p.id, tasks)
+		}
 		if busy && text != "" {
 			n.emitDelta(p.id, text)
 		}
@@ -419,6 +447,44 @@ func (n *Node) resumeAssistants(adopted []*assistantProc) {
 	if len(adopted) > 0 {
 		n.logger.Printf("took over %d running conversations from the last hub connection", len(adopted))
 		n.notifySessions()
+	}
+}
+
+func (n *Node) persistAdoptedCodexTasks(adopted []*assistantProc) {
+	for _, p := range adopted {
+		if p.cx != nil {
+			p.cx.updateTaskInventory(func(owner *Node, current, _ bool) bool {
+				return current && owner == n && !p.stopped.Load() && !p.taskStopPending &&
+					(p.tasksObserved || p.tasks != nil || p.turnInterrupted)
+			})
+		}
+	}
+}
+
+func (n *Node) clearKeptStopTaskInventories() {
+	k := n.keeper
+	if k == nil {
+		return
+	}
+	n.state.persistMu.Lock()
+	defer n.state.persistMu.Unlock()
+	n.mu.Lock()
+	if n.recoveryClosed {
+		n.mu.Unlock()
+		return
+	}
+	k.mu.Lock()
+	stopped := k.stoppedTasks
+	k.stoppedTasks = nil
+	for id, p := range stopped {
+		if n.processes.Session(id) != nil && n.processes.Session(id) != p {
+			delete(stopped, id)
+		}
+	}
+	k.mu.Unlock()
+	n.mu.Unlock()
+	for id, p := range stopped {
+		n.state.updatePersistLocked(id, backgroundTaskState(p, nil))
 	}
 }
 
@@ -447,15 +513,14 @@ func (n *Node) handOverAssistants() {
 			<-done // the active send has delivered or the chain has published its final state; no old sender remains
 		}
 		// Also serialize with any ordinary in-flight send before the process changes owner.
-		unlock := n.typing.lock(id)
+		unlock := n.execution().Writes().Take(id)
 		unlock()
 	}
 	n.mu.Lock()
-	stop := n.keeper.keep(n, n.procs, n.recoveries)
+	stop := n.keeper.keep(n, n.processes.Drain())
 	n.keeper.keepFallbacks(n.fallbacks, n.unavailable)
 	n.fallbacks, n.unavailable = nil, nil
-	n.procs = map[string]*assistantProc{}
-	n.akeys = map[string]*assistantProc{}
+
 	n.mu.Unlock()
 	for _, p := range stop {
 		p.stop()

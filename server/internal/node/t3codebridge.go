@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +16,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/t3codestatus"
+	"github.com/nwverse/persona/server/internal/node/t3codevisit"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // The T3 Code engine (docs/integrations/engines.md "T3 Code"). T3 Code (github.com/pingdotgg/t3code) runs coding agents
@@ -33,10 +40,41 @@ import (
 //   - It starts threads and sends messages with `t3 thread start` and `t3 thread send`, the command line T3 Code
 //     documents for scripts on the host. These run with the machine owner's authority, as T3 Code's own clients do, so
 //     a thread in any mode takes them. A session issued with `t3 auth session issue` carries T3 Code's narrowest mode
-//     ceiling (approval-required), which would refuse sends to threads in the default full-access mode.
+//     ceiling (approval-required), which would refuse sends to threads in the default full-access mode. A mid-turn
+//     interjection (`steer: true` on a busy thread, text only) instead calls MCP `t3_thread_send` with `mode: "steer"`
+//     through actOnThread (signing in a temporary full-access session above approval-required and revoking it after),
+//     falling back to `t3 thread send` only on explicit pre-dispatch refusals.
+//   - A start with no first message opens a session that waits for one: that message starts the thread, which goes on
+//     under the same session id (t3codebridge_waiting.go).
+//   - A new thread runs with the provider and model the bridge picks from the start's launcher and model and what T3
+//     Code offers, not only T3 Code's default model, which may be unset (t3codebridge_models.go); with that default's
+//     options when it runs its provider and model, read from the server's settings file beside its state for the
+//     default for all projects; and with the thinking effort and permission mode the start picked, never in a broader
+//     mode (t3codebridge_modes.go).
+//   - A new thread is titled from what its first message says, not from the context blocks it may open with, and T3
+//     Code is asked to name it with its own title model; a rename in Persona renames the thread in T3 Code
+//     (t3codebridge_titles.go). T3 Code's titles reach Persona with its thread list.
+//   - A message with pictures goes through T3 Code's MCP attachment tools instead, sent with a full-access session the
+//     bridge signs in for that message and revokes after (t3codebridge_pictures.go).
 //
-// What T3 Code does not expose to outside clients stays in T3 Code: permission approvals (its MCP tools cannot answer
-// one), rewinds, worktree management and mode changes. A thread waiting on one shows as blocked in Persona.
+//   - It reads what a live thread waits on, so a thread that asks shows as Needs you, and raises its questions as cards.
+//     A card's answer, and a stop, in a thread above the ceiling of the bridge's session go with a full-access session
+//     signed in for that answer or stop and revoked after (t3codebridge_questions.go).
+//   - It lists each thread's queued messages, held ones included, on its row, and sends them now from the phone: a
+//     running turn is interrupted without stop, a held queue is taken out and sent again in order (t3codebridge_queue.go).
+//   - A thread seen in Persona is visited in T3 Code, on the server's RPC socket as its own clients do, so it is not
+//     Done there either (node/t3codevisit).
+//   - A thread on a Claude provider runs Claude Code through its SDK, so its conversation is a Claude transcript on this
+//     machine: its row names that transcript, read from the server's state database beside its state, so the thread is
+//     listed once and a message to the transcript goes to the thread (t3codebridge_transcripts.go). Once no run is
+//     live, the row also names the background work T3 Code still holds, so a background command Stop ended is not
+//     shown running for ever (#31310). A thread on a Codex provider names its Codex thread the same way
+//     (codex_thread), so it is not listed again as Codex history.
+//   - A finished thread that was read in T3 Code since its latest run ended is listed idle, not done, so it is not
+//     Unread in Persona: T3 Code's read watermark of each thread is read from the same database (node/t3codestatus).
+//
+// What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), rewinds,
+// worktree management and changing a running thread's mode or effort.
 
 // t3codeRuntimeID is the runtime id the T3 Code bridge registers with (and its sessions' space kind and host).
 const t3codeRuntimeID = proto.EngineT3Code
@@ -63,18 +101,12 @@ type t3codeServerState struct {
 	ServerVersion string `json:"serverVersion"`
 
 	mcpEndpoint string // the MCP endpoint built from the parsed, checked origin; set by t3codeServerOf
+	settings    string // the server's settings file, beside its state (t3codeAllProjectsDefault); set by t3codeServerOf
+	stateDB     string // the server's state database, beside its state (t3codeClaudeSessions); set by t3codeServerOf
 }
 
 // t3codeHome is the T3 home: $T3CODE_HOME, else ~/.t3 (T3 Code's resolveBaseDir).
-func t3codeHome() string {
-	if v := strings.TrimSpace(os.Getenv("T3CODE_HOME")); v != "" {
-		return proto.ExpandHome(v, userHome())
-	}
-	if home := userHome(); home != "" {
-		return filepath.Join(home, ".t3")
-	}
-	return ""
-}
+func t3codeHome() string { return usagemeterlocal.T3Home(userHome()) }
 
 // t3codeServerOf reads the running server's state under home: the packaged server's (userdata) first, then a
 // development server's (dev). ok only for a state that names a loopback http origin and a process that is alive.
@@ -96,6 +128,8 @@ func t3codeServerOf(home string) (t3codeServerState, bool) {
 			continue
 		}
 		st.mcpEndpoint = endpoint
+		st.settings = filepath.Join(home, dir, "settings.json")
+		st.stateDB = filepath.Join(home, dir, t3codeStateDB)
 		if !t3codeAlive(st.PID) {
 			continue
 		}
@@ -180,28 +214,26 @@ var errT3CodeNoCLI = errors.New("这台电脑上找不到 t3 命令行")
 
 // t3codeBridgeState holds the in-process T3 Code bridge lifecycle on RuntimeHost.
 type t3codeBridgeState struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	status string
+	// lifecycleMu serializes start/stop transitions across unlocked waits (<-done); always acquired before mu.
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	status      string
 }
 
 // setT3CodeBridge starts or stops the T3 Code runtime bridge on rh.
 func (rh *RuntimeHost) setT3CodeBridge(on bool) {
-	b := &rh.t3code
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if on == (b.cancel != nil) {
+	if !on {
+		rh.stopT3CodeBridge("the engine is not T3 Code any more")
 		return
 	}
-	if !on {
-		b.cancel()
-		b.cancel = nil
-		done := b.done
-		b.mu.Unlock()
-		<-done
-		b.mu.Lock()
-		rh.logger.Printf("t3code bridge: stopped (the engine is not T3 Code any more)")
+	b := &rh.t3code
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
 		return
 	}
 	base := rh.ctx
@@ -209,8 +241,29 @@ func (rh *RuntimeHost) setT3CodeBridge(on bool) {
 		base = context.Background()
 	}
 	ctx, cancel := context.WithCancel(base)
-	b.cancel, b.done, b.status = cancel, make(chan struct{}), ""
-	go rh.t3codeBridgeLoop(ctx, b.done)
+	done := make(chan struct{})
+	b.cancel, b.done, b.status = cancel, done, ""
+	go rh.t3codeBridgeLoop(ctx, done)
+}
+
+func (rh *RuntimeHost) stopT3CodeBridge(reason string) {
+	b := &rh.t3code
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return
+	}
+	b.cancel()
+	b.cancel = nil
+	done := b.done
+	b.mu.Unlock()
+	<-done
+	b.mu.Lock()
+	if reason != "" {
+		rh.logger.Printf("t3code bridge: stopped (%s)", reason)
+	}
 }
 
 func (rh *RuntimeHost) t3codeBridgeStatus() string {
@@ -261,18 +314,15 @@ func (rh *RuntimeHost) runT3CodeBridge(ctx context.Context, st t3codeServerState
 			return nil
 		}
 	}
-	sess, err := issueT3CodeSession(ctx)
+	sid, token, err := issueT3CodeSession(ctx)
 	if err != nil {
 		return err
 	}
-	// Revoked however the bridge ends, on a context of its own: ctx may be over already.
-	defer func() {
-		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, err := t3codeRun(rctx, "", "auth", "session", "revoke", sess.SessionID); err != nil {
-			rh.logger.Printf("t3code bridge: revoking its session: %v", err)
-		}
-	}()
+	// Revoked however the bridge ends, on a context of its own (ctx may be over already), as is the session the bridge
+	// tells T3 Code what was seen in Persona with.
+	defer t3codevisit.Revoke(t3codeRun, sid, rh.logger.Printf)
+	visitor := t3codevisit.New(st.mcpEndpoint, t3codeRun, rh.logger.Printf)
+	defer visitor.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	hostEnd, bridgeEnd := net.Pipe()
@@ -280,34 +330,27 @@ func (rh *RuntimeHost) runT3CodeBridge(ctx context.Context, st t3codeServerState
 		rh.serveConn(ctx, hostEnd, "")
 		cancel()
 	}()
-	b := newT3CodeBridge(newT3CodeMCP(st.mcpEndpoint, sess.Token), bridgeEnd, rh.logger.Printf)
+	b := newT3CodeBridge(newT3CodeMCP(st.mcpEndpoint, token), bridgeEnd, rh.logger.Printf)
+	b.seen = visitor
+	b.settings = st.settings
+	b.stateDB = st.stateDB
+	if rh.dataDir != "" { // the started waiting sessions an earlier bridge kept
+		b.waitFile = filepath.Join(rh.dataDir, t3codeWaitingFile)
+	}
+	b.loadWaiting()
 	rh.setT3CodeStatus("")
 	ver := firstOf(st.ServerVersion, rh.version)
 	return b.run(ctx, ver)
 }
 
-// t3codeSession is a session `t3 auth session issue --json` issued.
-type t3codeSession struct {
-	SessionID string `json:"sessionId"`
-	Token     string `json:"token"`
-	ExpiresAt string `json:"expiresAt"`
-}
-
 // issueT3CodeSession issues the bridge's MCP client session: subject mcp-client (the only one /mcp takes), reading and
 // operating orchestration, labelled so the user can tell it apart in T3 Code's Settings › Sharing & access.
-func issueT3CodeSession(ctx context.Context) (t3codeSession, error) {
-	out, err := t3codeRun(ctx, "", "auth", "session", "issue",
-		"--subject", "mcp-client",
-		"--scope", "orchestration:read", "--scope", "orchestration:operate",
-		"--label", "Persona", "--ttl", t3codeSessionTTL, "--json")
-	if err != nil {
-		return t3codeSession{}, err
+func issueT3CodeSession(ctx context.Context) (id, token string, err error) {
+	id, token, err = t3codevisit.Issue(ctx, t3codeRun, "mcp-client", "Persona", t3codeSessionTTL)
+	if errors.Is(err, t3codevisit.ErrNoSession) {
+		err = errors.New("t3 auth session issue 没有给出会话")
 	}
-	var s t3codeSession
-	if err := json.Unmarshal(out, &s); err != nil || s.Token == "" || s.SessionID == "" {
-		return t3codeSession{}, errors.New("t3 auth session issue 没有给出会话")
-	}
-	return s, nil
+	return id, token, err
 }
 
 // t3codeEngine is T3 Code as found on this machine: available when its bridge is connected, its server runs or the
@@ -350,12 +393,44 @@ type t3codeBridge struct {
 	peer *rpc.Peer
 	logf func(string, ...any)
 	wake chan struct{} // a refresh now (after a change Persona made)
+	// seen tells T3 Code which threads were seen in Persona (session.seen); set by runT3CodeBridge.
+	seen *t3codevisit.Visitor
+	// settings is the server's settings file, where T3 Code keeps its default model for all projects
+	// (t3codeAllProjectsDefault); "" when not known.
+	settings string
+	// stateDB is the server's state database, where T3 Code keeps the Claude session or Codex thread each thread runs
+	// (t3codeClaudeSessions); "" when not known. claude is what was read from it, used by refresh only.
+	stateDB string
+	claude  t3codeClaudeRead
+	visits  t3codestatus.Visits // which threads were read in T3 Code since their latest run ended, used by refresh only
+	// namesAtLaunch: T3 Code names a thread from its first message when its launch asks it to (t3_thread_launch's
+	// generateTitle, `t3 thread start --generate-title`, T3 Code 0.1.12 and later); read from tools/list when the bridge
+	// starts. Without it a thread is asked to name itself once launched (t3codebridge_titles.go).
+	namesAtLaunch bool
 
 	mu       sync.Mutex
 	threadOf map[string]string             // Persona session_id -> T3 thread id
 	projects map[string]t3codeProject      // T3 project id -> project
 	threads  map[string]t3codeThreadListed // T3 thread id -> last listed
+	asks     map[string]*t3codeAsk         // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
+	waiting  map[string]*t3codeWaiting     // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
+	efforts  map[string]*t3codeEffort      // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
+	queues   map[string]t3codeQueueSeen    // T3 thread id -> its queued messages as last read (t3codebridge_queue.go)
 	pushed   string                        // last marshalled sessions list
+	// waitFile keeps the started waiting sessions across a restart of the bridge or the node (t3code-waiting.json
+	// beside the runtime socket; "" keeps none). keepMu orders its writes and guards kept, what was last written or read,
+	// and keepFailing, that the last write failed (logged once until one goes through).
+	waitFile    string
+	keepMu      sync.Mutex
+	kept        string
+	keepFailing bool
+
+	// fullAccessDownUntil: a full-access sign-in for an answer failed, and until then the questions of threads above
+	// the bridge's ceiling get no card (t3codebridge_questions.go). Guarded by mu.
+	fullAccessDownUntil time.Time
+
+	firstMu     sync.Mutex             // one first message to a waiting session at a time (t3codebridge_waiting.go)
+	threadLocks map[string]*sync.Mutex // per-thread lock for sendNow / send / interrupt ordering (t3codebridge_queue.go)
 }
 
 // t3codeProject is a project as t3_project_list answers it (the fields the bridge reads).
@@ -363,6 +438,9 @@ type t3codeProject struct {
 	ID            string `json:"id"`
 	Title         string `json:"title"`
 	WorkspaceRoot string `json:"workspaceRoot"`
+	// DefaultModelSelection is the model a thread started in it runs with when its start names none; nil when the
+	// project has none (t3codebridge_models.go).
+	DefaultModelSelection *t3codeModelSelection `json:"defaultModelSelection"`
 }
 
 // t3codeThreadListed is a thread as t3_thread_list answers it (OrchestratorMcpThreadListItem, the fields the bridge
@@ -377,20 +455,37 @@ type t3codeThreadListed struct {
 	RuntimeMode        string `json:"runtimeMode"`
 	InteractionMode    string `json:"interactionMode"`
 	ParentThreadID     string `json:"parentThreadId"`
+	LatestRunID        string `json:"latestRunId"`
 	ItemCount          int    `json:"itemCount"`
 	Settled            bool   `json:"settled"`
 	UpdatedAt          string `json:"updatedAt"`
+	// PendingBackgroundTasks is the background work T3 Code still holds for the thread (its provider's task ids); nil
+	// from a server that does not list it (t3codebridge_transcripts.go, "Background work T3 Code ended").
+	PendingBackgroundTasks *[]t3codePendingTask `json:"pendingBackgroundTasks"`
+
+	// pending is how many approvals and questions the thread waits on (its read's pendingRequestCount), read for live
+	// threads only; nil when not read or from a server that does not count them.
+	pending *int
+	// effort is the thinking effort Persona started the thread with, which T3 Code does not list; "" when not known.
+	effort string
+	// read is whether the thread was read in T3 Code since its latest run ended (b.visits), set by refresh.
+	read bool
 }
 
 func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *t3codeBridge {
 	return &t3codeBridge{
-		mcp:      mcp,
-		conn:     conn,
-		logf:     logf,
-		wake:     make(chan struct{}, 1),
-		threadOf: map[string]string{},
-		projects: map[string]t3codeProject{},
-		threads:  map[string]t3codeThreadListed{},
+		mcp:         mcp,
+		conn:        conn,
+		logf:        logf,
+		wake:        make(chan struct{}, 1),
+		threadOf:    map[string]string{},
+		projects:    map[string]t3codeProject{},
+		threads:     map[string]t3codeThreadListed{},
+		asks:        map[string]*t3codeAsk{},
+		waiting:     map[string]*t3codeWaiting{},
+		efforts:     map[string]*t3codeEffort{},
+		queues:      map[string]t3codeQueueSeen{},
+		threadLocks: map[string]*sync.Mutex{},
 	}
 }
 
@@ -402,6 +497,7 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 	if err := b.mcp.initialize(ctx); err != nil {
 		return err
 	}
+	b.namesAtLaunch = b.mcp.toolTakes(ctx, "t3_thread_launch", "generateTitle")
 	b.peer = rpc.New("t", b.conn)
 	b.peer.OnRequest = b.request
 	served := make(chan error, 1)
@@ -413,7 +509,9 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 		"agent":    "codex",
 		"version":  version,
 		"instance": newUUID(),
-		"caps":     map[string]any{"send": true, "interrupt": true, "start": true, "close": true},
+		"caps": map[string]any{"send": true, "steer": true, "interrupt": true, "start": true, "close": true, "rename": true,
+			"queue_send_now": true,  // its threads' queued messages, sent now (t3codebridge_queue.go)
+			"seen":           true}, // it keeps a read mark of its own, moved when a thread is seen in Persona
 	}
 	if err := b.peer.Call(ctx, "runtime.hello", hello, nil); err != nil {
 		return fmt.Errorf("hello: %w", err)
@@ -439,37 +537,88 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 	}
 }
 
-// refresh lists T3 Code's projects and threads and pushes them as sessions when they changed.
+// refresh lists T3 Code's projects and threads, with what the live ones wait on, pushes them as sessions when they
+// changed, and keeps the cards of their questions up to date.
 func (b *t3codeBridge) refresh(ctx context.Context) error {
 	projects, err := b.listProjects(ctx)
 	if err != nil {
 		return err
 	}
-	threads, err := b.listThreads(ctx)
+	threads, complete, err := b.listThreads(ctx)
 	if err != nil {
 		return err
 	}
+	b.readPending(ctx, threads)
+	b.readQueues(ctx, threads)
+	claude := b.claudeSessions(ctx, threads)
+	runs, statuses := make([]string, len(threads)), make([]string, len(threads))
+	for i, th := range threads {
+		runs[i], statuses[i] = th.LatestRunID, th.Status
+	}
+	b.visits.Refresh(ctx, runs, statuses, b.stateRows, b.logf)
+	defer b.syncQuestions(ctx, threads)
 	threadOf := map[string]string{}
 	byID := map[string]t3codeThreadListed{}
 	out := make([]map[string]any, 0, len(threads))
+	b.mu.Lock()
+	opened := b.openedLocked()
 	for _, th := range threads {
+		if e := b.efforts[th.ThreadID]; e != nil {
+			th.effort, e.listed = e.level, true
+		}
+		th.read = b.visits.Read(th.LatestRunID)
 		row, sid := mapT3CodeThread(th, projects[th.ProjectID])
 		if sid == "" {
 			continue
+		}
+		if c := claude[th.ThreadID]; c.session != "" { // its conversation is that Claude transcript (t3codebridge_transcripts.go)
+			row["transcript"] = c.session
+			if len(c.earlier) > 0 { // …and was the earlier ones' before (#26214)
+				row["earlier_transcripts"] = c.earlier
+			}
+			if held, ok := t3codeBackgroundHeld(th); ok { // …whose background work T3 Code ended, Stop's included (#31310)
+				row["background_held"] = held
+			}
+		} else if c.codex != "" { // …or that Codex thread (runtimecodex.go)
+			row["codex_thread"] = c.codex
+		}
+		if q := b.queues[th.ThreadID].texts; len(q) > 0 { // T3 Code's queue: messages that wait for a turn (t3codebridge_queue.go)
+			row["queued"] = q
+		}
+		if own := opened[th.ThreadID]; own != "" { // its first message went to a waiting session: it goes on under that id
+			row["session_id"], sid = own, own
 		}
 		out = append(out, row)
 		threadOf[sid] = th.ThreadID
 		byID[th.ThreadID] = th
 	}
-	b.mu.Lock()
+	out = append(out, b.waitingRowsLocked(threadOf, byID, complete)...)
+	for tid, e := range b.efforts {
+		if _, ok := byID[tid]; !ok && e.listed && complete { // listed once and no more (archived, deleted)
+			delete(b.efforts, tid)
+		}
+	}
 	b.threadOf, b.projects, b.threads = threadOf, projects, byID
 	b.mu.Unlock()
+	b.keepWaiting() // a started thread no longer listed took its waiting session with it
 	if raw, err := json.Marshal(out); err == nil && string(raw) != b.pushed {
 		if b.peer.Notify("runtime.sessions", map[string]any{"sessions": out}) == nil {
 			b.pushed = string(raw)
 		}
 	}
 	return nil
+}
+
+// stateRows answers q, a read-only query of the state database, as sqlite3's JSON rows; q goes to sqlite3 on its input.
+func (b *t3codeBridge) stateRows(ctx context.Context, q string) (rows json.RawMessage, err error) {
+	if b.stateDB == "" {
+		return nil, errors.New("T3 Code's state database is not known")
+	}
+	if _, err := os.Stat(b.stateDB); err != nil {
+		return nil, err // a server that keeps none: no sqlite3 is started to find that out
+	}
+	err = readSQLiteJSON(ctx, b.stateDB, strings.NewReader(q), &rows)
+	return rows, err
 }
 
 func (b *t3codeBridge) listProjects(ctx context.Context) (map[string]t3codeProject, error) {
@@ -494,8 +643,9 @@ func (b *t3codeBridge) listProjects(ctx context.Context) (map[string]t3codeProje
 	return out, nil
 }
 
-func (b *t3codeBridge) listThreads(ctx context.Context) ([]t3codeThreadListed, error) {
-	var out []t3codeThreadListed
+// listThreads lists T3 Code's threads, newest first, at most t3codeListMost of them. complete says the list holds every
+// thread: false when the cap, or a cursor that did not move on, cut it short, so a thread missing from it may still be there.
+func (b *t3codeBridge) listThreads(ctx context.Context) (out []t3codeThreadListed, complete bool, err error) {
 	cursor := 0
 	for len(out) < t3codeListMost {
 		var res struct {
@@ -504,27 +654,45 @@ func (b *t3codeBridge) listThreads(ctx context.Context) ([]t3codeThreadListed, e
 		}
 		args := map[string]any{"allProjects": true, "includeSubagents": false, "cursor": cursor, "limit": 100}
 		if err := b.mcp.call(ctx, "t3_thread_list", args, &res); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, res.Threads...)
-		if res.NextCursor == nil || *res.NextCursor <= cursor {
+		if res.NextCursor == nil {
+			complete = true
+			break
+		}
+		if *res.NextCursor <= cursor {
 			break
 		}
 		cursor = *res.NextCursor
 	}
 	if len(out) > t3codeListMost {
-		out = out[:t3codeListMost]
+		out, complete = out[:t3codeListMost], false
 	}
-	return out, nil
+	return out, complete, nil
 }
 
-// t3codeSessionID is the Persona session id of a T3 thread: "t3code-" and its id, "" when that is no valid id.
+// t3codeSessionID is the Persona session id of a T3 thread: "t3code-" and its id, "" when that is no valid id. A thread
+// T3 Code launches for an MCP caller, every `t3 thread start` among them, has the id "mcp:" and a UUID, and ":" is not
+// a session id's: each character a session id does not take becomes "_", and the first 8 hex digits of the id's
+// SHA-256 follow, so two thread ids never share a session id ("t3code-mcp_<uuid>-<hash>").
 func t3codeSessionID(threadID string) string {
 	id := strings.TrimSpace(threadID)
 	if id == "" {
 		return ""
 	}
 	sid := "t3code-" + id
+	if runtimeIDRe.MatchString(sid) {
+		return sid
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r < utf8.RuneSelf && (r == '_' || r == '.' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return r
+		}
+		return '_'
+	}, id)
+	sum := sha256.Sum256([]byte(id))
+	sid = "t3code-" + safe + "-" + hex.EncodeToString(sum[:4])
 	if !runtimeIDRe.MatchString(sid) {
 		return ""
 	}
@@ -544,6 +712,8 @@ func t3codeAgent(instance string) string {
 		return "opencode"
 	case strings.Contains(s, "gemini"):
 		return "gemini"
+	case strings.Contains(s, "antigravity"):
+		return agyAgent
 	case s == "pi" || strings.HasPrefix(s, "pi-") || strings.HasSuffix(s, "-pi"):
 		return "pi"
 	case strings.Contains(s, "cursor"):
@@ -571,34 +741,13 @@ func t3codeMode(runtimeMode, interactionMode string) string {
 	return ""
 }
 
-// t3codeStatus is the Persona status of a thread's status (idle, or its latest run's).
-func t3codeStatus(status string, items int) string {
-	switch status {
-	case "preparing", "queued", "starting", "running":
-		return proto.StatusWorking
-	case "waiting":
-		return proto.StatusBlocked // an approval or a question, answered in T3 Code
-	case "interrupted", "cancelled":
-		return proto.StatusInterrupted
-	case "completed", "failed", "rolled_back":
-		return proto.StatusDone
-	}
-	if items > 0 {
-		return proto.StatusDone
-	}
-	return proto.StatusIdle
-}
-
 func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (map[string]any, string) {
 	sid := t3codeSessionID(th.ThreadID)
 	if sid == "" {
 		return nil, ""
 	}
 	cwd := strings.TrimSpace(p.WorkspaceRoot)
-	title := strings.TrimSpace(th.Title)
-	if title == "" {
-		title = firstOf(strings.TrimSpace(p.Title), filepath.Base(cwd), "T3 Code")
-	}
+	title := firstOf(strings.TrimSpace(th.Title), strings.TrimSpace(p.Title), filepath.Base(cwd), "T3 Code")
 	updated := time.Now().UTC()
 	if t, err := time.Parse(time.RFC3339Nano, th.UpdatedAt); err == nil {
 		updated = t.UTC()
@@ -607,7 +756,7 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (map[string]any, st
 		"session_id": sid,
 		"title":      title,
 		"cwd":        cwd,
-		"status":     t3codeStatus(th.Status, th.ItemCount),
+		"status":     t3codestatus.Of(th.Status, th.ItemCount, th.pending, th.read),
 		"updated_at": updated,
 		"rev":        updated.UnixMilli(),
 		"agent":      t3codeAgent(th.ProviderInstanceID),
@@ -621,6 +770,12 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (map[string]any, st
 	}
 	if mode := t3codeMode(th.RuntimeMode, th.InteractionMode); mode != "" {
 		row["permission_mode"] = mode
+	}
+	if th.effort != "" {
+		row["effort"] = th.effort
+	}
+	if th.Settled { // settled in T3 Code (by its owner or by T3 Code) until its next turn: it asks nothing (#32482)
+		row["asks_read"] = true
 	}
 	return row, sid
 }

@@ -33,13 +33,21 @@ A call that fails any of these goes out as a P0 push instead and is counted as `
 | `owner_asked`: the quote is the owner's own words in this conversation within 7 days | `no_quote` |
 | `rule`: the id is in the current list; `happening` is one factual line (8–120 characters) | `no_rule`, `no_happening` |
 | There is something for the owner to do: an open card, or the notice's action | `no_action` |
-| The matter has not rung before (same card or `related_key`), the retry aside | `already_called` |
-| Not inside the urgent-call quiet hours, if the owner set any (none by default) | `quiet` |
+| The matter has not rung before (same card or `related_key`), the retry aside (oncall keys retained 7 days) | `already_called` |
+| Not inside the urgent-call quiet hours, if the owner set any (none by default; oncall P0 may override only when `oncall_p0_break_quiet` is explicitly enabled) | `quiet` |
 | Fewer than `daily_cap` matters rang today (1–10, default 3); a matter's one retry is not counted again | `cap` |
 | At least 10 minutes since a call about another matter | `spacing` |
-| A phone can take calls (VoIP registered, its relay knows `voip`) | `no_phone` |
+| A phone or ringing computer can take calls (VoIP registered or computer ringing enabled) | `no_phone` |
+| Oncall trigger is enabled (`triggers.oncall.enabled`) | `trigger_off` |
+| Oncall source is the built-in `larkcli` connector and matches the owner's `trusted_senders` (and optional `trusted_chats`) whitelist | `no_trusted_source`, `untrusted_source` |
+| Oncall card has a valid `SentAt` within the 15-minute freshness window (older or undated cards push only) | `stale` |
+| Oncall severity (`P0` / `P1`) meets `triggers.oncall.min_severity` | `severity_filtered` |
+| Oncall card explicitly assigns or directly `@`-mentions the owner on that card (never `@all`, cc, or topic inheritance) | `not_addressed` |
+| Matter was not already handled in Persona before the push-first window elapsed | `already_handled` |
+| Owner is not currently active at a computer (`DesktopActive`) | `at_computer` |
+| Owner is not currently in a non-all-day calendar meeting (when a calendar snapshot is connected) or active recording | `in_meeting` |
 
-The call record keeps which rule matched (id and its text at the time).
+The call record keeps which rule matched (id and its text at the time). Oncall notices always push first and escalate to a call only if unhandled after the configured 2–5 minute window (default 3 minutes). Transient settings, runtime, store, or dial failures during either initial observation or due escalation keep the item with 30-second backoff (up to 3 attempts, respecting the 15-minute freshness window) before falling back to a P0 push (body-free when settings/exit-policy could not be read).
 
 ## Flow
 
@@ -47,6 +55,8 @@ The call record keeps which rule matched (id and its text at the time).
 assistant / supervisor: urgent_call{title, why, owner_quote | rule + happening, card?}
   → manager gates → urgent_calls row (ringing) → bus call.ring → hub
 hub → each phone with a VoIP token: voip push, sealed, ttl 30 s
+    + with computers: each browser that rings, no page open: Web Push kind call; each page that rings: counted
+manager → urgent_call {state: ringing} to the apps once a device took the ring (pages that ring show the call)
 phone: PushKit → open the payload → report the call (LiveCommunicationKit) + companion notification
   ├─ 45 s unanswered → missed → manager rings once more after 3 minutes → still missed: fallback
   ├─ declined → no retry; P0 push, the card stays in Needs you
@@ -66,6 +76,22 @@ After two unanswered calls: a time-sensitive push "Missed urgent call: <title>",
 
 Calls ring like ordinary calls: aloud in ring mode, vibration only in silent mode.
 
+### Who rings (#20622 plan, decision D1)
+
+Every device that can ring rings at once, and the first to answer has the call (`POST /api/v1/assistant/calls/{id}/state`
+answered; a later answer gets 409); the others stop on the `urgent_call` event (a phone) or the next page load (a
+browser's notification). Besides the phones, the computers ring unless the owner turned off `ring_computers` (on by
+default): `call.ring` carries `computers`, and the hub (`server/internal/hub/urgent_call_web.go`) counts every full-role
+Persona page open now that rings for calls, and pushes `kind: "call"` (the call's `id`, `call_kind`, `conversation_id`,
+`attempt`, a title by kind in the browser's language, the matter's title, a link to its conversation; tag `call:<id>`,
+high urgency, the ring's TTL) to every browser with Web Push and no page open that rings for calls. A page and a
+browser say they ring with `urgent_call_ring`: in `client_hello`'s features, in the push subscription's. One that does
+not (a page from before) is neither counted nor pushed, so a call never counts as rung where nothing shows it, and
+`no_phone` still means no device can ring. Once a device took the ring the manager tells the apps (`urgent_call`,
+`state: "ringing"`): a page that rings shows the incoming call from it; the iPhone app ignores `ringing`. Quiet hours,
+the daily cap and the other gates are the manager's, before any device rings. The web's side (the incoming call card, the notification,
+Call back, the setting's switch): [web.md](../web/web.md) "Incoming calls".
+
 ### On the phone: the shared call manager (#9290)
 
 The urgent call is a system call of the app's one call manager (`PersonaCalls`, `docs/apple/calls.md`), shared with the owner's calls to Persona: one LiveCommunicationKit `ConversationManager` and one state machine per call. `UrgentCallCenter` keeps what is the ring's own (the PushKit report, the companion notification, the 45 s ring, missed, the manager's reports). The manager has two call groups, so an urgent call during a call to Persona offers **Hold & Accept**; once the urgent call is over the app takes the call to Persona off hold again.
@@ -80,9 +106,40 @@ An iPhone or iPad app running on a Mac does not offer urgent calls. The Mac's Li
 - **Hold** (Hold & Accept, a long press on Mute in the system's call screen, an interruption such as a phone call): nothing is said or heard until it ends; a line the hold cut is said again after it, shown once in the transcript. An interruption never ends the call: the app tries to get the sound back and, failing that, offers Resume.
 - **Voice chat.** Answering during an in-app or CarPlay voice chat ends the voice chat first, so its audio cannot end the call's (`VoiceEnd.urgentCall`, "Ended for Persona's urgent call", with Continue); the chat keeps its loudspeaker while the call only rings. While an urgent call rings or is on, a voice chat (any page's Voice Chat, its Continue, CarPlay) and a call to Persona are refused with "Finish the urgent call first". A call Focus or Do Not Disturb kept from ringing refuses nothing until it is answered from its companion notification; answered there during a call to Persona, that call goes on hold first, as with Hold & Accept.
 
+### Review meeting calls (#19127)
+
+The weekly review's meeting rings through the same path ([weekly-review.md](weekly-review.md) "The call"): at the time
+the owner booked, the weekly-review extension asks the manager to ring (`appointments.ring`), as a call with
+`why: "review"` whose matter is the review (`review:<id>`). Booking the time was the owner's consent, so the hard gates
+above do not apply: it rings with urgent calls off, needs no rule, quote or card, is not counted toward `daily_cap`, and
+neither keeps an urgent matter ten minutes away nor is kept away by one. It does not ring inside the urgent calls' quiet
+hours (when the owner set them), or while another call rang less than 15 minutes ago and still rings or is on; then
+nothing rings and the module pushes instead. It rings once: missed or declined, the manager neither rings again nor
+pushes (the module sends one push with Call me now), and a call that never reports is counted missed after 75 seconds
+as any other.
+
+The ring and the call say what it is: `kind: "review"` in `call.ring` and the VoIP push, so the phone names the call
+before it reads it, and `kind`, `review` (the review's id) and `max_seconds` (600: the owner's ten minutes) on `GET
+/api/v1/assistant/calls/{id}`. The call talks in a conversation of its own, started before the first ring with the
+review as its first message (origin `weekly_review`, `origin_ref` the review's id; message source `weekly_review`, never
+the owner's words) and used again for every call about the same review; its call rows and transcript are kept there.
+When that conversation cannot start (the assistant's computer is offline), the call rings without one. An iPhone app
+from before #19127 shows the call as an urgent one and reads its title and conversation as it would any.
+
+On the iPhone (`UrgentCallCenter`, `UrgentCallSession`) a review call is named for the meeting, adds no "Missed urgent
+call" notice (the module's push says it), and, once answered, is handed to the weekly-review module, which walks the
+review with the session's voice ([weekly-review.md](weekly-review.md) "On the iPhone"); the session ends it at
+`max_seconds`. PushKit stays registered while a review meeting is booked, urgent calls on or off (`UrgentCallPush`).
+
 ### Voice approval
 
-On the call the owner may approve the call's own card, plans and tool permissions included, by voice: Persona reads the decision back and it counts only after the owner says "confirm". Every other card still needs a tap.
+In an answered outbound realtime call (`mode: "call"`), spoken approvals follow a server-enforced three-tier fail-closed policy:
+
+- **Low risk (direct after owner speaks)**: ordinary voice-answerable questions, manager-verified read-only commands (`ReadOnlyCommand`), and workspace-scoped non-hidden read tools (`Read`, `Grep`, `Glob`, `LS`, rejecting absolute/`..` glob patterns and dot-prefixed paths such as `.env` or `.git/config`).
+- **Medium risk (verbatim target read-back + explicit "confirm" after reply-end)**: raw ASCII-only (`[A-Za-z0-9 ._/=:-]`, no quotes, braces, brackets, globs, or shell metacharacters) exact local test commands (`go test` with in-workspace package paths and only `-run`, `-count`, `-v`, `-race`, `-short`, `-timeout`, `-cover` without path-bearing flag values, plus zero-argument `npm test`, `make test`, `cargo test`). Confirmation is bound to the active card ID, cleared on card switch, requires the speech gate on, and requires the owner's speech to begin strictly after the read-back reply ends (`reply-end`).
+- **High risk (strictly on-screen only)**: all file writes (`Edit`, `Write`, `MultiEdit`, `NotebookEdit` — the hub cannot verify node-side symlink realpaths), all plans (`IxPlan`), delete, outward send, deploy, forms/secrets, hub-classified owner decisions (`DecisionClass`), private/owner-proposal/batch cards, and any command outside the exact local-test whitelist.
+
+After an ended call, the owner may rate once whether the call was worth it (`POST /api/v1/assistant/calls/{id}/feedback`). Two consecutive "push would have been enough" verdicts for the same rule automatically tighten that rule by one step and record an undoable entry (`POST /api/v1/assistant/urgent-call/undo-tighten`).
 
 ## Settings
 
@@ -99,11 +156,25 @@ On the call the owner may approve the call's own card, plans and tool permission
   ],
   "daily_cap": 3,
   "quiet": null,
-  "retry_minutes": 3
+  "retry_minutes": 3,
+  "ring_computers": true
 }
 ```
 
+`ring_computers` ("Who rings" above) is said either way in `GET`; a `PUT` without it (an app from before) keeps the saved
+value.
+
 `builtin` rules without `text` use the built-in wording in the owner's language; editing one stores its `text`. `quiet` is `{"start":"23:00","end":"07:00"}` in the owner's time zone, or null.
+
+Proactive Feishu oncall trigger settings and undoable automatic tightenings are declared server-side in `internal/assistant/settings` and `internal/assistant/settingsmeta` (with `en`, `zh-Hans`, and `ja` labels/descriptions via `persona_settings`, and stored in `assistant.urgent_call` with Postgres revision CAS):
+
+- `assistant.urgent_call.oncall.enabled` (`bool`, default `false`): per-trigger switch for Feishu oncall P0/P1 alerts (inactive until `trusted_senders` is non-empty).
+- `assistant.urgent_call.oncall.p0_break_quiet` (`bool`, default `false`): allow only oncall P0 notices to ring during quiet hours (P1 never breaks quiet hours).
+- `assistant.urgent_call.oncall.push_window_minutes` (`int` 2–5, default `3`): push-before-call wait window before escalating an unhandled card.
+- `assistant.urgent_call.oncall.min_severity` (`"P1"` or `"P0"`, default `"P1"`): minimum severity eligible to ring.
+- `assistant.urgent_call.oncall.trusted_senders` (`[]string`, default `[]`): Feishu bot `app_id` / `open_bot_id` whitelist (`get` also lists recently observed candidate bots from `oncall_candidates` and states why an empty list keeps the trigger inactive).
+- `assistant.urgent_call.oncall.trusted_chats` (`[]string`, default `[]`): optional Feishu `chat_id` filter.
+- `assistant.urgent_call.auto_tightenings` (`get` / `remove`): lists active automatic tightenings and undoes an entry by `id` or `rule_id`.
 
 ## Wire
 
@@ -111,20 +182,49 @@ On the call the owner may approve the call's own card, plans and tool permission
 | --- | --- |
 | Tool `urgent_call` | `{title (≤ 30 characters, shown on the lock screen), why: "owner_asked" \| "rule", owner_quote?, rule?, happening?, interaction_id?, body?}` → text for the model: ringing (and when it rings again), or why it did not ring and that the matter went as a P0 notification |
 | `persona_settings` `urgent_call.rules` | get, and add `{text}` / update `{id, text}` / remove `{id}` through the owner's approval card |
+| `persona_settings` `assistant.urgent_call.*` | `oncall.enabled`, `oncall.p0_break_quiet`, `oncall.push_window_minutes`, `oncall.min_severity`, `oncall.trusted_senders`, `oncall.trusted_chats`, `auto_tightenings` (`get`/`set` or `get`/`remove` through the owner's approval card) |
 | A scheduled follow-up | Its run is a turn in the conversation that asked for it, so "call me at 7" is that turn's `urgent_call` with the owner's words |
-| Bus `call.ring` (manager → hub) | `{call: {id, title, conversation_id, interaction_id?, attempt, ttl}}` → `{devices, reason?}` |
-| VoIP push (sealed) | `{"urgent_call": {"id", "title", "manager", "conversation_id", "attempt"}, "iat", "hub_id"}` |
+| Bus `call.ring` (manager → hub) | `{call: {id, title, conversation_id, interaction_id?, attempt, ttl, kind?}}` → `{devices, reason?}`; `kind` `review` for a review meeting's call, absent for an urgent one |
+| VoIP push (sealed) | `{"urgent_call": {"id", "title", "manager", "conversation_id", "attempt", "kind"?}, "iat", "hub_id"}` |
 | `POST /api/v1/devices` | adds `voip_token`, `voip_grant`, `voip_error` (relay registration with topic `<bundle id>.voip`) |
 | `GET /api/v1/assistant/calls?conversation=<id>` | The conversation's calls of the last 30 days, for its call rows |
-| `GET /api/v1/assistant/calls/{id}` | the matter: title, why, rule text, happening, the card, conversation |
+| `GET /api/v1/assistant/calls/{id}` | the matter: title, why, rule text, happening, the card, conversation, `context_packet`, `feedback`; a review meeting's call adds `kind`, `review` and `max_seconds` |
 | `POST /api/v1/assistant/calls/{id}/state` | `{state: "answered" \| "declined" \| "missed" \| "ended" \| "seen", seconds?, outcome?, transcript?}` |
-| `GET` / `PUT /api/v1/assistant/urgent-call`, `POST …/test` | The settings and how many matters rang today; a test call |
+| `POST /api/v1/assistant/calls/{id}/feedback` | `{verdict: "worth_it" \| "push_enough"}` (ended calls only, once per call; two consecutive `push_enough` tighten the rule) |
+| `GET` / `PUT /api/v1/assistant/urgent-call`, `POST …/test`, `POST …/undo-tighten` | The settings (`triggers`, `oncall_p0_break_quiet`, `auto_tightenings`), `oncall_candidates`, how many matters rang today; a test call; undo an automatic tightening by `id` or `rule_id` |
 | WebSocket `urgent_call` (ws.broadcast) | `{id, state, conversation}`: ends a ringing call handled elsewhere |
 | Voice `start` | `mode: "call"`, `call_id`; feature `call` |
 
+## End-to-end check
+
+`TestUrgentCallEndToEnd` (`server/internal/hub/urgent_call_e2e_test.go`) rings through every real piece between the
+assistant and the push relay: the assistant's `Service` and its `BusHub` on the hub's bus (`connectAssistant`), the
+hub's `call.ring` and pushes, and one phone (`callHub`) that registered an alert token and a PushKit token with a fake
+relay. The assistant keeps its settings and calls in memory (`urgentCallStore`), so the test needs no database and no
+device. It is an ordinary Go test, not a merge gate of its own. It catches what the component's own tests cannot: the
+manager finds the ring with a type assertion and the hub forwards `urgent_call` by its event type, so a move that loses
+either still compiles.
+
+```
+cd server && go test -count=1 -v -run TestUrgentCallEndToEnd ./internal/hub/
+```
+
+| Subtest | Passes when |
+| --- | --- |
+| The test call (`POST /api/v1/assistant/urgent-call/test`) | The route answers `devices: 1`. The phone gets one `voip` push whose sealed payload opens to `urgent_call` with the call's id and `manager: "assistant"`. The call's row is `ringing`. An app's WebSocket gets `urgent_call` with that id and `state: "ringing"` |
+| A matter that matches a rule: calls turned on through `PUT /api/v1/assistant/urgent-call`, then the `urgent_call` tool as a node's `mcp.call` reaches the manager | The tool answers "Ringing the owner's phone now (call …)", with the same push, row and message as the test call |
+| Calls off: the P0 fallback | The tool answers "Did not ring … Sent it as a P0 notification". The phone gets one `alert` push titled with the matter's title. No call is kept |
+
+The fallback's other paths (a failed gate, a ring no phone took, the pushes after a missed or declined call) are the
+manager's tests, on a fake hub: `go test -tags assistant_shard,assistant_inbox -run TestUrgent ./internal/assistant/`.
+
+What needs a real iPhone stays manual. On a phone paired with the hub, Settings › Notifications › Urgent Calls › Test
+Call rings it as an incoming call within a few seconds. With urgent calls off, a matter the assistant would have called
+about arrives as a P0 notification instead.
+
 ## Counting
 
-Every call is a work event (`urgent_call`, `urgent_call_skipped`, `urgent_call_ended`). North star interruptions get the category `urgent_call`, by why it rang; a matter counts once however often it rang, and the pushes after a missed or declined call are not counted again. Calls that did not ring are excluded as `call_skipped` by reason, and their P0 notification counts as a `notify_user` when a device took it; a test call is a `probe` (`north-star.md`). The briefing's line names urgent calls only on a day one rang.
+Every call is a work event (`urgent_call`, `urgent_call_skipped`, `urgent_call_ended`). North star interruptions get the category `urgent_call`, by why it rang; a matter counts once however often it rang, and the pushes after a missed or declined call are not counted again. Calls that did not ring are excluded as `call_skipped` by reason, and their P0 notification counts as a `notify_user` when a device took it; a test call is a `probe` (`north-star.md`). A review meeting's call counts too, with why `review` (an interruption the owner booked); one that did not ring is `call_skipped` as `quiet` or `busy`. The briefing's line names urgent calls only on a day one rang.
 
 ## Privacy
 

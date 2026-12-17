@@ -1,7 +1,6 @@
 package update
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -15,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -73,22 +73,47 @@ func get(ctx context.Context, client *http.Client, url string, limit int64) ([]b
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, limit))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s: response exceeds %d bytes", url, limit)
+	}
+	return data, nil
+}
+
+func validArtifactName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if !filepath.IsLocal(name) || filepath.Base(name) != name || strings.ContainsAny(name, `/\?#`) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // Download fetches f from base into dir and unpacks it to dir/<name without .gz>: the .gz must match the manifest's
 // size and sha256, what it unpacks to its binary_sha256. A broken download is tried again (3 times in
 // all); anything that does not match is deleted and nothing is left half-written.
 func Download(ctx context.Context, client *http.Client, base string, f File, dir string) (string, error) {
-	if f.Name == "" || filepath.Base(f.Name) != f.Name || strings.ContainsAny(f.Name, `/\`) {
+	if !validArtifactName(f.Name) || !validArtifactName(strings.TrimSuffix(f.Name, ".gz")) {
 		return "", errors.New("invalid artifact name")
 	}
 	remotes := artifactNames(f.Name)
 	if f.Served != "" {
-		if filepath.Base(f.Served) != f.Served || strings.ContainsAny(f.Served, `/\`) {
+		if !validArtifactName(f.Served) {
 			return "", errors.New("invalid artifact name")
 		}
 		remotes = []string{f.Served} // an edition's own name: no older name stands in for it
+	}
+	if err := validateDownloadSize(f); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -97,10 +122,12 @@ func Download(ctx context.Context, client *http.Client, base string, f File, dir
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
+			t := time.NewTimer(time.Duration(attempt) * 2 * time.Second)
 			select {
 			case <-ctx.Done():
+				t.Stop()
 				return "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			case <-t.C:
 			}
 		}
 		for _, name := range remotes {
@@ -138,6 +165,9 @@ func DownloadBinary(ctx context.Context, client *http.Client, base string, f Fil
 		f.SHA256 == "" || f.SHA256 != f.BinarySHA256 {
 		return "", errors.New("invalid published package")
 	}
+	if limit := unpackedBinaryLimit(); f.Size > limit {
+		return "", fmt.Errorf("%w: %s size %d exceeds %d bytes", errMismatch, f.Name, f.Size, limit)
+	}
 	bin := filepath.Join(dir, f.Name)
 	if err := fetchFile(ctx, client, strings.TrimSuffix(base, "/")+"/"+f.Name, bin, f); err != nil {
 		return "", err
@@ -163,7 +193,42 @@ type shortError struct{ error }
 
 func (e shortError) Unwrap() error { return e.error }
 
+const (
+	defaultMaxDownloadSize   int64 = 512 << 20
+	defaultMaxUnpackedBinary int64 = 512 << 20
+)
+
+var (
+	maxDownloadSizeOverride   atomic.Int64
+	maxUnpackedBinaryOverride atomic.Int64
+)
+
+func downloadSizeLimit() int64 {
+	if v := maxDownloadSizeOverride.Load(); v > 0 {
+		return v
+	}
+	return defaultMaxDownloadSize
+}
+
+func unpackedBinaryLimit() int64 {
+	if v := maxUnpackedBinaryOverride.Load(); v > 0 {
+		return v
+	}
+	return defaultMaxUnpackedBinary
+}
+
+func validateDownloadSize(f File) error {
+	limit := downloadSizeLimit()
+	if f.Size <= 0 || f.Size > limit {
+		return fmt.Errorf("%w: %s invalid size %d (max %d)", errMismatch, f.Name, f.Size, limit)
+	}
+	return nil
+}
+
 func fetchFile(ctx context.Context, client *http.Client, url, path string, f File) error {
+	if err := validateDownloadSize(f); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -212,6 +277,7 @@ func unpack(gz, bin, want string) error {
 	if err != nil {
 		return err
 	}
+	defer zr.Close()
 	tmp := bin + ".part"
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
@@ -219,8 +285,15 @@ func unpack(gz, bin, want string) error {
 	}
 	defer os.Remove(tmp)
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(out, h), zr)
+	limit := unpackedBinaryLimit()
+	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(zr, limit+1))
 	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > limit {
+		err = fmt.Errorf("%w: %s unpacked exceeds %d bytes", errMismatch, filepath.Base(gz), limit)
+	}
+	if cerr := zr.Close(); err == nil {
 		err = cerr
 	}
 	if err == nil && hex.EncodeToString(h.Sum(nil)) != want {
@@ -247,18 +320,35 @@ func CheckBinary(ctx context.Context, bin string, m *Manifest) error {
 	if !ok {
 		return fmt.Errorf("the release names an unknown edition %q", m.Edition)
 	}
-	return CheckEdition(bin, edition, "the new personad")
+	if err := CheckEdition(bin, edition, "the new personad"); err != nil {
+		return err
+	}
+	return CheckRuntimePackages(bin, "the new personad")
 }
 
 // versionOf is what bin's `version -v` says, trimmed.
 func versionOf(ctx context.Context, bin string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "version", "-v").Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, bin, "version", "-v")
+	cmd.Env = []string{}
+	cmd.WaitDelay = 200 * time.Millisecond
+	var out versionOutput
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(bytes.TrimSpace(out))), nil
+	return strings.TrimSpace(string(out.data)), nil
+}
+
+type versionOutput struct{ data []byte }
+
+func (o *versionOutput) Write(p []byte) (int, error) {
+	if len(p) > 8192-len(o.data) {
+		return 0, errors.New("program version output exceeds 8192 bytes")
+	}
+	o.data = append(o.data, p...)
+	return len(p), nil
 }
 
 // releaseLine is what `version -v` says for every binary of release m.

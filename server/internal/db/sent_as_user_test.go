@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A row is read back as it was written, newest first; empty JSON fields come back as empty objects.
@@ -289,4 +294,574 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestSentAsUserExactMessageReceipt(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+	_, err := d.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "larkcli", Action: "send", MessageRef: "om_example_sent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		message string
+		since   time.Time
+		want    bool
+	}{
+		{"om_example_sent", at.Add(-time.Minute), true},
+		{"om_example_other", at.Add(-time.Minute), false},
+		{"om_example_sent", at.Add(time.Minute), false},
+	} {
+		got, err := d.HasSentAsUserMessage(ctx, tc.message, tc.since)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %v, error %v, want %v", tc.message, got, err, tc.want)
+		}
+	}
+}
+
+func TestSentAsUserSetResult(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		Connector:  "larkcli",
+		Action:     "message_send",
+		Target:     json.RawMessage(`{"chat":"oc_example","identity":"bot"}`),
+		Text:       "hello",
+		LetThrough: json.RawMessage(`{"kind":"card","outcome":"pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSentAsUserResult(ctx, id, "sent", "  om_example_sent  "); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := d.SentAsUserByID(ctx, id)
+	if err != nil || !ok || row.MessageRef != "om_example_sent" {
+		t.Fatalf("after first result: row=%+v ok=%v err=%v", row, ok, err)
+	}
+	var through map[string]string
+	_ = json.Unmarshal(row.LetThrough, &through)
+	if through["outcome"] != "sent" || through["kind"] != "card" {
+		t.Fatalf("let_through = %s", row.LetThrough)
+	}
+
+	// Repeated updates must never overwrite an already-recorded message_ref.
+	if err := d.SetSentAsUserResult(ctx, id, "sent", "om_different_ref"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSentAsUserOutcome(ctx, id, "already_delivered"); err != nil {
+		t.Fatal(err)
+	}
+	row, _, err = d.SentAsUserByID(ctx, id)
+	if err != nil || row.MessageRef != "om_example_sent" {
+		t.Fatalf("message_ref changed on repeat update: row=%+v err=%v", row, err)
+	}
+	through = nil
+	_ = json.Unmarshal(row.LetThrough, &through)
+	if through["outcome"] != "already_delivered" {
+		t.Fatalf("outcome not updated: %s", row.LetThrough)
+	}
+
+	// Oversize or empty refs leave message_ref empty.
+	id2, err := d.RecordSentAsUser(ctx, SentAsUser{
+		Connector:  "larkcli",
+		Action:     "message_send",
+		LetThrough: json.RawMessage(`{"outcome":"pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSentAsUserResult(ctx, id2, "sent", strings.Repeat("x", 201)); err != nil {
+		t.Fatal(err)
+	}
+	row2, _, err := d.SentAsUserByID(ctx, id2)
+	if err != nil || row2.MessageRef != "" {
+		t.Fatalf("oversize ref was persisted: %+v %v", row2, err)
+	}
+}
+
+func TestSentAsUserSetSettlement(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		Connector:  "plugone",
+		Action:     "message_send",
+		Target:     json.RawMessage(`{"chat":"oc_example_group","identity":"user","connector":"plugone"}`),
+		Text:       "hello plugin",
+		LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"plugone:user","outcome":"pending"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Merge new recall metadata while preserving hub-owned identity/chat/connector keys and dropping command.
+	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_plug_123", "outbound_send", map[string]string{
+		"conversation": "feed_example_42",
+		"account":      "1",
+		"identity":     "bot",      // must NOT overwrite existing hub key "user"
+		"chat":         "oc_other", // must NOT overwrite existing hub key
+		"command":      "evil_cmd", // reserved gate key must be stripped
+		"Command":      "evil_cmd", // case-folded reserved gate key must be stripped
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	row, ok, err := d.SentAsUserByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("read back: ok=%v err=%v", ok, err)
+	}
+	if row.MessageRef != "om_plug_123" || row.Action != "outbound_send" {
+		t.Fatalf("settled row = %+v", row)
+	}
+	var through map[string]string
+	_ = json.Unmarshal(row.LetThrough, &through)
+	if through["outcome"] != "sent" || through["selected_sender"] != "plugone:user" {
+		t.Fatalf("let_through = %s", row.LetThrough)
+	}
+	var target map[string]string
+	_ = json.Unmarshal(row.Target, &target)
+	if target["conversation"] != "feed_example_42" || target["account"] != "1" ||
+		target["chat"] != "oc_example_group" || target["identity"] != "user" || target["connector"] != "plugone" {
+		t.Fatalf("merged target = %+v", target)
+	}
+	if _, hasCmd := target["command"]; hasCmd {
+		t.Fatalf("reserved command key leaked into target: %+v", target)
+	}
+	if _, hasCmd := target["Command"]; hasCmd {
+		t.Fatalf("reserved Command key leaked into target: %+v", target)
+	}
+
+	// Subsequent call after pending -> sent cannot overwrite action or message_ref.
+	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_other", "mutated_action", nil); err != nil {
+		t.Fatal(err)
+	}
+	row, _, err = d.SentAsUserByID(ctx, id)
+	if err != nil || row.MessageRef != "om_plug_123" || row.Action != "outbound_send" {
+		t.Fatalf("after second settlement: %+v err=%v", row, err)
+	}
+}
+
+func TestSentAsUserSettlementSanitizers(t *testing.T) {
+	// Non-gate action token validation rejects gate-like "METHOD /path", whitespace, BiDi, and slashes.
+	for _, bad := range []string{"", "POST /messages", "GET /v1/send", "action with space", "a/b", "act\u202eevil", "act\u2028x"} {
+		if got := cleanSentAsUserRecallAction(bad); got != "" {
+			t.Fatalf("cleanSentAsUserRecallAction(%q) = %q, want empty", bad, got)
+		}
+	}
+	for _, good := range []string{"outbound_send", "message_send", "plug.send:v1-ok"} {
+		if got := cleanSentAsUserRecallAction(good); got != good {
+			t.Fatalf("cleanSentAsUserRecallAction(%q) = %q, want %q", good, got, good)
+		}
+	}
+
+	// Token sanitizer filters BiDi and Unicode line/paragraph separators.
+	if got := cleanSentAsUserToken("ok\u202ebad", 64); got != "" {
+		t.Fatalf("BiDi token was not rejected: %q", got)
+	}
+	if got := cleanSentAsUserToken("ok\u2028bad", 64); got != "" {
+		t.Fatalf("line separator token was not rejected: %q", got)
+	}
+
+	// Reserved keys stripped case-insensitively from target merge.
+	merged := cleanSentAsUserTargetMerge(map[string]string{
+		"command":      "fake",
+		"Command":      "fake2",
+		"chat":         "oc_spoof",
+		"Identity":     "bot",
+		"connector":    "other",
+		"conversation": "feed_ok",
+		"bad_bidi":     "val\u202e",
+	})
+	var got map[string]string
+	if err := json.Unmarshal(merged, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got["conversation"] != "feed_ok" {
+		t.Fatalf("cleanSentAsUserTargetMerge = %+v, want only conversation=feed_ok", got)
+	}
+}
+
+func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	// 1. Legacy N-1 row written without the 7 new columns keeps all 7 columns SQL NULL and reads back with zero values.
+	var legacyID int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
+		VALUES ($1, 'lark', 'POST /conversations/c1/messages', 'legacy row') RETURNING id`, at).Scan(&legacyID); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	legacy, ok, err := d.SentAsUserByID(ctx, legacyID)
+	if err != nil || !ok {
+		t.Fatalf("read legacy row: ok=%v err=%v", ok, err)
+	}
+	if legacy.OriginKind != "" || legacy.NodeID != "" || legacy.Lang != "" || legacy.VoiceTier != "" ||
+		legacy.PipelineVersion != "" || legacy.LintHits != nil || legacy.EditReason != "" {
+		t.Fatalf("legacy row had non-zero voice gate fields: %+v", legacy)
+	}
+
+	// 2. Full round-trip of all 7 new columns through RecordSentAsUser, SentAsUserByID, SentAsUsers, and SentAsUsersForArchive.
+	report := &proto.VoiceLintReport{
+		Lang: proto.VoiceLintLangZh,
+		HardBlocks: []proto.VoiceLintHardBlock{
+			{Code: proto.VoiceLintHardBlockCodePOLARITYFLIP, Msg: "negation dropped", SourceClause: "not phone", OutClause: "phone"},
+		},
+		SoftHints: []proto.VoiceLintSoftHint{
+			{Code: proto.VoiceLintSoftHintCodeZHMSGCLICHE, Msg: "cliche"},
+		},
+		AutoFixes: []proto.VoiceAutoFixCode{proto.VoiceAutoFixCodeTrailingPeriod},
+	}
+	fullID, err := d.RecordSentAsUser(ctx, SentAsUser{
+		At:              at.Add(time.Minute),
+		Connector:       "lark",
+		Action:          "message_send",
+		Target:          json.RawMessage(`{"chat":"oc_1","identity":"user"}`),
+		Text:            "ok",
+		Summary:         "ok",
+		Origin:          json.RawMessage(`{"machine_id":"node-1","session_id":"s1"}`),
+		LetThrough:      json.RawMessage(`{"kind":"card","outcome":"sent","edited_from":"draft"}`),
+		MessageRef:      "om_1",
+		OriginKind:      connectorwire.SentOriginInboxAgent,
+		NodeID:          wireids.MachineID("node-1"),
+		Lang:            proto.VoiceLintLangZh,
+		VoiceTier:       connectorwire.VoiceTierB,
+		PipelineVersion: connectorwire.SentVoicePipelineVersion,
+		LintHits:        report,
+		EditReason:      proto.VoiceLintEditReasonFactError,
+	})
+	if err != nil {
+		t.Fatalf("record full row: %v", err)
+	}
+
+	checkFull := func(label string, got SentAsUser) {
+		t.Helper()
+		if got.ID != fullID || got.OriginKind != connectorwire.SentOriginInboxAgent || got.NodeID != wireids.MachineID("node-1") ||
+			got.Lang != proto.VoiceLintLangZh || got.VoiceTier != connectorwire.VoiceTierB ||
+			got.PipelineVersion != connectorwire.SentVoicePipelineVersion || got.EditReason != proto.VoiceLintEditReasonFactError {
+			t.Fatalf("%s: scalar fields mismatch: %+v", label, got)
+		}
+		if got.LintHits == nil || got.LintHits.Lang != proto.VoiceLintLangZh ||
+			len(got.LintHits.HardBlocks) != 1 || got.LintHits.HardBlocks[0].Code != proto.VoiceLintHardBlockCodePOLARITYFLIP ||
+			got.LintHits.HardBlocks[0].SourceClause != "not phone" || got.LintHits.HardBlocks[0].OutClause != "phone" ||
+			len(got.LintHits.SoftHints) != 1 || got.LintHits.SoftHints[0].Code != proto.VoiceLintSoftHintCodeZHMSGCLICHE ||
+			len(got.LintHits.AutoFixes) != 1 || got.LintHits.AutoFixes[0] != proto.VoiceAutoFixCodeTrailingPeriod {
+			t.Fatalf("%s: lint_hits mismatch: %+v", label, got.LintHits)
+		}
+	}
+
+	byID, ok, err := d.SentAsUserByID(ctx, fullID)
+	if err != nil || !ok {
+		t.Fatalf("SentAsUserByID: ok=%v err=%v", ok, err)
+	}
+	checkFull("SentAsUserByID", byID)
+
+	listed, _, err := d.SentAsUsers(ctx, 0, 10, "lark")
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("SentAsUsers: len=%d err=%v", len(listed), err)
+	}
+	checkFull("SentAsUsers", listed[0])
+	if listed[1].ID != legacyID || listed[1].LintHits != nil || listed[1].OriginKind != "" {
+		t.Fatalf("SentAsUsers legacy row: %+v", listed[1])
+	}
+
+	archived, err := d.SentAsUsersForArchive(ctx, "lark", at.Add(-time.Minute), at.Add(5*time.Minute))
+	if err != nil || len(archived) != 2 {
+		t.Fatalf("SentAsUsersForArchive: len=%d err=%v", len(archived), err)
+	}
+	checkFull("SentAsUsersForArchive", archived[1])
+
+	// 3. Unset fields persist as SQL NULL (not empty strings).
+	emptyID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "mail", Action: "mail_send"})
+	if err != nil {
+		t.Fatalf("record empty optional fields: %v", err)
+	}
+	var allNull bool
+	if err := d.pool.QueryRow(ctx, `SELECT origin_kind IS NULL AND node_id IS NULL AND lang IS NULL AND voice_tier IS NULL
+		AND pipeline_version IS NULL AND lint_hits IS NULL AND edit_reason IS NULL
+		FROM sent_as_user WHERE id = $1`, emptyID).Scan(&allNull); err != nil || !allNull {
+		t.Fatalf("unset optional fields were not stored as NULL: allNull=%v err=%v", allNull, err)
+	}
+
+	// 4. Invalid non-empty enum values are rejected by RecordSentAsUser.
+	for name, bad := range map[string]SentAsUser{
+		"origin_kind": {Connector: "lark", Action: "send", OriginKind: connectorwire.SentOriginKind("bogus")},
+		"lang":        {Connector: "lark", Action: "send", Lang: proto.VoiceLintLang("ja")},
+		"voice_tier":  {Connector: "lark", Action: "send", VoiceTier: connectorwire.VoiceTier("Z")},
+		"edit_reason": {Connector: "lark", Action: "send", EditReason: proto.VoiceLintEditReason("made_up")},
+	} {
+		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
+			t.Errorf("RecordSentAsUser accepted invalid %s", name)
+		}
+	}
+
+	// 5. Postgres CHECK constraints enforce valid enum values and JSONB object shape directly.
+	for name, sqlStmt := range map[string]string{
+		"origin_kind_chk": `INSERT INTO sent_as_user (connector, action, origin_kind) VALUES ('lark', 'send', 'bogus')`,
+		"lang_chk":        `INSERT INTO sent_as_user (connector, action, lang) VALUES ('lark', 'send', 'fr')`,
+		"voice_tier_chk":  `INSERT INTO sent_as_user (connector, action, voice_tier) VALUES ('lark', 'send', 'G')`,
+		"lint_hits_array": `INSERT INTO sent_as_user (connector, action, lint_hits) VALUES ('lark', 'send', '[]'::jsonb)`,
+		"edit_reason_chk": `INSERT INTO sent_as_user (connector, action, edit_reason) VALUES ('lark', 'send', 'invalid')`,
+	} {
+		if _, err := d.pool.Exec(ctx, sqlStmt); err == nil {
+			t.Errorf("CHECK constraint %s did not reject invalid SQL insert", name)
+		}
+	}
+}
+
+// Who wrote a row's text and the tone card it used (#28305) are kept and read back by every reader; an older row and
+// a row that names neither keep them NULL. The Go writer refuses a value the ledger cannot keep; Postgres takes any,
+// as the columns carry no CHECK for N-1 compatibility.
+func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	var legacyID int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
+		VALUES ($1, 'larkcli', 'message_send', 'written before the columns') RETURNING id`, at).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+	modelID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
+		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "tc_0123456789abcdef", ToneCardVersion: proto.ToneCardVersionMost}) // a core card's id, the highest version
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "larkcli", Action: "message_send",
+		Text: "Typed by hand.", Authored: proto.SentAuthoredOwner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, rows []SentAsUser) {
+		t.Helper()
+		want := map[int64][3]string{legacyID: {"", "", "0"}, modelID: {"model_edited", "tc_0123456789abcdef", "9007199254740991"}, ownerID: {"owner", "", "0"}}
+		if len(rows) != len(want) {
+			t.Fatalf("%s: %d rows, want %d", label, len(rows), len(want))
+		}
+		for _, r := range rows {
+			if w := want[r.ID]; string(r.Authored) != w[0] || string(r.ToneCard) != w[1] || fmt.Sprint(r.ToneCardVersion) != w[2] {
+				t.Errorf("%s: row %d authored %q tone card %q v%d, want %q", label, r.ID, r.Authored, r.ToneCard, r.ToneCardVersion, w)
+			}
+		}
+	}
+	listed, _, err := d.SentAsUsers(ctx, 0, 10, "larkcli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("SentAsUsers", listed)
+	archived, err := d.SentAsUsersForArchive(ctx, "larkcli", at.Add(-time.Minute), at.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("SentAsUsersForArchive", archived)
+	if one, ok, err := d.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "tc_0123456789abcdef" {
+		t.Fatalf("SentAsUserByID: %+v ok=%v err=%v", one, ok, err)
+	}
+	var null bool
+	if err := d.pool.QueryRow(ctx, `SELECT tone_card IS NULL FROM sent_as_user WHERE id = $1`, ownerID).Scan(&null); err != nil || !null {
+		t.Fatalf("an unset tone card is NULL: %v %v", null, err)
+	}
+	for name, bad := range map[string]SentAsUser{
+		"authored":                {Connector: "larkcli", Action: "send", Authored: proto.SentAuthored("assistant")},
+		"tone_card":               {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(" padded")},
+		"long_card":               {Connector: "larkcli", Action: "send", ToneCard: proto.ToneCardID(strings.Repeat("x", proto.ToneCardIDMost+1))},
+		"version without a card":  {Connector: "larkcli", Action: "send", ToneCardVersion: 2},
+		"version below 1":         {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: -1},
+		"version above the bound": {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: proto.ToneCardVersionMost + 1},
+	} {
+		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
+			t.Errorf("RecordSentAsUser accepted an invalid %s", name)
+		}
+	}
+	// The columns carry no CHECK (the N-1 gap rules): a row an older or foreign writer left outside the closed set reads
+	// back as it is, and its authorship is not the model's to this side (outboundvoice.LedgerAuthored).
+	var foreign int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (connector, action, authored, tone_card_version)
+		VALUES ('larkcli', 'send', 'assistant', 2) RETURNING id`).Scan(&foreign); err != nil {
+		t.Fatalf("a column refused a value only the writer holds: %v", err)
+	}
+	if one, ok, err := d.SentAsUserByID(ctx, foreign); err != nil || !ok || one.Authored != "assistant" || one.Authored.ByModel() || one.ToneCardVersion != 2 {
+		t.Fatalf("a foreign row: %+v ok=%v err=%v", one, ok, err)
+	}
+}
+
+func TestNullableLintHitsSanitizesNULAndInvalidUTF8(t *testing.T) {
+	in := &proto.VoiceLintReport{
+		Lang: proto.VoiceLintLang("z\x00h\xff"),
+		HardBlocks: []proto.VoiceLintHardBlock{{
+			Code:         proto.VoiceLintHardBlockCode("NEW_\x00NUMBER"),
+			Msg:          "bad\x00msg\xfe",
+			SourceClause: "src\x00clause\xff",
+			OutClause:    "out\x00clause\xfe",
+		}},
+		SoftHints: []proto.VoiceLintSoftHint{{
+			Code: proto.VoiceLintSoftHintCode("EMO\x00JI"),
+			Msg:  "hint\x00text\xff",
+		}},
+		AutoFixes: []proto.VoiceAutoFixCode{proto.VoiceAutoFixCode("trailing_\x00period\xff")},
+	}
+	raw, err := nullableLintHits(in)
+	if err != nil {
+		t.Fatalf("nullableLintHits: %v", err)
+	}
+	b, ok := raw.([]byte)
+	if !ok || bytes.Contains(b, []byte(`\u0000`)) || bytes.Contains(b, []byte{0}) {
+		t.Fatalf("nullableLintHits output kept NUL: %q", string(b))
+	}
+	// Input must not be mutated in place.
+	if in.HardBlocks[0].OutClause != "out\x00clause\xfe" {
+		t.Fatalf("nullableLintHits mutated input: %q", in.HardBlocks[0].OutClause)
+	}
+	var got proto.VoiceLintReport
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unmarshal sanitized lint_hits: %v", err)
+	}
+	if got.Lang != proto.VoiceLintLangZh ||
+		got.HardBlocks[0].Code != proto.VoiceLintHardBlockCodeNEWNUMBER ||
+		got.HardBlocks[0].Msg != "badmsg" ||
+		got.HardBlocks[0].SourceClause != "srcclause" ||
+		got.HardBlocks[0].OutClause != "outclause" ||
+		got.SoftHints[0].Code != proto.VoiceLintSoftHintCodeEMOJI ||
+		got.SoftHints[0].Msg != "hinttext" ||
+		got.AutoFixes[0] != proto.VoiceAutoFixCodeTrailingPeriod {
+		t.Fatalf("sanitized lint_hits = %+v", got)
+	}
+	// All-empty report normalizes to SQL NULL.
+	if empty, err := nullableLintHits(&proto.VoiceLintReport{}); err != nil || empty != nil {
+		t.Fatalf("empty report = (%v, %v), want (nil, nil)", empty, err)
+	}
+}
+
+func TestNullableLintHitsPreservesAndSanitizesObservations(t *testing.T) {
+	in := &proto.VoiceLintReport{
+		Lang: proto.VoiceLintLangZh,
+		Observations: []proto.VoiceLintObservation{
+			{Code: proto.VoiceLintObservationCode("BARE_\x00NUMERIC_ID\xff"), Count: 2},
+			{Code: proto.VoiceLintObservationCodeBAREMRREF, Count: 1},
+			{Code: proto.VoiceLintObservationCodeBARENUMERICID, Count: 3},
+			{Code: proto.VoiceLintObservationCode("BOGUS_UNKNOWN_CODE"), Count: 4},
+			{Code: proto.VoiceLintObservationCodeREDUNDANTURLID, Count: 0},
+			{Code: "", Count: 3},
+		},
+	}
+	raw, err := nullableLintHits(in)
+	if err != nil {
+		t.Fatalf("nullableLintHits: %v", err)
+	}
+	b, ok := raw.([]byte)
+	if !ok || bytes.Contains(b, []byte(`\u0000`)) || bytes.Contains(b, []byte{0}) {
+		t.Fatalf("nullableLintHits output kept NUL: %q", string(b))
+	}
+	var got proto.VoiceLintReport
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Lang != proto.VoiceLintLangZh || len(got.Observations) != 2 ||
+		got.Observations[0].Code != proto.VoiceLintObservationCodeBAREMRREF ||
+		got.Observations[0].Count != 1 ||
+		got.Observations[1].Code != proto.VoiceLintObservationCodeBARENUMERICID ||
+		got.Observations[1].Count != 5 {
+		t.Fatalf("sanitized observations = %+v", got)
+	}
+
+	// Observation-only report without Lang still serializes rather than dropping to NULL.
+	obsOnlyRaw, err := nullableLintHits(&proto.VoiceLintReport{
+		Observations: []proto.VoiceLintObservation{
+			{Code: proto.VoiceLintObservationCodeBAREMRREF, Count: 1},
+		},
+	})
+	if err != nil || obsOnlyRaw == nil {
+		t.Fatalf("observation-only report = (%v, %v), want non-nil JSON", obsOnlyRaw, err)
+	}
+	// Report containing only bogus/invalid observations and empty lang normalizes to NULL.
+	if emptyObs, err := nullableLintHits(&proto.VoiceLintReport{
+		Observations: []proto.VoiceLintObservation{
+			{Code: proto.VoiceLintObservationCodeBAREMRREF, Count: 0},
+			{Code: proto.VoiceLintObservationCode("UNKNOWN_FUTURE"), Count: 2},
+		},
+	}); err != nil || emptyObs != nil {
+		t.Fatalf("invalid-only observations = (%v, %v), want (nil, nil)", emptyObs, err)
+	}
+}
+
+func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T) {
+	d := open(t)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// 1. NUL bytes and invalid UTF-8 inside LintHits must be stripped before JSONB write (no SQLSTATE 22P05).
+	dirtyID, err := d.RecordSentAsUser(ctx, SentAsUser{
+		At:        at,
+		Connector: "lark-failopen",
+		Action:    "message_send",
+		Text:      "clean send",
+		LintHits: &proto.VoiceLintReport{
+			Lang: proto.VoiceLintLangZh,
+			HardBlocks: []proto.VoiceLintHardBlock{{
+				Code:         proto.VoiceLintHardBlockCodePOLARITYFLIP,
+				Msg:          "msg\x00clean\xff",
+				SourceClause: "src\x00a\xfe",
+				OutClause:    "out\x00b\xff",
+			}},
+			SoftHints: []proto.VoiceLintSoftHint{{
+				Code: proto.VoiceLintSoftHintCodeEMOJI,
+				Msg:  "hint\x00c",
+			}},
+			AutoFixes: []proto.VoiceAutoFixCode{proto.VoiceAutoFixCode("trailing_\x00period")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RecordSentAsUser with NUL in lint_hits failed: %v", err)
+	}
+	dirtyRow, ok, err := d.SentAsUserByID(ctx, dirtyID)
+	if err != nil || !ok || dirtyRow.LintHits == nil {
+		t.Fatalf("read back sanitized row: ok=%v err=%v row=%+v", ok, err, dirtyRow)
+	}
+	if dirtyRow.LintHits.HardBlocks[0].Msg != "msgclean" ||
+		dirtyRow.LintHits.HardBlocks[0].SourceClause != "srca" ||
+		dirtyRow.LintHits.HardBlocks[0].OutClause != "outb" ||
+		dirtyRow.LintHits.SoftHints[0].Msg != "hintc" ||
+		dirtyRow.LintHits.AutoFixes[0] != proto.VoiceAutoFixCodeTrailingPeriod {
+		t.Fatalf("sanitized round-trip mismatch: %+v", dirtyRow.LintHits)
+	}
+
+	// 2. Malformed JSONB lint_hits and empty '{}' must fail open to LintHits == nil without breaking queries.
+	var badID, emptyObjID int64
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
+		VALUES ($1, 'lark-failopen', 'message_send', 'malformed', '{"hard_blocks":"bad"}'::jsonb) RETURNING id`,
+		at.Add(time.Minute)).Scan(&badID); err != nil {
+		t.Fatalf("insert malformed lint_hits row: %v", err)
+	}
+	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
+		VALUES ($1, 'lark-failopen', 'message_send', 'empty-obj', '{}'::jsonb) RETURNING id`,
+		at.Add(2*time.Minute)).Scan(&emptyObjID); err != nil {
+		t.Fatalf("insert empty-object lint_hits row: %v", err)
+	}
+
+	for name, id := range map[string]int64{"malformed": badID, "empty-obj": emptyObjID} {
+		row, ok, err := d.SentAsUserByID(ctx, id)
+		if err != nil || !ok || row.LintHits != nil {
+			t.Fatalf("SentAsUserByID(%s): ok=%v err=%v lint_hits=%+v", name, ok, err, row.LintHits)
+		}
+	}
+
+	listed, _, err := d.SentAsUsers(ctx, 0, 10, "lark-failopen")
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("SentAsUsers with malformed sibling: len=%d err=%v", len(listed), err)
+	}
+	if listed[0].ID != emptyObjID || listed[0].LintHits != nil ||
+		listed[1].ID != badID || listed[1].LintHits != nil ||
+		listed[2].ID != dirtyID || listed[2].LintHits == nil {
+		t.Fatalf("SentAsUsers rows = %+v", listed)
+	}
+
+	archived, err := d.SentAsUsersForArchive(ctx, "lark-failopen", at.Add(-time.Minute), at.Add(5*time.Minute))
+	if err != nil || len(archived) != 3 {
+		t.Fatalf("SentAsUsersForArchive with malformed sibling: len=%d err=%v", len(archived), err)
+	}
+	if archived[0].ID != dirtyID || archived[0].LintHits == nil ||
+		archived[1].ID != badID || archived[1].LintHits != nil ||
+		archived[2].ID != emptyObjID || archived[2].LintHits != nil {
+		t.Fatalf("SentAsUsersForArchive rows = %+v", archived)
+	}
 }

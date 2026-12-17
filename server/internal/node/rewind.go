@@ -47,6 +47,12 @@ type rewindOpts struct {
 	PromptsAfter *int `json:"prompts_after"`
 	// Restore is RestoreConversation or RestoreCodeAndConv.
 	Restore string `json:"restore"`
+	// TargetItemID is the exact item id of the target user message (preferred on headless Assistant sessions, #18238).
+	TargetItemID string `json:"target_item_id,omitempty"`
+	// ExpectedHistory is an optimistic concurrency token matching the session's current Span.History (#18238).
+	ExpectedHistory string `json:"expected_history,omitempty"`
+	// Reason records whether this rewind was triggered directly ("rewind") or for an in-place edit ("edit", #18238).
+	Reason proto.RewindReason `json:"reason,omitempty"`
 }
 
 // How long the steps wait for the TUI. Variables so the tests need not wait.
@@ -150,19 +156,29 @@ func (r *rewindRun) abort(ctx context.Context, err error) error {
 
 // rewind runs session.rewind for the session id (see the comment at the top of this file).
 func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	if strings.TrimSpace(o.Prompt) == "" || o.Occurrence < 1 || (o.PromptsAfter != nil && *o.PromptsAfter < 0) {
-		return nil, fmt.Errorf("bad params: rewind needs the prompt, its occurrence and where it is")
+	hasTargetID := strings.TrimSpace(o.TargetItemID) != ""
+	if (!hasTargetID && (strings.TrimSpace(o.Prompt) == "" || o.Occurrence < 1)) || (o.PromptsAfter != nil && *o.PromptsAfter < 0) {
+		return nil, fmt.Errorf("bad params: rewind needs target_item_id or prompt and occurrence")
 	}
 	if o.Restore != RestoreConversation && o.Restore != RestoreCodeAndConv {
 		return nil, fmt.Errorf("bad params: restore is %q or %q", RestoreConversation, RestoreCodeAndConv)
+	}
+	if !o.Reason.Valid() {
+		return nil, fmt.Errorf("bad params: invalid rewind reason %q", o.Reason)
 	}
 	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return nil, err
 	}
 	// Typing into the pane: one thing at a time (a message sent meanwhile would land in the panel).
-	defer n.typing.lock(id)()
+	defer n.execution().Writes().Take(id)()
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return nil, err
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
+	}
 	if n.isAssistantSession(id) {
-		return nil, rewindError(rewindUnsupported, "助手的对话不能回退。")
+		return n.rewindAssistant(ctx, id, o)
 	}
 	if s, h, ok := n.runtimes.rowOf(id); ok {
 		h.mu.Lock()
@@ -177,13 +193,42 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || s.Status == proto.StatusOffline {
 			return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 		}
+		if n.runtimes.activeCompaction(id) != nil {
+			return nil, rewindError(rewindBusy, "Wait for compaction to finish before rewinding.")
+		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
 		var res map[string]any
-		params := map[string]any{"session_id": id, "prompt": o.Prompt, "occurrence": o.Occurrence, "restore": o.Restore}
+		params := map[string]any{"session_id": id, "restore": o.Restore}
+		if o.Prompt != "" {
+			params["prompt"] = o.Prompt
+			params["occurrence"] = o.Occurrence
+		}
 		if o.PromptsAfter != nil {
 			params["prompts_after"] = *o.PromptsAfter
 		}
+		if o.TargetItemID != "" {
+			params["target_item_id"] = o.TargetItemID
+		}
+		if o.ExpectedHistory != "" {
+			params["expected_history"] = o.ExpectedHistory
+		}
+		if o.Reason != "" {
+			params["reason"] = string(o.Reason)
+		}
+		if h.agent() == agyAgent && n.state != nil {
+			if st, ok := n.state.get(id); ok && st.Launcher != "" {
+				ch, err := n.agyChannelForRuntime(cctx, h, st.Launcher)
+				if err != nil {
+					return nil, err
+				}
+				if ch != nil {
+					params["channel"] = ch
+				}
+			}
+		}
+		n.invalidateRuntimeReadFlights(id)
+		defer n.invalidateRuntimeReadFlights(id)
 		finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
 		err := h.peer.Call(cctx, "session.rewind", params, &res)
 		finishAgy(err, false)
@@ -206,6 +251,34 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	switch a.AgentStatus {
 	case proto.StatusWorking, proto.StatusBlocked, proto.StatusOffline:
 		return nil, rewindError(rewindBusy, "Claude 正在工作或在等你回答，等它停下来再回退。")
+	}
+	var targetUUID string
+	needTargetResolve := strings.TrimSpace(o.TargetItemID) != "" && (strings.TrimSpace(o.Prompt) == "" || o.Occurrence < 1)
+	if o.ExpectedHistory != "" || needTargetResolve {
+		f, ferr := n.file(id)
+		if ferr == nil {
+			if _, _, rerr := f.RefreshSpan(); rerr != nil && needTargetResolve {
+				return nil, rewindError(rewindFailed, "Could not read the conversation history: %v", rerr)
+			}
+			if o.ExpectedHistory != "" {
+				if cur := f.End().History; cur != "" && cur != o.ExpectedHistory {
+					return nil, rewindError(rewindMismatch, "The conversation changed before rewinding. Reload and try again.")
+				}
+			}
+			if needTargetResolve {
+				prompt, occ, after, uuid, listed, found := f.ResolveRewindItem(o.TargetItemID)
+				if !found {
+					return nil, rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
+				}
+				if !listed {
+					return nil, rewindError(rewindUnsupported, "This message cannot be rewound from the terminal.")
+				}
+				o.Prompt, o.Occurrence, o.PromptsAfter = prompt, occ, &after
+				targetUUID = uuid
+			}
+		} else if needTargetResolve {
+			return nil, rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 	defer cancel()
@@ -347,7 +420,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		res["restore"] = RestoreCodeAndConv
 	}
 	res["input_cleared"] = r.takePromptOutOfBox(ctx, o.Prompt)
-	n.forgetRewound(id, o)
+	n.forgetRewoundAt(id, o, targetUUID)
 	return res, nil
 }
 
@@ -374,6 +447,10 @@ func (n *Node) asListed(id string, o rewindOpts) rewindOpts {
 // for a rewind until the next message, and keeps the turns in it even then (transcript/branch.go): the file is told
 // here, and the clients watching the session get a batch with a new history token, which makes them read it again.
 func (n *Node) forgetRewound(id string, o rewindOpts) {
+	n.forgetRewoundAt(id, o, "")
+}
+
+func (n *Node) forgetRewoundAt(id string, o rewindOpts, targetUUID string) {
 	f, err := n.file(id)
 	if err != nil {
 		return
@@ -382,7 +459,16 @@ func (n *Node) forgetRewound(id string, o rewindOpts) {
 	mu := n.pushLock(id)
 	mu.Lock()
 	defer mu.Unlock()
-	if span, ok := f.Rewound(o.Prompt, o.Occurrence); ok {
+	var (
+		span transcript.Span
+		ok   bool
+	)
+	if targetUUID != "" {
+		span, ok = f.RewoundAt(targetUUID)
+	} else {
+		span, ok = f.Rewound(o.Prompt, o.Occurrence)
+	}
+	if ok {
 		n.applyRewound(id, f, span)
 	}
 }

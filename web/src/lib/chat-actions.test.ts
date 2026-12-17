@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { currentLanguage, initI18n } from "../i18n";
 import { applyDraft, onDraftEvent, parseQuote, replaceNeedsConfirm, sendDraft, splitQuote, storedQuotes, withAppended, withQuote, withQuoteBlock, withUnsent } from "./drafts";
-import { browseTarget, byPrefix, chatFiles, displayTitle, mentionAt, nameMatches, otherSessions, pageSessions, relPath, replaceToken, sessionDetail, sessionQuote, workspaceContext, workspaceMatches, workspaceTitle } from "./mentions";
+import { chatFiles, displayTitle, mentionAt, replaceToken } from "./mentions";
+import { browseTarget, byPrefix, nameMatches, otherSessions, pageSessions, relPath, sessionDetail, sessionQuote, workspaceContext, workspaceMatches, workspaceTitle } from "./mentions-panel";
 import { contextXML } from "./links";
 import type { Workspace } from "./workspace-board";
 import { keepAllBut, moved, movedTo } from "./queue";
@@ -34,6 +36,20 @@ describe("drafts", () => {
     expect(parseQuote("任务「整理发布说明」")).toEqual({ text: "", task: { title: "整理发布说明" } });
     // an ordinary quote stays as it was
     expect(parseQuote("任务很多\n第二行")).toEqual({ text: "任务很多\n第二行" });
+  });
+
+  it.each(["en", "ja", "zh-Hans"] as const)("keeps the task quote wire format readable by older apps in %s", async (language) => {
+    const prev = currentLanguage();
+    try {
+      await initI18n(language);
+      const task = { title: "Add unit tests", id: "todo_7f3a" };
+      const sent = withQuoteBlock({ text: "Done.", task }, "Any follow-up?");
+      expect(sent).toBe("> 任务「Add unit tests」（todo id: todo_7f3a）\n> \n> Done.\n\nAny follow-up?");
+      expect(parseQuote(splitQuote(sent)!.quote)).toEqual({ text: "Done.", task });
+      expect(parseQuote("任务「旧任务」（todo id: todo_old）\n\n内容")).toEqual({ text: "内容", task: { title: "旧任务", id: "todo_old" } });
+    } finally {
+      await initI18n(prev);
+    }
   });
 
   it("splits a leading > block off a message, the way it was sent or typed", () => {
@@ -212,7 +228,7 @@ describe("@ mentions", () => {
     const q = sessionQuote(sess("a", { title: "修登录", cwd: "/code/app", last_text: "  改好了  " }));
     expect(q.url).toBe("persona://session/m/a");
     expect(q.title).toBe("修登录");
-    expect(q.text).toBe("另一个会话：修登录（Claude）\n目录：/code/app\n它最近说：改好了");
+    expect(q.text).toBe("另一个会话：修登录（Claude）\n目录：/code/app\n最近回复：改好了");
   });
 
   it("keeps a TRAE CLI session's custom label in the mention menu and quote", () => {

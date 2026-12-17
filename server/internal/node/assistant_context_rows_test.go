@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -80,12 +81,16 @@ func readBlock(t *testing.T, view map[string]string, block string) map[string]st
 		if !had || id == nil {
 			t.Fatalf("%q is told by its rows and the conversation has no such rows:\n%s", name, block)
 		}
-		oldHead, have := sectionRows(old)
+		oldHead, have, _, valid := snapshotRowIDs(name, old)
+		if !valid {
+			t.Fatalf("%q had no uniquely keyed rows:\n%s", name, old)
+		}
 		if head == "" {
 			head = oldHead
 		}
 		at := func(k string) int { return slices.IndexFunc(have, func(r string) bool { return id(r) == k }) }
 		var order []string
+		group := ""
 		for _, r := range rows {
 			if list, ok := strings.CutPrefix(r, rowsRemoved); ok {
 				for k := range strings.SplitSeq(strings.TrimSuffix(list, "）"), "；") {
@@ -97,10 +102,23 @@ func readBlock(t *testing.T, view map[string]string, block string) map[string]st
 				}
 			} else if list, ok := strings.CutPrefix(r, rowsOrder); ok {
 				order = strings.Split(strings.TrimSuffix(list, "）"), "；")
-			} else if i := at(id(r)); i >= 0 {
-				have[i] = r
 			} else {
-				have = append(have, r)
+				if name == knowledgeSection {
+					if !strings.HasPrefix(r, "  - ") {
+						group = r
+						continue
+					}
+					r = group + "\n" + r
+				}
+				k := id(r)
+				if k == "" {
+					t.Fatalf("%q sent an unkeyed row %q:\n%s", name, r, block)
+				}
+				if i := at(k); i >= 0 {
+					have[i] = r
+				} else {
+					have = append(have, r)
+				}
 			}
 		}
 		if order != nil {
@@ -115,7 +133,20 @@ func readBlock(t *testing.T, view map[string]string, block string) map[string]st
 			}
 			have = sorted
 		}
-		view[name] = strings.Join(append([]string{head}, have...), "\n")
+		lines := []string{head}
+		group = ""
+		for _, r := range have {
+			if name == knowledgeSection {
+				heading, line, _ := strings.Cut(r, "\n")
+				if heading != group {
+					lines = append(lines, heading)
+					group = heading
+				}
+				r = line
+			}
+			lines = append(lines, r)
+		}
+		view[name] = strings.Join(lines, "\n")
 	}
 	return view
 }
@@ -168,27 +199,26 @@ func readInline(t *testing.T, old string, rows []string, id func(string) string,
 // changed ids and total directly.
 func sameAsSnapshot(t *testing.T, view map[string]string, snapshot, block string) {
 	t.Helper()
-	sections := snapshotSections(snapshot)
-	var want, got []string
-	for _, s := range sections {
-		if inlineIDs[s.key] != nil {
+	left := maps.Clone(view)
+	for _, s := range snapshotSections(snapshot) {
+		text := left[s.key]
+		delete(left, s.key)
+		if inlineIDs[s.key] != nil || text == s.text {
 			continue
 		}
-		want = append(want, s.text)
-		text, ok := view[s.key]
-		if !ok {
-			t.Fatalf("after the block the conversation has no %q:\n%s", s.key, block)
+		// Only rank may differ. Check each complete row, including nested lines.
+		want, rows := sectionRows(s.text)
+		got, have := sectionRows(text)
+		slices.Sort(rows)
+		slices.Sort(have)
+		if rowIDs[s.key] == nil || want != got || !slices.Equal(rows, have) {
+			t.Fatalf("got %q, want %q after block:\n%s", text, s.text, block)
 		}
-		got = append(got, text)
 	}
-	viewSections := 0
-	for key := range view {
+	for key := range left {
 		if inlineIDs[key] == nil {
-			viewSections++
+			t.Fatalf("unexpected section %q after block:\n%s", key, block)
 		}
-	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") || viewSections != len(want) {
-		t.Fatalf("after the block the conversation has:\n%s\n\nthe snapshot (apart from the compact index) has:\n%s\n\nthe block:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"), block)
 	}
 }
 
@@ -198,7 +228,7 @@ func tasksOf(rows ...string) string { return strings.Join(append([]string{tasksH
 
 const (
 	rowLogin  = "  - 修登录（todo_1）：在做，server session_id=aaaaaaaa：在跑测试"
-	rowDocs   = "  - 写文档（todo_2，链接 http://hub.example.com/todos?id=todo_2）：停着：等评审"
+	rowDocs   = "  - 写文档（todo_2，链接 http://hub.example.com/todos?id=todo_2，来源对话：「发布（准备（第一轮））：文档」（agy-origin），链接 http://hub.example.com/s/server/agy-origin）：停着：等评审"
 	rowDeploy = "  - 部署：灰度（先 10%）（todo_3）：做完了（用户还没看）"
 )
 
@@ -220,9 +250,9 @@ func TestContextDeltaSendsTheChangedRowOnly(t *testing.T) {
 		t.Fatalf("a row removed, a row added:\n%s\nwant\n%s", block, want)
 	}
 
-	// The same rows in another order: only the order. A new row that is not the last: the row and the order.
+	// A rerank alone is silent. The next edit must still describe the order relative to the last delivered rows.
 	block, seen = contextDelta(seen, snapshotOf(now, "- 在线的电脑：服务器（server）", tasksOf(rowDeploy, changed, rowNew), "- 已安排的跟进：没有"))
-	if want := deltaBlock(now, tasksKey+rowsMark+"：", rowsOrder+"todo_3；todo_1；todo_4）"); block != want {
+	if want := deltaBlock(now); block != want || seen[tasksKey] != tasksOf(changed, rowDeploy, rowNew) {
 		t.Fatalf("rows reordered:\n%s\nwant\n%s", block, want)
 	}
 	block, seen = contextDelta(seen, snapshotOf(now, "- 在线的电脑：服务器（server）", tasksOf(rowDocs, rowDeploy, changed, rowNew), "- 已安排的跟进：没有"))
@@ -264,6 +294,83 @@ func TestContextDeltaAgentRowsByLabel(t *testing.T) {
 	if want := deltaBlock(now, answered, "  - "+rowsMark, two, rowsRemoved+"需要你）"); block != want {
 		t.Fatalf("the heading and a row changed, a row gone:\n%s\nwant\n%s", block, want)
 	}
+}
+
+// Finished agents and the ordinary unread chats are a count with where to look (#16606), rendered here by the real
+// template: their rows are told by label as the rows they replaced were. A block of changes carries the row whose
+// count changed and none of the rows that stand (the agents that need the user, the chats that @ the user, the
+// profile line), a row that left is named, and the blocks read one after another still add up to each snapshot.
+func TestContextDeltaTellsTheCountRows(t *testing.T) {
+	asks := strings.Repeat("等你定先合并还是先补测试", 8)
+	finished := func(n int) []prompts.SnapshotAgent {
+		out := make([]prompts.SnapshotAgent, n)
+		for i := range out {
+			out[i] = prompts.SnapshotAgent{Label: fmt.Sprintf("做完的任务 %d", i), Machine: "server", Session: fmt.Sprintf("f%07d", i), Line: "测试通过"}
+		}
+		return out
+	}
+	chats := func(other int) *prompts.SnapshotChats {
+		c := &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "发布群", Unread: 3, Preview: strings.Repeat("@你：今天能发吗", 8)}}}
+		for i := range other {
+			c.Other = append(c.Other, prompts.SnapshotChat{Name: fmt.Sprintf("闲聊群 %d", i), Unread: 2})
+		}
+		return c
+	}
+	snap := func(minute int, unread []prompts.SnapshotAgent, other int) string {
+		return prompts.RenderSnapshot(prompts.Snapshot{Now: time.Date(2026, 11, 1, 15, minute, 0, 0, time.UTC), Zone: "UTC",
+			ModelProfile: &prompts.SnapshotProfile{ID: "p", Name: "Default", Lookup: "model_profiles_list", Tiers: []prompts.SnapshotTier{{Name: "dev"}, {Name: "review"}}},
+			Needs: []prompts.SnapshotAgent{
+				{Label: "修登录", Machine: "server", Session: "aaaaaaaa", Line: asks},
+				{Label: "查日志", Machine: "server", Session: "bbbbbbbb", Line: asks}},
+			Unread: unread, Chats: chats(other)})
+	}
+	var seen, view map[string]string
+	read := func(snapshot string) string {
+		t.Helper()
+		var block string
+		block, seen = contextDelta(seen, snapshot)
+		view = readBlock(t, view, block)
+		sameAsSnapshot(t, view, snapshot, block)
+		return block
+	}
+	standing := []string{"修登录", "查日志", asks, "@我：", "模型档位", "做完的任务", "闲聊群"}
+	check := func(what, block string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(block, w) {
+				t.Errorf("%s: missing %q:\n%s", what, w, block)
+			}
+		}
+		for _, w := range standing {
+			if strings.Contains(block, w) {
+				t.Errorf("%s: %q stands, or is left to a tool, and was sent again:\n%s", what, w, block)
+			}
+		}
+	}
+
+	first := read(snap(0, finished(2), 3))
+	for _, w := range []string{"  - 完成未看：2 个，agents_list state=unread 查\n", "  - 其他：3 个会话，lark_chats 查\n", "  - 需要你：修登录", "  - @我：发布群",
+		"：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）"} {
+		if !strings.Contains(first, w) {
+			t.Fatalf("the whole snapshot: missing %q:\n%s", w, first)
+		}
+	}
+
+	check("one more finished agent", read(snap(1, finished(3), 3)),
+		"- Agents：需要你 2 个，完成未看 3 个，工作中 0 个（详情用 agents_list）\n  - "+rowsMark+"\n  - 完成未看：3 个，agents_list state=unread 查\n")
+
+	check("two more unread chats", read(snap(2, finished(3), 5)),
+		"- 飞书未读会话 6 个（免打扰的不算；用 lark_chats / lark_messages 看）\n  - "+rowsMark+"\n  - 其他：5 个会话，lark_chats 查\n")
+
+	// One of the finished ones turns out to wait for the user's decision: its row comes with the count.
+	stopped := finished(3)
+	stopped[1] = prompts.SnapshotAgent{Label: "停在选型上的重构", Machine: "server", Session: "cccccccc", Line: "等你定：先拆表还是先迁数据", AsksUser: true}
+	check("an unread agent that waits for the user", read(snap(3, stopped, 5)),
+		"  - 完成未看：3 个，agents_list state=unread 查；其中停在等用户决定的：停在选型上的重构（server，session_id=cccccccc）：等你定：先拆表还是先迁数据\n")
+
+	// Everything finished was looked at and the ordinary chats were read: both rows are named gone.
+	check("the count rows gone", read(snap(4, nil, 0)),
+		"完成未看 0 个", rowsRemoved+"完成未看）", "- 飞书未读会话 1 个", rowsRemoved+"其他）")
 }
 
 // Working agents render only the heading count (#11261): when only that count changes, the new heading still reaches
@@ -310,10 +417,11 @@ func TestContextDeltaSendsWholeSections(t *testing.T) {
 	now := "- 现在：2026-11-01 周日 15:04（Asia/Shanghai）"
 	kb := "- 知识库（kb_get 看详情）：\n  重点项目（知识库 projects/）：\n  - 登录改版 [P1 相关高] 在灰度（projects/login）\n  - 文档站 [P2 相关中] 在写（projects/docs）"
 	following := "- 在跟的事（2 件）：\n  - 「合同」；在哪：邮件；等谁：法务；下一步：催；再看：11-02 10:00\n  - 「报销」；在哪：没写；等谁：没写；下一步：没写；再看：没定时间"
+	withoutID := "  - 没有编号的一行：在做\n    参见另一项（todo_4）：等回复"
 	for name, c := range map[string]struct{ before, after string }{
 		"two rows with one id":              {tasksOf(rowLogin, rowDocs, rowDeploy, rowLogin+"（重复）"), tasksOf(rowLogin+"！", rowDocs, rowDeploy, rowLogin+"（重复）")},
-		"a row without an id":               {tasksOf(rowLogin, rowDocs, "  - 没有编号的一行：在做"), tasksOf(rowLogin+"！", rowDocs, "  - 没有编号的一行：在做")},
-		"the knowledge digest":              {kb, strings.Replace(kb, "在灰度", "全量了", 1)},
+		"a row without an id":               {tasksOf(rowLogin, rowDocs, withoutID), tasksOf(rowLogin+"！", rowDocs, withoutID)},
+		"knowledge digest without an id":    {kb, strings.Replace(kb, "（projects/login）", "", 1)},
 		"inbox follow-ups":                  {following, strings.Replace(following, "下一步：催", "下一步：等回信", 1)},
 		"every row and the heading changed": {"- Agents：需要你 1 个，完成未看 1 个，工作中 1 个\n  - 需要你：修登录\n  - 完成未看：写文档", "- Agents：需要你 2 个，完成未看 2 个，工作中 2 个\n  - 需要你：修登录；查日志\n  - 完成未看：写文档；跑回归"},
 		"rows left out for size": {tasksOf(rowLogin, rowDocs, rowDeploy),
@@ -324,6 +432,73 @@ func TestContextDeltaSendsWholeSections(t *testing.T) {
 		if want := deltaBlock(now, c.after); block != want {
 			t.Errorf("%s:\n%s\nwant\n%s", name, block, want)
 		}
+	}
+}
+
+func TestContextDeltaKnowledgeRows(t *testing.T) {
+	for _, language := range []string{"Chinese", "English", "日本語"} {
+		t.Run(language, func(t *testing.T) {
+			d := prompts.KBDigest{
+				Language: language,
+				Projects: []prompts.KBDigestEntry{
+					{ID: "login", Name: "Sign-in", OneLine: "Rolling out"},
+					{ID: "docs", Name: "Docs site", OneLine: strings.Repeat("Editorial update. ", 8)},
+					{ID: "検索", Name: "Search", OneLine: strings.Repeat("Search update. ", 8)},
+				},
+				Chats: []prompts.KBDigestEntry{{ID: "review", Name: "Release review", OneLine: strings.Repeat("Review update. ", 8)}},
+			}
+			render := func(omit bool) snapshotSection {
+				snapshot := prompts.RenderSnapshot(prompts.Snapshot{
+					KB:   prompts.RenderKBDigest(d),
+					Omit: prompts.SnapshotOmit{KB: omit},
+				})
+				for _, sec := range snapshotSections(snapshot) {
+					if sec.key == knowledgeSection {
+						return sec
+					}
+				}
+				t.Fatal("knowledge digest missing from snapshot")
+				return snapshotSection{}
+			}
+			before := render(false)
+			d.Projects[0].OneLine = "Rollout complete"
+			after := render(false)
+			_, rows := sectionRows(after.text)
+			delta, skip := changedSection(after, before.text)
+			if skip || !delta.Partial || !slices.Equal(delta.Rows, rows[:2]) || len(delta.Removed) != 0 {
+				t.Fatalf("expected only the changed project under its group, got %+v", delta)
+			}
+			if got, full := turnSectionLen(delta), turnSectionLen(prompts.TurnSection{Text: after.text}); got*2 >= full {
+				t.Fatalf("expected at least half the bytes saved, got %d vs %d", got, full)
+			} else {
+				t.Logf("single knowledge edit: %d vs %d rendered bytes", got, full)
+			}
+			d.Projects[0], d.Projects[1] = d.Projects[1], d.Projects[0]
+			reordered := render(false)
+			if _, skip := changedSection(reordered, after.text); !skip {
+				t.Fatal("reordering the same entities repeated the digest")
+			}
+			d.Chats = nil
+			withoutChat := render(false)
+			delta, skip = changedSection(withoutChat, reordered.text)
+			if skip || !delta.Partial || len(delta.Rows) != 0 || !slices.Equal(delta.Removed, []string{"chats/review"}) {
+				t.Fatalf("expected only the removed chat's path, got %+v", delta)
+			}
+
+			omitted := render(true)
+			invalid := snapshotSection{key: knowledgeSection, text: strings.Replace(reordered.text, "（projects/login）", "（chats/login）", 1)}
+			d.Projects = append(d.Projects, d.Projects[0])
+			duplicate := render(false)
+			for _, pair := range [][2]snapshotSection{
+				{reordered, omitted}, {omitted, reordered}, {reordered, invalid},
+				{invalid, reordered}, {reordered, duplicate}, {duplicate, reordered},
+			} {
+				got, skip := changedSection(pair[1], pair[0].text)
+				if skip || got.Partial || got.Text != pair[1].text {
+					t.Fatalf("expected full replacement for an unkeyable digest, got %+v", got)
+				}
+			}
+		})
 	}
 }
 
@@ -357,38 +532,78 @@ func TestSnapshotRowIDs(t *testing.T) {
 		Done: []prompts.SnapshotAgent{agent("查日志", "eeeeeeee")}, Muted: []prompts.SnapshotAgent{agent("清分支", "ffffffff")},
 		Working: []prompts.SnapshotAgent{agent("升级依赖", "11111111")},
 		Tasks: []prompts.SnapshotTask{
-			{ID: "todo_0123456789abcdef", Title: "调研：登录（iOS）；方案", State: "在做", Link: "http://hub.example.com/todos?id=todo_0123456789abcdef", Last: "读完了（todo_ffff）：在写"},
-			{ID: "todo_2", Title: "写文档", State: "停着", Health: "正常", Machine: "server", Session: "bbbbbbbb"},
+			{ID: "todo_0123456789abcdef", Title: "调研：登录（iOS）；方案", State: "在做", Link: "http://hub.example.com/todos?id=todo_0123456789abcdef", Last: "读完了（todo_ffff）：在写",
+				OriginID: "agy-source", OriginTitle: "发布（准备（第一轮））：评审", OriginLink: "http://hub.example.com/s/server/agy-source", SupervisedElsewhere: true},
+			{ID: "todo_2", Title: "写文档", State: "停着", Health: "正常", Machine: "server", Session: "bbbbbbbb",
+				OriginID: "agy-offline", OriginTitle: "文档（草稿）"},
 		},
 		OpenTodosLoaded: true, OpenTodosTotal: 2,
-		Chats:            &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "示例群", Unread: 2, Preview: "看下：这个"}}, Other: []prompts.SnapshotChat{{Name: "闲聊群", Unread: 1}}},
-		KB:               "重点项目（知识库 projects/）：\n- 登录改版 [P1 相关高] 在灰度（projects/login）\n",
+		Chats: &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "示例群", Unread: 2, Preview: "看下：这个"}}, Other: []prompts.SnapshotChat{{Name: "闲聊群", Unread: 1}}},
+		KB: prompts.RenderKBDigest(prompts.KBDigest{
+			Projects: []prompts.KBDigestEntry{{ID: "login", Name: "登录改版"}},
+			Chats:    []prompts.KBDigestEntry{{ID: "review", Name: "发布评审"}},
+		}),
 		FollowingEnabled: true, FollowingTotal: 1, Following: []prompts.SnapshotFollowing{{Title: "合同"}},
 	}
 	want := map[string][]string{
-		"- Agents":      {"需要你", "完成未看", "在问用户、用户看过还没回的", "在等的", "做完的", "已屏蔽"},
-		"- 优先显示的开放任务详情": {"todo_0123456789abcdef", "todo_2"},
-		"- 飞书未读会话":      {"@我", "其他"},
+		"- Agents":       {"需要你", "完成未看", "在问用户、用户看过还没回的", "在等的", "做完的", "已屏蔽"},
+		"- 优先显示的开放任务详情":  {"todo_0123456789abcdef", "todo_2"},
+		"- 飞书未读会话":       {"@我", "其他"},
+		knowledgeSection: {"projects/login", "chats/review"},
 	}
 	scoped := s
 	scoped.Scoped = true
-	wantScoped := map[string][]string{"- Agents": want["- Agents"], "- 这个对话派出或督办的任务": want["- 优先显示的开放任务详情"], "- 飞书未读会话": want["- 飞书未读会话"]}
+	wantScoped := map[string][]string{"- Agents": want["- Agents"], "- 这个对话派出或督办的任务": want["- 优先显示的开放任务详情"], "- 飞书未读会话": want["- 飞书未读会话"], knowledgeSection: want[knowledgeSection]}
 	seenKeys := map[string]bool{}
-	for name, c := range map[string]struct {
+	type rowCase struct {
 		text string
 		want map[string][]string
-	}{"main": {prompts.RenderSnapshot(s), want}, "scoped": {prompts.RenderSnapshot(scoped), wantScoped}} {
+	}
+	cases := map[string]rowCase{"main": {prompts.RenderSnapshot(s), want}, "scoped": {prompts.RenderSnapshot(scoped), wantScoped}}
+	for _, tc := range []struct{ language, key, row string }{
+		{"zh-Hans", chineseTopicsSection, "[待处理] Confirm trip dates"},
+		{"English", englishTopicsSection, "[Needs action] Confirm trip dates"},
+		{"日本語", japaneseTopicsSection, "[対応が必要] Confirm trip dates"},
+	} {
+		topics := prompts.RenderConversationTopicsSnapshot(prompts.ConversationTopicsSnapshot{
+			Language: tc.language,
+			Entries:  []prompts.ConversationTopicEntry{{Status: "needs_action", Title: "Confirm trip dates"}},
+			Omitted:  2,
+		})
+		cases[tc.language] = rowCase{topics, map[string][]string{tc.key: {tc.row, topicTrailerID}}}
+	}
+	for _, tc := range []struct{ name, language, key string }{
+		{"decisions_zh", "", chineseLeaderDecisionsSection},
+		{"decisions_en", "English", englishLeaderDecisionsSection},
+		{"decisions_ja", "日本語", japaneseLeaderDecisionsSection},
+	} {
+		decisions := prompts.RenderLeaderDecisions(prompts.StandingMemory{
+			Language: tc.language,
+			Entries:  []prompts.MemoryEntry{{Text: "Use staged rollout"}, {Text: "Keep beta channel separate"}},
+		})
+		cases[tc.name] = rowCase{decisions, map[string][]string{tc.key: {"Use staged rollout", "Keep beta channel separate"}}}
+	}
+	for lang, key := range map[string]string{"": "- 记忆", "English": "- Memory", "日本語": "- 記憶"} {
+		text := prompts.RenderStandingMemory(prompts.StandingMemory{Language: lang, Entries: []prompts.MemoryEntry{{Text: "[a] " + strings.Repeat("stable ", 50)}, {Text: "[b] revised"}}})
+		cases[key] = rowCase{text, map[string][]string{key: {"a", "b"}}}
+		delta, skip := changedSection(snapshotSections(text)[0], strings.Replace(text, "revised", "old", 1))
+		if skip || !delta.Partial || !slices.Equal(delta.Rows, []string{"  - [b] revised"}) {
+			t.Fatal(delta)
+		}
+		if full, skip := changedSection(snapshotSections(text)[0], strings.ReplaceAll(text, "[a]", "["+strings.Repeat("z", 300)+"]")); skip || full.Partial || full.Text != text {
+			t.Fatal(full)
+		}
+	}
+	for name, c := range cases {
 		for _, sec := range snapshotSections(c.text) {
-			_, rows := sectionRows(sec.text)
-			id := rowIDs[sec.key]
-			if id == nil {
+			if rowIDs[sec.key] == nil {
 				if len(c.want[sec.key]) > 0 {
 					t.Errorf("%s: section %q has no rowIDs", name, sec.key)
 				}
 				continue
 			}
 			seenKeys[sec.key] = true
-			if ids, ok := idsOf(rows, id); !ok || !slices.Equal(ids, c.want[sec.key]) {
+			if _, _, ids, ok := snapshotRowIDs(sec.key, sec.text); !ok || !slices.Equal(ids, c.want[sec.key]) {
 				t.Errorf("%s: section %q: row ids %q (each row its own: %v), want %q\n%s", name, sec.key, ids, ok, c.want[sec.key], sec.text)
 			}
 		}
@@ -399,16 +614,45 @@ func TestSnapshotRowIDs(t *testing.T) {
 		}
 	}
 	// The sections with rows and no ids of their own stay whole.
-	for _, key := range []string{"- 知识库", "- 在跟的事"} {
-		found := false
-		for _, sec := range snapshotSections(prompts.RenderSnapshot(s)) {
-			if _, rows := sectionRows(sec.text); sec.key == key && len(rows) > 0 {
-				found = true
-			}
+	if _, hasIDs := rowIDs["- 在跟的事"]; hasIDs {
+		t.Error("inbox follow-ups must stay whole")
+	}
+}
+
+func TestSnapshotLeaderDecisionsRowDelta(t *testing.T) {
+	render := func(texts ...string) string {
+		d := prompts.StandingMemory{}
+		for _, text := range texts {
+			d.Entries = append(d.Entries, prompts.MemoryEntry{Text: text})
 		}
-		if !found || rowIDs[key] != nil {
-			t.Errorf("section %q: rendered with rows %v, in rowIDs %v", key, found, rowIDs[key] != nil)
+		return prompts.RenderLeaderDecisions(d)
+	}
+	kept := []string{"Use staged rollout for all hub upgrades", "Keep beta channel builds separate from stable", "Require targeted race tests before merge"}
+	first := "- 现在：10:00\n" + render(append(kept, "Hold migration PR until backup completes")...)
+	second := "- 现在：10:05\n" + render(append([]string{"Ship hotfix directly to canary"}, kept...)...)
+	n := assistantNode(t)
+	block1, commit1 := n.turnContext("conv-lead", contextAnswer{Text: first})
+	commit1()
+	view := readBlock(t, nil, block1)
+
+	block2, commit2 := n.turnContext("conv-lead", contextAnswer{Text: second})
+	commit2()
+	for _, kept := range kept {
+		if strings.Contains(block2, kept) {
+			t.Fatalf("unchanged decision row %q should not be resent in delta:\n%s", kept, block2)
 		}
+	}
+	if !strings.Contains(block2, "Ship hotfix directly to canary") || !strings.Contains(block2, "Hold migration PR until backup completes") {
+		t.Fatalf("delta missing added or removed decision row:\n%s", block2)
+	}
+	view = readBlock(t, view, block2)
+	for _, want := range []string{"Use staged rollout", "Keep beta channel", "Require targeted race tests", "Ship hotfix directly to canary"} {
+		if !strings.Contains(view[chineseLeaderDecisionsSection], want) {
+			t.Fatalf("reconstructed decisions view missing %q:\n%s", want, view[chineseLeaderDecisionsSection])
+		}
+	}
+	if strings.Contains(view[chineseLeaderDecisionsSection], "Hold migration PR until backup completes") {
+		t.Fatalf("reconstructed decisions view kept removed row:\n%s", view[chineseLeaderDecisionsSection])
 	}
 }
 
@@ -442,10 +686,7 @@ func TestSectionKeyIsTheSubject(t *testing.T) {
 	}
 }
 
-// A random run of snapshots, with every kind of change at once (rows changed, added, removed, reordered; headings
-// changed; sections gone and back, left out for size, with rows that have no id or share one): reading the blocks one
-// after another leaves a conversation with exactly the snapshot each was made from, and a conversation that was
-// compacted in between gets a whole one.
+// Replay mixed edits, removals, reranks, ambiguous IDs and compactions. Every row must survive except for rank.
 func TestContextDeltaBlocksAddUpToTheSnapshot(t *testing.T) {
 	partial, whole := 0, 0
 	for seed := range uint64(40) {

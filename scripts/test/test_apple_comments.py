@@ -45,6 +45,62 @@ class LexerTest(unittest.TestCase):
         src = 'let a = 1 // 一\n/* 二 */ let b = "// 三"\n'
         self.assertEqual(apple_comments.strip(src), 'let a = 1 \n let b = "// 三"\n')
 
+    def test_js_single_quoted_and_template_literals(self):
+        src = (
+            "const u = 'https://example.com';\n"
+            "const a = '// 中文';\n"
+            "const b = `prefix // 中文 ${x /* 中文注释 */} ${y ? '// 假' : `// 假`}`;\n"
+        )
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("a.js", src)], ["3"])
+        self.assertEqual(apple_comments.problems("a.ts", "const s: string = '// 中文';\n"), [])
+        self.assertEqual(
+            apple_comments.strip("const u = 'https://example.com'; // 中文\n", "a.js"),
+            "const u = 'https://example.com'; \n",
+        )
+
+    def test_escaped_c_char_literals(self):
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("a.m", 'char q = \'\\"\'; // 中文\n')], ["1"])
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("a.c", "char s = '\\''; // 中文\n")], ["1"])
+        self.assertEqual(apple_comments.strip('char q = \'\\"\'; // 中文\n', "a.m"), 'char q = \'\\"\'; \n')
+
+    def test_escaped_quotes_in_hash_comments(self):
+        self.assertEqual(apple_comments.problems("p.sh", 'msg="escaped \\" # 中文"\n'), [])
+        self.assertEqual(
+            apple_comments.strip('msg="escaped \\" # ok" # 中文\n', "p.sh"),
+            'msg="escaped \\" # ok" \n',
+        )
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("p.sh", 'msg="escaped \\"" # 中文\n')], ["1"])
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("p.yml", 'msg: "trail \\\\" # 中文\n')], ["1"])
+        self.assertEqual(apple_comments.problems("p.py", "msg = 'it\\'s # 中文'\n"), [])
+        self.assertEqual(apple_comments.problems("p.yml", "msg: 'it''s # 中文'\n"), [])
+
+    def test_js_regex_literals_do_not_hide_comments_or_corrupt_strip(self):
+        src = (
+            "const a = /\\/\\*/; // 中文一\n"
+            "const b = /[/*]/; // 中文二\n"
+            "const c = /https?:\\/\\//; // 中文三\n"
+            "const d = /'/; // 中文四\n"
+            "const q = a / b; // 中文五\n"
+        )
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("a.js", src)], ["1", "2", "3", "4", "5"])
+        self.assertEqual(
+            apple_comments.strip("const c = /https?:\\/\\//; // 中文\nconst a = /\\/\\*/; // 注释\n", "a.ts"),
+            "const c = /https?:\\/\\//; \nconst a = /\\/\\*/; \n",
+        )
+
+    def test_python_multiline_strings_and_non_spaced_comments(self):
+        doc = 'doc = """\n# 中文标题\n"""\n'
+        self.assertEqual(apple_comments.problems("p.py", doc), [])
+        self.assertEqual(apple_comments.strip(doc, "p.py"), doc)
+        src = "x = '''a\nb''' # 中文注释\ny = 1# 无空格注释\n"
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("p.py", src)], ["2", "3"])
+        self.assertEqual(apple_comments.strip(src, "p.py"), "x = '''a\nb''' \ny = 1\n")
+
+    def test_yaml_plain_scalar_apostrophes_and_quotes_do_not_hide_comments(self):
+        src = "description: don't break # 中文注释\nnote: 5\" screen # 屏幕说明\n"
+        self.assertEqual([p.split(":")[0] for p in apple_comments.problems("p.yml", src)], ["1", "2"])
+        self.assertEqual(apple_comments.strip(src, "p.yml"), "description: don't break \nnote: 5\" screen \n")
+
 
 if __name__ == "__main__":
     unittest.main()

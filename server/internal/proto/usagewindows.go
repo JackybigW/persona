@@ -1,13 +1,31 @@
 package proto
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Subscription rate-limit windows (#2432, docs/server/usage-windows.md): how much of an account's 5-hour and weekly allowance
 // is used. A node reads them from Codex app-server or from local files and answers usage.windows. The usage manager
-// groups the machines' answers. No credential or raw upstream account ID crosses this boundary.
+// groups the machines' answers. No credential or raw upstream account ID crosses this boundary. An opt-in local
+// collector may name its account's email and plan (UsageAccountDetails); only a paired device's details request
+// answers them.
+
+// UsageReadingSource describes how a node obtained a usage reading, when known.
+type UsageReadingSource string
+
+const (
+	UsageReadingRollout   UsageReadingSource = "rollout"
+	UsageReadingLocalFile UsageReadingSource = "local_file"
+)
+
+// LocalFileUsageSourcePrefix precedes the digest of a registration's filename in its node-scoped SourceKey.
+const LocalFileUsageSourcePrefix = "local-file:"
 
 // UsageWindow is one rate-limit window of one account.
 type UsageWindow struct {
@@ -49,6 +67,8 @@ type UsageAccount struct {
 	Provider string `json:"provider"`       // codex | claude
 	Name     string `json:"name"`           // "Codex Pro", "Claude"
 	Plan     string `json:"plan,omitempty"` // as the source calls it ("pro")
+	// AccountLabel is optional readable metadata, separate from the product title and opaque account key.
+	AccountLabel string `json:"account_label,omitempty"`
 	// Headline and Notice are set by a usage extension: a line of its own under the account's name (what the pool is
 	// doing) and a line of explanation when it has no numbers to draw. Plain text in the language the hub asked in.
 	Headline string `json:"headline,omitempty"`
@@ -59,6 +79,11 @@ type UsageAccount struct {
 	// account's SampledAt, Stale, StaleAt and Problem apply to it as they do to windows. A genuine zero is a Balance
 	// with amount "0.00"; a failed read is Problem with the previous Balance kept, or no Balance at all.
 	Balance *UsageBalance `json:"balance,omitempty"`
+	// ReadingSource distinguishes a rollout fallback and a user-registered local file. Older nodes may omit it.
+	ReadingSource UsageReadingSource `json:"reading_source,omitempty"`
+	// HasAccountDetails: a local collector reported this account's email or plan (Details). The ordinary answer says
+	// only that much; a paired device's GET /api/v1/usage/windows/details answers the values themselves.
+	HasAccountDetails bool `json:"has_account_details,omitempty"`
 	// SampledAt is when the source wrote the newest of these numbers (not when we read them).
 	SampledAt time.Time `json:"sampled_at"`
 	// Stale: the sample is older than the collector's schedule allows (its source has not been written to for a
@@ -77,6 +102,18 @@ type UsageAccount struct {
 	// Machines are the names of the computers whose agents' files reported it (#1907), set with Local; clients name
 	// those instead of a word like "this computer", which reads as the device in hand.
 	Machines []string `json:"machines,omitempty"`
+	// MachineLaunchers maps each reporting machine ID to the sorted local launcher names whose readings backed this
+	// merged account (e.g. {"m1": ["agy", "agy-alt"]}), so clients can match per-launcher quota without guessing when
+	// multiple local accounts exist on the same machine.
+	MachineLaunchers map[string][]string `json:"machine_launchers,omitempty"`
+	// MachineIDs are the canonical IDs of the machines whose nodes reported this account. Hub-internal: never sent out.
+	// Unlike Machines (display names) and Origin (which keeps only one origin after merging), MachineIDs preserves every
+	// reporting machine so per-machine quota headroom can scope local subscriptions accurately.
+	MachineIDs []wireids.MachineID `json:"-"`
+	// LocalReadings are the machine's own source readings behind this merged row. The
+	// scheduler needs their original windows and freshness even when two sources
+	// were folded for display. A keyed reading uses <machine>/source/<node source key>.
+	LocalReadings []UsageAccount `json:"-"`
 	// Problem: "error" when the gateway could not read the account's numbers just now (it kept the stored ones). When
 	// the gateway's own last read failed and this is its last answer, why: "rejected" (it turned the key away, 401 /
 	// 403), "unreachable" (it could not be asked: no connection, a timeout) or "failed" (it answered, but not with
@@ -101,6 +138,9 @@ type UsageAccount struct {
 	BalanceSkipped bool `json:"-"`
 	// CodexAccountKey is the node's digest of the upstream account ID, used only by the usage manager.
 	CodexAccountKey string `json:"-"`
+	// Details is what a local collector said of the account it read (UsageNodeAccount.Details). Hub-internal: only
+	// the paired device's details answer projects it into Name and Plan.
+	Details *UsageAccountDetails `json:"-"`
 	// Pass: a usage extension's row (usagesource.FromExtension), drawn exactly as the extension sent it and never merged
 	// with the accounts the computers and the other gateways report. Hub-internal.
 	Pass bool `json:"-"`
@@ -115,6 +155,18 @@ type UsageNodeAccount struct {
 	UsageAccount
 	AccountKey string `json:"account_key,omitempty"` // digest of the Codex ID from this usage snapshot
 	SourceKey  string `json:"source_key,omitempty"`  // digest of the Codex home, scoped to the reporting machine
+	// Launchers lists the local launcher names on this node whose readings map to this account (e.g. ["agy", "agy-alt"]).
+	// Carried on node usage.windows RPC only; the hub aggregates it into UsageAccount.MachineLaunchers.
+	Launchers []string `json:"launchers,omitempty"`
+	// Details is the persona_account object an opt-in local collector wrote next to the windows it dropped
+	// (docs/server/usage-windows.md "Account details"): the email and plan of the account those windows belong to.
+	Details *UsageAccountDetails `json:"persona_account,omitempty"`
+}
+
+// UsageAccountDetails is what a local collector knows of the account it read. Either may be empty.
+type UsageAccountDetails struct {
+	Email string `json:"email,omitempty"`
+	Plan  string `json:"plan,omitempty"`
 }
 
 // UsageSnapshot is what a node answers to usage.windows.
@@ -136,4 +188,52 @@ func WindowLabel(minutes int) string {
 		return fmt.Sprintf("%dh", minutes/60)
 	}
 	return fmt.Sprintf("%dm", minutes)
+}
+
+// RuntimeQuotaScope identifies one runtime's launcher on its node.
+func RuntimeQuotaScope(runtime, launcher string) string {
+	return fmt.Sprintf("runtime:%x", sha256.Sum256([]byte(runtime+"\x00"+launcher)))
+}
+
+// AgyLauncherUsageSource identifies the usage command run through a local wrapper.
+func AgyLauncherUsageSource(launcher string) string {
+	digest := sha256.Sum256([]byte(launcher))
+	return fmt.Sprintf("agy-launcher:%x", digest[:8])
+}
+
+// The companion sends model groups in one account. An external source can send the same groups as separate
+// accounts whose plan windows have no Model field.
+func (a UsageAccount) AntigravityQuotaScope(w UsageWindow) string {
+	if w.Model != "" {
+		return AntigravityModelScope(w.Model)
+	}
+	_, suffix, _ := strings.Cut(a.Name, "·")
+	// The merged list numbers same-name accounts before the display response is assembled.
+	suffix = strings.TrimSpace(suffix)
+	if i := strings.LastIndexByte(suffix, ' '); i >= 0 {
+		if n, err := strconv.Atoi(suffix[i+1:]); err == nil && n > 1 {
+			suffix = suffix[:i]
+		}
+	}
+	for _, name := range []string{w.Group, suffix} {
+		if scope := AntigravityModelScope(name); scope == "gemini" || scope == "claude/gpt" {
+			return scope
+		}
+	}
+	return ""
+}
+
+// AntigravityModelScope normalizes the names used for the same model allowance.
+func AntigravityModelScope(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if left, right, ok := strings.Cut(name, "/"); ok && strings.TrimSpace(left) == "claude" && strings.TrimSpace(right) == "gpt" {
+		return "claude/gpt"
+	}
+	switch name {
+	case "gemini models":
+		return "gemini"
+	case "claude and gpt models", "claude gpt", "claude_gpt", "third party", "third-party", "partner", "partner models":
+		return "claude/gpt"
+	}
+	return name
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The assistant manager owns deletion. The hub enforces the scrubbed tombstone
@@ -55,11 +56,12 @@ func (h *Hub) conversationDeleted(machine, id string) bool {
 	return m != nil && m.conversationDeleted(id)
 }
 
-func deletedConversationEvent(machine, id string) map[string]any {
-	return map[string]any{"type": "conversation_deleted", "machine_id": machine, "session_id": id}
+func deletedConversationEvent(machine, id string) proto.ConversationDeletedEvent {
+	return proto.NewConversationDeletedEvent(wireids.MachineID(machine), wireids.SessionID(id))
 }
 
 func (h *Hub) conversationDeletedPush(m *Machine, id string) {
+	h.sessionCache.Invalidate(m.cfg.ID, id)
 	key := [2]string{m.cfg.ID, id}
 	owner := h.machineOwner(m.cfg.ID)
 	h.mu.Lock()
@@ -109,7 +111,7 @@ func (h *Hub) conversationDeletedPush(m *Machine, id string) {
 
 func (h *Hub) deletedConversationEventLocked(kind string, raw []byte) bool {
 	switch kind {
-	case "assistant_feed", "assistant_view", "assistant_view_action", "assistant_view_block":
+	case "assistant_feed", "assistant_view", "assistant_view_action", "assistant_view_block", string(assistantwire.ConversationTopicsChanged), string(assistantwire.TimelineHighlightsChanged), string(assistantwire.ConversationTrayChanged):
 	default:
 		return false
 	}

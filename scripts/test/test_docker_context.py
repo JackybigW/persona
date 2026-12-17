@@ -12,6 +12,7 @@ RUNTIMEPKG = ROOT / "server/internal/runtimepkg/runtimepkg.go"
 WEB = ROOT / "web"
 # import x from "…", import "…", import("…"), export … from "…": the specifier up to a query (?raw)
 IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"'?]+)""")
+TYPE_REFERENCE = re.compile(r'''<reference\s+path\s*=\s*["']([^"']+)["']''')
 
 
 def map_block(source, name):
@@ -35,25 +36,37 @@ def runtimepkg_paths():
 
 
 def web_outside_paths():
-    """Repo-relative paths the web app's sources import from outside web/."""
+    """Repo-relative paths the web app's sources import or reference from outside web/."""
     paths = set()
     for source in (WEB / "src").rglob("*"):
-        if source.suffix not in (".ts", ".tsx", ".mts") or "node_modules" in source.parts:
+        if source.suffix not in (".ts", ".tsx", ".mts", ".d.ts") or "node_modules" in source.parts:
             continue
-        for specifier in IMPORT.findall(source.read_text(errors="replace")):
+        text = source.read_text(errors="replace")
+        for specifier in IMPORT.findall(text) + TYPE_REFERENCE.findall(text):
             target = (source.parent / specifier).resolve()
+            # TypeScript permits importing a `foo.d.ts` declaration as `foo`.
+            if target.suffix == "" and target.with_suffix(".d.ts").is_file():
+                target = target.with_suffix(".d.ts")
             if not target.is_relative_to(WEB):
                 paths.add(target.relative_to(ROOT).as_posix())
     return paths
 
 
-def stage_copies(name):
-    """The repo paths `COPY <path> /src/<path>` brings into the Dockerfile stage `name`."""
-    stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text())
+def stage_text(name):
+    """The Dockerfile stage `name`, from after its FROM up to the next FROM, with continued lines joined."""
+    stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text().replace("\\\n", " "))
     stage = next((s for s in stages if re.match(r"\S+(?: \S+)* AS " + name + r"\n", s)), None)
     if stage is None:
         raise AssertionError("the Dockerfile has no stage " + name)
-    return re.findall(r"(?m)^COPY (\S+) /src/(\S+)$", stage)
+    return stage
+
+
+def stage_copies(name, before=None):
+    """The repo paths `COPY <path> /src/<path>` brings into the Dockerfile stage `name`."""
+    text = stage_text(name)
+    if before:
+        text = text[:text.index(before)]
+    return re.findall(r"(?m)^COPY (\S+) /src/(\S+)$", text)
 
 
 def covered(path, prefixes):
@@ -65,8 +78,8 @@ class DockerContextTests(unittest.TestCase):
     def setUp(self):
         self.let_in = [line[1:] for line in (ROOT / ".dockerignore").read_text().splitlines() if line.startswith("!")]
 
-    def assert_reaches(self, paths, stage):
-        copies = stage_copies(stage)
+    def assert_reaches(self, paths, stage, before=None):
+        copies = stage_copies(stage, before)
         for source, destination in copies:
             self.assertEqual(source, destination, "COPY keeps the repo path under /src")
         for path in sorted(paths):
@@ -83,8 +96,41 @@ class DockerContextTests(unittest.TestCase):
     def test_runtimepkg_sources_reach_the_build_stage(self):
         self.assert_reaches(runtimepkg_paths(), "build")
 
+    def test_local_replacements_reach_both_stages_before_go_resolves_modules(self):
+        # Both single-line replacements and entries inside replace (...) use =>.
+        server = ROOT / "server"
+        manifest = re.sub(r"//[^\n]*", "", (server / "go.mod").read_text())
+        targets = re.findall(r'=>\s*"?(\.{1,2}/[^"\s]+)', manifest)
+        modules = {(server / target).resolve().relative_to(ROOT).as_posix() + "/" for target in targets}
+        self.assertTrue(modules)
+        for module in modules:
+            self.assertTrue((ROOT / module / "go.mod").is_file(), module)
+        self.assert_reaches(modules, "web", before="RUN npm run pake:build")
+        self.assert_reaches(modules, "build", before="RUN go mod download")
+
     def test_web_imports_from_outside_web_reach_the_web_stage(self):
         self.assert_reaches(web_outside_paths(), "web")
+
+    def test_build_limits_are_optional_build_args(self):
+        """Builds on small machines pass these with --build-arg instead of patching the Dockerfile; each is empty by
+        default (an empty value is the same as unset to Go and Node) and reaches the stage's environment."""
+        for stage, names in (("go-toolchain", ("GOFLAGS", "GOMAXPROCS", "GOMEMLIMIT")),
+                             ("web", ("NODE_OPTIONS", "UV_THREADPOOL_SIZE"))):
+            text = stage_text(stage)
+            for name in names:
+                with self.subTest(stage=stage, arg=name):
+                    self.assertRegex(text, r"(?m)^ARG " + name + r"=$")
+                    self.assertRegex(text, r"(?m)^ENV .*\b" + name + r"=\$\{" + name + r"\}")
+        self.assertRegex((ROOT / "Dockerfile").read_text(), r"(?m)^FROM go-toolchain AS build$")
+
+    def test_dockerfile_bundles_persona_node_with_version_sidecar(self):
+        """Images built without UPDATE_URL bundle persona-node alongside personad with matching .version sidecars."""
+        build = stage_text("build")
+        self.assertIn("./cmd/persona-node", build)
+        self.assertIn("persona-node-${os}-${arch}${ext}.version", build)
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertIn("/opt/persona/nodes/persona-node-linux-$TARGETARCH", dockerfile)
+        self.assertIn("/opt/persona/nodes/persona-node-linux-$TARGETARCH.version", dockerfile)
 
 
 if __name__ == "__main__":

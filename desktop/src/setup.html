@@ -179,10 +179,10 @@
               <p id="error-body" class="error-body"></p>
             </div>
           </div>
-          <ul id="error-tips" class="error-tips" hidden></ul>
           <details id="error-tech-wrap" class="error-tech" hidden>
             <summary data-i18n="error_technical_label"></summary>
-            <code id="error-tech-code"></code>
+            <p id="error-tech-guidance" hidden></p>
+            <code id="error-tech-code" hidden></code>
           </details>
         </div>
 
@@ -202,7 +202,6 @@
             <ol class="help-steps">
               <li data-i18n="help_step_1"></li>
               <li data-i18n="help_step_2"></li>
-              <li data-i18n="help_step_3"></li>
             </ol>
           </div>
         </div>
@@ -300,17 +299,20 @@
           </div>
 
           <div class="card">
-            <div class="toggle-row">
-              <div class="toggle-copy">
-                <label class="toggle-title" for="launch-at-login" data-i18n="launch_at_login"></label>
-                <p id="launch-at-login-status" class="hint toggle-hint" role="status"></p>
-              </div>
-              <label class="switch">
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="toggle-title" data-i18n="launch_at_login"></span>
+                <span class="hint toggle-hint"></span>
+                <span class="hint" role="status"></span>
+              </span>
+              <span class="switch">
                 <input id="launch-at-login" type="checkbox">
                 <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-              </label>
-            </div>
+              </span>
+            </label>
           </div>
+
+          <div id="desktop-shortcuts" class="card"></div>
         </section>
       </div>
     </main>

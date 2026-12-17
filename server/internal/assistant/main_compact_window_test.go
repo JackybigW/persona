@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -129,7 +131,7 @@ func TestMainCompactWindowSetting(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
 	var key string
-	for _, o := range s.ownSettings() {
+	for _, o := range s.ownSettings(t.Context()) {
 		if o.Key == "assistant.main_compact_window" {
 			key = o.Key
 			if got, _ := o.get(ctx); got != "400000" {
@@ -154,9 +156,9 @@ func TestMainCompactWindowSetting(t *testing.T) {
 	}
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		want := i18n.T(l, "assistant-settings_tool.change_main_compact_window", i18n.Args{
-			"before": i18n.T(l, "assistant-settings_tool.main_compact_window_tokens", i18n.Args{"tokens": 400_000}),
+			"before": i18n.T(l, "assistant-settings_tool.main_compact_window_tokens", i18n.Args{"tokens": i18n.TokenCount(400_000)}),
 			"after":  i18n.T(l, "assistant-settings_tool.main_compact_window_launcher")})
-		if got := c.card(l); got != want || strings.Contains(got, "{") || !strings.Contains(got, "400000") {
+		if got := c.card(l); got != want || strings.Contains(got, "{") || !strings.Contains(got, "400K") {
 			t.Fatalf("%s card: %q", l, got)
 		}
 	}

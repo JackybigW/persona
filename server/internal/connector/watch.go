@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"reflect"
 	"time"
 )
 
@@ -24,10 +25,10 @@ func (r *Registry) Start(ctx context.Context, changed func(id string, scope Scop
 	r.mu.Lock()
 	r.run = &starter{ctx: ctx, changed: changed, logf: logf,
 		backoff: watchBackoff{first: watchBackoffFirst, last: watchBackoffLast, healthy: watchHealthy}}
-	r.mu.Unlock()
-	for _, c := range r.All() {
-		r.startOne(c)
+	for _, c := range r.list {
+		r.startOneLocked(c)
 	}
+	r.mu.Unlock()
 }
 
 // Stop cancels the registered workers and waits for Run and Watch to return, including those already replaced.
@@ -37,8 +38,12 @@ func (r *Registry) Stop() {
 	defer r.lifecycle.Unlock()
 	r.mu.Lock()
 	r.run = nil
-	stops := r.stop
-	r.stop = make(map[string]context.CancelFunc)
+	var stops []context.CancelFunc
+	for id := range r.running {
+		if cancel := r.takeCancelLocked(id); cancel != nil {
+			stops = append(stops, cancel)
+		}
+	}
 	r.mu.Unlock()
 	for _, cancel := range stops {
 		cancel()
@@ -46,30 +51,65 @@ func (r *Registry) Stop() {
 	r.workers.Wait()
 }
 
-// startOne runs c unless Start has not been called, it is switched off or it runs already.
+// takeCancelLocked detaches the active cancellation from the ID while retaining its workers for joins.
+func (r *Registry) takeCancelLocked(id string) context.CancelFunc {
+	if running := r.running[id]; running != nil {
+		cancel := running.cancel
+		running.cancel = nil
+		return cancel
+	}
+	return nil
+}
+
+// startOne runs c unless Start has not been called, c is no longer registered, it is switched off or it runs already.
 func (r *Registry) startOne(c Connector) {
-	id := c.ID()
 	r.mu.Lock()
-	if r.run == nil || r.off[id] || r.stop[id] != nil {
-		r.mu.Unlock()
+	r.startOneLocked(c)
+	r.mu.Unlock()
+}
+
+// startOneLocked starts c if it is still the registered connector under its id. Callers hold r.mu.
+func (r *Registry) startOneLocked(c Connector) {
+	id := c.ID()
+	running := r.running[id]
+	if r.run == nil || r.off[id] || (running != nil && running.cancel != nil) {
+		return
+	}
+	cur := r.currentLocked(id)
+	if cur == nil {
+		return
+	}
+	vc, vcur := reflect.ValueOf(c), reflect.ValueOf(cur)
+	if vc.Type() != vcur.Type() || vc.Comparable() != vcur.Comparable() || (vc.Comparable() && cur != c) {
 		return
 	}
 	ctx, cancel := context.WithCancel(r.run.ctx)
-	r.stop[id] = cancel
+	if running == nil {
+		running = &connectorRun{}
+		r.running[id] = running
+	}
+	running.cancel = cancel
 	run := r.run
 	if rn, ok := c.(Runner); ok {
-		r.workers.Go(func() { rn.Run(ctx) })
+		r.startWorker(running, func() { rn.Run(ctx) })
 	}
 	if e, ok := c.(Events); ok {
-		r.workers.Go(func() { watchOne(ctx, id, e, run.changed, run.logf, run.backoff) })
+		r.startWorker(running, func() { watchOne(ctx, id, e, c.Manifest(), run.changed, run.logf, run.backoff) })
 	}
-	r.mu.Unlock()
+}
+
+func (r *Registry) startWorker(running *connectorRun, f func()) {
+	running.workers.Add(1)
+	r.workers.Go(func() {
+		defer running.workers.Done()
+		f()
+	})
 }
 
 // watchBackoff is the restart backoff of the Watches of one Start.
 type watchBackoff struct{ first, last, healthy time.Duration }
 
-func watchOne(ctx context.Context, id string, e Events, changed func(id string, scope Scope), logf func(string, ...any),
+func watchOne(ctx context.Context, id string, e Events, manifest Manifest, changed func(id string, scope Scope), logf func(string, ...any),
 	b watchBackoff) {
 	wait := b.first
 	for ctx.Err() == nil {
@@ -87,6 +127,23 @@ func watchOne(ctx context.Context, id string, e Events, changed func(id string, 
 			return
 		case <-time.After(wait):
 		}
+		NotifyWatchGap(ctx, manifest, func(scope Scope) { changed(id, scope) })
 		wait = min(wait*2, b.last)
+	}
+}
+
+// NotifyWatchGap asks the usual cursor readers to reconcile a watch gap once
+// per declared scope. A program proxy can implement more than it declares.
+func NotifyWatchGap(ctx context.Context, m Manifest, changed func(Scope)) {
+	for _, pair := range []struct {
+		cap   Capability
+		scope Scope
+	}{{CapChats, ScopeChats}, {CapItems, ScopeItems}, {CapInbox, ScopeInbox}} {
+		if ctx.Err() != nil {
+			return
+		}
+		if m.Has(pair.cap) {
+			changed(pair.scope)
+		}
 	}
 }

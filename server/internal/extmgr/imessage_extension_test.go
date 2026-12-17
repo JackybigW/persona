@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,14 +31,14 @@ func imessageHub(t *testing.T, store *extensionStore, fromHubJSON string) *Manag
 }
 
 func imessageMacOf(h *Manager) string {
-	if c := h.imessage(); c != nil {
+	if c := h.imessageSurface(); c != nil {
 		return c.Machine()
 	}
 	return ""
 }
 
 // hub.json's imessage.machine moves into Settings › Extensions › Messages once (the name becomes the Mac's id, the
-// extension on), and is not put back after the user turns it off; turned off, Messages reads hub.json's again.
+// extension on), and is not put back after the user turns it off.
 func TestIMessageMigratesOnce(t *testing.T) {
 	needsIMessageModule(t)
 	ctx := context.Background()
@@ -53,19 +54,18 @@ func TestIMessageMigratesOnce(t *testing.T) {
 	if ok, _ := store.Setting(ctx, imessageMigratedKey, &done); !ok || !done {
 		t.Fatal("not marked")
 	}
-	// The user turns it off: Messages goes back to hub.json's.
 	if err := h.extensions.reg.SetEnabled(ctx, imessageExtensionID, false, "app"); err != nil {
 		t.Fatal(err)
 	}
-	if got := imessageMacOf(h); got != "示例 Mac" {
-		t.Fatalf("off: reads %q, want hub.json's", got)
+	if got := imessageMacOf(h); got != "" {
+		t.Fatalf("disabled reader fell back to %q", got)
 	}
 	// Started again on the same store: not moved again, still off.
 	h2 := imessageHub(t, store, "示例 Mac")
 	if p := h2.extensions.reg.Get(imessageExtensionID); p.Record.Enabled {
 		t.Fatal("turned on again by the move")
 	}
-	if got := imessageMacOf(h2); got != "示例 Mac" {
+	if got := imessageMacOf(h2); got != "" {
 		t.Fatalf("again: reads %q", got)
 	}
 }
@@ -99,7 +99,7 @@ func TestIMessageMigrationThatFailsKeepsHubJSON(t *testing.T) {
 	}
 	// Nothing anywhere: no connector, and the app is told where to pick a Mac.
 	h = imessageHub(t, newExtensionStore(), "")
-	if h.imessage() != nil {
+	if h.imessageSurface() != nil {
 		t.Fatal("a connector with no Mac")
 	}
 	if code, out := call(t, h.routes(), "GET", "/api/v1/imessage", h.cfg.Token, ""); code != 404 || out["code"] != "not_configured" ||
@@ -115,7 +115,7 @@ func TestIMessageExtensionPicksTheMac(t *testing.T) {
 	h := imessageHub(t, newExtensionStore(), "")
 	mux := h.routes()
 	put := func(cfg string) (int, map[string]any) {
-		return call(t, mux, "PUT", "/api/v1/extensions/imessage/-/config", h.cfg.Token, `{"config":`+cfg+`}`)
+		return putTestExtensionConfig(t, mux, "/api/v1/extensions/imessage/-/config", h.cfg.Token, `{"config":`+cfg+`}`)
 	}
 	if code, _ := call(t, mux, "PUT", "/api/v1/extensions/imessage/-/enabled", h.cfg.Token, `{"enabled":true}`); code != 200 {
 		t.Fatalf("on: %d", code)
@@ -129,6 +129,7 @@ func TestIMessageExtensionPicksTheMac(t *testing.T) {
 	if code, _ := put(`{"machines":["mac"]}`); code != 200 || imessageMacOf(h) != "mac" {
 		t.Fatalf("mac: %d %q", code, imessageMacOf(h))
 	}
+	waitLong(t, "the selected Messages program", func() bool { return viewOf(h, imessageExtensionID).Status == "running" })
 	if v := viewOf(h, imessageExtensionID); v.Status != "running" || len(v.NeedsSetup) != 0 {
 		t.Fatalf("a Mac picked: %+v", v)
 	}
@@ -140,8 +141,8 @@ func TestIMessageExtensionPicksTheMac(t *testing.T) {
 	if imessageMacOf(h) != "mac" {
 		t.Fatal("the refused one changed it")
 	}
-	if code, _ := put(`{"machines":[]}`); code != 200 || h.imessage() != nil {
-		t.Fatalf("none: %d %v", code, h.imessage() != nil)
+	if code, _ := put(`{"machines":[]}`); code != 200 || h.imessageSurface() != nil {
+		t.Fatalf("none: %d %v", code, h.imessageSurface() != nil)
 	}
 	if code, _ := put(`{"machines":["mac2"]}`); code != 200 || imessageMacOf(h) != "mac2" {
 		t.Fatalf("mac2: %d %q", code, imessageMacOf(h))
@@ -149,5 +150,51 @@ func TestIMessageExtensionPicksTheMac(t *testing.T) {
 	var cfg json.RawMessage = h.extensions.reg.Get(imessageExtensionID).Record.Config
 	if string(cfg) != `{"machines":["mac2"]}` {
 		t.Fatalf("config %s", cfg)
+	}
+}
+
+func TestIMessageManifestAvoidsLegacyConnectorPath(t *testing.T) {
+	needsIMessageModule(t)
+	h := imessageHub(t, newExtensionStore(), "")
+	m := h.imessageRow().Full
+	if m == nil {
+		t.Fatal("expected imessage manifest")
+	}
+	if strings.Contains(m.Description, "设置 › 连接器 › 信息") {
+		t.Fatalf("manifest description still hardcodes legacy path: %q", m.Description)
+	}
+	// The manifest's canonical text is English (the translated-builtin pattern, as for iphone/volc); the Chinese
+	// guidance stays in the zh-Hans translation and must keep the "Hand to Persona" wording.
+	if !strings.Contains(m.Description, "Hand to Persona") {
+		t.Fatalf("English manifest description missing Hand to Persona guidance: %q", m.Description)
+	}
+	zh := imessageTranslations()[i18n.ZhHans]
+	if zh == nil || !strings.Contains(zh.Description, "交给 Persona") {
+		t.Fatalf("zh-Hans translation missing 交给 Persona guidance: %+v", zh)
+	}
+	if strings.Contains(zh.Description, "设置 › 连接器 › 信息") {
+		t.Fatalf("zh-Hans description still hardcodes legacy path: %q", zh.Description)
+	}
+	var schema struct {
+		Properties struct {
+			Machines struct {
+				Description string `json:"description"`
+			} `json:"machines"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(m.Configuration, &schema); err != nil {
+		t.Fatalf("unmarshal imessage config schema: %v", err)
+	}
+	desc := schema.Properties.Machines.Description
+	if strings.Contains(desc, "设置 › 连接器 › 信息") {
+		t.Fatalf("machines description still hardcodes legacy path: %q", desc)
+	}
+	// The canonical schema is English; the original Chinese Full Disk Access guidance lives in the zh-Hans form text.
+	if !strings.Contains(desc, "Full Disk Access") {
+		t.Fatalf("English machines description missing Full Disk Access guidance: %q", desc)
+	}
+	zhForm := zh.Configuration["machines"]
+	if zhForm == nil || !strings.Contains(zhForm.Description, "完全磁盘访问权限") {
+		t.Fatalf("zh-Hans machines form text missing Full Disk Access guidance: %+v", zhForm)
 	}
 }

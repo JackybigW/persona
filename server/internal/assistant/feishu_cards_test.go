@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -5,13 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // listCardMaxBytes is the size the bot's own answer cards stay under (feishubot); the list cards stay under it too.
@@ -182,18 +188,6 @@ func startCardAction(mid string) *botcard.CardAction {
 	a.Action.FormValue = map[string]any{"machine": "box", "cwd": "/home/me/work"} // prompt is optional on the card
 	a.Context.MessageID = mid
 	return &a
-}
-
-func (f *fakeHub) startCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
-func (f *fakeHub) agentCount() int { // successful session.start calls only (the fake counts failed attempts in starts)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.agents
 }
 
 // waitForStart polls until the fake saw wantStarts session starts and drains the newPosts started-cards that go
@@ -587,8 +581,8 @@ func TestFeishuPlanCardClipClosesItsCodeBlock(t *testing.T) {
 }
 
 // The cards that ask the owner: who asks in the header (the conversation, the computer under it), orange, the kind as
-// a tag; one row of actions ending in a "more" menu with dismissing and the conversation's page; an approval that
-// lets the agent go on by itself asks first.
+// a tag; callback actions on their own row (plus callback-only Dismiss overflow on questions) and a real open_url
+// button for the conversation's page; an approval that lets the agent go on by itself asks first.
 func TestInteractionCardsLook(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	f, _ := feishuHub("ou_a", time.Unix(100, 0))
@@ -596,22 +590,32 @@ func TestInteractionCardsLook(t *testing.T) {
 	s := newTestService(t, f)
 	ctx := context.Background()
 	for _, c := range []struct {
-		ix      proto.Interaction
-		tag     string
-		confirm int
+		ix           proto.Interaction
+		tag          string
+		confirm      int
+		wantOverflow bool
 	}{
 		{proto.Interaction{ID: "ix_q", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxQuestion,
-			Questions: []proto.Question{{Question: "用哪个库？", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}}, Recommend: "B"}}}, "提问", 0},
-		{proto.Interaction{ID: "ix_plan", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxPlan, Plan: "1. 改\n2. 测"}, "计划", 1},
-		{proto.Interaction{ID: "ix_p", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxPermission, ToolName: "Bash"}, "审批", 1},
-		{proto.Interaction{ID: "ix_s", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxScreen, Screen: "$ "}, "终端", 0},
+			Questions: []proto.Question{{Question: "用哪个库？", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}}, Recommend: "B"}}}, "提问", 0, true},
+		{proto.Interaction{ID: "ix_plan", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxPlan, Plan: "1. 改\n2. 测"}, "计划", 1, false},
+		{proto.Interaction{ID: "ix_p", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxPermission, ToolName: "Bash"}, "审批", 1, false},
+		{proto.Interaction{ID: "ix_s", MachineID: "server", SessionID: "g1", SessionTitle: "修登录", Kind: proto.IxScreen, Screen: "$ "}, "终端", 0, false},
 	} {
 		js := s.interactionCard(ctx, c.ix).JSON()
-		for _, want := range []string{`"template":"orange"`, `"content":"修登录"}`, `"content":"` + c.tag + `"}`, `"tag":"overflow"`,
-			`"url":"https://hub.example.com/s/server/g1"`} {
+		if err := botcard.ValidateOverflowActions(js); err != nil {
+			t.Errorf("%s card failed overflow invariant: %v\n%s", c.ix.Kind, err, js)
+		}
+		for _, want := range []string{`"template":"orange"`, `"content":"修登录"}`, `"content":"` + c.tag + `"}`,
+			`"type":"open_url"`, `"default_url":"https://hub.example.com/s/server/g1"`} {
 			if !strings.Contains(js, want) {
 				t.Errorf("%s card lacks %s: %s", c.ix.Kind, want, js)
 			}
+		}
+		if got := strings.Contains(js, `"tag":"overflow"`); got != c.wantOverflow {
+			t.Errorf("%s card overflow=%v, want %v: %s", c.ix.Kind, got, c.wantOverflow, js)
+		}
+		if strings.Contains(js, `"multi_url"`) || strings.Contains(js, `"_open"`) {
+			t.Errorf("%s card has dead overflow URL: %s", c.ix.Kind, js)
 		}
 		for _, bad := range []string{"❓", "📋", "🔐", "🖥"} {
 			if strings.Contains(js, bad) {
@@ -630,7 +634,7 @@ func TestInteractionCardHerdrSessionNames(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	s := newTestService(t, newFakeHub())
 	ctx := context.Background()
-	if err := s.store().PutSetting(ctx, agentsUseHerdrTabNameKey, true); err != nil {
+	if err := s.store().PutSetting(ctx, agentprefs.AgentsUseHerdrTabNameKeyForTest, true); err != nil {
 		t.Fatal(err)
 	}
 	d := newFleetDevs()
@@ -676,5 +680,273 @@ func TestQuestionCardOnePrimary(t *testing.T) {
 	ix.Questions[0].Recommend = ""
 	if n := strings.Count(s.interactionCard(context.Background(), ix).JSON(), `"type":"primary"`); n != 1 {
 		t.Fatalf("%d primary buttons without a recommendation", n)
+	}
+}
+
+// countCardComponents recursively counts elements/tags in a Card JSON.
+func countCardComponents(t *testing.T, js string) int {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(js), &v); err != nil {
+		t.Fatalf("unmarshal card json: %v", err)
+	}
+	var count int
+	var walk func(x any)
+	walk = func(x any) {
+		switch m := x.(type) {
+		case map[string]any:
+			if _, hasTag := m["tag"]; hasTag {
+				count++
+			}
+			for _, val := range m {
+				walk(val)
+			}
+		case []any:
+			for _, val := range m {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	return count
+}
+
+func TestFeishuInteractionCardBudget(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
+	s := newTestService(t, newFakeHub())
+	ctx := context.Background()
+
+	const maxBytes = 24000
+	const maxComponents = 200
+
+	cases := []struct {
+		name string
+		ix   proto.Interaction
+	}{
+		{
+			name: "screen dialog 28000 runes",
+			ix: proto.Interaction{
+				Kind: proto.IxScreen,
+				Dialog: &screen.Dialog{
+					Detail:   strings.Repeat("详", 14000),
+					Question: strings.Repeat("问", 14000),
+					Options: []screen.Option{
+						{Key: "1", Label: "选项1"},
+						{Key: "2", Label: "选项2"},
+					},
+				},
+			},
+		},
+		{
+			name: "screen no dialog 20 lines by 2000 chars",
+			ix: proto.Interaction{
+				Kind:   proto.IxScreen,
+				Screen: strings.Repeat(strings.Repeat("a", 2000)+"\n", 20),
+			},
+		},
+		{
+			name: "30 questions by 8 options",
+			ix: func() proto.Interaction {
+				var qs []proto.Question
+				for i := 0; i < 30; i++ {
+					var opts []proto.QuestionOption
+					for j := 0; j < 8; j++ {
+						opts = append(opts, proto.QuestionOption{Label: fmt.Sprintf("选项%d-%d", i, j)})
+					}
+					qs = append(qs, proto.Question{
+						Header:   fmt.Sprintf("第%d问", i),
+						Question: fmt.Sprintf("这是关于第%d个模块的配置问题", i),
+						Options:  opts,
+					})
+				}
+				return proto.Interaction{Kind: proto.IxQuestion, Questions: qs}
+			}(),
+		},
+		{
+			name: "40 questions by 8 options",
+			ix: func() proto.Interaction {
+				var qs []proto.Question
+				for i := 0; i < 40; i++ {
+					var opts []proto.QuestionOption
+					for j := 0; j < 8; j++ {
+						opts = append(opts, proto.QuestionOption{Label: fmt.Sprintf("选项%d-%d", i, j)})
+					}
+					qs = append(qs, proto.Question{
+						Header:   fmt.Sprintf("第%d问", i),
+						Question: fmt.Sprintf("这是关于第%d个模块的配置问题", i),
+						Options:  opts,
+					})
+				}
+				return proto.Interaction{Kind: proto.IxQuestion, Questions: qs}
+			}(),
+		},
+		{
+			name: "single question with two 3500-char descriptions",
+			ix: proto.Interaction{
+				Kind: proto.IxQuestion,
+				Questions: []proto.Question{
+					{
+						Question: "请选择部署模式",
+						Options: []proto.QuestionOption{
+							{Label: "模式A", Description: strings.Repeat("长描述A", 700)},
+							{Label: "模式B", Description: strings.Repeat("长描述B", 700)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "permission reason 14000 chars markdown special",
+			ix: proto.Interaction{
+				Kind:     proto.IxPermission,
+				ToolName: "bash",
+				Reason:   strings.Repeat(`\*_[]~<>#|`, 1400),
+			},
+		},
+		{
+			name: "single question 10000 chars special markdown",
+			ix: proto.Interaction{
+				Kind: proto.IxQuestion,
+				Questions: []proto.Question{
+					{
+						Question: strings.Repeat(`\*_[]~<>#|`, 1000),
+					},
+				},
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			card := s.interactionCard(ctx, c.ix)
+			js := card.JSON()
+			if len(js) > maxBytes {
+				t.Fatalf("card JSON size %d exceeds budget %d", len(js), maxBytes)
+			}
+			comps := countCardComponents(t, js)
+			if comps > maxComponents {
+				t.Fatalf("card components %d exceeds budget %d", comps, maxComponents)
+			}
+		})
+	}
+}
+
+func TestFeishuAnsweredCardBudget(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
+	s := newTestService(t, newFakeHub())
+	ctx := context.Background()
+
+	const maxBytes = 24000
+	const maxComponents = 200
+
+	cases := []struct {
+		name string
+		ix   proto.Interaction
+	}{
+		{
+			name: "answered single question 10000 chars",
+			ix: proto.Interaction{
+				Kind: proto.IxQuestion,
+				Questions: []proto.Question{
+					{Question: strings.Repeat("问题", 5000)},
+				},
+			},
+		},
+		{
+			name: "answered 20 questions by 5000 chars",
+			ix: func() proto.Interaction {
+				var qs []proto.Question
+				for i := 0; i < 20; i++ {
+					qs = append(qs, proto.Question{
+						Question: fmt.Sprintf("问题 %d: %s", i, strings.Repeat("字", 5000)),
+					})
+				}
+				return proto.Interaction{Kind: proto.IxQuestion, Questions: qs}
+			}(),
+		},
+		{
+			name: "answered plan 10000 chars",
+			ix: proto.Interaction{
+				Kind: proto.IxPlan,
+				Plan: strings.Repeat("计划内容\n", 1000),
+			},
+		},
+		{
+			name: "answered permission 5000 chars",
+			ix: proto.Interaction{
+				Kind:     proto.IxPermission,
+				ToolName: "bash",
+				Summary:  strings.Repeat("summary", 1000),
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			card := s.answeredCard(ctx, c.ix, "已处理")
+			js := card.JSON()
+			if len(js) > maxBytes {
+				t.Fatalf("answered card JSON size %d exceeds budget %d", len(js), maxBytes)
+			}
+			comps := countCardComponents(t, js)
+			if comps > maxComponents {
+				t.Fatalf("answered card components %d exceeds budget %d", comps, maxComponents)
+			}
+		})
+	}
+}
+
+func TestFeishuBotCardDoneFallback(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
+	f := newFakeHub()
+	s := newTestService(t, f)
+
+	// UpdateCard fails, verify fallback botNote is triggered.
+	f.answerApp(AppFeishu, FeishuUpdateCard, func(raw json.RawMessage) (any, error) {
+		return nil, errors.New("update card failed: size exceeded")
+	})
+	var textCalled atomic.Bool
+	f.answerApp(AppFeishu, FeishuText, func(raw json.RawMessage) (any, error) {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		if replyTo, _ := m["reply_to"].(string); replyTo == "msg-123" {
+			if text, _ := m["text"].(string); strings.Contains(text, "✓ 已处理") {
+				textCalled.Store(true)
+			}
+		}
+		return map[string]any{"message_id": "note-1"}, nil
+	})
+
+	ix := proto.Interaction{
+		ID:   "ix-1",
+		Kind: proto.IxQuestion,
+		Questions: []proto.Question{
+			{Question: "测试问题"},
+		},
+	}
+	keepChatCard(s, ix.ID, &botCard{MessageID: "msg-123", Ix: ix})
+	s.feishuInteractionDone(ix, "已处理") // the card is closed in the background
+
+	waitUntil(t, textCalled.Load)
+}
+
+// A form must carry every question: the submit handler asks for an answer to each, so a clipped form could never be sent.
+func TestFeishuQuestionCardTooManyQuestionsGoesToApp(t *testing.T) {
+	needsLarkLayer(t) // the chat is the lark module's
+	s := newTestService(t, newFakeHub())
+	for _, n := range []int{maxFormQuestions, maxFormQuestions + 1} {
+		var qs []proto.Question
+		for i := 0; i < n; i++ {
+			qs = append(qs, proto.Question{Question: fmt.Sprintf("q%d", i), Options: []proto.QuestionOption{{Label: "a"}, {Label: "b"}}})
+		}
+		js := s.interactionCard(context.Background(), proto.Interaction{Kind: proto.IxQuestion, Questions: qs}).JSON()
+		if hasForm := strings.Contains(js, "qs_submit"); hasForm != (n <= maxFormQuestions) {
+			t.Errorf("%d questions: form = %v", n, hasForm)
+		}
+		if n > maxFormQuestions && !strings.Contains(js, strconv.Itoa(n)) {
+			t.Errorf("%d questions: the card does not say how many", n)
+		}
 	}
 }

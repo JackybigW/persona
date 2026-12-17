@@ -1,54 +1,20 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// trustMemStore keeps extension trusts and grants, information categories and the track registry in memory.
-type trustMemStore struct {
-	*infoCategoryMemStore
-	tmu    sync.Mutex
-	trusts map[string]db.ExtensionTrust
-}
-
-func (st *trustMemStore) ExtensionTrusts(context.Context) (map[string]db.ExtensionTrust, error) {
-	st.tmu.Lock()
-	defer st.tmu.Unlock()
-	out := map[string]db.ExtensionTrust{}
-	for k, v := range st.trusts {
-		v.Categories = slices.Clone(v.Categories)
-		out[k] = v
-	}
-	return out, nil
-}
-
-func (st *trustMemStore) SetExtensionTrust(_ context.Context, ext, trust string, cats []string, _ string) error {
-	st.tmu.Lock()
-	defer st.tmu.Unlock()
-	if st.trusts == nil {
-		st.trusts = map[string]db.ExtensionTrust{}
-	}
-	st.trusts[ext] = db.ExtensionTrust{Extension: ext, Trust: trust, Categories: slices.Clone(cats)}
-	return nil
-}
-
-func (st *trustMemStore) ForgetExtensionTrust(_ context.Context, ext string) error {
-	st.tmu.Lock()
-	defer st.tmu.Unlock()
-	delete(st.trusts, ext)
-	return nil
-}
 
 // trustService is conversationsService's assistant (its own conversations, a guest's, the health space's) on a store
 // that keeps extension trusts and information categories.
@@ -96,18 +62,18 @@ func TestExtensionTrustDecidesReads(t *testing.T) {
 	if got := extensionListedIDs(t, s, "qa-memory"); got != "main-0000-0000" {
 		t.Fatalf("an extension the user never marked: %s", got)
 	}
-	_ = st.SetExtensionTrust(ctx, "qa-memory", assistantwire.ExtensionTrustOwner, nil, "user")
+	setTestExtensionTrust(t, ctx, st, "qa-memory", assistantwire.ExtensionTrustOwner, nil)
 	if got := extensionListedIDs(t, s, "qa-memory"); got != "main-0000-0000,slee-0000-0000" {
 		t.Fatalf("the user's own extension: %s", got)
 	}
 	if got := extensionListedIDs(t, s, "qa-other"); got != "main-0000-0000" {
 		t.Fatalf("another extension, while one is the user's own: %s", got)
 	}
-	_ = st.SetExtensionTrust(ctx, "qa-other", assistantwire.ExtensionTrustThirdParty, []string{categoryFinance}, "user")
+	setTestExtensionTrust(t, ctx, st, "qa-other", assistantwire.ExtensionTrustThirdParty, []string{categoryFinance})
 	if got := extensionListedIDs(t, s, "qa-other"); got != "main-0000-0000" {
 		t.Fatalf("a third party granted finance only: %s", got)
 	}
-	_ = st.SetExtensionTrust(ctx, "qa-other", assistantwire.ExtensionTrustThirdParty, []string{categoryHealth}, "user")
+	setTestExtensionTrust(t, ctx, st, "qa-other", assistantwire.ExtensionTrustThirdParty, []string{categoryHealth})
 	if got := extensionListedIDs(t, s, "qa-other"); got != "main-0000-0000,slee-0000-0000" {
 		t.Fatalf("a third party granted health: %s", got)
 	}
@@ -122,6 +88,9 @@ func TestExtensionTrustDecidesReads(t *testing.T) {
 	if got := extensionListedIDs(t, s, "qa-memory"); got != "main-0000-0000,slee-0000-0000" {
 		t.Fatalf("the user's own extension, the main conversation tagged finance: %s", got)
 	}
+	if titles, err := (ownerWordsHost{s, s}).ActivityConversations(s.withExtensionReader(ctx, "qa-memory")); err != nil || len(titles) != 0 {
+		t.Fatalf("activity must exclude Health and sensitive conversations even for owner trust: %v, %v", titles, err)
+	}
 
 	// Other reads follow the same grant: the health space's memory is the owner's to read, not a third party's.
 	if !s.extensionHides(s.withExtensionReader(ctx, "qa-third"), SpaceHealth) || s.extensionHides(s.withExtensionReader(ctx, "qa-memory"), SpaceHealth) {
@@ -132,16 +101,16 @@ func TestExtensionTrustDecidesReads(t *testing.T) {
 	}
 
 	// A removed extension's trust goes with it: installed again, it starts as a third party's.
-	var none map[string]any
-	if err := askConversations(t, s, assistantwire.MethodExtensionTrustForget, `{"extension":"qa-memory"}`, &none); err != nil {
-		t.Fatal(err)
+	var none json.RawMessage
+	if err := askConversations(t, s, assistantwire.MethodExtensionTrustForget, `{"extension":"qa-memory"}`, &none); err != nil || string(none) != `{}` {
+		t.Fatalf("forget trust reply: %s, %v", none, err)
 	}
 	if _, kept := st.trusts["qa-memory"]; kept || !s.extensionHides(s.withExtensionReader(ctx, "qa-memory"), SpaceHealth) {
 		t.Fatal("a removed extension is still the user's own")
 	}
 }
 
-// Only the user changes who reads what or what a conversation carries (#13246, acceptance 14): an extension's token
+// Only the user changes who reads what or what a conversation carries (#13246): an extension's token
 // or a scoped device gets 403; the user's own changes are kept, and a track's own categories cannot be taken away.
 func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	s, st := trustService(t)
@@ -165,11 +134,28 @@ func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	if w := serve(s, http.MethodPut, "/api/v1/assistant/extension-trust/qa-memory", `{"trust":"third_party","categories":["passwords"]}`); w.Code != http.StatusBadRequest {
 		t.Errorf("an unknown category: %d", w.Code)
 	}
-	if w := serve(s, http.MethodPut, "/api/v1/assistant/extension-trust/qa-memory", `{"trust":"third_party","categories":["health"]}`); w.Code != http.StatusOK {
+	if w := serve(s, http.MethodPatch, "/api/v1/assistant/extension-trust/qa-memory", `{"category":"health","action":"grant"}`); w.Code != http.StatusOK {
 		t.Fatalf("the user grants health: %d %s", w.Code, w.Body)
 	}
+	for _, body := range []string{
+		`{"category":"health"}`,
+		`{"category":"health","action":null}`,
+		`{"category":"health","action":"replace"}`,
+		`{"category":"health","action":false}`,
+		`{"category":"health","granted":false}`,
+		`{"category":"passwords","action":"grant"}`,
+	} {
+		if w := serve(s, http.MethodPatch, "/api/v1/assistant/extension-trust/qa-memory", body); w.Code != http.StatusBadRequest {
+			t.Errorf("invalid grant edit %s: %d", body, w.Code)
+		}
+	}
 	w := serve(s, http.MethodGet, "/api/v1/assistant/extension-trust", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `{"extension":"qa-memory","trust":"third_party","categories":["health"]}`) {
+	var trustList struct {
+		Items []assistantwire.ExtensionTrust `json:"items"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &trustList) != nil || len(trustList.Items) != 1 ||
+		trustList.Items[0].Extension != "qa-memory" || trustList.Items[0].Trust != "third_party" ||
+		!slices.Equal(trustList.Items[0].Categories, []string{"health"}) {
 		t.Fatalf("list: %d %s", w.Code, w.Body)
 	}
 
@@ -189,7 +175,7 @@ func TestInfoAccessRoutesAreTheUsers(t *testing.T) {
 	if err := s.tagConversation(context.Background(), "main-0000-0000", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	if cats, _ := s.conversationCategories(context.Background(), "main-0000-0000"); len(cats) != 0 {
+	if cats, _, _ := infoTagOf(s).CategoryState(context.Background(), "main-0000-0000"); len(cats) != 0 {
 		t.Fatalf("after a model tag: %v", cats)
 	}
 }
@@ -202,14 +188,14 @@ func TestExtensionOwnersAreKeptBetweenTrustChanges(t *testing.T) {
 	if got := s.extensionOwners(ctx); len(got) != 0 {
 		t.Fatalf("no trust set: %v", got)
 	}
-	if w := serve(s, http.MethodPut, "/api/v1/assistant/extension-trust/qa-memory", `{"trust":"owner"}`); w.Code != http.StatusOK {
+	if w := serve(s, http.MethodPut, "/api/v1/assistant/extension-trust/qa-memory", `{"trust":"owner","expected_revision":"unset"}`); w.Code != http.StatusOK {
 		t.Fatalf("set owner: %d %s", w.Code, w.Body)
 	}
 	if got := s.extensionOwners(ctx); !slices.Equal(got, []string{"qa-memory"}) {
 		t.Fatalf("after the user's change: %v", got)
 	}
 	// A row written behind the assistant's back is not read on the next publish: the owners are kept.
-	_ = st.SetExtensionTrust(ctx, "qa-other", assistantwire.ExtensionTrustOwner, nil, "test")
+	setTestExtensionTrust(t, ctx, st, "qa-other", assistantwire.ExtensionTrustOwner, nil)
 	if got := s.extensionOwners(ctx); !slices.Equal(got, []string{"qa-memory"}) {
 		t.Fatalf("kept owners: %v", got)
 	}
@@ -219,5 +205,84 @@ func TestExtensionOwnersAreKeptBetweenTrustChanges(t *testing.T) {
 	}
 	if got := s.extensionOwners(ctx); !slices.Equal(got, []string{"qa-other"}) {
 		t.Fatalf("after a forget, read again: %v", got)
+	}
+}
+
+func TestExtensionTrustHTTPRejectsStaleGrantEdits(t *testing.T) {
+	database := todoTestDB(t)
+	s := newTodoEnv(t, database).s
+	const listPath = "/api/v1/assistant/extension-trust"
+	const editPath = listPath + "/example-extension"
+	read := func() (string, []assistantwire.ExtensionTrust) {
+		t.Helper()
+		w := serve(s, http.MethodGet, listPath, "")
+		var out struct {
+			DefaultRevision string                         `json:"default_revision"`
+			Items           []assistantwire.ExtensionTrust `json:"items"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.DefaultRevision == "" {
+			t.Fatalf("read trust: %d %s", w.Code, w.Body)
+		}
+		return out.DefaultRevision, out.Items
+	}
+	save := func(body string) assistantwire.ExtensionTrust {
+		t.Helper()
+		w := serve(s, http.MethodPut, editPath, body)
+		var out assistantwire.ExtensionTrust
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Revision == "" {
+			t.Fatalf("save trust: %d %s", w.Code, w.Body)
+		}
+		return out
+	}
+	edit := func(revision, categories string) string {
+		return fmt.Sprintf(`{"trust":"third_party","categories":%s,"expected_revision":%q}`, categories, revision)
+	}
+	defaultRevision, items := read()
+	if len(items) != 0 {
+		t.Fatalf("initial items: %+v", items)
+	}
+	initial := save(edit(defaultRevision, `["finance","health"]`))
+	_, first := read()
+	_, second := read()
+	if len(first) != 1 || len(second) != 1 || first[0].Revision != initial.Revision || second[0].Revision != initial.Revision {
+		t.Fatalf("two devices read different baselines: %+v, %+v", first, second)
+	}
+	winner := save(edit(first[0].Revision, `["finance"]`))
+	for _, body := range []string{
+		edit(second[0].Revision, `["health"]`),
+		`{"trust":"third_party","categories":["health"]}`, // a native draft retaining the revoked grant
+		`{"trust":"owner","categories":[]}`,               // ownership would restore all sensitive access
+	} {
+		w := serve(s, http.MethodPut, editPath, body)
+		var conflict struct {
+			Code    string                       `json:"code"`
+			Current assistantwire.ExtensionTrust `json:"current"`
+		}
+		if w.Code != http.StatusConflict || json.Unmarshal(w.Body.Bytes(), &conflict) != nil ||
+			conflict.Code != "extension_trust_moved" || conflict.Current.Revision != winner.Revision ||
+			conflict.Current.Trust != "third_party" || !slices.Equal(conflict.Current.Categories, []string{"finance"}) {
+			t.Fatalf("edit %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	_, kept := read()
+	if len(kept) != 1 || kept[0].Revision != winner.Revision || !slices.Equal(kept[0].Categories, []string{"finance"}) {
+		t.Fatalf("stale form changed the stored grant: %+v", kept)
+	}
+	legacy := save(`{"trust":"third_party","categories":[]}`)
+	if legacy.Revision == winner.Revision || len(legacy.Categories) != 0 {
+		t.Fatalf("unversioned replacement: %+v", legacy)
+	}
+	if err := database.ForgetExtensionTrust(t.Context(), "example-extension"); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{edit(initial.Revision, `["health"]`), `{"trust":"third_party","categories":["health"]}`} {
+		w := serve(s, http.MethodPut, editPath, body)
+		var conflict struct {
+			Current assistantwire.ExtensionTrust `json:"current"`
+		}
+		if w.Code != http.StatusConflict || json.Unmarshal(w.Body.Bytes(), &conflict) != nil ||
+			conflict.Current.Revision != defaultRevision || len(conflict.Current.Categories) != 0 {
+			t.Fatalf("edit after forget %s: %d %s", body, w.Code, w.Body)
+		}
 	}
 }

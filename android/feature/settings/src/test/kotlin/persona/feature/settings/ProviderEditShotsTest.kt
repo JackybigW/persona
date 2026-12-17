@@ -30,7 +30,8 @@ import java.io.File
  * Editing a model provider and its device scope, drawn on the JVM with Robolectric's native graphics in every style, light
  * and dark: the provider's page with its "Computers" summary, the edit form with "Advanced" open, "Computers" with the
  * per-computer keys open (one stored, one removed), a legacy provider's "Computers", the proxy page, and the list grouped
- * by harness. Written as PNGs to `build/provider-edit-shots/` (or `-Dpersona.shots=<dir>`). Made-up gateways and computers.
+ * by harness. Work and legacy machines are ordinary confirmed computers. Written as PNGs to `build/provider-edit-shots/`
+ * (or `-Dpersona.shots=<dir>`). Made-up gateways and computers.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -86,6 +87,47 @@ class ProviderEditShotsTest {
         rule.onNodeWithText("TRAE CLI").assertExists()
     }
 
+    @Test fun catalogModelsShowFilterCheckOnlySelectedAndSupportReCheck() {
+        val withCatalog = gateway.copy(
+            models = listOf(
+                PresetModel("gw-pro", "GW Pro", contextWindow = 200000),
+                PresetModel("manual-unlisted", "Manual Unlisted"),
+            ),
+            catalogModels = listOf(
+                PresetModel("gw-pro", "GW Pro", contextWindow = 200000),
+                PresetModel("gw-lite", "GW Lite", contextWindow = 128000),
+                PresetModel("gw-max", "GW Max", contextWindow = 1000000),
+            ),
+        )
+        rule.setContent {
+            PersonaTheme {
+                Box(Modifier.width(400.dp).height(1600.dp).background(PersonaTheme.palette.background)) {
+                    NewProviderPage(providers, onBack = {}, onSaved = {}, existing = withCatalog, machines = machines)
+                }
+            }
+        }
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Filter models"))
+        rule.onNodeWithText("2 of 4 selected").assertExists()
+        rule.onNodeWithText("GW Pro").assertIsOn()
+        rule.onNodeWithText("GW Lite").assertIsOff()
+        rule.onNodeWithText("Manual Unlisted").assertIsOn()
+
+        // Uncheck a catalog model, verify it stays in the full list, then re-check it.
+        rule.onNodeWithText("GW Pro").performClick()
+        rule.onNodeWithText("1 of 4 selected").assertExists()
+        rule.onNodeWithText("GW Pro").assertIsOff()
+        rule.onNodeWithText("GW Pro").performClick()
+        rule.onNodeWithText("2 of 4 selected").assertExists()
+        rule.onNodeWithText("GW Pro").assertIsOn()
+
+        // Filter narrows the catalog by name/ID and shows an empty state when nothing matches.
+        rule.onNodeWithText("Filter models").performTextInput("lite")
+        rule.onNodeWithText("GW Lite").assertExists()
+        rule.onNodeWithText("GW Max").assertDoesNotExist()
+        rule.onNodeWithText("lite").performTextReplacement("no-such-model")
+        rule.onNodeWithText("No model matches.").assertExists()
+    }
+
     @Test fun drawsTheEditorTheComputersPageAndTheGroupedListInEveryStyle() {
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
@@ -94,6 +136,7 @@ class ProviderEditShotsTest {
         var scope by mutableStateOf(ScopeForm(Share.Selected, machines = listOf("mac", "box"), delivery = Delivery.Push, ownService = OwnService.Skip,
             keys = mapOf("box" to "sk-example"), remove = setOf("mac")))
         var legacyScope by mutableStateOf(scopeFrom(legacy)!!)
+        val allScope = ScopeForm(Share.All)
         var proxy by mutableStateOf(providerDraftOf(gateway).copy(proxyMode = ProxyMode.Manual, proxy = "http://127.0.0.1:7890", noProxy = "localhost, .example.com"))
         rule.setContent {
             PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
@@ -104,6 +147,8 @@ class ProviderEditShotsTest {
                         "computers" -> ProviderComputersPage(scope, { scope = it }, machines, gateway, "launcher", null, defaultUse = false, onBack = {},
                             save = {}, canSave = true)
                         "legacy" -> ProviderComputersPage(legacyScope, { legacyScope = it }, machines, legacy, "launcher", null, defaultUse = false, onBack = {})
+                        "all" -> ProviderComputersPage(allScope, {}, machines, gateway.copy(share = Share.All), "launcher", null,
+                            defaultUse = false, onBack = {})
                         "proxy" -> ProviderProxyPage(proxy, true, { proxy = it }, onBack = {})
                         else -> ProvidersPage(providers, machines, onBack = {}, onOpen = {}, onAdd = {}, onImport = {})
                     }
@@ -123,7 +168,12 @@ class ProviderEditShotsTest {
             page = "computers"; rule.waitForIdle()
             rule.onNodeWithText("Per-computer keys").performClick()
             capture("provider-computers-$suffix")
-            page = "legacy"; capture("provider-computers-legacy-$suffix")
+            page = "legacy"; rule.onNodeWithText("Saved before device scopes existed", substring = true).assertExists()
+            capture("provider-computers-legacy-$suffix")
+            page = "all"; rule.waitForIdle()
+            rule.onNodeWithText("All my computers").assertExists()
+            rule.onAllNodesWithText("Work computers").assertCountEquals(0)
+            capture("provider-computers-all-$suffix")
             page = "proxy"; capture("provider-proxy-$suffix")
             page = "list"; capture("providers-grouped-$suffix")
             rule.onNodeWithText("TRAE CLI").assertExists()

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -38,6 +41,7 @@ func (m *memBlockerGuardStore) ClaimUnstartedTaskQueue(
 	since time.Time,
 	expected, replacement, decision json.RawMessage,
 	updatedAt time.Time,
+	_ *db.TodoDispatchGate,
 ) (bool, error) {
 	ready, err := m.UnstartedQueuedTodo(ctx, todoID, planID, since)
 	if err != nil || !ready {
@@ -103,9 +107,7 @@ func newBlockerGuardTestEnv(t *testing.T, todosV2 bool) (*Service, *fakeHub, *me
 	st.svc = s
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
-	if todosV2 {
-		setBlockersTodosV2Flag(t, s, true, false)
-	}
+	setTodosV2Enabled(t, s, todosV2)
 	return s, f, st
 }
 
@@ -113,13 +115,8 @@ func upsertActiveExternalPRBlocker(t *testing.T, st *memBlockerGuardStore, todoI
 	t.Helper()
 	now := time.Now().UTC()
 	row, err := st.UpsertTodoBlocker(context.Background(), db.TodoBlockerRow{
-		ID:        "blk_" + todoID + "_ext",
-		TodoID:    todoID,
-		Kind:      "external_pr",
-		TargetRef: prURL,
-		State:     db.TodoBlockerStateActive,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID: "blk_" + todoID + "_ext", TodoID: todoID, Kind: "external_pr", TargetRef: prURL, State: db.TodoBlockerStateActive,
+		CreatedAt: now, UpdatedAt: now,
 	})
 	if err != nil {
 		t.Fatalf("UpsertTodoBlocker: %v", err)
@@ -137,12 +134,8 @@ func TestTodosV2BlockerGuardPendingPlacementDefersUntilBlockerClears(t *testing.
 	planArgs, err := json.Marshal(map[string]any{
 		"tasks": []map[string]any{
 			{
-				"title":         "Auto-placed blocked task",
-				"prompt":        "Run after external PR merges",
-				"role":          "worker",
-				"readonly":      true,
-				"cwd":           "/work/app",
-				"blocked_by_pr": []string{prURL},
+				"title": "Auto-placed blocked task", "prompt": "Run after external PR merges", "role": "worker", "readonly": true,
+				"cwd": "/work/app", "blocked_by_pr": []string{prURL},
 			},
 		},
 	})
@@ -189,9 +182,7 @@ func TestTodosV2BlockerGuardPendingPlacementDefersUntilBlockerClears(t *testing.
 		assignVersion = live.Tasks[0].Queue.Placement.Version
 	}
 	assignBody, _ := json.Marshal(map[string]any{
-		"machine": "work-1",
-		"reason":  "placed on work-1",
-		"version": assignVersion,
+		"machine": "work-1", "reason": "placed on work-1", "version": assignVersion,
 	})
 	w := doBlockerHTTP(s, http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", "full", string(assignBody))
 	if w.Code == http.StatusConflict {
@@ -200,9 +191,7 @@ func TestTodosV2BlockerGuardPendingPlacementDefersUntilBlockerClears(t *testing.
 		}
 		if json.Unmarshal(w.Body.Bytes(), &conflict) == nil && conflict.CurrentVersion > 0 {
 			assignBody, _ = json.Marshal(map[string]any{
-				"machine": "work-1",
-				"reason":  "placed on work-1",
-				"version": conflict.CurrentVersion,
+				"machine": "work-1", "reason": "placed on work-1", "version": conflict.CurrentVersion,
 			})
 			w = doBlockerHTTP(s, http.MethodPost, "/api/v1/assistant/placement/"+todoID+"/assign", "full", string(assignBody))
 		}
@@ -285,31 +274,15 @@ func TestTodosV2BlockerGuardWorkspaceQueueUnstallsNextWaiter(t *testing.T) {
 	qA := s.workspaceQueueEntry(ctx, "server", "/work/app", "owner_old", "Previous owner", false, nil)
 	qB := s.workspaceQueueEntry(ctx, "server", "/work/app", "owner_old", "Previous owner", false, nil)
 	plan := &TaskPlan{
-		ID:           "plan_ws",
-		Conversation: "conv1",
-		State:        planStarted,
-		CreatedAt:    time.Now().UTC(),
-		UpdatedAt:    time.Now().UTC(),
+		ID: "plan_ws", Conversation: "conv1", State: planStarted, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Tasks: []PlanTask{
 			{
-				TodoID:   todoA.ID,
-				Title:    todoA.Title,
-				Prompt:   "Task A",
-				Role:     "worker",
-				Readonly: true,
-				Machine:  "server",
-				Cwd:      "/work/app",
-				Queue:    &qA,
+				TodoID: todoA.ID, Title: todoA.Title, Prompt: "Task A", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
+				Queue: &qA,
 			},
 			{
-				TodoID:   todoB.ID,
-				Title:    todoB.Title,
-				Prompt:   "Task B",
-				Role:     "worker",
-				Readonly: true,
-				Machine:  "server",
-				Cwd:      "/work/app",
-				Queue:    &qB,
+				TodoID: todoB.ID, Title: todoB.Title, Prompt: "Task B", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
+				Queue: &qB,
 			},
 		},
 	}
@@ -362,20 +335,10 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 		q := s.workspaceQueueEntry(ctx, "server", "/work/app", "", "", false, nil)
 		q.Claimed = true
 		plan := &TaskPlan{
-			ID:           "plan_ws_claim",
-			Conversation: "conv1",
-			State:        planStarted,
-			CreatedAt:    time.Now().UTC(),
-			UpdatedAt:    time.Now().UTC(),
+			ID: "plan_ws_claim", Conversation: "conv1", State: planStarted, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 			Tasks: []PlanTask{{
-				TodoID:   todo.ID,
-				Title:    todo.Title,
-				Prompt:   "Do work",
-				Role:     "worker",
-				Readonly: true,
-				Machine:  "server",
-				Cwd:      "/work/app",
-				Queue:    &q,
+				TodoID: todo.ID, Title: todo.Title, Prompt: "Do work", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
+				Queue: &q,
 			}},
 		}
 		if err := s.savePlan(ctx, plan); err != nil {
@@ -398,7 +361,7 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 		if !admissionReleased {
 			t.Fatal("expected admissionRelease to be called on blocker defer")
 		}
-		if owner := s.taskWorkspaceOwner(ctx, "server", "/work/app", "", false); owner != nil {
+		if owner := s.taskWorkspaceOwner(ctx, "server", "/work/app", ""); owner != nil {
 			t.Fatalf("expected workspace claim released, still owned by %+v", owner)
 		}
 		reloaded, err := s.loadPlan(ctx, plan.ID)
@@ -425,35 +388,18 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 		}
 		now := time.Now().UTC()
 		wait := &taskGatewayWait{
-			Pool:     GatewayQuotaPool{Source: "gw1", Provider: "claude"},
-			Launcher: "claude",
-			Since:    now.Add(-2 * time.Minute),
+			Pool: models.GatewayQuotaPool{Source: "gw1", Provider: "claude"}, Launcher: "claude", Since: now.Add(-2 * time.Minute),
 			Deadline: now.Add(20 * time.Minute),
 		}
 		q := TaskQueue{
-			Key:      gatewayQuotaWaitKey,
-			Reason:   "waiting for gateway quota",
-			Attempt:  1,
-			QueuedAt: now.Add(-2 * time.Minute),
-			NextAt:   now.Add(-time.Minute),
-			Claimed:  true,
-			Gateway:  wait,
+			Key: gatewayQuotaWaitKey, Reason: "waiting for gateway quota", Attempt: 1, QueuedAt: now.Add(-2 * time.Minute),
+			NextAt: now.Add(-time.Minute), Claimed: true, Gateway: wait,
 		}
 		plan := &TaskPlan{
-			ID:           "plan_gw",
-			Conversation: "conv1",
-			State:        planStarted,
-			CreatedAt:    now.Add(-2 * time.Minute),
-			UpdatedAt:    now,
+			ID: "plan_gw", Conversation: "conv1", State: planStarted, CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now,
 			Tasks: []PlanTask{{
-				TodoID:   todo.ID,
-				Title:    todo.Title,
-				Prompt:   "Do work",
-				Role:     "worker",
-				Readonly: true,
-				Machine:  "server",
-				Cwd:      "/work/app",
-				Queue:    &q,
+				TodoID: todo.ID, Title: todo.Title, Prompt: "Do work", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
+				Queue: &q,
 			}},
 		}
 		if err := s.savePlan(ctx, plan); err != nil {
@@ -506,33 +452,18 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 		}
 		now := time.Now().UTC()
 		q := TaskQueue{
-			Key:      gatewayQuotaWaitKey,
-			Reason:   "waiting for gateway quota",
-			Attempt:  1,
-			QueuedAt: now.Add(-2 * time.Minute),
-			NextAt:   now.Add(-time.Minute),
+			Key: gatewayQuotaWaitKey, Reason: "waiting for gateway quota", Attempt: 1, QueuedAt: now.Add(-2 * time.Minute),
+			NextAt: now.Add(-time.Minute),
 			Gateway: &taskGatewayWait{
-				Pool:     GatewayQuotaPool{Source: "gw1", Provider: "claude"},
-				Launcher: "claude",
-				Since:    now.Add(-2 * time.Minute),
+				Pool: models.GatewayQuotaPool{Source: "gw1", Provider: "claude"}, Launcher: "claude", Since: now.Add(-2 * time.Minute),
 				Deadline: now.Add(20 * time.Minute),
 			},
 		}
 		plan := &TaskPlan{
-			ID:           "plan_gw_sweep",
-			Conversation: "conv1",
-			State:        planStarted,
-			CreatedAt:    now.Add(-2 * time.Minute),
-			UpdatedAt:    now,
+			ID: "plan_gw_sweep", Conversation: "conv1", State: planStarted, CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now,
 			Tasks: []PlanTask{{
-				TodoID:   todo.ID,
-				Title:    todo.Title,
-				Prompt:   "Do work",
-				Role:     "worker",
-				Readonly: true,
-				Machine:  "server",
-				Cwd:      "/work/app",
-				Queue:    &q,
+				TodoID: todo.ID, Title: todo.Title, Prompt: "Do work", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
+				Queue: &q,
 			}},
 		}
 		if err := s.savePlan(ctx, plan); err != nil {
@@ -556,47 +487,37 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 	})
 }
 
-func TestTodosV2BlockerGuardBypassWhenFlagOff(t *testing.T) {
+func TestTodosV2BlockerGuardRetainsExplicitWaitWithLabsOff(t *testing.T) {
 	s, f, st := newBlockerGuardTestEnv(t, false)
 	ctx := context.Background()
 	const prURL = "https://github.com/example/repo/pull/406"
 
-	todo, err := s.createTaskTodoAs(ctx, "todo_flag_off", "Unblocked when flag off", "Do work", "conv1", "plan_off", "", "", "", "")
+	todo, err := s.createTaskTodoAs(ctx, "todo_flag_off", "Explicit wait with Labs off", "Do work", "conv1", "plan_off", "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	plan := &TaskPlan{
-		ID:           "plan_off",
-		Conversation: "conv1",
-		State:        planStarted,
-		CreatedAt:    time.Now().UTC(),
-		UpdatedAt:    time.Now().UTC(),
+		ID: "plan_off", Conversation: "conv1", State: planStarted, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 		Tasks: []PlanTask{{
-			TodoID:   todo.ID,
-			Title:    todo.Title,
-			Prompt:   "Do work",
-			Role:     "worker",
-			Readonly: true,
-			Machine:  "server",
-			Cwd:      "/work/app",
+			TodoID: todo.ID, Title: todo.Title, Prompt: "Do work", Role: "worker", Readonly: true, Machine: "server", Cwd: "/work/app",
 		}},
 	}
 	if err := s.savePlan(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	// Persist an active blocker row directly; with todos_v2=false, runPlanTaskStart must bypass it.
+	// A persisted explicit PR wait survives disabling the Labs view.
 	upsertActiveExternalPRBlocker(t, st, todo.ID, prURL)
 
 	s.runPlanTaskStart(plan.ID, plan.Conversation, 0, plan.Tasks[0], false)
 
-	if got := len(f.started()); got != 1 {
-		t.Fatalf("todos_v2=false must not block task start even with active blocker rows; started=%d", got)
+	if got := len(f.started()); got != 0 {
+		t.Fatalf("turning Labs off released an active PR wait; started=%d", got)
 	}
 	reloaded, err := s.loadPlan(ctx, plan.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Tasks[0].Queue != nil {
-		t.Fatalf("todos_v2=false must not set blocker queue, got %+v", reloaded.Tasks[0].Queue)
+	if q := reloaded.Tasks[0].Queue; q == nil || q.Key != blockerWaitQueueKey {
+		t.Fatalf("approved task lost its blocker queue, got %+v", reloaded.Tasks[0].Queue)
 	}
 }

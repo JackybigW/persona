@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,6 +47,8 @@ const (
 	briefOriginTurns = 3
 	// briefLogMax is the most scope changes a brief takes: past it the work is another piece of work (task_scope says so).
 	briefLogMax = 40
+	// briefLogMaxModelLed is the hard safety ceiling for scope updates under model_led orchestration.
+	briefLogMaxModelLed = 100
 )
 
 // Automatic estimates are attached only to a task_plan dispatch, never to manual Agent work (#11685).
@@ -94,16 +97,72 @@ type BriefRequest struct {
 	Via []string `json:"via,omitempty"`
 }
 
-// BriefEvent is one entry of a brief's log. A scope change says what changed and the criteria/estimate it left;
-// dispatch starts one automatic task_plan round; completion records that round's first active completion and actual
-// minutes; estimate_due and overdue record accepted supervisor delivery. Approval belongs only to a risky scope change.
+// taskContract is the original contract on a brief or the fields changed by one scope event.
+type taskContract struct {
+	WorkMode         assistantwire.WorkMode       `json:"work_mode,omitempty"`
+	CompletionMode   assistantwire.CompletionMode `json:"completion_mode,omitempty"`
+	WorkModeDeclared bool                         `json:"work_mode_declared,omitempty"`
+}
+
+func (c taskContract) withDefaultWorkMode(readonly bool) taskContract {
+	if c.WorkMode == "" {
+		c.WorkMode = assistantwire.WorkModeExecute
+		if readonly {
+			c.WorkMode = assistantwire.WorkModeResearch
+		}
+	} else {
+		c.WorkModeDeclared = true
+	}
+	return c
+}
+
+// changesFrom keeps only fields that would change the effective contract.
+func (c taskContract) changesFrom(brief TaskBrief) taskContract {
+	if c.WorkMode == brief.WorkModeNow {
+		c.WorkMode = ""
+	}
+	if c.CompletionMode == brief.CompletionModeNow {
+		c.CompletionMode = ""
+	}
+	return c
+}
+
+// taskContractInput distinguishes an omitted option from an explicitly empty enum string in a tool call.
+type taskContractInput struct {
+	WorkMode       *assistantwire.WorkMode       `json:"work_mode"`
+	CompletionMode *assistantwire.CompletionMode `json:"completion_mode"`
+}
+
+func (in taskContractInput) validatedContract() (taskContract, error) {
+	var contract taskContract
+	if in.WorkMode != nil {
+		if !in.WorkMode.Valid() {
+			return taskContract{}, fmt.Errorf("work_mode %q must be execute, research or coordinate", *in.WorkMode)
+		}
+		contract.WorkMode = *in.WorkMode
+	}
+	if in.CompletionMode != nil {
+		if !in.CompletionMode.Valid() {
+			return taskContract{}, fmt.Errorf("completion_mode %q must be inherit, draft, ready, landed or verified", *in.CompletionMode)
+		}
+		contract.CompletionMode = *in.CompletionMode
+	}
+	return contract, nil
+}
+
+// BriefEvent is one entry of a brief's log. A scope change says what changed and the criteria, estimate or modes it left.
+// A dispatch starts an automatic task_plan round and completion records its first active completion and actual
+// minutes. Estimate_due and overdue record accepted supervisor delivery. Approval belongs only to a risky scope change.
 type BriefEvent struct {
+	taskContract
 	At               time.Time             `json:"at"`
 	Kind             string                `json:"kind"`
 	Todo             string                `json:"todo_id,omitempty"`
 	By               string                `json:"by,omitempty"` // the conversation that changed it
 	Change           string                `json:"change,omitempty"`
 	Why              string                `json:"why,omitempty"`
+	TitleFrom        string                `json:"title_from,omitempty"`
+	TitleTo          string                `json:"title_to,omitempty"`
 	DoneWhen         []string              `json:"done_when,omitempty"`
 	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
 	EstimateSource   string                `json:"estimate_source,omitempty"`
@@ -117,6 +176,8 @@ type BriefEvent struct {
 	Added         []string      `json:"added,omitempty"`
 	Dropped       []string      `json:"dropped,omitempty"`
 	Approval      *BriefRequest `json:"approval,omitempty"`
+	DecisionID    string        `json:"decision_id,omitempty"`
+	ScopeRevision time.Time     `json:"scope_revision,omitzero"`
 	// Entries are the memory entries a memory event's start carried, SensitiveEntries the sensitive ones among them
 	// (#13532): what the first message took of the user's memory, for the owner to check.
 	Entries          []string `json:"entries,omitempty"`
@@ -153,23 +214,26 @@ type BriefResult struct {
 
 // briefRecord is the part of a brief written once (the brief column): nothing changes it afterwards.
 type briefRecord struct {
+	taskContract
 	ID        string    `json:"id"`
 	CreatedAt time.Time `json:"created_at"`
 	// Request: the owner's message, nil when the work was not started on one (StartedBy says by whom) or it could not
 	// be read. Trigger is what the turn that handed the work out followed instead (supervision, followup, routine,
 	// conversation, notice, meeting, wake), TriggerTitle its one line; Reason is why, as whoever started it said.
-	Request          *BriefRequest         `json:"request,omitempty"`
-	StartedBy        string                `json:"started_by"`
-	Trigger          string                `json:"trigger,omitempty"`
-	TriggerTitle     string                `json:"trigger_title,omitempty"`
-	Reason           string                `json:"reason,omitempty"`
-	Conversation     string                `json:"conversation,omitempty"` // where it was handed out
-	Goal             string                `json:"goal"`
-	DoneWhen         []string              `json:"done_when"`
-	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
-	EstimateSource   string                `json:"estimate_source,omitempty"`
-	EstimateEvidence *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
-	OutOfBounds      []string              `json:"out_of_bounds,omitempty"`
+	Request                     *BriefRequest         `json:"request,omitempty"`
+	StartedBy                   string                `json:"started_by"`
+	Trigger                     string                `json:"trigger,omitempty"`
+	TriggerTitle                string                `json:"trigger_title,omitempty"`
+	Reason                      string                `json:"reason,omitempty"`
+	Conversation                string                `json:"conversation,omitempty"` // where it was handed out
+	Goal                        string                `json:"goal"`
+	DoneWhen                    []string              `json:"done_when"`
+	ExpectMinutes               int                   `json:"expect_minutes,omitempty"`
+	EstimateSource              string                `json:"estimate_source,omitempty"`
+	EstimateEvidence            *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
+	OutOfBounds                 []string              `json:"out_of_bounds,omitempty"`
+	DistinctFrom                []TaskDistinctFrom    `json:"distinct_from,omitempty"`
+	RepositoryDuplicateWarnings []string              `json:"repository_duplicate_warnings,omitempty"`
 	// Reconstructed: made later from what the to-do still had (a task from before briefs): Handover is the prompt its
 	// agent was handed, which is not the owner's words, and nothing else was invented.
 	Reconstructed bool   `json:"reconstructed,omitempty"`
@@ -193,6 +257,9 @@ type TaskBrief struct {
 	// and the supervisor was told.
 	Criteria  []string `json:"criteria"`
 	ExpectNow int      `json:"expect_minutes_now,omitempty"`
+	// WorkModeNow and CompletionModeNow are the original modes as the scope log left them.
+	WorkModeNow       assistantwire.WorkMode       `json:"work_mode_now,omitempty"`
+	CompletionModeNow assistantwire.CompletionMode `json:"completion_mode_now,omitempty"`
 	// EstimateSourceNow, EstimateClockAt and EstimateDueAt describe the automatic review clock, not the older
 	// overdue clock below. Empty for manual or pre-feature work until a task_plan dispatch makes it eligible.
 	EstimateSourceNow   string                `json:"estimate_source_now,omitempty"`
@@ -205,6 +272,14 @@ type TaskBrief struct {
 	ClockAt             time.Time             `json:"clock_at"`
 	DueAt               time.Time             `json:"due_at"`
 	Overdue             *time.Time            `json:"overdue_at,omitempty"`
+}
+
+// workModeDeclared distinguishes a work mode the supervisor set from the mode inferred from the launch permission.
+// Older briefs already distinguish coordinate and explicit scope changes. An initial execute or research mode with
+// no declaration record could have been the default.
+func (b TaskBrief) workModeDeclared() bool {
+	return b.WorkModeNow.Valid() && (b.WorkModeDeclared || b.WorkMode == assistantwire.WorkModeCoordinate ||
+		slices.ContainsFunc(b.Log, func(e BriefEvent) bool { return e.Kind == briefEventScope && e.WorkMode.Valid() }))
 }
 
 // LineageStep is one to-do of a brief's lineage: who worked on it, from when to when, and why it stopped ("" while it
@@ -317,6 +392,22 @@ func (tb *taskBrief) criteria() []string {
 	return slices.Clone(out)
 }
 
+func (tb *taskBrief) contract() taskContract {
+	out := tb.rec.taskContract
+	for _, e := range tb.st.Log {
+		if e.Kind != briefEventScope {
+			continue
+		}
+		if e.WorkMode != "" {
+			out.WorkMode = e.WorkMode
+		}
+		if e.CompletionMode != "" {
+			out.CompletionMode = e.CompletionMode
+		}
+	}
+	return out
+}
+
 func (e BriefEvent) updatesEstimate() bool {
 	return e.Kind == briefEventDispatch || (e.Kind == briefEventScope || e.Kind == briefEventEstimate) && e.ExpectMinutes > 0
 }
@@ -393,12 +484,12 @@ func (tb *taskBrief) estimateDueToldAt() *time.Time {
 	return told
 }
 
-// roundFor names the current task_plan round on t. A manual reopen starts a new measurement from ReopenedAt;
-// a task_plan continuation has a later dispatch event and therefore already has a new round.
-func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
+// RoundFor names the current task_plan round on the to-do todoID. A manual reopen starts a new measurement from
+// reopenedAt; a task_plan continuation has a later dispatch event and therefore already has a new round.
+func (tb *taskBrief) RoundFor(todoID string, reopenedAt *time.Time) (id string, start time.Time, ok bool) {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := tb.st.Log[i]
-		if e.Kind != briefEventDispatch || e.Todo != t.ID || e.RoundID == "" {
+		if e.Kind != briefEventDispatch || e.Todo != todoID || e.RoundID == "" {
 			continue
 		}
 		id, start = e.RoundID, e.At
@@ -407,15 +498,15 @@ func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
 	if id == "" {
 		return "", time.Time{}, false
 	}
-	if t.ReopenedAt != nil && t.ReopenedAt.After(start) {
-		start = t.ReopenedAt.UTC()
+	if reopenedAt != nil && reopenedAt.After(start) {
+		start = reopenedAt.UTC()
 		id += "@reopened:" + start.Format(time.RFC3339Nano)
 	}
 	return id, start, true
 }
 
-// completionFor is this round's first active completion report, nil when it has none.
-func (tb *taskBrief) completionFor(roundID, todoID string) *BriefEvent {
+// CompletionFor is this round's first active completion report, nil when it has none.
+func (tb *taskBrief) CompletionFor(roundID, todoID string) *BriefEvent {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := &tb.st.Log[i]
 		if e.Kind == briefEventCompletion && e.RoundID == roundID && e.Todo == todoID {
@@ -490,7 +581,9 @@ func (tb *taskBrief) dropped() []BriefCriterion {
 
 func (tb *taskBrief) view() TaskBrief {
 	_, source, clock := tb.estimateState()
+	contract := tb.contract()
 	v := TaskBrief{briefRecord: tb.rec, Log: slices.Clone(tb.st.Log), Criteria: tb.criteria(), ExpectNow: tb.expect(),
+		WorkModeNow: contract.WorkMode, CompletionModeNow: contract.CompletionMode,
 		EstimateSourceNow: source, EstimateEvidenceNow: tb.estimateEvidence(), ClockAt: tb.clockAt(), DueAt: tb.dueAt(), Overdue: tb.overdueAt()}
 	if source != "" && v.ExpectNow > 0 {
 		v.EstimateClockAt, v.EstimateDueAt = clock, clock.Add(time.Duration(v.ExpectNow)*time.Minute)
@@ -501,6 +594,7 @@ func (tb *taskBrief) view() TaskBrief {
 		v.ActualMinutes, v.CompletionReported = c.ActualMinutes, &at
 	}
 	v.DoneWhen = slices.Clone(tb.rec.DoneWhen)
+	v.DistinctFrom = slices.Clone(tb.rec.DistinctFrom)
 	if v.DoneWhen == nil {
 		v.DoneWhen = []string{}
 	}
@@ -581,6 +675,19 @@ func (s *Service) briefOfTodo(id string) (TaskBrief, bool) {
 	return tb.view(), true
 }
 
+// committedBriefOfTodo waits for a pending write before a consumer acts on the contract.
+func (s *Service) committedBriefOfTodo(id string) (TaskBrief, bool) {
+	b := &s.tbriefs
+	b.mu.Lock()
+	briefID := b.links[id].Brief
+	b.mu.Unlock()
+	if briefID == "" {
+		return TaskBrief{}, false
+	}
+	brief, _, ok := s.briefSnapshotByID(briefID)
+	return brief, ok
+}
+
 // briefTodos are the to-dos on brief id, in the order they joined it.
 func (s *Service) briefTodos(id string) []string {
 	b := &s.tbriefs
@@ -632,11 +739,38 @@ func (s *Service) taskLineage(id string) []LineageStep {
 	return s.lineageOf(id, links)
 }
 
-// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, and the to-dos on
-// each brief with their links. Reading them for every to-do would read every link n times (#5995).
+// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, the to-dos on
+// each brief with their links, and the conversations each brief names. Reading them for every to-do would read every
+// link n times (#5995).
 type briefLinks struct {
-	of map[string]string                   // brief id by to-do id
-	on map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	Of    map[string]string                   // brief id by to-do id
+	On    map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	Convs map[string][]string                 // conversations referenced by each brief (record, request, log)
+}
+
+func briefConversationsOf(rec briefRecord, log []BriefEvent) []string {
+	var out []string
+	add := func(c string) {
+		if c != "" && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	addReq := func(r *BriefRequest) {
+		if r == nil {
+			return
+		}
+		add(r.Conversation)
+		for _, v := range r.Via {
+			add(v)
+		}
+	}
+	add(rec.Conversation)
+	addReq(rec.Request)
+	for _, ev := range log {
+		add(ev.By)
+		addReq(ev.Approval)
+	}
+	return out
 }
 
 func (s *Service) briefLinksNow() briefLinks {
@@ -644,16 +778,25 @@ func (s *Service) briefLinksNow() briefLinks {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	out := briefLinks{of: make(map[string]string, len(b.links)), on: map[string]map[string]taskBriefLink{}}
+	out := briefLinks{
+		Of:    make(map[string]string, len(b.links)),
+		On:    map[string]map[string]taskBriefLink{},
+		Convs: map[string][]string{},
+	}
 	for todo, l := range b.links {
-		out.of[todo] = l.Brief
+		out.Of[todo] = l.Brief
 		if l.Brief == "" {
 			continue
 		}
-		on := out.on[l.Brief]
+		on := out.On[l.Brief]
 		if on == nil {
 			on = map[string]taskBriefLink{}
-			out.on[l.Brief] = on
+			out.On[l.Brief] = on
+			if tb := b.briefs[l.Brief]; tb != nil {
+				if cs := briefConversationsOf(tb.rec, tb.st.Log); len(cs) > 0 {
+					out.Convs[l.Brief] = cs
+				}
+			}
 		}
 		on[todo] = l
 	}
@@ -732,6 +875,7 @@ func (s *Service) lineageStep(id string) (LineageStep, bool) {
 func (s *Service) withBrief(t Todo) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -741,7 +885,8 @@ func (s *Service) withBrief(t Todo) Todo {
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
-		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
+		t = withoutRequestEcho(t, v)
+		t.Lineage = s.lineageOf(t.ID, links.On[links.Of[t.ID]])
 	}
 	return t
 }
@@ -918,6 +1063,7 @@ func (s *Service) linkTaskBrief(ctx context.Context, id, todoID, continues, reas
 	b.mu.Lock()
 	if _, linked := b.links[todoID]; !linked {
 		b.links[todoID] = l
+		s.trevision.changed()
 	}
 	b.mu.Unlock()
 	return nil
@@ -958,7 +1104,10 @@ func (s *Service) unlinkTaskBrief(ctx context.Context, todoID, eventID string) e
 		}
 	}
 	b.mu.Lock()
-	delete(b.links, todoID)
+	if _, linked := b.links[todoID]; linked {
+		delete(b.links, todoID)
+		s.trevision.changed()
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -1007,6 +1156,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	if err != nil {
 		tb.st = before
 		tb.revision++
+		s.trevision.changed()
 	}
 	if tb.pending == 0 && b.cond != nil {
 		b.cond.Broadcast()
@@ -1022,7 +1172,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 // goal, its notes as the prompt at hand-over (not the owner's words), when it was made, its conversation and its
 // ledger's criteria. Nothing else is invented, and it is marked reconstructed.
 func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error) {
-	if v, ok := s.briefOfTodo(t.ID); ok {
+	if v, ok := s.committedBriefOfTodo(t.ID); ok {
 		return v, nil
 	}
 	rec := briefRecord{CreatedAt: t.CreatedAt, StartedBy: briefByUnknown, Conversation: t.Origin, Goal: t.Title,
@@ -1033,7 +1183,7 @@ func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error
 	if _, err := s.putTaskBrief(ctx, rec, t.ID); err != nil {
 		return TaskBrief{}, err
 	}
-	v, _ := s.briefOfTodo(t.ID) // the one it is on now: another call may have linked it first
+	v, _ := s.committedBriefOfTodo(t.ID) // the one it is on now: another call may have linked it first
 	return v, nil
 }
 
@@ -1055,17 +1205,19 @@ func (s *Service) backfillBriefs(ctx context.Context, tasks []Todo) {
 	}
 }
 
-// ---- who asked ----
+// briefExternalSupervision opens a message sent in the owner's name by an outside supervisor, not typed by the owner.
+// TEMPORARY: matching this text prefix is a stopgap. The lasting fix (to-do todo_f9448c3be5103da6) is for the outside
+// supervisor to send a structured Source{Kind:"supervision"} with the message, and ownerAsked to read that instead.
+const briefExternalSupervision = "<外部督办>" // i18n-ignore: the literal prefix of that message
 
-// toolCallerKey carries the conversation a model's tool call came from (Tool), for what is made deep inside a tool to
-// say who asked for it. The hub's own calls of a tool (runTool) carry none.
-type toolCallerKey struct{}
-
-type toolCaller struct{ machine, conversation string }
-
-func withToolCaller(ctx context.Context, machine, conversation string) context.Context {
-	return context.WithValue(ctx, toolCallerKey{}, toolCaller{machine, conversation})
+// ownerAsked: the owner themselves started this work. Their message is the request and it is not an outside
+// supervisor's relay.
+func ownerAsked(b TaskBrief) bool {
+	return b.StartedBy == briefByOwner && b.Request != nil &&
+		!strings.HasPrefix(strings.TrimSpace(b.Request.Text), briefExternalSupervision)
 }
+
+// ---- who asked ----
 
 // briefOrigin is who started the work conversation is handing out now, read off that conversation on machine: the
 // latest message in it decides. One the owner wrote is the request, verbatim. One Persona or another conversation put
@@ -1101,7 +1253,7 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 			return rec
 		}
 		rec.StartedBy = briefByAssistant
-		if s.isLeader(ctx, conversation) {
+		if s.supervisionRoleOf(ctx, conversation).IsLeader() {
 			rec.StartedBy = briefByLeader
 		}
 		switch {
@@ -1142,14 +1294,21 @@ func (s *Service) callerOrigin(ctx context.Context, conversation string) briefRe
 	if !ok || c.conversation != conversation {
 		return briefRecord{StartedBy: briefByHub, Conversation: conversation}
 	}
+	if aside, ok := ctx.Value(asideCallerKey{}).(asideCallerRef); ok && aside.source == conversation {
+		rec := s.briefOrigin(ctx, c.machine, aside.session)
+		rec.Conversation = conversation
+		return rec
+	}
 	return s.briefOrigin(ctx, c.machine, conversation)
 }
 
-// briefFor makes the brief of a task handed out outside a plan (agent_start's task, an adopted agent, an agent that
-// became a task): who asked is origin, the goal its title, done as given. Logged, never fatal: the task goes on.
-func (s *Service) briefFor(ctx context.Context, origin briefRecord, todo Todo, doneWhen []string, expect int) {
+// briefFor makes the brief of a task handed out outside a plan, with its origin, title and acceptance criteria.
+// Callers decide whether the dispatch can proceed if the brief could not be kept.
+func (s *Service) briefFor(ctx context.Context, origin briefRecord, todo Todo, doneWhen []string, expect int) error {
 	origin.Goal, origin.DoneWhen, origin.ExpectMinutes = todo.Title, doneWhen, expect
-	if _, err := s.putTaskBrief(ctx, origin, todo.ID); err != nil {
+	_, err := s.putTaskBrief(ctx, origin, todo.ID)
+	if err != nil {
 		s.logf("task %s: brief: %v", todo.ID, err)
 	}
+	return err
 }

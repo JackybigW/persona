@@ -29,11 +29,42 @@ type Item struct {
 	// Revision only grows: an item handed over with a lower revision than the stored one does not replace it.
 	Revision int64  `json:"revision,omitempty"`
 	BodyHash string `json:"body_hash,omitempty"`
-	// Content is the item's text (a document as Markdown, a meeting's transcript), bounded by the source.
+	// BodyState describes availability separately from sync freshness. Older sources omit it.
+	BodyState           string    `json:"body_state,omitempty"`
+	BodyBytes           int       `json:"body_bytes,omitempty"`
+	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
+	BodySourceUpdatedAt time.Time `json:"body_source_updated_at,omitzero"`
+	// Content is the document text or meeting transcript, bounded by the source.
 	Content string `json:"content,omitempty"`
+	// Summary is the document's summary, kb.get's summary for it (a controlled document's, kb.put_doc).
+	Summary string `json:"summary,omitempty"`
+	// Category is the document's information category, a lowercase slug (NormalizeCategory); one of
+	// SensitiveCategoryNames makes it sensitive whatever Sensitive says.
+	Category string `json:"category,omitempty"`
+	// Sensitive: the document carries sensitive information, and reads follow sensitive-information gating.
+	Sensitive bool `json:"sensitive,omitempty"`
+	// ModifiedAt is when the content last changed at the source (kb.recent's by_modified).
+	ModifiedAt time.Time `json:"modified_at,omitzero"`
+	// Writer is the store's: the owner of a controlled document (kb.put_doc). A connector's is ignored.
+	Writer *DocWriter `json:"writer,omitempty"`
 	// Sources are every place the content was read from.
 	Sources []SourceRef `json:"sources,omitempty"`
 	Tagging
+}
+
+func (it Item) Stale() bool {
+	source := it.BodySourceUpdatedAt
+	if source.IsZero() {
+		source = it.ModifiedAt
+	}
+	return !it.BodyFetchedAt.IsZero() && !source.IsZero() && it.BodyFetchedAt.Before(source)
+}
+
+func (it Item) MetadataOnly() bool {
+	if it.BodyState != "" {
+		return it.BodyState != BodyComplete || it.Content == "" && it.BodyBytes == 0
+	}
+	return it.Content == "" && (it.Kind == "docs" || it.Kind == "meetings")
 }
 
 // SourceRef is one place a piece of content was read from: a channel (the connector or source name), the binding

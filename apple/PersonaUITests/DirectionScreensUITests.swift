@@ -86,6 +86,11 @@ final class DirectionScreensUITests: XCTestCase {
         return byID.exists ? byID : app.buttons[word("Move To…", "移到…", "移動…")].firstMatch
     }
 
+    /// The Agent menu has the compact command title in all three languages.
+    @MainActor private var agentMoveTo: XCUIElement {
+        app.buttons[word("Move To", "移到", "移動")].firstMatch
+    }
+
     /// A word of the app in the run's language.
     private func word(_ en: String, _ zh: String, _ ja: String) -> String { lang == "en" ? en : lang == "ja" ? ja : zh }
 
@@ -285,8 +290,8 @@ final class DirectionScreensUITests: XCTestCase {
         app.collectionViews.firstMatch.swipeUp(velocity: .slow)
         sleep(1)
         XCTAssertEqual(app.buttons.matching(identifier: "direction-page-filed").count >= 5, true)
-        // All nine shown: the button says Show First 5, and a row says where it stands in words.
-        XCTAssertEqual(more.label, word("Show First 5", "只显示前 5 个", "最初の5件だけ表示"), "Show All 9 did not open all nine")
+        // All nine shown: the button says Show Less (the shared fold, #23900), and a row says where it stands in words.
+        XCTAssertEqual(more.label, word("Show Less", "收起", "閉じる"), "Show All 9 did not open all nine")
         XCTAssertTrue(filedRow(saying: word("Not known yet", "还不知道", "まだ不明")).exists, "no standing in words:\n\(app.debugDescription)")
         shot("standings")
         app.collectionViews.firstMatch.swipeUp(velocity: .slow)
@@ -399,9 +404,9 @@ final class DirectionScreensUITests: XCTestCase {
         more.tap()
         sleep(1)
         app.openAgentMenuMore() // Move To… is More's (#13396)
-        XCTAssertTrue(moveTo.waitForExistence(timeout: 5), "no Move To… on the Agent:\n\(app.debugDescription)")
+        XCTAssertTrue(agentMoveTo.waitForExistence(timeout: 5), "no Move To on the Agent:\n\(app.debugDescription)")
         shot("agent-menu")
-        moveTo.tap()
+        agentMoveTo.tap()
         sleep(1)
         XCTAssertTrue(app.buttons[word("On Its Own", "单独放着", "単独にする")].firstMatch.waitForExistence(timeout: 5),
                       "the Agent's choices did not open:\n\(app.debugDescription)")
@@ -415,7 +420,7 @@ final class DirectionScreensUITests: XCTestCase {
         let lead = chat("Persona 产品")
         XCTAssertTrue(lead.waitForExistence(timeout: 10))
         lead.press(forDuration: 1.2)
-        let unpin = app.buttons.matching(NSPredicate(format: "label IN %@", ["Unpin", "取消常驻", "常駐をやめる"])).firstMatch
+        let unpin = app.buttons.matching(NSPredicate(format: "label IN %@", ["End Direction…", "结束方向…", "方向を終了…"])).firstMatch
         XCTAssertTrue(unpin.waitForExistence(timeout: 5), "no Unpin:\n\(app.debugDescription)")
         // A lead conversation files nowhere (`offers` with the model's leaders): its open menu has no Move To….
         XCTAssertFalse(app.buttons["move-to"].exists, "Move To… on a lead conversation")
@@ -683,8 +688,8 @@ final class DirectionScreensUITests: XCTestCase {
             // A launch is a new hello, which forgets the missing routes: one Move To… learns them again (main has none).
             more.tap()
             app.openAgentMenuMore() // Move To… is More's (#13396)
-            if moveTo.waitForExistence(timeout: 3) {
-                moveTo.tap()
+            if agentMoveTo.waitForExistence(timeout: 3) {
+                agentMoveTo.tap()
                 if app.buttons["增长"].firstMatch.waitForExistence(timeout: 5) { app.buttons["增长"].firstMatch.tap() }
                 sleep(8)
             } else {
@@ -694,7 +699,7 @@ final class DirectionScreensUITests: XCTestCase {
         more.tap()
         sleep(1)
         app.openAgentMenuMore() // Copy Directory is More's (#13396)
-        XCTAssertTrue(app.buttons[word("Copy Directory", "拷贝目录", "ディレクトリをコピー")].firstMatch.waitForExistence(timeout: 5),
+        XCTAssertTrue(app.buttons[word("Copy Path", "拷贝目录", "パスをコピー")].firstMatch.waitForExistence(timeout: 5),
                       "the Agent's menu did not open:\n\(app.debugDescription)")
         shot("off-agent-menu-\(off)")
     }

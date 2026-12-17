@@ -90,6 +90,11 @@ func (r *replyAudio) speed() (float64, bool) {
 // logLine formats the reply's upstream audio pacing for the call log (empty when the reply had no audio).
 // Numbers and voice id only, never speech text.
 func (r *replyAudio) logLine(voice string, cut bool) string {
+	return r.logLineFor("upstream audio", voice, cut)
+}
+
+// logLineFor formats the reply's audio pacing with source ("upstream audio" or "tts audio") for the call log.
+func (r *replyAudio) logLineFor(source, voice string, cut bool) string {
 	if r.chunks == 0 {
 		return ""
 	}
@@ -125,8 +130,8 @@ func (r *replyAudio) logLine(voice string, cut bool) string {
 	if cut {
 		outcome = "cut off"
 	}
-	return fmt.Sprintf("upstream audio (voice %q, %d Hz): %dms in %dms (%s), %s%s%s, %s",
-		firstNonEmpty(voice, "default"), r.rate, durMS(audioDur), durMS(span), pace, chunksPart, gapPart, ttfaPart, outcome)
+	return fmt.Sprintf("%s (voice %q, %d Hz): %dms in %dms (%s), %s%s%s, %s",
+		source, firstNonEmpty(voice, "default"), r.rate, durMS(audioDur), durMS(span), pace, chunksPart, gapPart, ttfaPart, outcome)
 }
 
 func pcmDuration(n, rate int) time.Duration {
@@ -169,16 +174,50 @@ func (c *conversation) closeReply(cut bool) {
 		return
 	}
 	c.replyOpen = false
+	if !cut {
+		c.noteReadbackReplyEndLocked(time.Now())
+	}
 	if c.version >= 2 && !c.dictation {
 		c.sendApp(map[string]any{"type": "reply", "state": replyEnd})
 	}
 }
 
-// finishReplyAudio logs and resets the current reply's upstream audio metrics when any audio arrived (mu held).
+// finishReplyAudio logs and resets the current reply's audio metrics when any audio arrived (mu held).
 func (c *conversation) finishReplyAudio(cut bool) {
-	line := c.replyAudio.logLine(c.voice, cut)
+	source := "upstream audio"
+	if c.tts != nil {
+		source = "tts audio"
+	}
+	if c.av != nil && c.av.relaying {
+		source, c.av.relaying = "avatar audio", false
+	}
+	line := c.replyAudio.logLineFor(source, c.voice, cut)
 	c.replyAudio = replyAudio{}
 	if line != "" {
 		c.logf("%s", line)
 	}
+}
+
+// speakOut counts n bytes of the model's speech (PCM16 at c.outRate, or what a relayed Opus packet of the avatar's plays
+// as) going to the app at now (mu held): the reply's audio for the log, the model acting (it answers what it owed), when
+// the app plays it to (the insertion gate's playEnd, the echo tail), and the user's open line closing. Every source of
+// the model's speech counts here, as it is sent to the app: the upstream's audio, the TTS bridge's, and the avatar's
+// (avatar_stage.go). starts: with TTS, this piece starts the speech again for the barge-in rule's settle window
+// (ttsRunAt, gate.go "Barging in"). PCM goes faster than real time, so the app starting again is it having had nothing
+// left to play (callers pass !now.Before(c.pace.playEnd)); the avatar's audio comes at real time, so only a reply's
+// first relayed packet starts it.
+func (c *conversation) speakOut(now time.Time, n int, starts bool) {
+	c.speakOutFor(now, n, starts, false)
+}
+
+func (c *conversation) speakOutFor(now time.Time, n int, starts, holding bool) {
+	c.replyAudio.add(now, n, c.outRate)
+	c.logMeetingLatencyLocked(now, holding)
+	c.modelActed(now) // before its caption of the user's line closes, if that is still open: this answers it
+	if c.tts != nil && starts {
+		c.ttsRunAt = now // the app had nothing of it left to play: it starts again, and so does its echo (cutIn)
+	}
+	c.pace.played(now, n, c.outRate)
+	c.listenSpokeLocked(now) // the reply has begun: a listener's motion from now on is late (avatar_listen.go)
+	c.closeUser()
 }

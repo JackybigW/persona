@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-// What a to-do waits on from the user (#2056, TodoAsk.tsx): the to-do's row, its page and the main chat's task card show
-// the ask the hub put on it (GET /todos `ask`), and one tap answers it with the round it was made for.
+// Task panels and verification reports show the hub's ask and answer the round it was made for.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,11 +29,11 @@ vi.mock("../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../ui/at
 const feed = await import("../lib/feed");
 const store = await import("../lib/store");
 const { TodoAskLine, TodoAskPanel } = await import("./TodoAsk");
-const { TodosView } = await import("./Todos");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const ASKED = "2026-11-09T06:30:00.123456789Z";
+const resendAction = expect.objectContaining({ label: expect.any(String), run: expect.any(Function) });
 const now = new Date().toISOString();
 const decide: TodoAsk = { outcome: "decide", verdict: "🤔 需要你决定：两个方案各有取舍", recommend: "先发预发环境", asked_at: ASKED };
 const todo = (o: Partial<Todo> = {}): Todo => ({ id: "t1", title: "上线新登录页", created_at: now, updated_at: now, origin: "conv1", ask: decide, ...o });
@@ -66,9 +65,18 @@ afterEach(() => {
 const flush = () => act(async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 });
-const drawList = async (todos: Todo[], selectedId?: string) => {
+const waitForAccept = (check: () => void) => vi.waitFor(async () => {
+  await flush();
+  check();
+});
+function AskLines() {
+  const todos = store.useStore((state) => state.todos);
+  return todos.map((item) => <TodoAskLine key={item.id} todo={item} />);
+}
+
+const drawAskLines = async (todos: Todo[]) => {
   seed({ todos, todosLoaded: true, sessions: {}, interactions: [] });
-  act(() => root.render(<TodosView selectedId={selectedId} />));
+  act(() => root.render(<AskLines />));
   await flush();
 };
 const askRow = () => host.querySelector<HTMLElement>("[data-testid=todo-ask]");
@@ -108,36 +116,49 @@ describe("an ask, as the hub sends it", () => {
   });
 });
 
-describe("a to-do's row", () => {
+describe("the task panel's ask line", () => {
   it("says what it waits on and the recommendation, with OK", async () => {
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     const row = askRow()!;
     expect(row.dataset.ask).toBe("decide");
     expect(row.textContent).toContain("需要你决定：两个方案各有取舍");
     expect(row.textContent).toContain("推荐：先发预发环境");
-    expect(askButton()!.textContent).toBe("就这样");
+    expect(askButton()!.textContent).toBe("采纳");
     expect(askButton()!.getAttribute("aria-label")).toContain("上线新登录页");
   });
 
   it("OK takes it with its round, without opening the to-do", async () => {
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     act(() => askButton()!.click());
-    await flush();
+    await waitForAccept(() => {
+      expect(toast).toHaveBeenCalledWith("已采用推荐方案", "ok");
+      expect(askRow()).toBeNull();
+    });
     expect(accepts()).toEqual([["/todos/t1/accept", { method: "POST", json: { asked_at: ASKED } }]]);
-    expect(host.querySelector("[data-testid=todo-ask-panel]")).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
     expect(api.mock.calls.some(([path]) => path === "/todos")).toBe(true); // read again: the ask is gone
-    expect(askRow()).toBeNull();
-    expect(toast).toHaveBeenCalledWith("已按推荐来", "ok");
+  });
+
+  it("a blocked round says the answer it kept, and Send again sends that answer (#25490, #25534)", async () => {
+    const blocked = todo({ ask: { ...decide, delivery: "blocked", chosen: "直接全量" } });
+    listed = [blocked];
+    await drawAskLines([blocked]);
+    const row = askRow()!;
+    expect(row.querySelector("[data-ask-kept]")?.textContent).toBe("已记下「直接全量」，没送到");
+    expect(row.textContent).not.toContain("推荐：");
+    expect(askButton()!.textContent).toBe("重新发送");
+    act(() => askButton()!.click());
+    await waitForAccept(() => expect(accepts()).toHaveLength(1));
+    expect(accepts()[0]).toEqual(["/todos/t1/accept", expect.objectContaining({ method: "POST", json: { asked_at: ASKED, option: "直接全量" } })]);
   });
 
   it("settles a recorded decision whose Agent is unavailable", async () => {
     listed = [todo()]; // keep the settled row visible after refresh
     api.mockImplementation(async (path: string) => path.endsWith("/accept") ? { ok: true, delivered: "none" } : path === "/todos" ? { todos: listed } : {});
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     act(() => askButton()!.click());
-    await flush();
-    expect(host.querySelector("[data-ask-done=recorded]")?.textContent).toBe("已记下，Agent 已停，督办会接手");
-    expect(toast).toHaveBeenCalledWith("已记下，Agent 已停，督办会接手", "ok");
+    await waitForAccept(() => expect(host.querySelector("[data-ask-done=recorded]")?.textContent).toBe("已记录。没能送到 Agent，将由督办接手转交"));
+    expect(toast).toHaveBeenCalledWith("已记录。没能送到 Agent，将由督办接手转交", "ok");
   });
 
   it("an earlier round already answered says so and reads the to-dos again", async () => {
@@ -146,10 +167,9 @@ describe("a to-do's row", () => {
       if (path.endsWith("/accept")) throw new ApiError(409, "already handled", {});
       return path === "/todos" ? { todos: listed } : {};
     });
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     act(() => askButton()!.click());
-    await flush();
-    expect(host.querySelector("[data-ask-done=handled]")?.textContent).toBe("已经处理过了");
+    await waitForAccept(() => expect(host.querySelector("[data-ask-done=handled]")?.textContent).toBe("已处理过"));
     expect(api.mock.calls.some(([path]) => path === "/todos")).toBe(true);
   });
 
@@ -158,11 +178,57 @@ describe("a to-do's row", () => {
       if (path.endsWith("/accept")) throw new ApiError(502, "推荐的方案没送到 Agent：电脑离线", {});
       return {};
     });
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     act(() => askButton()!.click());
-    await flush();
+    await waitForAccept(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("推荐的方案没送到 Agent：电脑离线"), "error", resendAction));
     expect(askButton()!.disabled).toBe(false);
-    expect(toast).toHaveBeenCalledWith(expect.stringContaining("推荐的方案没送到 Agent：电脑离线"), "error");
+  });
+
+  // A restarting hub's empty 502/503 or a dropped connection is no answer (#17431): the same round is tried again a
+  // couple of times (the hub takes a round once), and only then does the owner see why, with OK and Resend still there.
+  it("tries an accept again through an empty gateway answer, and takes it", async () => {
+    let tries = 0;
+    api.mockImplementation(async (path: string) => {
+      if (!path.endsWith("/accept")) return path === "/todos" ? { todos: [] } : {};
+      if (++tries < 3) throw new ApiError(502, "HTTP 502", { error: "" }, false);
+      return { ok: true };
+    });
+    await drawAskLines([todo()]);
+    act(() => askButton()!.click());
+    await waitForAccept(() => expect(toast).toHaveBeenCalledWith("已采用推荐方案", "ok"));
+    expect(accepts()).toHaveLength(3);
+    expect(accepts().every(([, init]) => (init as { json: { asked_at: string } }).json.asked_at === ASKED)).toBe(true);
+  });
+
+  it("keeps the choice after the tries run out, says why, and Resend sends that round once more", async () => {
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/accept")) throw new ApiError(503, "HTTP 503", { error: "" }, false);
+      return {};
+    });
+    await drawAskLines([todo()]);
+    act(() => askButton()!.click());
+    await waitForAccept(() => expect(toast).toHaveBeenCalled());
+    expect(accepts()).toHaveLength(3);
+    expect(askButton()!.disabled).toBe(false);
+    const [text, tone, action] = toast.mock.calls.at(-1)! as [string, string, { label: string; run: () => void }];
+    expect(text).toContain(t("lib-api.hub_unavailable", { detail: "HTTP 503" }));
+    expect(tone).toBe("error");
+    expect(action.label).toBe(t("todos.ask_resend"));
+    api.mockImplementation(async (path: string) => path.endsWith("/accept") ? { ok: true } : path === "/todos" ? { todos: [] } : {});
+    act(() => { action.run(); action.run(); });
+    await waitForAccept(() => expect(toast).toHaveBeenCalledWith("已采用推荐方案", "ok"));
+    expect(accepts()).toHaveLength(4);
+  });
+
+  it("never tries again an accept the hub refused with its own reason", async () => {
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/accept")) throw new ApiError(502, "回答没发出去：电脑离线", { code: "accept_not_taken", error: "回答没发出去：电脑离线", delivered: "none" });
+      return {};
+    });
+    await drawAskLines([todo()]);
+    act(() => askButton()!.click());
+    await waitForAccept(() => expect(toast).toHaveBeenCalledWith(t("todos.ask_failed", { error: "回答没发出去：电脑离线" }), "error", resendAction));
+    expect(accepts()).toHaveLength(1);
   });
 
   it("a newer round offers OK again after the last one was handled", async () => {
@@ -170,19 +236,18 @@ describe("a to-do's row", () => {
       if (path.endsWith("/accept")) throw new ApiError(409, "already handled", {});
       return path === "/todos" ? { todos: [todo()] } : {};
     });
-    await drawList([todo()]);
+    await drawAskLines([todo()]);
     act(() => askButton()!.click());
-    await flush();
-    expect(askButton()).toBeNull();
+    await waitForAccept(() => expect(askButton()).toBeNull());
     seed({ todos: [todo({ ask: { ...decide, asked_at: "2026-11-09T09:00:00Z", recommend: "直接上线" } })] });
-    act(() => root.render(<TodosView />));
+    act(() => root.render(<AskLines />));
     await flush();
-    expect(askButton()?.textContent).toBe("就这样");
+    expect(askButton()?.textContent).toBe("采纳");
     expect(askRow()!.textContent).toContain("推荐：直接上线");
   });
 
   it("a decision with nothing recommended has no button; a conclusion has Got it, a deployed to-do Accept", async () => {
-    await drawList([
+    await drawAskLines([
       // distinct titles: to-dos with the same title share one row (#3156)
       todo({ ask: { ...decide, recommend: undefined } }),
       todo({ id: "t2", title: "接入开放接口", ask: { outcome: "cannot", verdict: "❌ 做不了：接口不开放", asked_at: ASKED } }),
@@ -197,19 +262,18 @@ describe("a to-do's row", () => {
   it("renders merged-not-deployed verification copy with Pass action intact when outcome is empty", async () => {
     const mergedAsk: TodoAsk = { verdict: "✅ 做完了：已合未部署，按下面验收", asked_at: ASKED };
     expect(askTake(mergedAsk)).toBe("accept");
-    await drawList([todo({ ask: mergedAsk })]);
+    await drawAskLines([todo({ ask: mergedAsk })]);
     const row = askRow()!;
     expect(row.dataset.ask).toBe("deployed");
     expect(row.textContent).toContain("✅ 做完了：已合未部署，按下面验收");
     expect(row.textContent).not.toContain("已部署，按下面验收");
     expect(askButton()!.textContent).toBe("通过");
     act(() => askButton()!.click());
-    await flush();
-    expect(accepts()).toEqual([["/todos/t1/accept", { method: "POST", json: { asked_at: ASKED } }]]);
+    await waitForAccept(() => expect(accepts()).toEqual([["/todos/t1/accept", { method: "POST", json: { asked_at: ASKED } }]]));
   });
 });
 
-describe("a to-do's page", () => {
+describe("the ask panel on a verification report", () => {
   it("follows up in the origin composer with a removable task quote and the draft intact", async () => {
     const origin = "direction";
     const key = "assistant-computer/direction";
@@ -258,43 +322,47 @@ describe("a to-do's page", () => {
     }
   });
 
-  it("lists parked work outside Done and counts it under the badge's name", async () => {
-    await drawList([todo({
-      seen_at: new Date(Date.now() + 1000).toISOString(),
-      ask: { outcome: "done", verdict: "The previous turn ended.", asked_at: now },
-      supervision: {
-        supervisor: "conv1", state: "parked",
-        parked: { reason: "Waiting on another team", waiting_on: "someone_else", until: new Date(Date.now() + 86400_000).toISOString(), count: 1 },
-      },
-    })]);
-    expect(host.querySelector('[data-section="parked"]')?.textContent).toContain("上线新登录页");
-    expect(host.querySelector('[data-section="done"]')?.textContent ?? "").not.toContain("上线新登录页");
-    expect(host.querySelector("header")?.textContent).toContain("已搁置 1");
-    expect(host.querySelector("header")?.textContent).toContain("暂无进展 0");
-  });
-
-  it("shows the ask in full with its button and the conversation to answer it in", async () => {
-    await drawList([todo()], "t1");
+  it("submits an inline custom answer with immediate feedback and no navigation", async () => {
+    await act(async () => root.render(<TodoAskPanel todo={todo()} />));
+    await vi.dynamicImportSettled();
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
     expect(panel.textContent).toContain("需要你"); // the state name (lib/state-labels.ts)
     expect(panel.textContent).toContain("推荐：先发预发环境");
     const buttons = [...panel.querySelectorAll("button")].map((b) => b.textContent);
-    expect(buttons).toEqual(["按推荐来", "去对话里回答"]);
-    act(() => [...panel.querySelectorAll("button")][1].click());
-    expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "conv1" });
-    expect(getFeedState().routes.conv1).toEqual({ todoId: "t1", askedAt: ASKED });
-    setRoute("conv1", null);
+    expect(buttons).toEqual(["采用推荐", t("assistant-decisionrow.reply_send")]);
+    expect(buttons).not.toContain(t("assistant-decisionrow.another"));
+    let finish!: (value: object) => void;
+    const route = new Promise<object>((resolve) => { finish = resolve; });
+    listed = [todo()];
+    api.mockImplementation(async (path: string) => path.endsWith("/route") ? route : path === "/todos" ? { todos: listed } : {});
+    const field = panel.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(field.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "先发给测试组。");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => panel.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    expect(panel.querySelector("[role=status]")?.textContent).toBe(t("assistant-decisionrow.reply_sending"));
+    expect(panel.querySelector<HTMLButtonElement>("button")!.disabled).toBe(true);
+    expect(api).toHaveBeenCalledWith("/assistant/conversations/conv1/route", expect.objectContaining({
+      method: "POST", json: { todo_id: "t1", asked_at: ASKED, text: "先发给测试组。" },
+    }));
+    await act(async () => finish({}));
+    expect(panel.querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
+    expect(panel.querySelectorAll("button")).toHaveLength(0);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(getFeedState().routes.conv1).toBeUndefined();
   });
 
-  it("a decision with nothing recommended says where to answer it", async () => {
-    await drawList([todo({ ask: { ...decide, recommend: undefined } })], "t1");
+  it("a decision with nothing recommended still offers a visible inline answer input", async () => {
+    await act(async () => root.render(<TodoAskPanel todo={todo({ ask: { ...decide, recommend: undefined } })} />));
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
-    expect(panel.textContent).toContain("没有推荐方案");
-    expect([...panel.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["去对话里回答"]);
+    expect(panel.querySelector("[data-decision-reply] textarea")).not.toBeNull();
+    expect([...panel.querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("assistant-decisionrow.reply_send")]);
   });
 
   it("shows nothing while the to-do waits on nothing", async () => {
-    await drawList([todo({ ask: undefined })], "t1");
+    await act(async () => root.render(<TodoAskPanel todo={todo({ ask: undefined })} />));
     expect(host.querySelector("[data-testid=todo-ask-panel]")).toBeNull();
   });
 });
@@ -324,10 +392,10 @@ describe("controlled to-do ask callbacks", () => {
     await flush();
     expect(onAccept).toHaveBeenCalledWith("t1", ASKED);
     expect(onRefresh).toHaveBeenCalledTimes(1);
-    expect(onNotice).toHaveBeenCalledWith("已经处理过了", "ok");
+    expect(onNotice).toHaveBeenCalledWith("已处理过", "ok");
     expect(host.querySelector("[data-ask-done=handled]")).not.toBeNull();
 
-    const conversation = [...panel.querySelectorAll("button")].find((button) => button.textContent === "去对话里回答")!;
+    const conversation = [...panel.querySelectorAll("button")].find((button) => button.textContent === "前往对话回答")!;
     act(() => conversation.click());
     expect(onOpenConversation).toHaveBeenCalledWith(item, decide);
     expect(accept).not.toHaveBeenCalled();
@@ -349,7 +417,7 @@ describe("controlled to-do ask callbacks", () => {
     act(() => askButton()!.click());
     await flush();
     expect(onAccept).toHaveBeenCalledWith("t1", ASKED);
-    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("panel offline"), "error");
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("panel offline"), "error", resendAction);
     expect(onRefresh).not.toHaveBeenCalled();
     expect(askButton()!.disabled).toBe(false);
     expect(accept).not.toHaveBeenCalled();
@@ -370,7 +438,7 @@ describe("controlled to-do ask callbacks", () => {
     await flush();
     expect(onAccept).toHaveBeenCalledWith("t1", ASKED);
     expect(onRefresh).toHaveBeenCalledTimes(1);
-    expect(onNotice).toHaveBeenCalledWith("已按推荐来", "ok");
+    expect(onNotice).toHaveBeenCalledWith("已采用推荐方案", "ok");
     expect(host.querySelector("[data-ask-done=taken]")).not.toBeNull();
     expect(accept).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
@@ -389,7 +457,7 @@ describe("controlled to-do ask callbacks", () => {
     expect(accept).toHaveBeenCalledWith("t1", ASKED);
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(refresh).not.toHaveBeenCalled();
-    expect(toast).toHaveBeenCalledWith("已按推荐来", "ok");
+    expect(toast).toHaveBeenCalledWith("已采用推荐方案", "ok");
     expect(host.querySelector("[data-ask-done=taken]")).not.toBeNull();
   });
 
@@ -400,7 +468,7 @@ describe("controlled to-do ask callbacks", () => {
     await flush();
     act(() => askButton()!.click());
     await flush();
-    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("synchronous offline"), "error");
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("synchronous offline"), "error", resendAction);
     expect(askButton()!.disabled).toBe(false);
     expect(toast).not.toHaveBeenCalled();
   });
@@ -413,7 +481,7 @@ describe("controlled to-do ask callbacks", () => {
     await flush();
     act(() => askButton()!.click());
     await flush();
-    expect(onNotice).toHaveBeenNthCalledWith(1, "已按推荐来", "ok");
+    expect(onNotice).toHaveBeenNthCalledWith(1, "已采用推荐方案", "ok");
     expect(onNotice).toHaveBeenNthCalledWith(2, expect.stringContaining("refresh offline"), "error");
     expect(host.querySelector("[data-ask-done=taken]")).not.toBeNull();
     expect(askButton()).toBeNull();
@@ -422,7 +490,7 @@ describe("controlled to-do ask callbacks", () => {
 });
 
 describe("default to-do ask compatibility", () => {
-  it("falls back to acceptBrief, setRoute, navigate, refreshTodos, and toast without callbacks", async () => {
+  it("falls back to acceptBrief, refreshTodos, and toast for the recommendation", async () => {
     const accept = vi.spyOn(feed, "acceptBrief").mockResolvedValue("handled");
     const route = vi.spyOn(feed, "setRoute").mockImplementation(() => {});
     const refresh = vi.spyOn(store, "refreshTodos").mockResolvedValue();
@@ -433,11 +501,20 @@ describe("default to-do ask compatibility", () => {
     await flush();
     expect(accept).toHaveBeenCalledWith("t1", ASKED);
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(toast).toHaveBeenCalledWith("已经处理过了", "ok");
+    expect(toast).toHaveBeenCalledWith("已处理过", "ok");
 
-    const conversation = [...panel.querySelectorAll("button")].find((button) => button.textContent === "去对话里回答")!;
-    act(() => conversation.click());
-    expect(route).toHaveBeenCalledWith("conv1", "t1", ASKED);
-    expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "conv1" });
+    expect(route).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
   });
+});
+
+it.each([undefined, "done", "decide"] as const)("shows every evidence link in the legacy panel for %s (#22595)", (outcome) => {
+  const ask = { outcome, verdict: "Ready to review", asked_at: ASKED, links: [
+    { label: "Preview", url: "https://example.com/preview" },
+    { label: "Report", url: "https://example.com/report" },
+  ] };
+  act(() => root.render(<TodoAskPanel todo={todo({ ask })} />));
+  expect([...host.querySelectorAll<HTMLAnchorElement>("a[data-decision-link]")].map(a => a.href)).toEqual([
+    "https://example.com/preview", "https://example.com/report",
+  ]);
 });

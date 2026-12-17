@@ -52,7 +52,7 @@ struct SettingsNavigationTests {
 
     @Test func onlyAssistantPagesAreBlockedByTheCurrentAssistantsOfflineState() throws {
         let model = try model()
-        for page in [SettingsPage.models, .agents, .assistant, .claude, .codex, .agy, .connectors, .plugins, .channels, .triage, .computers] {
+        for page in [SettingsPage.models, .agents, .labs, .claude, .codex, .agy, .integrations, .connectors, .plugins, .channels, .triage, .computers] {
             #expect(page.belongsToCurrentAssistant(in: model))
         }
         for page in [SettingsPage.appearance, .language, .notifications, .health, .phoneData, .about, .persona, .pairing, .managers, .hub] {
@@ -72,6 +72,15 @@ struct SettingsNavigationTests {
         #expect(SettingsPage.triage != .agents)
         #expect(SettingsPage.devices != .pairing)
         #expect(SettingsPage.sentPath == NavigationPath([SettingsPage.connectors, .sent]))
+    }
+
+    @Test func assistantOverviewCanOpenBeforeAndAfterLoadingSettings() throws {
+        let model = try model()
+        #expect(!SettingsPage.assistant.belongsToCurrentAssistant(in: model))
+        let state = APIClient.AssistantState(machineID: "node", launcher: "claude", cwd: "/work", conversations: [])
+        model.assistantSettingsSaved(state)
+        #expect(!SettingsPage.assistant.belongsToCurrentAssistant(in: model))
+        #expect(SettingsPage.assistantProfile(.memory).belongsToCurrentAssistant(in: model))
     }
 
     @Test func agySettingsKindReadsAndWritesAgyEndpoint() async throws {
@@ -95,5 +104,46 @@ struct SettingsNavigationTests {
         DemoHub.install()
         DemoHub.shared.reset()
         #expect(try await APIClient(config: .demo).agySettings(machine: "macbook").isEmpty)
+    }
+
+    @Test func assistantProfileDebugRouteMapsSubpagesAtomically() {
+        for (debugPage, expected) in [
+            ("routines", AssistantProfileRoute.routines),
+            ("routine", .routines),
+            ("newRoutine", .routines),
+            ("followups", .routines),
+            ("followup", .routines),
+            ("intervalTask", .routines),
+            ("cronTask", .routines),
+            ("bypassTask", .routines),
+            ("runs", .runs),
+            ("taskTrust", .taskTrust),
+            ("standing", .standing),
+            ("agentFollowUp", .agentFollowUp),
+            ("memory", .memory),
+            ("memoryFile", .memory),
+            ("memoryEdit", .memory),
+            ("places", .places),
+            ("place", .places),
+            ("newPlace", .places),
+            ("prompts", .prompts),
+            ("prompt", .prompts),
+            ("newPrompt", .prompts),
+            ("preferences", .preferences),
+            ("replySpeech", .replySpeech),
+            ("ownerApproval", .ownerApproval),
+            ("skills", .skills),
+            ("notes", .notes),
+            ("aboutMe", .notes),
+        ] {
+            #expect(AssistantProfileRoute(debugPage: debugPage) == expected)
+        }
+        for topLevel in ["profile", "assistant", "avatars", "promptsEntry", "knowledge", "todos", "health", "space:work", "space-new"] {
+            #expect(AssistantProfileRoute(debugPage: topLevel) == nil)
+        }
+        var path = NavigationPath()
+        path.append(SettingsPage.assistant)
+        path.append(AssistantProfileRoute.memory)
+        #expect(path.count == 2)
     }
 }

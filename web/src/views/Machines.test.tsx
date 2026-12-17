@@ -3,7 +3,7 @@
 // machines shows the empty state, and one that cannot be reached at all says it cannot see them.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Machine, MachineMetrics } from "../lib/types";
 import { chooseManager, resetManagerChoice } from "../lib/manager-choice";
 import { currentRoster, resetRoster, setRoster } from "../lib/managers";
@@ -66,6 +66,8 @@ beforeEach(() => {
   posts = [];
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   vi.stubGlobal("fetch", vi.fn(hub));
+  // the load overview's chart measures its width (#29570)
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   history.replaceState(null, "", "/machines");
   host = document.createElement("div");
   document.body.append(host);
@@ -80,23 +82,40 @@ afterEach(() => {
 });
 
 describe("Machines", () => {
-  it("puts cards first, assistant resources last and fleet telemetry on the overview", async () => {
+  // The route cases open the computer page and its tool panels, lazy pages whose first load is a cold transform. Inside
+  // "opens every tool on B" that took 7 s or more on Windows, past the 5 s limit, and the timed-out case's act() calls
+  // then overlapped the next case's and left React's act scope open: every later case rendered nothing (#32679).
+  // Loading those chunks once here, with their own budget, keeps that out of the cases; each case still opens them
+  // through its links. Not loadPages(): it would load all 155 lazy pages this file's graph registers.
+  beforeAll(async () => {
+    await Promise.all([
+      import("./machines/MachineDetail"),
+      import("./machines/FileBrowserPanel"),
+      import("./machines/StoragePanel"),
+      import("./machines/ServicesPanel"),
+      import("./machines/NetworkPanel"),
+      import("./machines/ToolchainPanel"),
+      import("./machines/PortsProcessesPanel"),
+    ]);
+  }, 60_000);
+
+  it("puts cards first and assistant resources last under Computers, the usage summary above them in every view", async () => {
     fake.machines = ["a", "b"].map(id => ({ id, name: id, online: true }));
     metricsReplies["/api/v1/metrics"] = [{
       machine_id: "a", online: true, points: [], usage: { today: { in: 12 }, per_minute: 2, recent: [] },
     }];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    const views = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
-    const tokens = () => host.querySelector('[data-testid="machines-tokens"]');
+    const views = [...host.querySelectorAll<HTMLButtonElement>('#resources-computers [role="radiogroup"] [role="radio"]')];
+    const summary = () => host.querySelector("[data-resources-summary]");
     const hint = t("machines.refresh_interval", { seconds: 10 });
     expect(views[0]?.textContent).toBe(t("machines.view_cards"));
     expect(views.at(-1)?.textContent).toBe(t("resources.assistant_resources"));
-    expect(tokens()).not.toBeNull();
+    expect(summary()).not.toBeNull();
     expect(host.textContent).toContain(hint);
     for (const view of views.slice(1)) {
       await act(async () => view.click());
-      expect(Boolean(tokens())).toBe(view.textContent === t("machines.view_capabilities"));
+      expect(summary()).not.toBeNull();
       expect(host.textContent).not.toContain(hint);
     }
     await flush();
@@ -260,15 +279,15 @@ describe("Machines", () => {
     expect(host.textContent).toContain("电脑 A");
     await act(async () => { vi.advanceTimersByTime(10_000); });
     await flush();
-    expect(alert()?.textContent).toContain("显示的是上次的数据");
+    expect(alert()?.textContent).toContain("当前显示上次的数据");
     expect(host.textContent).toContain("电脑 A");
-    expect(host.textContent).not.toContain("还没有电脑");
+    expect(host.textContent).not.toContain("尚未添加电脑");
   });
 
   it("shows the empty state when the hub has no machines", async () => {
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.textContent).toContain("还没有电脑");
+    expect(host.textContent).toContain("尚未添加电脑");
     expect(alert()).toBeNull();
   });
 
@@ -283,7 +302,7 @@ describe("Machines", () => {
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
     fullRow(alert());
-    const empty = [...host.querySelectorAll("div")].find((d) => d.parentElement?.className.includes("2xl:grid-cols-3") && d.textContent?.includes("看不到"));
+    const empty = [...host.querySelectorAll("div")].find((d) => d.parentElement?.className.includes("2xl:grid-cols-3") && d.textContent?.includes("无法查看"));
     fullRow(empty);
     expect(host.innerHTML).not.toMatch(/(?<![\w:-])md:col-span-2/);
   });
@@ -299,7 +318,7 @@ describe("Machines", () => {
 
   // #3578: on a phone the card's "Details" link alone was a 48 × 17 target; a tap anywhere on the card opens the machine.
   const click = (el: Element) => act(() => void el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
-  const card = () => host.querySelector("section")!;
+  const card = () => host.querySelector("[data-machine-card]")!;
 
   it("opens the machine from a tap on the card's blank space", async () => {
     fake.machines = [{ id: "mac", name: "电脑 A", online: true }];
@@ -403,9 +422,9 @@ describe("Machines", () => {
     replies = [503];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.textContent).toContain("现在看不到机器");
+    expect(host.textContent).toContain("当前无法查看机器");
     expect(alert()).not.toBeNull();
-    expect(alert()?.textContent).not.toContain("显示的是上次的数据");
+    expect(alert()?.textContent).not.toContain("当前显示上次的数据");
   });
 
   it("offers 添加电脑 in the empty state, and in the header only when the hub can add one (machines_add)", async () => {
@@ -419,7 +438,7 @@ describe("Machines", () => {
     act(() => root.render(<Machines onToggleSidebar={() => {}} key="new" />));
     await flush();
     expect(buttons("添加电脑")).toHaveLength(1); // the empty state's; the header has none while the page is empty
-    expect(host.textContent).toContain("添加一台，Persona 就能在上面替你干活");
+    expect(host.textContent).toContain("添加一台电脑后，Persona 就能在上面为你执行任务");
 
     fake.machines = [{ id: "mac", name: "电脑 A", online: true }];
     act(() => root.render(<Machines onToggleSidebar={() => {}} key="one" />));
@@ -432,11 +451,36 @@ describe("Machines", () => {
     fake.machines = [{ id: "home", name: "家里的服务器", online: true, trust: "pending", error: "等你在新版 App 或网页里确认这是你的电脑" }];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.textContent).toContain("有一台电脑想加入：家里的服务器，是你的吗？");
+    expect(host.textContent).toContain("一台电脑请求加入：家里的服务器，这是你的电脑吗？");
     expect(host.textContent).not.toContain("等你在新版 App"); // the hub's words for old apps
     await act(async () => buttons("是我的电脑")[0]!.click());
     await flush();
     expect(posts).toEqual(["/api/v1/machines/home/confirm"]);
+  });
+
+  // #18014 (HIG-058): Not mine ends the pairing at once, so it is quiet, set apart, and asks first in the app's dialog
+  it("asks before Not mine removes a pending computer: Cancel sends nothing, Remove sends it", async () => {
+    fake.features = ["machine_trust", "machines_add"];
+    fake.machines = [{ id: "home", name: "家里的服务器", online: true, trust: "pending" }];
+    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+    await flush();
+    const reject = buttons(t("machines.reject"))[0]!;
+    const mine = buttons(t("machines.confirm"))[0]!;
+    expect(reject.className).not.toBe(mine.className);
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    const inDialog = (label: string) => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+    await act(async () => reject.click());
+    await flush();
+    expect(dialog()?.textContent).toContain(t("machines.reject_title", { name: "家里的服务器" }));
+    expect(posts).toEqual([]);
+    await act(async () => inDialog(t("common.cancel")).click());
+    await flush();
+    expect(posts).toEqual([]);
+    await act(async () => buttons(t("machines.reject"))[0]!.click());
+    await flush();
+    await act(async () => inDialog(t("machines.remove")).click());
+    await flush();
+    expect(posts).toEqual(["/api/v1/machines/home/reject"]);
   });
 
   it("gives a pending computer that never connected a new link and no 重新连接", async () => {
@@ -444,9 +488,9 @@ describe("Machines", () => {
     fake.machines = [{ id: "home", name: "家里的服务器", online: false, kind: "link", trust: "pending", error_code: "never_connected", error: "等你确认" }];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.textContent).toContain("等这台电脑用配对链接连上来");
-    expect(buttons("重新出链接")).toHaveLength(1);
-    expect(buttons("删掉")).toHaveLength(1);
+    expect(host.textContent).toContain("等待这台电脑通过配对链接接入");
+    expect(buttons("重新生成链接")).toHaveLength(1);
+    expect(buttons("移除")).toHaveLength(1);
     expect(buttons("重新连接")).toHaveLength(0);
   });
 
@@ -454,7 +498,7 @@ describe("Machines", () => {
     fake.machines = [{ id: "mac", name: "电脑 A", online: false, kind: "link", error_code: "link_offline", error: "link closed: failed to get reader" }];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    expect(host.querySelector('[data-error-code="link_offline"]')?.textContent).toContain("Persona Link 没在运行");
+    expect(host.querySelector('[data-error-code="link_offline"]')?.textContent).toContain("Persona Link 未运行");
     expect(host.textContent).not.toContain("failed to get reader");
   });
 });
@@ -520,7 +564,7 @@ describe("Machines metrics across managers", () => {
     metricsReplies["/api/v1/metrics"] = 503;
     await act(async () => { vi.advanceTimersByTime(10_000); });
     await flush();
-    expect(alert()?.textContent).toContain("显示的是上次的数据");
+    expect(alert()?.textContent).toContain("当前显示上次的数据");
     expect(host.textContent).toContain("62%");
     await showManager("assistant");
     expect(host.textContent).toContain("23%");
@@ -610,31 +654,6 @@ describe("Machines in a hidden tab", () => {
   });
 });
 
-describe("Machines today's tokens", () => {
-  const usage = (machine_id: string, tokens: number): MachineMetrics => ({ machine_id, online: true, points: [], usage: { today: { in: tokens }, per_minute: 0, recent: [] } });
-  // the share legend's rows, each its name and count, and the bar's segments
-  const rows = () => [...host.querySelectorAll('[data-testid="machines-tokens"] .whitespace-nowrap')].map((r) => r.textContent);
-  const segments = () => host.querySelector('[data-testid="machines-tokens"] div[aria-hidden]')!.children.length;
-
-  it("keeps one row per computer when two share a name and the ranking changes", async () => {
-    fake.machines = [
-      { id: "a", name: "Mac", online: true },
-      { id: "b", name: "Linux", online: true },
-      { id: "c", name: "Mac", online: true },
-    ];
-    metricsReplies = { "/api/v1/metrics": [usage("a", 300), usage("b", 200), usage("c", 100)] };
-    act(() => root.render(<Machines onToggleSidebar={() => {}} />));
-    await flush();
-    expect(rows()).toEqual(["Mac300", "Linux200", "Mac100"]);
-
-    metricsReplies = { "/api/v1/metrics": [usage("a", 300), usage("b", 500), usage("c", 100)] };
-    await act(async () => { vi.advanceTimersByTime(10_000); });
-    await flush();
-    expect(rows()).toEqual(["Linux500", "Mac300", "Mac100"]);
-    expect(segments()).toBe(3);
-  });
-});
-
 describe("Machines battery and temperature", () => {
   it("renders battery and temperature only when reported and omits placeholders when absent", async () => {
     fake.machines = [
@@ -649,7 +668,7 @@ describe("Machines battery and temperature", () => {
     };
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    const cards = [...host.querySelectorAll("section")];
+    const cards = [...host.querySelectorAll("[data-machine-card]")];
     expect(cards.length).toBe(2);
     const laptopBattery = cards[0].querySelector('[data-testid="metric-battery"]');
     const laptopTemp = cards[0].querySelector('[data-testid="metric-temp"]');
@@ -680,7 +699,7 @@ describe("Machines co-located managers (#14964)", () => {
     ];
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
     await flush();
-    const cardOf = (name: string) => [...host.querySelectorAll("section")].find((s) => s.querySelector("h2")?.textContent === name)!;
+    const cardOf = (name: string) => [...host.querySelectorAll("[data-machine-card]")].find((s) => s.querySelector("h2")?.textContent === name)!;
 
     const workBadge = cardOf("Work Box").querySelector('[data-hosted-manager="m-1"]');
     expect(workBadge?.getAttribute("data-manager-state")).toBe("online");

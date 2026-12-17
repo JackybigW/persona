@@ -3,14 +3,6 @@ package proto
 
 import "github.com/nwverse/persona/server/internal/nodeproto"
 
-// Protocol is the app <-> hub protocol's major version: it goes up only for a change an older app cannot live with
-// (features cover everything finer). MinAppBuild is the oldest app build (CFBundleVersion) this hub works with; 0:
-// any. Both are in /api/v1/health and the WebSocket hello (docs/operations/hub-update.md "Compatibility").
-const (
-	Protocol    = 1
-	MinAppBuild = 0
-)
-
 // Features are what this hub supports beyond the first protocol, listed in the WebSocket hello and /health for
 // clients that need to know before they try (docs/protocol/protocol.md).
 var Features = []string{
@@ -91,6 +83,7 @@ var Features = []string{
 	"extension_widgets",        // widgets outside the app: GET /api/v1/extensions/-/widgets, POST …/{id}/-/widget/{ui}, PUT /api/v1/devices/{id}/widgets, extension_widget pushes (docs/extensions/extensions.md "System-level placements")
 	"extension_shortcuts",      // extensions' actions in Shortcuts and Siri: GET /api/v1/extensions/-/shortcuts, POST …/{id}/-/shortcut/{sid} (docs/extensions/extensions.md "System-level placements")
 	"extension_notify_actions", // notification buttons: POST /api/v1/notify actions / ui / state, aps.category and extension_notification (docs/extensions/extensions.md "System-level placements")
+	"text_lookup",              // a dictionary for a tapped word: GET /api/v1/text-lookup, POST …/lookup, POST and DELETE …/words, text_lookup_changed (docs/extensions/extensions.md "Looking up a word")
 	"desktops",                 // register_desktop, the desktops event, NotifyPrefs.mute_while_desktop ("Mute phone")
 	"desktops_link",            // ?features=desktops_link (or client_hello): the desktops event lists Persona Link desktops too (docs/protocol/protocol.md "desktops")
 	"sessions_delta",           // ?features=sessions_delta on the WebSocket: a snapshot, then sessions_delta (docs/protocol/protocol.md "Session deltas")
@@ -164,7 +157,7 @@ const (
 	CodeNotSignedIn = "not_signed_in"
 )
 
-// Codes of a failed connector.chats / connector.older (hub → node, modules/imessage/node.go): macOS does not let the
+// Codes of a failed connector.chats / connector.older (hub → node, extensions/imessage/node.go): macOS does not let the
 // node read the connector's data (Full Disk Access), or no conversation has that id.
 const (
 	CodeNoPermission = "no_permission"

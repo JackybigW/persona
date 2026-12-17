@@ -23,6 +23,12 @@ func agentTerminal(status string) bool {
 	return false
 }
 
+// SubagentEnded requires a matching launch. Missing scan data cannot prove that a child stopped.
+func (m *Meta) SubagentEnded(id, toolUseID string) bool {
+	key := m.taskCalls[id]
+	return key != "" && (toolUseID == "" || key == toolUseID) && agentTerminal(m.agentCalls[key].Status)
+}
+
 func (m *Meta) rememberAgentCall(call, title string) {
 	if call == "" {
 		return
@@ -110,7 +116,7 @@ func (m *Meta) agentPeer(mk func(int, string, string) proto.Item, origin, conten
 		status = "completed"
 		call.Status = status
 		m.agentCalls[id] = call
-		m.removeBackground(agent)
+		m.removeBackground(proto.BackgroundTaskID(agent))
 		m.handedBack(agent, "")
 	}
 	it.IsError = status == "failed"

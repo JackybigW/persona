@@ -30,6 +30,18 @@ INVALID = {
     "empty name": {"id": "briefing", "api": 1, "origin": "builtin", "mcp_tools": [""]},
     "bad need": {"id": "briefing", "api": 1, "origin": "builtin", "needs": ["Voice"]},
     "feature without module prefix": {"id": "briefing", "api": 1, "origin": "builtin", "feature": "briefing"},
+    "invalid default": {"id": "briefing", "api": 1, "origin": "builtin", "default": "sometimes"},
+    "boolean default": {"id": "briefing", "api": 1, "origin": "builtin", "default": False},
+}
+
+CATALOG_INVALID = {
+    "invalid category": {"categories": ["Custom/category"]},
+    "repeated category": {"categories": ["my-category", "my-category"]},
+    "invalid tier": {"tier": "standard"},
+    "target without id": {"host_target": {"kind": "service"}},
+    "invalid target kind": {"host_target": {"kind": "builtin_module", "id": "sample"}},
+    "extension claims target": {"origin": "extension", "host_target": {"kind": "extension", "id": "sample"}},
+    "non-boolean hot reload": {"hot_reload": "false"},
 }
 
 
@@ -52,11 +64,21 @@ class ModuleSchemaTest(unittest.TestCase):
                 manifest = json.loads((d / "module.json").read_text())
                 self.assertEqual(self.errors(manifest), [])
                 self.assertEqual(manifest["id"], d.name)
+                self.assertTrue(manifest["categories"], "built-in modules need a primary catalog category")
+                self.assertIn(manifest["tier"], ("featured", "advanced"))
 
     def test_invalid_manifests_are_refused(self):
         for name, value in INVALID.items():
             with self.subTest(case=name):
                 self.assertNotEqual(self.errors(value), [], f"{name} was accepted")
+
+    def test_catalog_metadata_is_additive_and_accepts_custom_slugs(self):
+        base = {"id": "sample", "api": 1, "origin": "builtin"}
+        self.assertEqual(self.errors(base), [])
+        self.assertEqual(self.errors({**base, "categories": ["my-category", "voice_media"]}), [])
+        for name, fields in CATALOG_INVALID.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(self.errors({**base, **fields}), [])
 
     def test_go_info_has_the_schema_fields(self):
         info = INFO.read_text()
@@ -65,6 +87,23 @@ class ModuleSchemaTest(unittest.TestCase):
         tags = set(re.findall(r'json:"([a-z0-9_]+)', body))
         fields = set(self.schema["$defs"]["Module"]["properties"]) - {"$schema"}
         self.assertEqual(tags, fields, "modapi.Info and schema/module.schema.json name different fields")
+
+    def test_default_off_manifests_match_opt_in_modules(self):
+        manifest_opt_in = set()
+        for d in sorted(MODULES.iterdir()):
+            if d.is_dir() and d.name != "all":
+                manifest = json.loads((d / "module.json").read_text())
+                if manifest.get("default") == "off":
+                    manifest_opt_in.add(manifest["id"])
+        info = INFO.read_text()
+        body = re.search(r"func OptInModules\(\) \[\]string \{\s*return \[\]string\{([^}]*)\}", info)
+        self.assertIsNotNone(body, "no OptInModules list in server/internal/modapi/modapi.go")
+        go_opt_in = set(re.findall(r'"([a-z0-9-]+)"', body.group(1)))
+        self.assertEqual(
+            manifest_opt_in,
+            go_opt_in,
+            'module.json "default": "off" ids and modapi.OptInModules() differ',
+        )
 
 
 if __name__ == "__main__":

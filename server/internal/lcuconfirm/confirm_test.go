@@ -2,6 +2,7 @@ package lcuconfirm
 
 import (
 	"encoding/json"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -227,6 +228,97 @@ func TestEnumAndFieldsAndUnknown(t *testing.T) {
 	}
 }
 
+func TestTypedFieldsAndUndefinedRequired(t *testing.T) {
+	typed := json.RawMessage(`{
+		"mode": "form",
+		"message": "Configure parameters",
+		"requestedSchema": {
+			"type": "object",
+			"properties": {
+				"ratio": {"type": "number", "title": "Ratio"},
+				"count": {"type": "integer", "title": "Count"},
+				"note": {"type": "string", "title": "Note"},
+				"enabled": {"type": "boolean", "title": "Enabled"}
+			},
+			"required": ["count", "enabled"]
+		}
+	}`)
+	for range 5 {
+		ix := Card(typed)
+		if ix.Kind != proto.IxPermission || len(ix.Fields) != 4 {
+			t.Fatalf("card: %+v", ix)
+		}
+		gotKeys := []string{ix.Fields[0].Key, ix.Fields[1].Key, ix.Fields[2].Key, ix.Fields[3].Key}
+		if strings.Join(gotKeys, ",") != "count,enabled,note,ratio" {
+			t.Fatalf("field order = %v, want [count enabled note ratio]", gotKeys)
+		}
+	}
+
+	got := Answer(typed, proto.Resolution{
+		Allow:  allow(false).Allow,
+		Values: map[string]string{"count": "42", "ratio": "3.5", "enabled": "true", "note": "ok"},
+	})
+	if action(t, got) != "accept" {
+		t.Fatalf("expected accept, got %+v", got)
+	}
+	content, _ := got["content"].(map[string]any)
+	if v, ok := content["count"].(int64); !ok || v != 42 {
+		t.Fatalf("count = %#v (%T), want int64(42)", content["count"], content["count"])
+	}
+	if v, ok := content["ratio"].(float64); !ok || v != 3.5 {
+		t.Fatalf("ratio = %#v (%T), want float64(3.5)", content["ratio"], content["ratio"])
+	}
+	if v, ok := content["enabled"].(bool); !ok || !v {
+		t.Fatalf("enabled = %#v (%T), want true", content["enabled"], content["enabled"])
+	}
+	if v, ok := content["note"].(string); !ok || v != "ok" {
+		t.Fatalf("note = %#v (%T), want \"ok\"", content["note"], content["note"])
+	}
+
+	optionalOmitted := Answer(typed, proto.Resolution{
+		Allow:  allow(false).Allow,
+		Values: map[string]string{"count": "0", "enabled": "FALSE"},
+	})
+	content, _ = optionalOmitted["content"].(map[string]any)
+	if action(t, optionalOmitted) != "accept" || content["count"] != int64(0) || content["enabled"] != false {
+		t.Fatalf("optional omitted = %+v", optionalOmitted)
+	}
+	if _, exists := content["ratio"]; exists {
+		t.Fatalf("omitted optional ratio should not be present: %+v", content)
+	}
+
+	for _, bad := range []map[string]string{
+		{"count": "abc", "enabled": "true"},
+		{"count": "1.5", "enabled": "true"},
+		{"count": "1", "ratio": "NaN", "enabled": "true"},
+		{"count": "1", "ratio": "Inf", "enabled": "true"},
+		{"count": "1", "enabled": "maybe"},
+	} {
+		res := Answer(typed, proto.Resolution{Allow: allow(false).Allow, Values: bad})
+		if action(t, res) != "cancel" {
+			t.Fatalf("bad values %v accepted: %+v", bad, res)
+		}
+	}
+
+	for _, badSchema := range []json.RawMessage{
+		json.RawMessage(`{"mode":"form","message":"Need secret","requestedSchema":{"type":"object","properties":{},"required":["token"]}}`),
+		json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["a","b"]}},"required":["choice","token"]}}`),
+		json.RawMessage(`{"mode":"form","message":"Fill fields","requestedSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title","token"]}}`),
+	} {
+		if Kind(badSchema) != KindOther {
+			t.Fatalf("schema %s classified as %q, want %q", badSchema, Kind(badSchema), KindOther)
+		}
+		res := Answer(badSchema, proto.Resolution{
+			Allow:   allow(false).Allow,
+			Answers: map[string]string{"Pick one": "a"},
+			Values:  map[string]string{"title": "hi"},
+		})
+		if action(t, res) != "cancel" {
+			t.Fatalf("schema with undefined required key accepted: %+v", res)
+		}
+	}
+}
+
 func TestStateAndStepsJS(t *testing.T) {
 	if !strings.Contains(StateJS("", ""), "cua.getState()") || strings.Contains(StateJS("", ""), "getApp") {
 		t.Fatal(StateJS("", ""))
@@ -251,4 +343,208 @@ func TestStateAndStepsJS(t *testing.T) {
 	if err != nil || !strings.Contains(bad, "unsupported step explode") {
 		t.Fatalf("%v %s", err, bad)
 	}
+}
+
+func TestStateAndStepsJSWorkWithoutTopLevelReturn(t *testing.T) {
+	stepsCode, err := StepsJS("Notes", json.RawMessage(`[{"click":{"app":"Calculator","role":"button","name":"7"}},{"press_key":{"key":"return"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"state_whole":         StateJS("", ""),
+		"state_whole_query":   StateJS("", "edge"),
+		"state_app":           StateJS("com.microsoft.edgemac", ""),
+		"state_app_query":     StateJS("com.microsoft.edgemac", "tab"),
+		"steps_multi_actions": stepsCode,
+	}
+	for name, js := range cases {
+		if !strings.HasPrefix(js, "await (async () => {\n") || !strings.HasSuffix(js, "})();\n") {
+			t.Fatalf("%s must wrap body in an immediately invoked async expression:\n%s", name, js)
+		}
+		for _, line := range strings.Split(js, "\n") {
+			if strings.HasPrefix(line, "return ") || line == "return;" {
+				t.Fatalf("%s emitted top-level return line %q:\n%s", name, line, js)
+			}
+		}
+	}
+	if !strings.Contains(cases["state_app"], "app.getAXState") {
+		t.Fatalf("StateJS(app) should fall back to app.getAXState when app.getState is absent:\n%s", cases["state_app"])
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	// Evaluate generated snippets in a top-level-await script evaluator (matching LCU's js tool, where top-level
+	// `return` throws `Illegal return statement` and the session persists across calls).
+	payload, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := `
+const vm = require("node:vm");
+const cases = JSON.parse(process.argv[1]);
+(async () => {
+  // Sanity check: top-level return fails with Illegal return statement in script/module scope.
+  let topReturnErr = "";
+  try {
+    new vm.Script("const s = 1;\nreturn s;\n");
+  } catch (e) {
+    topReturnErr = String(e && e.message || e);
+  }
+  if (!topReturnErr.includes("Illegal return statement")) {
+    throw new Error("expected Illegal return statement sanity check, got: " + topReturnErr);
+  }
+  const clicked = [];
+  const pressed = [];
+  const ctx = vm.createContext({
+    cua: {
+      async getState() { return "Window: Edge\nWindow: Notes"; },
+      async getApp(name) {
+        if (name === "com.microsoft.edgemac") {
+          return { async getAXState() { return "Tab: Home\nButton: Reload"; } };
+        }
+        return {
+          async click(a) { clicked.push([name, a]); },
+          async pressKey(k) { pressed.push([name, k]); },
+        };
+      },
+    },
+  });
+  // LCU supports top-level await via module/REPL-style evaluation (no function wrapper, so top-level return is illegal).
+  async function evalTopLevel(code) {
+    // Reject top-level return with vm.Script syntax check after replacing leading "await " for non-module script check,
+    // then run as a real script expression returning the promise from await (async () => ...)().
+    const expr = code.trim().replace(/^await\s+/, "");
+    const script = new vm.Script(expr);
+    return await script.runInContext(ctx);
+  }
+  // Run each snippet twice in the same persistent context to ensure no const/function redeclaration errors.
+  for (let round = 0; round < 2; round++) {
+    const whole = await evalTopLevel(cases.state_whole);
+    if (whole !== "Window: Edge\nWindow: Notes") throw new Error("state_whole=" + JSON.stringify(whole));
+    const wholeQ = await evalTopLevel(cases.state_whole_query);
+    if (wholeQ !== "Window: Edge") throw new Error("state_whole_query=" + JSON.stringify(wholeQ));
+    const appS = await evalTopLevel(cases.state_app);
+    if (appS !== "Tab: Home\nButton: Reload") throw new Error("state_app=" + JSON.stringify(appS));
+    const appQ = await evalTopLevel(cases.state_app_query);
+    if (appQ !== "Tab: Home") throw new Error("state_app_query=" + JSON.stringify(appQ));
+    const stepRes = await evalTopLevel(cases.steps_multi_actions);
+    if (!stepRes || stepRes.ok !== true) throw new Error("steps=" + JSON.stringify(stepRes));
+  }
+  if (clicked.length !== 2 || pressed.length !== 2) {
+    throw new Error("unexpected calls: clicked=" + JSON.stringify(clicked) + " pressed=" + JSON.stringify(pressed));
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+`
+	out, err := exec.Command(nodeBin, "-e", harness, string(payload)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node top-level evaluation failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestOriginURLChoiceAndStepsHardening(t *testing.T) {
+	t.Run("spoofed_or_malformed_origins_fail_closed", func(t *testing.T) {
+		for _, badOrigin := range []string{
+			"https://trusted.example.com@evil.example",
+			"https://user:pass@example.com",
+			"https://:443",
+			"https://example.com:0",
+			"https://example.com:70000",
+			"https://example.com:abc",
+			"https://example.com\u202e",
+		} {
+			body, _ := json.Marshal(map[string]any{
+				"mode":            "form",
+				"message":         "Open this site?",
+				"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+				"_meta":           map[string]any{"tool_name": "access_browser_origin", "origin": badOrigin},
+			})
+			if Kind(body) != KindOther {
+				t.Fatalf("bad origin %q classified as %q, want %q", badOrigin, Kind(body), KindOther)
+			}
+			if got := Answer(body, allow(true)); action(t, got) != "cancel" {
+				t.Fatalf("bad origin %q accepted: %+v", badOrigin, got)
+			}
+		}
+		validPort := json.RawMessage(`{"mode":"form","message":"Open this site?","requestedSchema":{"type":"object","properties":{}},"_meta":{"tool_name":"access_browser_origin","origin":"https://example.com:8443"}}`)
+		if Kind(validPort) != KindOrigin || action(t, Answer(validPort, allow(false))) != "accept" {
+			t.Fatalf("valid origin with port rejected: kind=%s", Kind(validPort))
+		}
+	})
+
+	t.Run("invalid_url_elicitations_fail_closed", func(t *testing.T) {
+		for _, badURL := range []string{
+			"",
+			"   ",
+			"javascript:alert(1)",
+			"file:///etc/passwd",
+			"https://",
+			"https://example.com/path with spaces",
+			"https://example.com/\u202econfirm",
+		} {
+			body, _ := json.Marshal(map[string]any{
+				"mode":    "url",
+				"message": "Confirm in the browser",
+				"url":     badURL,
+			})
+			if Kind(body) != KindOther {
+				t.Fatalf("bad url %q classified as %q, want %q", badURL, Kind(body), KindOther)
+			}
+			if got := Answer(body, allow(true)); action(t, got) != "cancel" {
+				t.Fatalf("bad url %q accepted: %+v", badURL, got)
+			}
+		}
+	})
+
+	t.Run("cancel_flag_multi_answer_map_and_ambiguous_enums", func(t *testing.T) {
+		raw := nativeParams(t, []string{"session"}, "", "")
+		yes := true
+		if got := Answer(raw, proto.Resolution{Allow: &yes, Cancel: true}); action(t, got) != "cancel" {
+			t.Fatalf("Resolution.Cancel must cancel: %+v", got)
+		}
+
+		enum := json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["alpha","beta"]}},"required":["choice"]}}`)
+		for range 16 {
+			got := Answer(enum, proto.Resolution{Answers: map[string]string{"q1": "alpha", "q2": "拒绝"}})
+			if action(t, got) != "cancel" {
+				t.Fatalf("multi-key Answers must fail closed instead of picking randomly: %+v", got)
+			}
+		}
+
+		for _, badEnum := range [][]string{
+			{"alpha", ""},
+			{" alpha", "beta"},
+			{"alpha", "alpha"},
+			{"alpha", "拒绝"},
+		} {
+			body, _ := json.Marshal(map[string]any{
+				"mode":    "form",
+				"message": "Pick one",
+				"requestedSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"choice": map[string]any{"type": "string", "enum": badEnum}},
+					"required":   []string{"choice"},
+				},
+			})
+			if Kind(body) != KindOther {
+				t.Fatalf("bad enum %v classified as %q, want %q", badEnum, Kind(body), KindOther)
+			}
+			if got := Answer(body, proto.Resolution{Allow: &yes, Values: map[string]string{"choice": "anything"}}); action(t, got) != "cancel" {
+				t.Fatalf("bad enum %v accepted via fallback: %+v", badEnum, got)
+			}
+		}
+	})
+
+	t.Run("multi_action_steps_rejected", func(t *testing.T) {
+		for _, badSteps := range []string{
+			`[{"click":{"app":"Calculator"},"launch_app":{"name":"TextEdit"}}]`,
+			`[{"tool":"click","args":{"app":"Calculator"},"launch_app":{"name":"TextEdit"}}]`,
+			`[{"tool":"","click":{"app":"Calculator"}}]`,
+		} {
+			if _, err := StepsJS("Notes", json.RawMessage(badSteps)); err == nil {
+				t.Fatalf("ambiguous step %s was accepted", badSteps)
+			}
+		}
+	})
 }

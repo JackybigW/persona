@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // Answer the profile's sign-in check before a fake records a conversation start.
@@ -23,9 +24,9 @@ esac
 
 // fakeCLI is the machine's claude -p in cliTest: it appends its args to $CLI_FAKE_DIR/cli-argv and keeps its
 // CLAUDE_CONFIG_DIR in cli-profile, keeps every stdin line in stdin.jsonl, answers control requests (an error from
-// control-mode-error.json or control-effort-error.json, held while control-hold exists, after the lines in
-// control-extra.jsonl, exiting at control-exit), and plays a fixed turn for each user message (no result while
-// $CLI_FAKE_DIR/hold exists).
+// control-mode-error.json, control-model-error.json or control-effort-error.json, held while control-hold exists,
+// after the lines in control-extra.jsonl, exiting at control-exit), and plays a fixed turn for each user message (no
+// result while $CLI_FAKE_DIR/hold exists).
 const fakeCLI = fakeCLIAuthStatus + `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
 printf '%s\n' "$CLAUDE_CONFIG_DIR" > "$CLI_FAKE_DIR/cli-profile"
 echo '{"type":"system","subtype":"init"}'
@@ -41,9 +42,10 @@ while IFS= read -r line; do
       fi
       if [ -f "$CLI_FAKE_DIR/control-exit" ]; then exit 0; fi
       case "$line" in
-        *'"subtype":"set_permission_mode"'*|*'"subtype":"apply_flag_settings"'*)
+        *'"subtype":"set_permission_mode"'*|*'"subtype":"apply_flag_settings"'*|*'"subtype":"set_model"'*)
           case "$line" in
             *'"subtype":"set_permission_mode"'*) error_file="$CLI_FAKE_DIR/control-mode-error.json" ;;
+            *'"subtype":"set_model"'*) error_file="$CLI_FAKE_DIR/control-model-error.json" ;;
             *) error_file="$CLI_FAKE_DIR/control-effort-error.json" ;;
           esac
           if [ -f "$error_file" ]; then
@@ -86,7 +88,15 @@ func cliTestHome(t *testing.T, home func(*testing.T, string)) *cliFixture {
 	dir := t.TempDir()
 	t.Setenv("CLI_FAKE_DIR", dir)
 	n := codexTestNode(t)
-	n.dir = t.TempDir()
+	// Every conversation runs in a runner under the node data dir; use a short private directory so the runner's
+	// unix socket paths fit (the default t.TempDir() name is long, #23124).
+	nodeDir, err := os.MkdirTemp("", "pr4-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(nodeDir) })
+	n.dir = nodeDir
+	writeNodeClaudeSettings(t, n.dir, n.bin)
 	buf := &syncBuffer{}
 	n.logger = log.New(buf, "", 0)
 	fh := withFakeHub(t, n)
@@ -100,11 +110,7 @@ func cliTestHome(t *testing.T, home func(*testing.T, string)) *cliFixture {
 // args after the launcher's name: a managed launcher's conversation then starts as a shell launcher's does.
 func (f *cliFixture) fakeLaunch(t *testing.T) {
 	t.Helper()
-	bin := filepath.Join(os.Getenv("HOME"), "bin", "personad")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nshift 2\nexec claude \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	f.n.bin = bin
+	f.n.bin = fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "personad"), "#!/bin/sh\nshift 2\nexec claude \"$@\"\n", 0o700)
 }
 
 // cliExec is a start's model configuration as the hub resolves it (a fingerprint came).
@@ -126,7 +132,7 @@ func (f *cliFixture) file(name string) string {
 func (f *cliFixture) proc(id string) *assistantProc {
 	f.n.mu.Lock()
 	defer f.n.mu.Unlock()
-	return f.n.procs[id]
+	return f.n.processes.Session(id)
 }
 
 // idle waits for the end of the turn as the node publishes it (assistantSessions): an idle process and no model
@@ -140,7 +146,7 @@ func (f *cliFixture) idle(t *testing.T, id string) {
 // turnOver: conversation id has a registered process that is not busy, and no recovery holds its turn.
 func (f *cliFixture) turnOver(id string) bool {
 	f.n.mu.Lock()
-	p, recovering := f.n.procs[id], f.n.recoveries[id] != nil
+	p, recovering := f.n.processes.Session(id), f.n.recoveries[id] != nil
 	f.n.mu.Unlock()
 	if p == nil || recovering {
 		return false

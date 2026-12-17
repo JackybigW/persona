@@ -96,11 +96,12 @@ def read_dump(text, methods, classes):
             if not line.startswith('\t'):
                 section = None
             continue
-        entry = re.sub(r'\[[^\]]*\]$', '', stripped.rstrip(',').strip())
+        raw_entry = stripped.rstrip(',').strip()
         if section == 'C':
-            if not entry.endswith('[]'):
-                classes.add(descriptor(entry))
+            if not raw_entry.endswith('[]'):
+                classes.add(descriptor(raw_entry))
         elif section:
+            entry = re.sub(r'\[[^\]]*\]$', '', raw_entry)
             match = re.match(r'^(\S+) (\S+)\.([^.(]+)\((.*)\)$', entry)
             if match:
                 ret, cls, name, params = match.groups()
@@ -138,7 +139,9 @@ class Mapping:
             if stripped.startswith('#'):
                 if group is not None and 'residualsignature' in stripped:
                     try:
-                        group['signature'] = json.loads(stripped[1:])['signature']
+                        meta = json.loads(stripped[1:])
+                        if isinstance(meta, dict) and isinstance(meta.get('signature'), str):
+                            group['signature'] = meta['signature']
                     except ValueError:
                         pass
                 continue
@@ -157,17 +160,15 @@ class Mapping:
             else:
                 cls, name = current[0], qualified
             group['frames'].append((cls, name, method_descriptor(params, ret), (params, ret)))
-            if start is None:
-                group = None
-        # R8 writes a changed signature once, under a method's first range; its other ranges have the same outer
+        # R8 writes a changed signature once on one of a method's ranges; its other ranges have the same outer
         # frame and residual name.
         seen = {}
         for group in entries:
-            key = (group['cls'], group['frames'][-1][:3], group['key'][2])
             if group['signature']:
-                seen[key] = group['signature']
-            else:
-                group['signature'] = seen.get(key)
+                seen[(group['cls'], group['frames'][-1][:3], group['key'][2])] = group['signature']
+        for group in entries:
+            if not group['signature']:
+                group['signature'] = seen.get((group['cls'], group['frames'][-1][:3], group['key'][2]))
             self.methods.setdefault((group['cls'][1], group['key'][2]), []).append(group)
 
     def residual_type(self, name):
@@ -192,46 +193,82 @@ def context_class(cls):
     return SYNTHETIC.split(cls)[0] + ';' if SYNTHETIC.search(cls) else None
 
 
-def to_rules(mapping, methods, classes):
+def _matches_only(cls, only):
+    if not only:
+        return True
+    slash = only.strip('.').replace('.', '/')
+    return cls == f'L{slash};' or cls.startswith(f'L{slash}/')
+
+
+def _context_originals(mapping, cls):
+    ctx = context_class(cls)
+    return mapping.originals.get(ctx, (ctx,)) if ctx else ()
+
+
+def to_rules(mapping, methods, classes, only=None):
     """Maps residual names back to originals. Returns ({(class, name, descriptor): flags}, {classes}, stats, dropped)."""
     out_methods, out_classes = {}, set()
     stats = dict(methods=0, methods_kept=0, methods_synthetic=0, methods_dropped=0, classes=0, classes_kept=0,
                  classes_synthetic=0, classes_dropped=0)
     dropped = []
     for (cls, name, desc), flags in sorted(methods.items()):
-        stats['methods'] += 1
         groups = [g for g in mapping.methods.get((cls, name), ()) if mapping.residual_descriptor(g) == desc]
         # The outer frame of each range is the method R8 read; frames before it were inlined into it.
         originals = {g['frames'][-1][:3] for g in groups if not mapping.is_synthetic(g['frames'][-1][0])}
         if mapping.is_synthetic(cls):
             # A synthetic method keeps the source lambda bodies R8 moved into it (several when R8 merged lambdas).
+            originals = {o for o in originals if _matches_only(o[0], only)}
+            ctx_classes = [c for c in _context_originals(mapping, cls) if _matches_only(c, only)]
+            if only and not originals and not ctx_classes:
+                continue
+            stats['methods'] += 1
             stats['methods_synthetic'] += 1
             for original in originals:
                 out_methods.setdefault(original, set()).update(flags)
-            out_classes.add(context_class(cls))
+            out_classes.update(ctx_classes)
             continue
         if not originals and not mapping.methods.get((cls, name)) and mapping.originals.get(cls, [cls]) == [cls]:
             # Not R8's class, or a method the mapping leaves out because R8 kept it as it was (abstract ones).
             originals = {(cls, name, desc)}
         if not originals:
+            if only and not any(_matches_only(c, only) for c in mapping.originals.get(cls, (cls,))):
+                continue
+            stats['methods'] += 1
             stats['methods_dropped'] += 1
             dropped.append('%s->%s%s' % (cls, name, desc))
             continue
+        originals = {o for o in originals if _matches_only(o[0], only)}
+        if not originals:
+            continue
+        stats['methods'] += 1
         stats['methods_kept'] += 1
         for original in originals:
             out_methods.setdefault(original, set()).update(flags)
     for cls in sorted(classes):
-        stats['classes'] += 1
         if mapping.is_synthetic(cls):
+            mapped = [c for c in _context_originals(mapping, cls) if _matches_only(c, only)]
+            if only and not mapped and not _matches_only(cls, only):
+                continue
+            stats['classes'] += 1
             stats['classes_synthetic'] += 1
-            out_classes.add(context_class(cls))
+            out_classes.update(mapped)
         elif cls in mapping.originals:
+            mapped = [c for c in mapping.originals[cls] if _matches_only(c, only)]
+            if only and not mapped:
+                continue
+            stats['classes'] += 1
             stats['classes_kept'] += 1
-            out_classes.update(mapping.originals[cls])
+            out_classes.update(mapped)
         elif cls in mapping.renamed:
+            if only and not _matches_only(cls, only):
+                continue
+            stats['classes'] += 1
             stats['classes_dropped'] += 1  # the name of an original class R8 merged away
             dropped.append(cls)
         else:
+            if only and not _matches_only(cls, only):
+                continue
+            stats['classes'] += 1
             stats['classes_kept'] += 1
             out_classes.add(cls)
     out_classes = {c for c in out_classes if c and not mapping.is_synthetic(c)}
@@ -249,12 +286,8 @@ def rules(args):
     methods, classes = {}, set()
     for dump in args.dumps:
         read_dump(Path(dump).read_text(encoding='utf-8', errors='replace'), methods, classes)
-    if args.only:
-        prefix = 'L' + args.only.replace('.', '/')
-        methods = {k: v for k, v in methods.items() if k[0].startswith(prefix)}
-        classes = {c for c in classes if c.startswith(prefix)}
     mapping = Mapping(Path(args.mapping).read_text(encoding='utf-8'))
-    out_methods, out_classes, stats, dropped = to_rules(mapping, methods, classes)
+    out_methods, out_classes, stats, dropped = to_rules(mapping, methods, classes, only=args.only)
     if not out_methods and not out_classes:
         raise SystemExit('no baseline profile rules produced; check the profile dumps, mapping and --only filter')
     stats['rules'] = write_rules(args.out, out_methods, out_classes)

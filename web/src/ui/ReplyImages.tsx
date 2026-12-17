@@ -10,7 +10,9 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { Element } from "hast";
 import { t } from "../i18n";
-import { fileDownloadURL, getToken } from "../lib/api";
+import { fileDownloadURL } from "../lib/api";
+import { fetchWithAuth } from "../lib/url-sign";
+import { SignedImg } from "./SignedImg";
 import { fileName, isMachineRef, resolveRef } from "../lib/files";
 import {
   grid,
@@ -67,7 +69,7 @@ export async function probeLocalImageError(url: string, signal?: AbortSignal): P
   const fallback = t("ui-replyimages.local_load_failed");
   if (typeof fetch !== "function") return fallback;
   try {
-    const res = await fetch(url, { signal });
+    const res = await fetchWithAuth(url, { signal });
     if (res.ok) return fallback;
     const ct = res.headers.get("content-type") ?? "";
     if (ct.includes("application/json")) {
@@ -103,7 +105,7 @@ function picturesOf(node: Element | undefined, allowLocal: boolean): ReplyPictur
 }
 
 export function ReplyImages({ node }: { node?: Element }) {
-  const { text, ask, mid, cwd } = useContext(ReplyPicturesContext);
+  const { text, ask, mid, cwd, replyItem } = useContext(ReplyPicturesContext);
   const allowLocal = Boolean(mid);
   const pictures = picturesOf(node, allowLocal);
   const all = useMemo(() => picturesIn(text, { local: allowLocal }), [text, allowLocal]);
@@ -120,17 +122,18 @@ export function ReplyImages({ node }: { node?: Element }) {
   const height = narrow ? PICTURE_H_NARROW : PICTURE_H;
   const ratio = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
   const srcFor = (p: ReplyPicture, size: number, attempt = 0) =>
-    p.local && mid ? localImageSrc(mid, resolveLocal(p), cwd, attempt) : through ? remoteImageURL(p.src, size, getToken()) : p.src;
+    p.local && mid ? localImageSrc(mid, resolveLocal(p), cwd, attempt) : through ? remoteImageURL(p.src, size) : p.src;
   // the viewer pages through the whole reply's pictures, from the one clicked
   const gallery = pictures.every((p) => all.some((a) => a.src === p.src)) ? all : pictures;
   const at = (p: ReplyPicture) => Math.max(0, gallery.findIndex((g) => g.src === p.src));
   const viewer: ViewerImage[] = gallery.map((g, i) => {
+    const image = replyItem ? { item: replyItem, src: g.src } : undefined;
     if (g.local && mid) {
       const resolved = resolveLocal(g);
       const name = fileName(resolved);
-      return { id: `${i}:${g.src}`, src: srcFor(g, VIEWER_SIZE), label: g.alt || name, name };
+      return { id: `${i}:${g.src}`, image, src: srcFor(g, VIEWER_SIZE), label: g.alt || name, name };
     }
-    return { id: `${i}:${g.src}`, src: srcFor(g, VIEWER_SIZE), label: [g.alt, hostOf(g.src)].filter(Boolean).join(" · ") };
+    return { id: `${i}:${g.src}`, image, src: srcFor(g, VIEWER_SIZE), label: [g.alt, hostOf(g.src)].filter(Boolean).join(" · ") };
   });
   const waiting = !allLocal && (ask || !through) && !asked;
   return (
@@ -278,6 +281,7 @@ function Tile({
         }}
         title={failed ? `${reason || t("ui-replyimages.retry")} · ${host}` : [picture.alt, host].filter(Boolean).join(" · ")}
         aria-label={failed ? t("ui-replyimages.retry") : picture.alt || t("ui-replyimages.picture")}
+        data-reply-picture-src={picture.src}
         data-reply-picture={failed ? "failed" : state}
         data-local-image={picture.local ? "" : undefined}
         className={tileClass}
@@ -288,7 +292,7 @@ function Tile({
             <Icon name="image" size={18} />
           </span>
         ) : (
-          <img
+          <SignedImg
             key={attempt}
             src={url}
             alt=""
@@ -321,7 +325,7 @@ function Tile({
           />
         )}
         {more > 0 && !failed && (
-          <span className="absolute inset-0 flex items-center justify-center text-xl font-semibold text-white" style={{ background: "rgba(0, 0, 0, 0.45)" }} aria-label={t("ui-replyimages.more", { n: more })}>
+          <span className="selection-inverted absolute inset-0 flex items-center justify-center text-xl font-semibold text-white" style={{ background: "rgba(0, 0, 0, 0.45)" }} aria-label={t("ui-replyimages.more", { n: more })}>
             +{more}
           </span>
         )}
@@ -379,10 +383,10 @@ function Asked({ pictures, height, onAsk }: { pictures: ReplyPicture[]; height: 
 function ExportPictures({ pictures, through, mid, cwd }: { pictures: ReplyPicture[]; through: boolean; mid?: string; cwd?: string }) {
   const size = remoteSize(PICTURE_H_NARROW * PLACEHOLDER, 3);
   const src = (p: ReplyPicture) =>
-    p.local && mid ? fileDownloadURL(mid, resolveRef(cwd ?? "", p.src) || p.src, cwd, { inline: true }) : remoteImageURL(p.src, size, getToken());
+    p.local && mid ? fileDownloadURL(mid, resolveRef(cwd ?? "", p.src) || p.src, cwd, { inline: true }) : remoteImageURL(p.src, size);
   const tile = (p: ReplyPicture, style: CSSProperties) =>
     p.local || through ? (
-      <img key={p.src} src={src(p)} alt={p.alt} style={{ ...style, objectFit: "cover", borderRadius: RADIUS, display: "block" }} data-export-picture="" />
+      <SignedImg key={p.src} src={src(p)} alt={p.alt} style={{ ...style, objectFit: "cover", borderRadius: RADIUS, display: "block" }} data-export-picture="" />
     ) : (
       <div key={p.src} style={{ ...style, borderRadius: RADIUS }} className="flex flex-col items-center justify-center gap-1 bg-field text-ink-3" data-export-picture="away">
         <Icon name="image" size={18} />
@@ -406,13 +410,14 @@ function ExportPictures({ pictures, through, mid, cwd }: { pictures: ReplyPictur
 export function LocalImage({ mid, cwd, src, alt = "" }: { mid: string; cwd?: string; src: string; alt?: string }) {
   const narrow = useMedia(NARROW);
   const [open, setOpen] = useState(false);
+  const { replyItem } = useContext(ReplyPicturesContext);
   const exporting = useContext(ReplyPicturesExport);
   const resolved = resolveRef(cwd ?? "", src) || src;
   const name = fileName(resolved);
   const picture: ReplyPicture = { src, alt, local: true };
   if (exporting) {
     return (
-      <img
+      <SignedImg
         src={fileDownloadURL(mid, resolved, cwd, { inline: true })}
         alt={alt}
         style={{ maxHeight: PICTURE_H_NARROW, maxWidth: "100%", objectFit: "cover", borderRadius: RADIUS, display: "block" }}
@@ -421,7 +426,8 @@ export function LocalImage({ mid, cwd, src, alt = "" }: { mid: string; cwd?: str
     );
   }
   const height = narrow ? PICTURE_H_NARROW : PICTURE_H;
-  const viewer: ViewerImage[] = [{ id: `local:${resolved}`, src: fileDownloadURL(mid, resolved, cwd, { inline: true }), label: alt || name, name }];
+  const image = replyItem ? { item: replyItem, src } : undefined;
+  const viewer: ViewerImage[] = [{ id: `local:${resolved}`, image, src: fileDownloadURL(mid, resolved, cwd, { inline: true }), label: alt || name, name }];
   return (
     <span className="inline-block align-middle" data-reply-images="" data-reply-images-kind="local">
       <Single

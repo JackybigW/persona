@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -293,6 +294,21 @@ func (f *Fetcher) Fit(ctx context.Context, src []byte, most int) (*Image, error)
 	return fit(src, most)
 }
 
+// Check reports whether src is a picture Pictures takes and decodes whole (a picture a channel sends as it is, #14462),
+// within the decode slots the fetches and Fit use. A wait ends with ctx. An error is ctx's or an *Error: a type the hub
+// does not take, one that does not decode whole, or more than Pictures.MaxPixels. A HEIC or AVIF Pictures passes is not
+// decoded.
+func (f *Fetcher) Check(ctx context.Context, src []byte) error {
+	select {
+	case f.decodes <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-f.decodes }()
+	_, _, err := Pictures.decode(src)
+	return err
+}
+
 // make fetches (or finds) the source, draws the size and keeps it.
 func (f *Fetcher) make(ctx context.Context, caller, sub, id string, size int, out string, fetch func(context.Context) ([]byte, error)) (*Image, error) {
 	src, err := f.source(ctx, caller, sub, id, fetch)
@@ -382,8 +398,21 @@ func (f *Fetcher) given(ctx context.Context, get func(context.Context) ([]byte, 
 	return data, nil
 }
 
-// Drop forgets everything kept in sub (a source uninstalled, or its data deleted).
-func (f *Fetcher) Drop(sub string) { f.cache.drop(sub) }
+// Drop forgets everything kept in sub (a source uninstalled, or its data deleted), including remembered Make failures.
+func (f *Fetcher) Drop(sub string) {
+	if sub == "" || !validSub(sub) {
+		return
+	}
+	f.cache.drop(sub)
+	prefix := "\x00" + sub + "\x00"
+	f.mu.Lock()
+	for id := range f.failed {
+		if strings.HasPrefix(id, prefix) {
+			delete(f.failed, id)
+		}
+	}
+	f.mu.Unlock()
+}
 
 // failedLately is the error an address failed with in the last failedFor, if any.
 func (f *Fetcher) failedLately(addr string) *Error {

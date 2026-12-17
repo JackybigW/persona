@@ -118,12 +118,12 @@ func TestEntryConfigLifecycle(t *testing.T) {
 		t.Fatal("refused write changed entries")
 	}
 
-	// An older client can omit a list, or submit a stale array: neither may delete newer entries.
-	if _, err := r.SetConfigPreservingEntries(ctx, "example-notes", json.RawMessage(`{"include_shared":false}`), "native"); err != nil {
+	// An entry-preserving writer can omit a list or include an array from an older form.
+	if err := savePreservingTestEntries(ctx, r, json.RawMessage(`{"include_shared":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	stale := `{"accounts":[{"_id":"` + first + `","name":"One","address":"https://one.example.com/v1"}],"include_shared":true}`
-	if _, err := r.SetConfigPreservingEntries(ctx, "example-notes", json.RawMessage(stale), "native"); err != nil {
+	if err := savePreservingTestEntries(ctx, r, json.RawMessage(stale)); err != nil {
 		t.Fatal(err)
 	}
 	if got := savedEntries(t, r); len(got) != 2 || got[0].ID != first || got[1].ID != second {
@@ -296,7 +296,7 @@ func TestEntryConfigRejectsNullEntries(t *testing.T) {
 	}
 }
 
-func TestEntryConfigLegacyWriteAllowsNewRequiredEntryFields(t *testing.T) {
+func TestEntryConfigPreservingWriteAllowsNewRequiredEntryFields(t *testing.T) {
 	ctx := context.Background()
 	r, _, _ := newTestRegistry(t)
 	installEntryPackage(t, r)
@@ -320,8 +320,8 @@ func TestEntryConfigLegacyWriteAllowsNewRequiredEntryFields(t *testing.T) {
 	if _, err := r.Upgrade(ctx, "example-notes", pv.ID, pv.Digest, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.SetConfigPreservingEntries(ctx, "example-notes", json.RawMessage(`{"include_shared":true}`), "native"); err != nil {
-		t.Fatalf("an untouched saved entry blocked a legacy write: %v", err)
+	if err := savePreservingTestEntries(ctx, r, json.RawMessage(`{"include_shared":true}`)); err != nil {
+		t.Fatalf("an untouched saved entry blocked a preserving write: %v", err)
 	}
 	strict := `{"accounts":[{"_id":"` + id + `","name":"One","address":"https://one.example.com"}],"include_shared":false}`
 	if err := r.SetConfig(ctx, "example-notes", json.RawMessage(strict), "test"); err == nil || !strings.Contains(err.Error(), "accounts[0].region") {
@@ -329,7 +329,13 @@ func TestEntryConfigLegacyWriteAllowsNewRequiredEntryFields(t *testing.T) {
 	}
 }
 
-func TestEntryConfigConcurrentLegacyWrites(t *testing.T) {
+func savePreservingTestEntries(ctx context.Context, r *Registry, raw json.RawMessage) error {
+	_, revision := r.ConfigSnapshot(r.Snapshot("example-notes"))
+	_, err := r.SaveConfig(ctx, "example-notes", raw, "app", true, revision)
+	return err
+}
+
+func TestEntryConfigConcurrentPreservingWrites(t *testing.T) {
 	r, _, _ := newTestRegistry(t)
 	installEntryPackage(t, r)
 	saveEntryConfig(t, r, `{"accounts":[{"name":"One","address":"https://one.example.com"}]}`)
@@ -341,7 +347,7 @@ func TestEntryConfigConcurrentLegacyWrites(t *testing.T) {
 			defer wg.Done()
 			for edit := range 20 {
 				raw := json.RawMessage(fmt.Sprintf(`{"include_shared":%t}`, (worker+edit)%2 == 0))
-				if _, err := r.SetConfigPreservingEntries(context.Background(), "example-notes", raw, "native"); err != nil {
+				if err := savePreservingTestEntries(context.Background(), r, raw); err != nil {
 					if errors.Is(err, ErrSettingsMoved) {
 						continue // another prepared write won the configuration compare-and-swap
 					}
@@ -357,7 +363,7 @@ func TestEntryConfigConcurrentLegacyWrites(t *testing.T) {
 		t.Error(err)
 	}
 	if got := savedEntries(t, r); len(got) != 1 {
-		t.Fatalf("concurrent legacy writes changed entries: %+v", got)
+		t.Fatalf("concurrent preserving writes changed entries: %+v", got)
 	}
 }
 
@@ -500,7 +506,7 @@ func TestEntrySecretsSetConcurrentConfigWrites(t *testing.T) {
 		defer wg.Done()
 		for edit := range 100 {
 			raw := json.RawMessage(fmt.Sprintf(`{"include_shared":%t}`, edit%2 == 0))
-			if _, err := r.SetConfigPreservingEntries(ctx, "example-notes", raw, "native"); err != nil {
+			if err := savePreservingTestEntries(ctx, r, raw); err != nil {
 				errs <- err
 				return
 			}
@@ -580,5 +586,79 @@ func TestConfigCleanupFailureStillAuditsAndRestarts(t *testing.T) {
 	joined := strings.Join(store.audit, "\n")
 	if !strings.Contains(joined, "secret_delete") || !strings.Contains(joined, "api_key") {
 		t.Fatalf("partial cleanup was not audited: %s", joined)
+	}
+}
+
+func TestSaveConfigPreservingFields(t *testing.T) {
+	ctx := context.Background()
+	r, store, _ := newTestRegistry(t)
+	installEntryPackage(t, r)
+	const id = "example-notes"
+	saveEntryConfig(t, r, `{"accounts":[{"name":"One","address":"https://one.example.com"}]}`)
+	entry := savedEntries(t, r)[0].ID
+	if err := r.SetSecret(ctx, id, entry, "placeholder", "test"); err != nil {
+		t.Fatal(err)
+	}
+	p := r.Get(id)
+	extra, err := ParseSchema(json.RawMessage(`{"type":"object","properties":{
+ "hidden":{"type":"array","maxItems":2,"items":{"type":"object","properties":{"token":{"type":"string"},"new":{"type":"string"}},"required":["new"]}},
+ "absent":{"type":"array","maxItems":2,"items":{"type":"object","properties":{"value":{"type":"string"}}}},
+ "visible":{"type":"array","maxItems":2,"items":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}
+ }}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Schema.Fields[0].Items.Fields = append(p.Schema.Fields[0].Items.Fields, Field{Name: "new", Type: "string", Required: true})
+	p.Schema.Fields = append(p.Schema.Fields, extra.Fields...)
+	var old map[string]json.RawMessage
+	if err := json.Unmarshal(p.Record.Config, &old); err != nil {
+		t.Fatal(err)
+	}
+	old["hidden"] = json.RawMessage(`[{"token":"example"}]`)
+	p.Record.Config, _ = json.Marshal(old)
+	store.rows[id] = p.Record
+	preserve := map[string]bool{"accounts": true, "hidden": true, "absent": true}
+	for _, value := range []string{`[{"name":"a"}]`, `[{"name":"b"}]`, `[]`, ""} {
+		draft := map[string]json.RawMessage{"accounts": json.RawMessage("[]"), "hidden": json.RawMessage("[]"), "absent": json.RawMessage("[]")}
+		if value != "" {
+			draft["visible"] = json.RawMessage(value)
+		}
+		raw, _ := json.Marshal(draft)
+		_, rev := r.ConfigSnapshot(p)
+		cleared, err := r.SaveConfigPreservingFields(ctx, id, raw, "assistant", preserve, rev)
+		if err != nil || len(cleared) != 0 {
+			t.Fatalf("save: %v %v", cleared, err)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(r.SavedConfig(p), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !sameJSON(got["accounts"], old["accounts"]) || !sameJSON(got["hidden"], old["hidden"]) || got["absent"] != nil || string(got["visible"]) != value || store.secrets[id][entry] == "" {
+			t.Fatal("preservation failed")
+		}
+	}
+	if p.Schema.CheckPreservingFields(json.RawMessage(`{"visible":[{}]}`), preserve) == nil {
+		t.Fatal("editable row bypassed required field")
+	}
+}
+
+func TestSaveLegacyObjectListCAS(t *testing.T) {
+	r, store, _ := newTestRegistry(t)
+	installEntryPackage(t, r)
+	const id = "example-notes"
+	p := r.Get(id)
+	var err error
+	p.Schema, err = ParseSchema(json.RawMessage(objectListSchema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Record.Config = json.RawMessage(`{"routes":["/a=main"]}`)
+	store.rows[id] = p.Record
+	_, rev := r.ConfigSnapshot(p)
+	if _, err := r.SaveConfig(context.Background(), id, p.Record.Config, "test", true, rev); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(store.rows[id].Config), `"prefix":"/a"`) {
+		t.Fatal("legacy representation was not migrated")
 	}
 }

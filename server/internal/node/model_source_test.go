@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,9 +67,75 @@ func TestClaudeModelSourceUsesEffectiveAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (path != "") != tc.injected {
-			t.Fatalf("injected=%v, want %v", path != "", tc.injected)
+		injected := false
+		if path != "" {
+			env, _ := readSettings(t, path)["env"].(map[string]any)
+			headers, _ := env["ANTHROPIC_CUSTOM_HEADERS"].(string)
+			injected = strings.Contains(headers, "X-Persona-Role: main")
 		}
+		if injected != tc.injected {
+			t.Fatalf("injected=%v, want %v", injected, tc.injected)
+		}
+	}
+}
+
+func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+	fakeClaudeManagedSettings(t)
+	n := codexTestNode(t)
+	n.dir = t.TempDir()
+	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	ctx := context.Background()
+	launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gw.example.com", Model: "provider/default"}
+	n.setManaged([]proto.ManagedLauncher{launcher})
+	path := n.claudeSettings(ctx, launcher.Name, "", cwd)
+	want := excludesOf(readSettings(t, path))
+	sourced, err := n.sourceClaudeSettings(ctx, launcher.Name, cwd, path, "", modelhttp.Source{Role: "task_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sourced == path {
+		t.Fatal("model source did not generate settings")
+	}
+	fast, err := n.claudeFastModeSettings(ctx, launcher.Name, sourced, cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fast == sourced {
+		t.Error("fast mode rewrote the base settings")
+	}
+	for _, path := range []string{sourced, fast} {
+		s := readSettings(t, path)
+		if got := excludesOf(s); !slices.Equal(got, want) {
+			t.Errorf("excludes in %s = %v, want %v", filepath.Base(path), got, want)
+		}
+		env, _ := s["env"].(map[string]any)
+		if headers, _ := env["ANTHROPIC_CUSTOM_HEADERS"].(string); !strings.Contains(headers, "X-Persona-Role: task_agent") {
+			t.Errorf("model source header missing in %s", filepath.Base(path))
+		}
+		if path == fast && s["fastMode"] != true {
+			t.Error("fast mode was not enabled")
+		}
+	}
+
+	env := managedEnv(launcher)
+	const model = "provider/selected"
+	args, _, err := managedClaudeLaunchOverride([]string{"--settings", path, "--model", model}, env,
+		launcher.Model, managedClaudeModelDefaults(launcher, env), n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overridden := settingsArg(args)
+	settings := readSettings(t, overridden)
+	if vars, _ := settings["env"].(map[string]any); vars["ANTHROPIC_MODEL"] != model {
+		t.Errorf("managed model override = %v, want %q", vars["ANTHROPIC_MODEL"], model)
+	}
+	if got := excludesOf(settings); !slices.Equal(got, want) {
+		t.Errorf("excludes after model override = %v, want %v", got, want)
+	}
+	config := managedClaudeFingerprint(launcher)
+	if got := managedLaunchStamp(launcher.Name, config, overridden, n.dir); got != launcher.Name+":"+config+":"+config {
+		t.Errorf("managed launch stamp lost the settings fingerprint: %q", got)
 	}
 }
 
@@ -117,5 +184,38 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 	var restored modelExecution
 	if json.Unmarshal(raw, &restored) != nil || restored.Source != e.Source {
 		t.Fatal("source lost in model state")
+	}
+}
+
+func TestCodexProcessKeysUseEffectiveSource(t *testing.T) {
+	n := codexTestNode(t)
+	prepared := modelExecution{Model: "model-a", Fingerprint: "choice", ProcFingerprint: "provider"}
+	first := prepared
+	first.Source = modelhttp.Source{Role: "main", Session: "public-chat"}
+	for _, key := range []func(string, modelExecution) string{n.executionFingerprint, n.processKey} {
+		want := key("codex", prepared)
+		if key("codex", first) != want {
+			t.Fatal("assigning a session to the default source changed process identity")
+		}
+		changed := first
+		changed.Source.Role = "leader"
+		if key("codex", changed) == want {
+			t.Fatal("a role change must invalidate the process")
+		}
+		changed = first
+		changed.SupervisionInstructions = "Apply the updated review policy."
+		if key("codex", changed) == want {
+			t.Fatal("a policy change must invalidate the process")
+		}
+		taskImplicit := prepared
+		taskImplicit.Origin = "task"
+		taskExplicit := prepared
+		taskExplicit.Source = modelhttp.Source{Role: "background", Session: "task-chat"}
+		if key("codex", taskImplicit) == want {
+			t.Fatal("background task origin must not share a main-role process key")
+		}
+		if key("codex", taskImplicit) != key("codex", taskExplicit) {
+			t.Fatal("implicit task origin and explicit background source must share process identity")
+		}
 	}
 }

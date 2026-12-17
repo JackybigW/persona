@@ -7,27 +7,23 @@ import (
 	"sort"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // References in an extension's secrets (docs/extensions/secret-providers.md "References in an extension's secrets"):
-// saving one in Settings is the owner's standing approval for that extension, so it is resolved, without a card, each
-// time the manager hands the extension its secrets, and the extension gets the value as if it had been typed in.
+// saving one in Settings is the owner's standing approval for that extension, so it is resolved, without a card, the
+// first time the manager hands the extension its secrets, and the extension gets the value as if it had been typed in.
+// The value is kept sealed from then on (secret_kept.go): a later start (a restart, an upgrade) asks the provider
+// nothing, so it never has the user authorize it again.
 
 // secretDescribeForView bounds asking a provider for a reference's words while a details page is drawn.
 const secretDescribeForView = 2 * time.Second
 
 // SecretReferenceView is a secret that holds a reference, as its extension's details show it: "From 1Password:
 // op://…" with what it names under it.
-type SecretReferenceView struct {
-	Provider     string `json:"provider"`
-	ProviderName string `json:"provider_name"`
-	Reference    string `json:"reference"`
-	// Title is what the reference names (the provider's words; the reference itself when it can't be asked).
-	Title string `json:"title"`
-}
+type SecretReferenceView = extwire.SecretReferenceView
 
 // SecretUserView is a secret of another extension that holds one of a provider's references, as the provider's
 // details list them: who its approvals cover.
@@ -47,11 +43,7 @@ type SecretUserView struct {
 }
 
 // LauncherReference is a model provider's key that holds a reference (the assistant's launchers, Options.LauncherReferences).
-type LauncherReference struct {
-	Launcher, LauncherName string
-	Machine                string // "": the provider's own key; else that computer's
-	Reference              string
-}
+type LauncherReference = extwire.LauncherReference
 
 // programSecrets are extension id's secrets as its program gets them: values as stored, references resolved. One
 // that does not resolve fails the whole hand-over, so a program never starts with a secret missing or a reference in
@@ -61,7 +53,12 @@ func (ps *extensions) programSecrets(ctx context.Context, id string) (map[string
 	if err != nil || stored == nil {
 		return stored, err
 	}
-	return ps.resolveStored(ctx, id, stored)
+	out, err := ps.resolveStored(ctx, id, stored)
+	if err == nil {
+		_, refs := extension.SplitSecrets(stored)
+		ps.retainExtensionSecrets(ctx, id, refs) // what it holds now: a reference it no longer names is not kept
+	}
+	return out, err
 }
 
 // resolveStored resolves the references among stored (extension id's secrets, or the ones a change would leave it).
@@ -73,7 +70,7 @@ func (ps *extensions) resolveStored(ctx context.Context, id string, stored map[s
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		v, err := ps.resolveSecret(ctx, refs[name], wire.SecretPurpose{Kind: "extension", ID: id}, "settings")
+		v, err := ps.extensionSecret(ctx, id, refs[name]) // kept once resolved (secret_kept.go)
 		if err != nil {
 			return nil, err
 		}

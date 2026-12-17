@@ -230,6 +230,17 @@ func (n *Node) transcriptModel(id string) string {
 	return n.meta(p, st).model
 }
 
+// pickedModel is the model last picked in the app for session id while this node runs (model_switch.go's /model, a
+// launcher switch's model; ranExecution brings a session back on it too), "" when none was.
+func (n *Node) pickedModel(id string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if m, ok := n.modes[id]; ok && m.Model != nil {
+		return m.Model.Model
+	}
+	return ""
+}
+
 func (n *Node) noteModel(id, model, from string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -240,11 +251,20 @@ func (n *Node) noteModel(id, model, from string) {
 
 // setModel switches a running Claude Code session to model.
 func (n *Node) setModel(ctx context.Context, id, model string) error {
-	if st, ok := n.state.get(id); ok && strings.TrimSpace(model) != "" {
-		// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
-		// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
-		// reaches the gateway as a model's name.
-		model = cmp.Or(n.claudeModelArg(st.Launcher, strings.TrimSpace(model)), "default")
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return fmt.Errorf("guest sessions cannot switch models")
+	}
+	rawModel := strings.TrimSpace(model)
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && rawModel != "" {
+			// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
+			// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
+			// reaches the gateway as a model's name.
+			model = cmp.Or(n.claudeModelArg(st.Launcher, rawModel), "default")
+		}
 	}
 	cmd, err := modelCommand(model)
 	if err != nil {
@@ -270,10 +290,17 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 		return nil
 	}
 	// One at a time with the messages: a send in flight is typing into the same box.
-	defer n.typing.lock(id)()
+	defer n.execution().Writes().Take(id)()
 	pane, err := n.paneFor(ctx, id)
-	if err != nil {
-		return n.noPaneForModes(id)
+	if err != nil || n.paneProcessStopped(ctx, id, pane) {
+		if saved, _, saveErr := n.saveStoppedClaudeSettings(ctx, id, rawModel, "", ""); saveErr != nil {
+			return saveErr
+		} else if saved {
+			return nil
+		}
+		if err != nil {
+			return n.noPaneForModes(id)
+		}
 	}
 	if a, ok := n.agent(id); ok {
 		if a.Agent != "" && a.Agent != "claude" {
@@ -286,8 +313,9 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 	if c, ok := n.outsideClaude(id); ok && (c.Status == "busy" || c.Status == "waiting") {
 		return fmt.Errorf("Agent 正在工作，这一轮结束后再切换模型")
 	}
-	// The same checks as a message: a dialog with the keyboard or a draft in the box refuses, nothing typed.
-	if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+	// The same checks as a message: a dialog with the keyboard or a draft in the box refuses, nothing typed. On a
+	// plain screen (Orca) text in the box is probed: Claude's grey suggestion lets the command in (#17042, #19340).
+	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 		return err
 	}
 	// The transcript as it is now: its model, and where it ends. What Claude Code writes after this is its record of
@@ -304,16 +332,24 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 		}
 		return uncertain(err)
 	}
-	n.typing.typed(pane, cmd)
+	n.execution().Input().Typed(pane, cmd)
 	var last string
-	recorded := false
+	recorded, confirmed := false, false
 	for range 15 {
-		time.Sleep(modelLook)
+		if ctx.Err() != nil {
+			break
+		}
+		if !sleepCtx(ctx, modelLook) {
+			break
+		}
 		if recorded, _ = modelRecorded(record, recordFrom, model); recorded {
 			break // Claude Code's own word, whatever the screen shows by now
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		last = s
@@ -322,10 +358,20 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
 		}
 		if modelOutcome(s, model) == nil {
+			confirmed = true
 			break
 		}
 	}
-	if !recorded {
+	if !recorded && !confirmed && ctx.Err() != nil {
+		if recorded, _ = modelRecorded(record, recordFrom, model); !recorded {
+			if record != "" {
+				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
+				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
+			}
+			return ctx.Err()
+		}
+	}
+	if !recorded && !confirmed {
 		if err := modelOutcome(last, model); err != nil {
 			if errors.As(err, &modelUnconfirmed{}) && record != "" {
 				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
@@ -341,62 +387,74 @@ func (n *Node) setModel(ctx context.Context, id, model string) error {
 
 // setModelAndModes applies a request of session.modes: the model first (the efforts a model takes depend on it),
 // then the mode and effort.
-func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool) (pending, changed bool, err error) {
-	if !n.isAssistantSession(id) {
+func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort string, queueEffort bool) (pending, changed bool, applied string, err error) {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return false, false, "", err
+	}
+	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	if isGuest && strings.TrimSpace(model) != "" {
+		return false, false, "", fmt.Errorf("guest sessions cannot switch models")
+	}
+	if !n.isAssistantSession(id) && !isGuest {
 		if c, t, ok := n.codexEffortThread(id); ok {
 			if err := n.switchingRefusal(id); err != nil {
-				return false, false, err
+				return false, false, "", err
 			}
 			if mode != "" {
-				return false, false, fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
+				return false, false, "", refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
 			}
 			if err := n.setCodexSettings(ctx, id, c, t, model, effort); err != nil {
-				return false, false, err
+				return false, false, "", err
 			}
-			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", nil
+			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", "", nil
 		}
 		if src, found := n.codexSource(id); found && codexDesktopChat(src) {
 			if err := n.switchingRefusal(id); err != nil {
-				return false, false, err
+				return false, false, "", err
 			}
 			if err := n.codexDesktopModes(ctx, id, src, model, mode, effort); err != nil {
-				return false, false, err
+				return false, false, "", err
 			}
-			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", nil
+			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", "", nil
 		}
 		// A Codex in a pane on the terminal route: Codex's own /model, typed into its box (codex_terminal_modes.go).
 		if t, why, ok := n.codexOnTerminalCtx(ctx, id, true); ok {
 			if err := n.switchingRefusal(id); err != nil {
-				return false, false, err
+				return false, false, "", err
 			}
 			if mode != "" {
-				return false, false, fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
+				return false, false, "", refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
 			}
 			if strings.TrimSpace(model) == "" && strings.TrimSpace(effort) == "" {
-				return false, false, nil
+				return false, false, "", nil
 			}
 			if why != nil {
-				return false, false, why
+				return false, false, "", why
 			}
 			changed, err := n.setCodexTerminalSettings(ctx, id, t, model, effort)
-			return false, changed, err
+			return false, changed, "", err
 		}
 		if mode == "" && (model != "" || effort != "") {
 			m := strings.TrimSpace(model)
 			if m != "" {
-				if st, ok := n.state.get(id); ok {
-					m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
+				if n.state != nil {
+					if st, ok := n.state.get(id); ok {
+						m = cmp.Or(n.claudeModelArg(st.Launcher, m), "default")
+					}
 				}
 				if _, err := modelCommand(m); err != nil {
-					return false, false, err
+					return false, false, "", err
 				}
 			}
 			if err := validModes("", effort); err != nil {
-				return false, false, err
+				return false, false, "", err
+			}
+			if err := n.switchingRefusal(id); err != nil {
+				return false, false, "", err
 			}
 			if handled, err := n.ccPluginSetSettings(ctx, id, m, effort); handled {
 				if err != nil {
-					return false, false, err
+					return false, false, "", err
 				}
 				if m != "" {
 					n.noteModel(id, m, n.transcriptModel(id))
@@ -405,27 +463,36 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 					n.noteModes(id, "", effort)
 				}
 				n.notifySessions()
-				return false, true, nil
+				return false, true, "", nil
 			}
 		}
 	}
 	if model != "" {
+		if !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.codexPath(id) == "" && n.traexPath(id) == "" {
+			if pane, pErr := n.paneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
+				if saved, changedAny, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, mode, effort); saveErr != nil {
+					return false, false, "", saveErr
+				} else if saved {
+					return false, changedAny, "resume", nil
+				}
+			}
+		}
 		if err := n.setModel(ctx, id, model); err != nil {
-			return false, false, err
+			return false, false, "", err
 		}
 		changed = true
 	}
 	if mode == "" && effort == "" {
-		return false, changed, nil
+		return false, changed, "", nil
 	}
 	var pendingPtr *bool
 	if queueEffort {
 		pendingPtr = &pending
 	}
 	var modesChanged bool
-	err = n.updateModes(ctx, id, mode, effort, pendingPtr, &modesChanged)
+	err = n.updateModes(ctx, id, mode, effort, pendingPtr, &modesChanged, &applied)
 	if err != nil && changed {
-		return pending, true, partialModesErr(err)
+		return pending, true, applied, partialModesErr(err)
 	}
-	return pending, changed || modesChanged, err
+	return pending, changed || modesChanged, applied, err
 }

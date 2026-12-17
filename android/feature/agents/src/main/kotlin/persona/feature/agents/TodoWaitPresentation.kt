@@ -25,10 +25,10 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
+import persona.core.contracts.Todo
 import persona.core.contracts.parseTime
 import persona.core.contracts.generated.TodoWait
 import persona.core.contracts.generated.TodoWaitKind
-import persona.core.contracts.generated.TodoWaitPRBlocker
 import persona.core.designsystem.ContentTokens
 import persona.core.designsystem.JCard
 import persona.core.designsystem.JIcon
@@ -38,15 +38,26 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.Tone
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.designsystem.naturalWaitBlockerSummary
+import persona.core.designsystem.naturalWaitKindLabel
+import persona.core.designsystem.naturalWaitSummary
+import persona.core.domain.tasks.TodoPrerequisiteItem
+import persona.core.domain.tasks.parseAndFormatWaitDateTarget
+import persona.core.domain.tasks.resolveWaitHandoffTitle
 
 private const val WaitSeparator = " · "
 
 /** One line under a waiting To-dos row: the server's plain-language reason, then its next wake or deadline. */
 @Composable
-internal fun TodoWaitLine(wait: TodoWait, now: Instant, modifier: Modifier = Modifier) {
+internal fun TodoWaitLine(
+    wait: TodoWait,
+    now: Instant,
+    modifier: Modifier = Modifier,
+    todosById: Map<String, Todo> = emptyMap(),
+) {
     val zone = ZoneId.systemDefault()
     val locale = LocalConfiguration.current.locales[0]
-    val summary = todoWaitRowSummary(wait, now, zone, locale)
+    val summary = todoWaitRowSummary(wait, now, zone, locale, todosById)
     val palette = PersonaTheme.palette
     Row(
         modifier.fillMaxWidth().padding(start = Tokens.Space.xxl, top = Tokens.Space.xxs).testTag("todo-wait-line"),
@@ -84,6 +95,43 @@ internal fun TodoWaitLine(wait: TodoWait, now: Instant, modifier: Modifier = Mod
     }
 }
 
+/** One line under a To-dos row blocked by unmet prerequisite to-dos: "Blocked by <title>" (+N more), never raw IDs. */
+@Composable
+internal fun TodoBlockedByRowLine(
+    blockers: List<TodoPrerequisiteItem>,
+    modifier: Modifier = Modifier,
+) {
+    if (blockers.isEmpty()) return
+    val firstTitle = blockers.first().title ?: stringResource(R.string.agents_tasks_kernel_deleted_task)
+    val text = if (blockers.size > 1) {
+        stringResource(R.string.agents_tasks_kernel_blocked_by_more, firstTitle, blockers.size - 1)
+    } else {
+        stringResource(R.string.agents_tasks_kernel_blocked_by_single, firstTitle)
+    }
+    val palette = PersonaTheme.palette
+    Row(
+        modifier.fillMaxWidth().padding(start = Tokens.Space.xxl, top = Tokens.Space.xxs).testTag("todo-blocked-by-line"),
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        verticalAlignment = Alignment.Top,
+    ) {
+        JIcon(
+            PersonaIcons.time,
+            null,
+            size = ContentTokens.statusIcon,
+            tint = palette.ink3,
+            modifier = Modifier.padding(top = Tokens.Space.xxs),
+        )
+        Text(
+            text = text,
+            style = PersonaTheme.type.caption,
+            color = palette.ink2,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
 /**
  * The complete server-computed waiting facts on a To-do detail page (#16170, iOS `TodoWaitSection`): target, reason,
  * PR blockers, wake condition/time, deadline, contact receipt, source link and when the wait began.
@@ -94,10 +142,11 @@ internal fun TodoWaitSection(
     now: Instant,
     onOpenTodo: (String) -> Unit,
     modifier: Modifier = Modifier,
+    todosById: Map<String, Todo> = emptyMap(),
 ) {
     val zone = ZoneId.systemDefault()
     val locale = LocalConfiguration.current.locales[0]
-    val detail = todoWaitDetail(wait, now, zone, locale)
+    val detail = todoWaitDetail(wait, now, zone, locale, todosById)
     val palette = PersonaTheme.palette
     val links = LocalUriHandler.current
     JCard(modifier.testTag("todo-wait-section")) {
@@ -136,9 +185,9 @@ internal fun TodoWaitSection(
             val handoffId = detail.handoffTodoId
             val waitingOn = detail.waitingOn
             if (handoffId != null) {
-                WaitFact(stringResource(R.string.agents_todo_wait_waiting_on)) {
+                WaitFact(stringResource(R.string.agents_tasks_kernel_blocked_by_title)) {
                     JTextButton(
-                        waitingOn ?: handoffId,
+                        waitingOn ?: stringResource(R.string.agents_tasks_kernel_deleted_task),
                         { onOpenTodo(handoffId) },
                         modifier = Modifier.testTag("todo-wait-handoff"),
                         icon = PersonaIcons.openDocument,
@@ -245,29 +294,46 @@ internal fun todoWaitRowSummary(
     now: Instant,
     zone: ZoneId,
     locale: Locale,
+    todosById: Map<String, Todo> = emptyMap(),
 ): TodoWaitRowSummary {
-    val target = wait.waitingOn.trimmed()
+    val target = if (wait.kind == TodoWaitKind.TodoHandoff) {
+        resolveWaitHandoffTitle(wait, todosById)
+    } else {
+        wait.waitingOn.trimmed()
+    }
     val reason = wait.reason.trimmed()
-    val blockers = todoWaitBlockerSummary(wait.prBlockers)
+    val blockers = naturalWaitBlockerSummary(wait.prBlockers)
     var lead = when (wait.kind) {
         TodoWaitKind.UsageLimit -> target?.let {
             stringResource(R.string.agents_todo_wait_limit_reached, it)
-        } ?: todoWaitKindLabel(wait.kind)
+        } ?: naturalWaitSummary(wait, now, zone, locale)
         TodoWaitKind.PrMerge -> {
             val detail = blockers ?: reason
             when {
                 target != null && detail != null -> target + WaitSeparator + detail
-                target != null -> stringResource(R.string.agents_todo_wait_to_merge, target)
+                target != null -> naturalWaitSummary(wait, now, zone, locale)
                 detail != null -> detail
-                else -> todoWaitKindLabel(wait.kind)
+                else -> naturalWaitSummary(wait, now, zone, locale)
             }
+        }
+        TodoWaitKind.Date -> {
+            val formattedTarget = target?.let { parseAndFormatWaitDateTarget(it, now, zone, locale) }
+            when {
+                formattedTarget != null -> naturalWaitSummary(wait, now, zone, locale)
+                reason != null -> reason
+                else -> naturalWaitSummary(wait, now, zone, locale)
+            }
+        }
+        TodoWaitKind.TodoHandoff -> when {
+            target != null -> stringResource(R.string.agents_tasks_kernel_blocked_by_single, target)
+            reason != null -> reason
+            else -> stringResource(R.string.agents_tasks_kernel_wait_dependency)
         }
         else -> when {
             target != null && reason != null ->
                 if (reason.contains(target, ignoreCase = true)) reason else target + WaitSeparator + reason
             reason != null -> reason
-            target != null -> stringResource(R.string.agents_todo_wait_on, target)
-            else -> todoWaitKindLabel(wait.kind)
+            else -> naturalWaitSummary(wait, now, zone, locale)
         }
     }
     wait.step.trimmed()?.let { step ->
@@ -315,6 +381,7 @@ internal fun todoWaitDetail(
     now: Instant,
     zone: ZoneId,
     locale: Locale,
+    todosById: Map<String, Todo> = emptyMap(),
 ): TodoWaitDetailModel {
     val wakeAt = parseTime(wait.wakeAt)
     val until = parseTime(wait.until)
@@ -335,13 +402,19 @@ internal fun todoWaitDetail(
         }
     }
     val sourceUrl = webUrl(wait.url)?.takeUnless { it == contact?.url }
+    val handoffId = wait.handoffTodoId?.raw?.trimmed()
+    val waitingOn = if (handoffId != null) {
+        resolveWaitHandoffTitle(wait, todosById)
+    } else {
+        wait.waitingOn.trimmed()
+    }
     return TodoWaitDetailModel(
-        kindTitle = todoWaitKindLabel(wait.kind),
+        kindTitle = naturalWaitKindLabel(wait.kind),
         step = wait.step.trimmed(),
-        waitingOn = wait.waitingOn.trimmed(),
-        handoffTodoId = wait.handoffTodoId?.raw?.trimmed(),
+        waitingOn = waitingOn,
+        handoffTodoId = handoffId,
         reason = wait.reason.trimmed(),
-        blockersText = todoWaitBlockerSummary(wait.prBlockers),
+        blockersText = naturalWaitBlockerSummary(wait.prBlockers),
         wakeCondition = wait.wakeCondition.trimmed(),
         wakeAtText = wakeAtText,
         untilText = untilText,
@@ -351,41 +424,6 @@ internal fun todoWaitDetail(
         isPr = wait.kind == TodoWaitKind.PrMerge || wait.kind == TodoWaitKind.MergeReview,
         contact = contact,
     )
-}
-
-@Composable
-private fun todoWaitKindLabel(kind: TodoWaitKind): String = stringResource(when (kind) {
-    TodoWaitKind.PersonReply -> R.string.agents_todo_wait_kind_person_reply
-    TodoWaitKind.MergeReview -> R.string.agents_todo_wait_kind_merge_review
-    TodoWaitKind.PrMerge -> R.string.agents_todo_wait_kind_pr_merge
-    TodoWaitKind.ExternalEvent -> R.string.agents_todo_wait_kind_external_event
-    TodoWaitKind.Date -> R.string.agents_todo_wait_kind_date
-    TodoWaitKind.TodoHandoff -> R.string.agents_todo_wait_kind_todo_handoff
-    TodoWaitKind.Agent -> R.string.agents_todo_wait_kind_agent
-    TodoWaitKind.UsageLimit -> R.string.agents_todo_wait_kind_usage_limit
-    TodoWaitKind.Parked -> R.string.agents_todo_wait_kind_parked
-    is TodoWaitKind.Unknown -> R.string.agents_todo_wait_kind_unknown
-})
-
-@Composable
-private fun todoWaitBlockerSummary(blockers: List<TodoWaitPRBlocker>?): String? {
-    if (blockers.isNullOrEmpty()) return null
-    val labels = ArrayList<String>(blockers.size)
-    for (blocker in blockers) {
-        val label = todoWaitBlockerLabel(blocker) ?: continue
-        labels += label
-    }
-    return labels.takeIf { it.isNotEmpty() }?.joinToString(WaitSeparator)
-}
-
-@Composable
-private fun todoWaitBlockerLabel(blocker: TodoWaitPRBlocker): String? = when (blocker) {
-    TodoWaitPRBlocker.ReviewRequired -> stringResource(R.string.agents_todo_wait_blocker_review_required)
-    TodoWaitPRBlocker.ChangesRequested -> stringResource(R.string.agents_todo_wait_blocker_changes_requested)
-    TodoWaitPRBlocker.ChecksPending -> stringResource(R.string.agents_todo_wait_blocker_checks_pending)
-    TodoWaitPRBlocker.ChecksFailing -> stringResource(R.string.agents_todo_wait_blocker_checks_failing)
-    TodoWaitPRBlocker.Conflicts -> stringResource(R.string.agents_todo_wait_blocker_conflicts)
-    is TodoWaitPRBlocker.Unknown -> null
 }
 
 @Composable

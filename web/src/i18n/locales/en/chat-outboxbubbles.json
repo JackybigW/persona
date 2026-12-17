@@ -1,10 +1,12 @@
 {
   "failed": "Not sent: {error}",
   "clear_and_send": "Clear and send",
+  "open_terminal": "Open terminal",
   "retry": "Retry",
   "check": "Check",
   "checking": "Checking…",
   "delete": "Delete",
   "deleted": "Message deleted",
-  "undo": "Undo"
+  "undo": "Undo",
+  "waiting_compaction": "Queued: it will be sent when compaction finishes"
 }

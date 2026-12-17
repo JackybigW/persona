@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,9 +47,9 @@ func putModelGroupProviders(t *testing.T, s *Service, baseURL string) string {
 	t.Helper()
 	key := sealedKey(t, s, "fake-model-group-credential")
 	putLaunchers(t, s,
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "old-provider", Kind: "api", API: "messages", BaseURL: baseURL, Model: "old-default"}, KeySealed: key},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "new-provider", Kind: "api", API: "messages", BaseURL: baseURL, Model: "new-default"}, KeySealed: key},
-		storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "incompatible", Kind: "launcher", Agent: "unsupported", API: "responses"}, KeySealed: key},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "old-provider", Kind: "api", API: "messages", BaseURL: baseURL, Model: "old-default"}, KeySealed: key},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "new-provider", Kind: "api", API: "messages", BaseURL: baseURL, Model: "new-default"}, KeySealed: key},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "incompatible", Kind: "launcher", Agent: "unsupported", API: "responses"}, KeySealed: key},
 	)
 	return key
 }
@@ -57,14 +59,18 @@ func TestModelGroupSettingsListAndGet(t *testing.T) {
 	key := putModelGroupProviders(t, s, "https://provider.invalid")
 	setModel(t, s, "kb", ModelBinding{Provider: "launcher.old-provider", Model: "old-model", Effort: "low"})
 
-	listed := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", Arguments: modelGroupArgs(t, "list", "", nil)})
-	if listed.IsError {
-		t.Fatal(modelGroupResultText(listed))
-	}
-	listText := modelGroupResultText(listed)
-	for _, settingKey := range modelGroupSettingKeys {
-		if !strings.Contains(listText, settingKey) {
-			t.Errorf("list does not expose %s", settingKey)
+	for _, state := range []uint8{labsOff, labsUnset} {
+		const args = `{"action":"list","category":"model_config"}`
+		setSettings(t, s, func(v *Settings) { v.SettingsV2.state = state })
+		listed := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", Arguments: json.RawMessage(args)})
+		if listed.IsError {
+			t.Fatal(modelGroupResultText(listed))
+		}
+		listText := modelGroupResultText(listed)
+		for _, settingKey := range modelGroupSettingKeys {
+			if !strings.Contains(listText, settingKey) {
+				t.Errorf("stored Labs state %d: model category does not expose %s", state, settingKey)
+			}
 		}
 	}
 
@@ -74,9 +80,9 @@ func TestModelGroupSettingsListAndGet(t *testing.T) {
 	}
 	text := modelGroupResultText(got)
 	var out struct {
-		Key       string          `json:"key"`
-		Purpose   ModelPurpose    `json:"purpose"`
-		Providers []ModelProvider `json:"providers"`
+		Key       string                 `json:"key"`
+		Purpose   models.ModelPurpose    `json:"purpose"`
+		Providers []models.ModelProvider `json:"providers"`
 	}
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatalf("get is not a model-group view: %v; %s", err, text)
@@ -184,7 +190,7 @@ func TestModelGroupConnectionTestDoesNotSave(t *testing.T) {
 	}{{"success", http.StatusOK, true}, {"failure", http.StatusUnauthorized, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(noCatalog(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if r.Header.Get("x-api-key") != "fake-model-group-credential" {
 					t.Error("provider check did not use its configured test credential")
@@ -299,5 +305,78 @@ func TestModelGroupProviderApprovalRechecksRevision(t *testing.T) {
 	}
 	if after := modelRecordOf(t, s, "kb"); after.Revision != concurrent.Revision || after.Binding != concurrent.Binding {
 		t.Fatalf("stale approval overwrote the concurrent edit: concurrent=%+v after=%+v", concurrent, after)
+	}
+}
+
+func TestModelGroupConnectionTestPassesModelRunPurpose(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{
+		{Name: "claude", Agent: "claude"},
+		{Name: "agy", Agent: "agy", Source: "path"},
+	}
+	f.mu.Unlock()
+
+	var seen []map[string]any
+	const isoErr = "agy executable not found under isolated HOME (model.run overrides HOME to a temporary directory; if agy is a shell wrapper, use an absolute path or a path relative to $0 instead of $HOME): exec: not found"
+	f.answerNode(assistantwire.DeviceLaunchersCheck, func(_ string, raw json.RawMessage) (any, error) {
+		var params map[string]any
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		seen = append(seen, params)
+		if params["name"] == "agy" && params["purpose"] == "model_run" {
+			return proto.LauncherCheck{OK: false, Agent: "agy", Millis: 2, Error: isoErr}, nil
+		}
+		return proto.LauncherCheck{OK: true, Agent: "agy", Answer: "OK"}, nil
+	})
+
+	// Testing launcher.agy via model_config.kb must send purpose=model_run and surface the isolated-HOME failure.
+	res := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", Arguments: modelGroupArgs(t, "test", "model_config.kb", "launcher.agy")})
+	if res.IsError {
+		t.Fatalf("structured check failure should not be a tool error: %s", modelGroupResultText(res))
+	}
+	var out struct {
+		Key      string              `json:"key"`
+		Provider string              `json:"provider"`
+		Check    proto.LauncherCheck `json:"check"`
+	}
+	if err := json.Unmarshal([]byte(modelGroupResultText(res)), &out); err != nil {
+		t.Fatalf("unmarshal tool result: %v (%s)", err, modelGroupResultText(res))
+	}
+	if out.Check.OK || !strings.Contains(out.Check.Error, "executable not found under isolated HOME") || !strings.Contains(out.Check.Error, "$0") {
+		t.Fatalf("expected isolated-HOME wrapper failure in check result, got %+v", out.Check)
+	}
+	if rec, ok := s.models().LauncherHealth(context.Background(), "server", "agy"); ok && rec.State == models.HealthOK {
+		t.Fatalf("failed isolated-HOME check recorded as healthy: %+v", rec)
+	}
+
+	// HTTP /launchers/{name}/check forwards purpose=model_run and background group IDs (e.g. kb), while plain check omits purpose.
+	for _, tc := range []struct {
+		query       string
+		wantPurpose any
+		wantOK      bool
+	}{
+		{"?machine=server", nil, true},
+		{"?machine=server&purpose=model_run", "model_run", false},
+		{"?machine=server&purpose=kb", "model_run", false},
+	} {
+		before := len(seen)
+		r := request(s, "POST", "/api/v1/launchers/agy/check"+tc.query, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("query %q: status=%d body=%s", tc.query, r.Code, r.Body.String())
+		}
+		var resp struct {
+			Check proto.LauncherCheck `json:"check"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("query %q: unmarshal: %v", tc.query, err)
+		}
+		if resp.Check.OK != tc.wantOK {
+			t.Fatalf("query %q: ok=%v, want %v (check=%+v)", tc.query, resp.Check.OK, tc.wantOK, resp.Check)
+		}
+		if len(seen) != before+1 || seen[before]["purpose"] != tc.wantPurpose {
+			t.Fatalf("query %q: forwarded params=%v, want purpose=%v", tc.query, seen[before:], tc.wantPurpose)
+		}
 	}
 }

@@ -147,7 +147,7 @@ describe("the memory sheet", () => {
     // 4 over 10 cores: one decimal, as the chip and the card write it (the sheet said 0.40)
     expect($("[data-testid=pressure-figures]")?.textContent).toContain("每核 0.4");
     expect($("[data-testid=pressure-figures]")?.textContent).not.toContain("0.40");
-    expect($("[data-testid=load-definition]")?.textContent).toMatch(/^负载 = 正在运行和排队等 CPU 的线程数/);
+    expect($("[data-testid=load-definition]")?.textContent).toMatch(/^负载指过去 1 分钟内正在运行及等待 CPU 的平均线程数/);
   });
 
   it("stops only the idle Agents, after a confirmation that lists them, one at a time, and says how it went", async () => {
@@ -166,8 +166,8 @@ describe("the memory sheet", () => {
     await click($("[data-testid=stop-confirm]"));
     expect(posts("/close").map((c) => c.path)).toEqual(["/api/v1/sessions/laptop/i1/close", "/api/v1/sessions/laptop/u1/close"]);
     const outcome = $("[data-testid=stop-outcome]")?.textContent ?? "";
-    expect(outcome).toContain("已停掉 1 个，共 2 个");
-    expect(outcome).toContain("「Release notes」没有停掉：the node refused");
+    expect(outcome).toContain("已停止 1 / 2 个");
+    expect(outcome).toContain("无法停止「Release notes」：the node refused");
   });
 
   it("says when the computer's Persona is too old to tell, offers Redeploy, and keeps the Agents and Stop working", async () => {
@@ -187,7 +187,7 @@ describe("the memory sheet", () => {
     routes["GET /api/v1/machines/laptop/diagnosis"] = () => new Response("404 page not found", { status: 404 });
     render();
     await flush();
-    expect($("[data-diagnosis=hub_outdated]")?.textContent).toContain("更新 hub");
+    expect($("[data-diagnosis=hub_outdated]")?.textContent).toContain("更新 Persona 服务器");
     expect($("[data-group=working]")).not.toBeNull();
     act(() => root.unmount());
     root = createRoot(host);
@@ -246,9 +246,32 @@ describe("cache recovery on a computer without a usage map", () => {
     await click($("[data-testid=clean-confirm]"));
     expect(posts("/cleanup").map((c) => c.body)).toEqual([{ ids: ["npm-cache", "xcode-derived-data"] }]);
     const result = $("[data-testid=cleanup-result]")?.textContent ?? "";
-    expect(result).toContain("实际腾出了 4.80 GB");
+    expect(result).toContain("已释放 4.80 GB 磁盘空间");
     expect($("[data-item=xcode-derived-data]")?.getAttribute("data-status")).toBe("in_use");
     expect(reads).toBe(2); // read again after the cleanup
+  });
+});
+
+describe("the limits sheet (#20496)", () => {
+  it("shows processes against their limit, the program holding ended ones, why, and that new Agents are refused", async () => {
+    render({ kind: "processes", alerts: [{ kind: "processes", severity: "critical", used: 2666, limit: 2666, culprit: "Helper", culpritCount: 900 }] });
+    await flush();
+    expect($$("[data-part]").map((p) => p.getAttribute("data-part"))).toEqual(["what", "why", "do"]);
+    expect($("[data-testid=limit-figures]")?.textContent).toContain("2,666 / 2,666");
+    expect($("[data-testid=limit-culprit]")?.textContent).toContain("Helper");
+    expect($("[data-testid=limit-culprit]")?.textContent).toContain("900");
+    expect($("[data-testid=limit-refused]")).not.toBeNull();
+    expect($("[data-part=do]")?.textContent).toContain("Helper");
+    expect(calls.filter((c) => c.path.includes("/diagnosis"))).toEqual([]);
+  });
+
+  it("says nothing is refused yet on a warning, and points open files at restarting Persona", async () => {
+    render({ kind: "open_files", alerts: [{ kind: "open_files", severity: "warning", used: 9300, limit: 10240 }] });
+    await flush();
+    expect($("[data-testid=limit-figures]")?.textContent).toContain("9,300 / 10,240");
+    expect($("[data-testid=limit-refused]")).toBeNull();
+    expect($("[data-testid=limit-culprit]")).toBeNull();
+    expect($("[data-part=do]")?.textContent).toContain("重启 Persona");
   });
 });
 
@@ -260,8 +283,8 @@ describe("the version sheet", () => {
     await flush();
     expect($("[data-testid=builds]")?.textContent).toContain("v1-202611141020");
     expect($("[data-testid=builds]")?.textContent).toContain("v1-202611110815");
-    expect($("[data-testid=build-gap]")?.textContent).toBe("这台电脑的版本比 hub 早 3 天。");
-    expect($("[data-testid=working-count]")?.textContent).toContain("1 个 Agent 在工作");
+    expect($("[data-testid=build-gap]")?.textContent).toBe("这台电脑的版本比 Persona 服务器早 3 天。");
+    expect($("[data-testid=working-count]")?.textContent).toContain("1 个 Agent 正在工作");
   });
 
   it("redeploys only after a confirmation, follows the pushed phases, and offers Try again after a failure", async () => {
@@ -287,7 +310,7 @@ describe("the version sheet", () => {
     await flush();
     expect(state("transferring")).toBe("failed");
     expect($("[data-testid=deploy-failed]")?.textContent).toContain("copy failed: no space left");
-    expect($("[data-testid=redeploy]")?.textContent).toBe("再试一次");
+    expect($("[data-testid=redeploy]")?.textContent).toBe("重试");
     await click($("[data-testid=redeploy]"));
     await click($("[data-testid=redeploy-confirm]"));
     expect(posts("/deploy")).toHaveLength(2);
@@ -296,7 +319,7 @@ describe("the version sheet", () => {
     expect(state("transferring")).toBe("done");
     expect(state("draining")).toBe("current");
     expect(state("restarting")).toBe("todo");
-    expect($("[data-testid=deploy-draining-note]")?.textContent).toContain("等待当前任务空闲后重启");
+    expect($("[data-testid=deploy-draining-note]")?.textContent).toContain("正在等待当前任务完成后重启");
     show({ ...studio, deploying: true, deploy_phase: "confirming", deploy_error: undefined });
     await flush();
     expect(state("draining")).toBe("done");
@@ -333,12 +356,28 @@ describe("the version sheet", () => {
     expect($("[data-testid=redeploy]")).toBeNull();
   });
 
+  it("uses the switching stepper and omits the wait-for-idle note during a hot update", async () => {
+    render({
+      machine: { ...studio, kind: "link", deploying: true, deploy_phase: "switching", online: false },
+      kind: "mismatch",
+      alerts: [{ kind: "mismatch", severity: "info" }],
+      agents: [agent("w1", "Build", "working", { machine_id: "studio" })],
+    });
+    await flush();
+    expect($("[data-testid=working-count]")).toBeNull();
+    expect($("[data-testid=deploy-stepper] [data-step=transferring]")?.getAttribute("data-state")).toBe("done");
+    expect($("[data-testid=deploy-stepper] [data-step=switching]")?.getAttribute("data-state")).toBe("current");
+    expect($("[data-testid=deploy-stepper] [data-step=done]")?.getAttribute("data-state")).toBe("todo");
+    expect($("[data-testid=deploy-stepper] [data-step=waiting_idle]")).toBeNull();
+    expect($("[data-testid=deploy-switching-note]")?.textContent).toContain("当前对话将继续运行");
+  });
+
   it("says when the hub's build isn't known", async () => {
     hub.version = "";
     render({ machine: studio, kind: "mismatch", alerts: [] });
     await flush();
     hub.version = "v1-202611141020";
-    expect($("[data-testid=build-gap]")?.textContent).toContain("不知道 hub 的版本");
+    expect($("[data-testid=build-gap]")?.textContent).toContain("无法获取 Persona 服务器版本");
   });
 
   it("shows co-located managers, restart notes in Redeploy confirmation, and pending_restart after deploy", async () => {
@@ -414,7 +453,7 @@ describe("the launcher sheet", () => {
     render({ kind: "launcher", alerts: [{ kind: "launcher", severity: "warning", count: 2 }], records, onRecords: (r) => got.push(r) });
     await flush();
     expect($$("[data-testid=failing-launchers] [data-launcher]").map((l) => l.getAttribute("data-launcher"))).toEqual(["codex", "team"]);
-    expect($("[data-launcher=codex]")?.textContent).toContain("已经用到订阅的用量上限");
+    expect($("[data-launcher=codex]")?.textContent).toContain("已达到订阅用量上限");
     expect($("[data-launcher=codex]")?.textContent).toContain("连续失败 3 次");
     expect($("[data-launcher=team]")?.textContent).toContain("Team relay");
     expect($("[data-launcher=team]")?.textContent).toContain("401 invalid x-api-key");
@@ -422,7 +461,7 @@ describe("the launcher sheet", () => {
     await click($("[data-launcher=team] [data-testid=test-again]"));
     expect(posts("/launchers/health/check").map((c) => c.path)).toEqual(["/api/v1/launchers/health/check?machine=laptop&launcher=team"]);
     expect(got).toEqual([[expect.objectContaining({ launcher: "team", state: "ok" })]]);
-    expect($("[data-launcher=team]")?.textContent).toContain("现在可以用了");
+    expect($("[data-launcher=team]")?.textContent).toContain("已恢复可用");
   });
 
   it("reads the records again when a check answers none for the launcher (#14534)", async () => {
@@ -434,6 +473,6 @@ describe("the launcher sheet", () => {
     expect(reloads).toBe(0);
     await click($("[data-launcher=team] [data-testid=test-again]"));
     expect(reloads).toBe(1);
-    expect($("[data-launcher=team]")?.textContent).toContain("这次检查没有结果");
+    expect($("[data-launcher=team]")?.textContent).toContain("本次检查未返回结果");
   });
 });

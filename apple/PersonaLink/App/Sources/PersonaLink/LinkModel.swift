@@ -204,7 +204,7 @@ enum LinkText {
         case "forward_refused":
             return linkText("The SSH server refused port forwarding to \(target); check AllowTcpForwarding and permitopen on the server.")
         case "target_unreachable":
-            return linkText("The hub isn't answering at \(target) through the SSH server; check that the hub is running and the target port is right.")
+            return linkText("The Persona server isn't answering at \(target) through the SSH server; check that the Persona server is running and the target port is right.")
         case "invalid":
             return linkText("Enter an SSH server as [user@]host[:port] or an alias, and a target as host:port.")
         default:
@@ -235,9 +235,9 @@ enum LinkText {
     /// The hub line: its name, and how many hubs its mesh has when that is known.
     static func hub(name: String, mesh: Int?) -> String {
         switch mesh {
-        case let n? where n > 1: linkText("Hub “\(name)” · \(n) hubs in its mesh")
-        case 1: linkText("Hub “\(name)” · not meshed with other hubs")
-        default: linkText("Hub “\(name)”")
+        case let n? where n > 1: linkText("Persona server “\(name)” · \(n) linked servers in its group")
+        case 1: linkText("Persona server “\(name)” · not linked with other servers")
+        default: linkText("Persona server “\(name)”")
         }
     }
 
@@ -266,7 +266,7 @@ enum LinkText {
         return linkText("\(s / 60) min")
     }
 
-    static func mode(_ passive: Bool) -> String { passive ? linkText("The hub connects to me (passive)") : linkText("I connect to the hub (active)") }
+    static func mode(_ passive: Bool) -> String { passive ? linkText("Persona server connects (passive)") : linkText("This computer connects (active)") }
 }
 
 /// What the menu bar App knows about the independently installed persona-link (launchd `com.persona.link`,
@@ -286,6 +286,9 @@ enum LinkText {
     /// Installing or restarting the background service, and what came of it when it did not work.
     private(set) var serviceBusy = false
     private(set) var serviceNote: String?
+    private(set) var serviceSnapshot = ServiceManager.Snapshot(connector: .notRegistered, node: .notRegistered)
+    var serviceRequiresApproval: Bool { serviceSnapshot.requiresApproval }
+    var bundleManagedServices: Bool { serviceSnapshot.anyRegistered }
     private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
     private(set) var loginNote: String?
     /// The candidates in link.json (read here, written only by persona-link).
@@ -308,6 +311,17 @@ enum LinkText {
     @ObservationIgnored private var poller: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var sawFirstPath = false
+    @ObservationIgnored nonisolated let serviceManager: ServiceManager = ServiceManager()
+    @ObservationIgnored private let updater: AppUpdater = AppUpdater()
+    @ObservationIgnored private var openPairWindowHandler: (() -> Void)?
+    @ObservationIgnored private var pendingOpenPairWindow = false
+    @ObservationIgnored private var activeMigrationTask: Task<LegacyMigration.Outcome, Never>?
+    @ObservationIgnored private var serviceBusyDepth = 0
+
+    var updaterConfigured: Bool { updater.isConfigured }
+    var canCheckForUpdates: Bool { updater.canCheckForUpdates }
+    var automaticallyUpdates: Bool { updater.automaticallyUpdates }
+    var updateNote: String? { updater.note }
 
     /// The programs the App carries: persona-link, to install the background service, and persona-node, the resident
     /// node it sets up with it (docs/operations/link.md "The device's program").
@@ -335,9 +349,36 @@ enum LinkText {
         environment["PERSONA_LANG"] = linkLanguage
         return environment
     }
-    /// The installed persona-link, else the App's own.
+    /// The installed persona-link, else the App's own. Prefer the bundled executable inside
+    /// `Persona Link.app/Contents/Helpers/` only when bundled SMAppService LaunchAgents are actively registered.
     nonisolated static var helperURL: URL {
-        FileManager.default.isExecutableFile(atPath: installedHelperURL.path) ? installedHelperURL : bundledHelperURL
+        resolvedHelperURL(serviceManager: ServiceManager())
+    }
+
+    nonisolated static func resolvedHelperURL(
+        serviceManager: ServiceManager,
+        bundledHelperURL: URL = bundledHelperURL,
+        installedHelperURL: URL = installedHelperURL,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> URL {
+        resolvedHelperURL(
+            bundledHelperURL: bundledHelperURL,
+            installedHelperURL: installedHelperURL,
+            bundleManaged: serviceManager.supportsBundledAgents && serviceManager.snapshot().anyRegistered,
+            isExecutable: isExecutable
+        )
+    }
+
+    nonisolated static func resolvedHelperURL(
+        bundledHelperURL: URL,
+        installedHelperURL: URL,
+        bundleManaged: Bool,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> URL {
+        if bundleManaged && isExecutable(bundledHelperURL.path) {
+            return bundledHelperURL
+        }
+        return isExecutable(installedHelperURL.path) ? installedHelperURL : bundledHelperURL
     }
 
     var look: LinkLook {
@@ -374,10 +415,36 @@ enum LinkText {
     }
 
     func start() {
+        let manager = serviceManager
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let hasFreshHandoff = await Task.detached(priority: .userInitiated) {
+                BundleUpdateCoordinator(serviceManager: manager).hasFreshHandoff()
+            }.value
+            if hasFreshHandoff {
+                let postLaunch = await Task.detached(priority: .userInitiated) {
+                    let bundledVersion = BundleUpdateCoordinator.readBundledNodeVersion(bundleURL: manager.bundleURL)
+                    return BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch(bundledNodeVersion: bundledVersion)
+                }.value
+                self.applyPostLaunchOutcome(postLaunch)
+                if let outcome = await self.runBundledMigration(autoOnly: true) {
+                    self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
+                }
+            } else {
+                if let outcome = await self.runBundledMigration(autoOnly: true) {
+                    self.applyMigrationOutcome(note: Self.migrationNote(for: outcome))
+                }
+                let postLaunch = await Task.detached(priority: .utility) {
+                    let bundledVersion = BundleUpdateCoordinator.readBundledNodeVersion(bundleURL: manager.bundleURL)
+                    return BundleUpdateCoordinator(serviceManager: manager).reconcileAfterLaunch(bundledNodeVersion: bundledVersion)
+                }.value
+                self.applyPostLaunchOutcome(postLaunch)
+            }
+        }
         // Every 1.5 s, off the main actor: two small files and a kill(pid, 0) (docs/apple/performance.md P1).
         poller = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                let snapshot = Self.read()
+                let snapshot = Self.read(serviceManager: manager)
                 await self?.apply(snapshot)
                 try? await Task.sleep(for: .milliseconds(1500))
             }
@@ -389,10 +456,57 @@ enum LinkText {
         monitor.start(queue: .main)
     }
 
+    private func applyMigrationOutcome(note: String?) {
+        if let note {
+            serviceNote = note
+        }
+        refresh()
+        Task { await refreshNodeService() }
+    }
+
+    private func applyPostLaunchOutcome(_ outcome: BundleUpdateCoordinator.PostLaunchOutcome) {
+        switch outcome {
+        case .noAction:
+            return
+        case .reconciled, .requiresApproval:
+            refresh()
+            Task { await refreshNodeService() }
+        case .verificationTimedOut:
+            serviceNote = linkText("Persona's background service did not finish restarting after update; check logs if offline.")
+            refresh()
+            Task { await refreshNodeService() }
+        }
+    }
+
+    func checkForUpdates(channel: String? = nil, userInitiated: Bool = true) {
+        updater.checkForUpdates(channel: channel, userInitiated: userInitiated)
+    }
+
+    func setAutomaticallyUpdates(_ on: Bool) {
+        updater.setAutomaticallyUpdates(on)
+    }
+
+    func registerOpenPairWindow(_ handler: @escaping () -> Void) {
+        openPairWindowHandler = handler
+        if pendingOpenPairWindow {
+            pendingOpenPairWindow = false
+            handler()
+        }
+    }
+
+    func requestOpenPairWindow() {
+        if let openPairWindowHandler {
+            openPairWindowHandler()
+        } else {
+            pendingOpenPairWindow = true
+        }
+    }
+
     /// Read now rather than at the next tick (after a command changed something).
     func refresh() {
+        let manager = serviceManager
         Task.detached(priority: .userInitiated) { [weak self] in
-            let snapshot = Self.read()
+            let snapshot = Self.read(serviceManager: manager)
             await self?.apply(snapshot)
         }
     }
@@ -400,11 +514,19 @@ enum LinkText {
     /// Used by the snapshots and tests: a state without reading any file.
     func show(_ status: LinkStatus?, running: Bool = true, serviceInstalled: Bool = true, endpoints: [LinkEndpoint] = [],
               machine: String? = nil, mode: String? = nil, passive: PassivePairing? = nil, node: NodeService? = nil,
-              ssh: SSHConfig? = nil) {
+              ssh: SSHConfig? = nil, serviceSnapshot: ServiceManager.Snapshot? = nil) {
         self.status = status
         self.running = running && status != nil
         self.loaded = true
         self.serviceInstalled = serviceInstalled
+        if let serviceSnapshot {
+            self.serviceSnapshot = serviceSnapshot
+        } else {
+            self.serviceSnapshot = ServiceManager.Snapshot(
+                connector: serviceInstalled ? .enabled : .notRegistered,
+                node: node?.installed == true ? .enabled : .notRegistered
+            )
+        }
         self.endpoints = endpoints
         self.ssh = ssh ?? status?.ssh
         self.pairedMachine = machine
@@ -418,6 +540,7 @@ enum LinkText {
         var status: LinkStatus?
         var running: Bool
         var serviceInstalled: Bool
+        var serviceSnapshot: ServiceManager.Snapshot
         var config: Config?
     }
 
@@ -436,11 +559,13 @@ enum LinkText {
         }
     }
 
-    nonisolated static func read() -> Snapshot {
+    nonisolated static func read(serviceManager: ServiceManager = ServiceManager()) -> Snapshot {
         let status = (try? Data(contentsOf: statusURL)).flatMap { try? decoder.decode(LinkStatus.self, from: $0) }
         let config = (try? Data(contentsOf: configURL)).flatMap { try? JSONDecoder().decode(Config.self, from: $0) }
-        return Snapshot(status: status, running: alive(status), serviceInstalled: FileManager.default.fileExists(atPath: serviceURL.path),
-                        config: config)
+        let sm = serviceManager.snapshot()
+        let installed = sm.connectorInstalled || FileManager.default.fileExists(atPath: serviceURL.path)
+        return Snapshot(status: status, running: alive(status), serviceInstalled: installed,
+                        serviceSnapshot: sm, config: config)
     }
 
     /// The persona-link that wrote `status` still runs: it did not say it stopped, and its pid is a live process.
@@ -454,6 +579,7 @@ enum LinkText {
         if status != s.status { status = s.status }
         if running != s.running { running = s.running }
         if serviceInstalled != s.serviceInstalled { serviceInstalled = s.serviceInstalled }
+        if serviceSnapshot != s.serviceSnapshot { serviceSnapshot = s.serviceSnapshot }
         let c = s.config
         let next = Self.ranked(c?.endpoints ?? [])
         if endpoints != next { endpoints = next }
@@ -505,16 +631,106 @@ enum LinkText {
 
     // MARK: the background service
 
-    /// `persona-link install`, from the program the App carries (so an updated App updates the service), with the
-    /// App's persona-node for the resident node when this Mac has none. It waits for the link, up to 20 seconds.
-    func installService() async {
+    func openLoginItemsSettings() {
+        serviceManager.openSystemSettingsLoginItems()
+    }
+
+    private func beginServiceBusy() {
+        serviceBusyDepth += 1
         serviceBusy = true
+    }
+
+    private func endServiceBusy() {
+        serviceBusyDepth = max(0, serviceBusyDepth - 1)
+        serviceBusy = serviceBusyDepth > 0
+    }
+
+    nonisolated static func shouldAutoMigrateBundledAgents(
+        serviceManager manager: ServiceManager,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        guard manager.supportsBundledAgents,
+              LegacyMigration.bundleHasConfiguredUpdater(bundleURL: manager.bundleURL),
+              !manager.snapshot().anyRegistered else {
+            return false
+        }
+        return LegacyMigration(home: home, serviceManager: manager).hasLegacyPlists()
+    }
+
+    /// Coalesces launch auto-migration and user-initiated service installation into one active task.
+    private func runBundledMigration(autoOnly: Bool) async -> LegacyMigration.Outcome? {
+        if let existing = activeMigrationTask {
+            beginServiceBusy()
+            defer { endServiceBusy() }
+            return await existing.value
+        }
+        let manager = serviceManager
+        if autoOnly {
+            let needsAuto = await Task.detached(priority: .utility) {
+                Self.shouldAutoMigrateBundledAgents(serviceManager: manager)
+            }.value
+            guard needsAuto else { return nil }
+            if let existing = activeMigrationTask {
+                beginServiceBusy()
+                defer { endServiceBusy() }
+                return await existing.value
+            }
+        }
+        beginServiceBusy()
+        defer { endServiceBusy() }
+        let task = Task.detached(priority: autoOnly ? .utility : .userInitiated) {
+            LegacyMigration(serviceManager: manager).migrate()
+        }
+        activeMigrationTask = task
+        let outcome = await task.value
+        activeMigrationTask = nil
+        return outcome
+    }
+
+    /// Installs or migrates the background services. When bundled `SMAppService` LaunchAgents are present,
+    /// runs `LegacyMigration` safely off the main actor; otherwise falls back to legacy CLI install.
+    func installService() async {
+        beginServiceBusy()
+        defer {
+            endServiceBusy()
+            refresh()
+            Task { await refreshNodeService() }
+        }
         serviceNote = nil
-        let r = await Self.runInstall()
-        if !r.ok { serviceNote = r.message }
-        serviceBusy = false
-        refresh()
-        await refreshNodeService()
+        let manager = serviceManager
+        let supportsBundled = await Task.detached(priority: .userInitiated) { manager.supportsBundledAgents }.value
+        if supportsBundled {
+            let outcome = await runBundledMigration(autoOnly: false) ?? .unsupportedBundle
+            switch outcome {
+            case .migrated, .alreadyMigrated, .requiresApproval:
+                serviceNote = nil
+            case .hubOrManagerHost, .multipleProfiles, .rolledBack:
+                serviceNote = Self.migrationNote(for: outcome)
+            case .unsupportedBundle:
+                let r = await Self.runInstall()
+                if !r.ok { serviceNote = r.message }
+            }
+        } else {
+            let r = await Self.runInstall()
+            if !r.ok { serviceNote = r.message }
+        }
+    }
+
+    nonisolated static func migrationNote(for outcome: LegacyMigration.Outcome) -> String? {
+        switch outcome {
+        case .alreadyMigrated, .migrated, .requiresApproval, .unsupportedBundle:
+            return nil
+        case .hubOrManagerHost:
+            return linkText("This computer also runs the Persona server or an assistant, so its existing service was kept as is.")
+        case .multipleProfiles(let homes):
+            let list = homes.joined(separator: ", ")
+            return linkText("Multiple Persona data folders are active (\(list)). Keep or remove the extra service first before migrating.")
+        case .rolledBack(let reason, _, let rollbackErr):
+            if let rollbackErr, !rollbackErr.isEmpty {
+                return linkText("Could not switch to the bundled background service (\(reason)); restoring the previous service reported: \(rollbackErr)")
+            }
+            return linkText("Could not switch to the bundled background service (\(reason)); restored the previous service.")
+        }
     }
 
     /// `persona-link install` as installService runs it, looked up and run off the main actor.
@@ -530,6 +746,55 @@ enum LinkText {
     /// Down, or up without its node: set it up again. The node's service when that is what is missing, else the
     /// connector's own.
     func restartService() async {
+        if serviceRequiresApproval {
+            openLoginItemsSettings()
+            return
+        }
+        if bundleManagedServices {
+            beginServiceBusy()
+            serviceNote = nil
+            if let existing = activeMigrationTask {
+                _ = await existing.value
+            }
+            let targetAgent: BundledAgent = (look == .nodeMissing) ? .node : .connector
+            let manager = serviceManager
+            let result: String? = await Task.detached(priority: .userInitiated) {
+                let status = manager.status(for: targetAgent)
+                if status == .enabled {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    proc.arguments = ["kickstart", "-k", "gui/\(Darwin.getuid())/\(targetAgent.label)"]
+                    let errPipe = Pipe()
+                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardError = errPipe
+                    do {
+                        try proc.run()
+                        proc.waitUntilExit()
+                        if proc.terminationStatus == 0 {
+                            return nil
+                        }
+                        let msg = (String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        return msg.isEmpty ? "exit status \(proc.terminationStatus)" : msg
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }
+                do {
+                    _ = try manager.registerIfNeeded(targetAgent)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            if let result {
+                serviceNote = linkText("Couldn't restart the background service: \(result)")
+            }
+            endServiceBusy()
+            refresh()
+            await refreshNodeService()
+            return
+        }
         if look == .nodeMissing, nodeService?.installed == true {
             await reinstallNode()
         } else {
@@ -540,8 +805,14 @@ enum LinkText {
     // MARK: pairing and addresses: one-off runs of persona-link, which owns link.json
 
     /// A `persona://` link opened from outside: the pairing window fills in a link for this app and says what a link
-    /// for another one is. Nothing is sent to any hub here.
-    func openLink(_ url: URL) {
+    /// for another one is. Only a prefill or a recovery notice needs the pairing window.
+    @discardableResult
+    func openLink(_ url: URL) -> Bool {
+        let check = PairLink.parseUpdateCheck(url)
+        if check.isUpdateCheck {
+            if updaterConfigured { checkForUpdates(channel: check.channel, userInitiated: false) }
+            return false
+        }
         let parsed = PairLink.parse(url)
         if case .link(let l) = parsed {
             incoming = l
@@ -549,14 +820,14 @@ enum LinkText {
         } else if let notice = PairLink.notice(for: parsed) {
             incoming = nil
             incomingNotice = notice
+        } else {
+            return false
         }
+        return true
     }
 
     /// The pairing window took the incoming link into its field.
     func clearIncoming() { incoming = nil }
-
-    /// The notice about a link for another app goes once the user pairs or opens a link for this one.
-    func clearNotice() { incomingNotice = nil }
 
     /// `persona-link pair` with the link on stdin; a Mac without the background service gets it set up after.
     func pair(link: String, machine: String, ssh: SSHConfig? = nil) async -> (ok: Bool, message: String) {
@@ -620,7 +891,7 @@ enum LinkText {
         if let reply = try? JSONDecoder().decode(Reply.self, from: Data(r.out.utf8)) {
             if reply.ok {
                 let resolved = reply.target ?? tgt
-                return (true, linkText("SSH tunnel reached the hub at \(resolved)."), reply.target)
+                return (true, linkText("SSH tunnel reached the Persona server at \(resolved)."), reply.target)
             }
             if let code = reply.code, !code.isEmpty {
                 let se = SSHStatusError(code: code, server: reply.server ?? server, target: reply.target ?? tgt)
@@ -677,10 +948,44 @@ enum LinkText {
         nodeService = try? JSONDecoder().decode(NodeService.self, from: Data(r.out.utf8))
     }
 
-    /// `persona-link node install --node-bin <the App's persona-node>`: the resident node's launchd agent, unless there
-    /// is one.
+    /// Registers the bundled node `SMAppService` agent when bundle-managed and not hosting a Hub/Manager,
+    /// otherwise installs via `persona-link node install`.
     func installNode() async {
+        beginServiceBusy()
+        defer { endServiceBusy() }
+        if let existing = activeMigrationTask {
+            _ = await existing.value
+        }
         nodeNote = nil
+        let manager = serviceManager
+        let useBundled = await Task.detached(priority: .userInitiated) {
+            manager.supportsBundledAgents && manager.snapshot().connectorInstalled
+        }.value
+        if useBundled {
+            let result: (handled: Bool, note: String?) = await Task.detached(priority: .userInitiated) {
+                let migration = LegacyMigration(serviceManager: manager)
+                if migration.hostsHubOrManager(personaHome: Self.stateURL) {
+                    return (false, nil)
+                }
+                do {
+                    try LegacyMigration.ensureHelperSymlink(
+                        binaryName: "persona-node",
+                        personaHome: Self.stateURL,
+                        bundleURL: Bundle.main.bundleURL
+                    )
+                    _ = try manager.registerIfNeeded(.node)
+                    return (true, nil)
+                } catch {
+                    return (true, linkText("Couldn't set up Persona's background service: \(error.localizedDescription)"))
+                }
+            }.value
+            if result.handled {
+                nodeNote = result.note
+                refresh()
+                await refreshNodeService()
+                return
+            }
+        }
         let r = await Self.runNodeInstall()
         if !r.ok { nodeNote = r.message }
         await refreshNodeService()

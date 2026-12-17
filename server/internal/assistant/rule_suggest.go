@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
 // A rule after the same answer three times (#4929, docs/assistant/unified-entry.md "A rule after the same answer
@@ -60,6 +62,10 @@ const (
 	// takeRecommendation): {todo, decision, why_owner}. The decision's row does not keep why the owner was asked, and
 	// only a decision with this event, asked for a reason a rule may cover, is counted.
 	ruleDecidedEvent = "owner_decided"
+	// ruleMessageSendEvent is the work event written when the owner explicitly approves or declines a verified
+	// larkcli bot message_send card for an exact oc_ group: {channel, target, scenario, identity, approved, interaction}.
+	// Personal/user sends (identity=="user" / send-as-user), wildcards, and non-larkcli channels are never recorded or counted.
+	ruleMessageSendEvent = "owner_message_send"
 )
 
 var errRuleSuggestionGone = errors.New("no such rule suggestion")
@@ -93,6 +99,8 @@ type ruleCandidate struct {
 	task PlanTask
 	// standing_authorization: the grant's scope, and the owner's latest answer as its quote (ruleQuote).
 	machineID, directory, action, quote string
+	// standing_authorization (message): verified larkcli bot exact group scope (never identity=="user").
+	messages *MessageAuthorization
 }
 
 func ruleSuggestionID(kind, scope string) string {
@@ -102,6 +110,20 @@ func ruleSuggestionID(kind, scope string) string {
 
 func ruleStandingScope(machineID, directory, action string) string {
 	return machineID + "\x00" + directory + "\x00" + action
+}
+
+// ruleMessageSendEligible strictly limits automatic send-rule learning to verified larkcli bot sends
+// targeting one exact internal group (oc_...). Personal identity ("user" / send-as-user), wildcards,
+// and non-larkcli channels are always rejected.
+func ruleMessageSendEligible(channel, target, scenario, identity string) bool {
+	return channel == "larkcli" &&
+		identity == "bot" &&
+		scenario == "assistant_message" &&
+		validMessageChat(target)
+}
+
+func ruleMessageStandingScope(channel, target, scenario, identity string) string {
+	return "messages\x00" + channel + "\x00" + target + "\x00" + scenario + "\x00" + identity
 }
 
 // ruleStandingConditions are the conditions a suggested grant carries: a merge waits for green checks and a clean
@@ -144,7 +166,7 @@ var (
 func ruleAction(question, choice string) (action string, yes, ok bool) {
 	question = strings.TrimSpace(question)
 	choice = strings.ToLower(strings.TrimSpace(ruleRecommendedSuffix.ReplaceAllString(strings.TrimSpace(choice), "")))
-	if m := standingRequest.FindStringSubmatch(question); len(m) > 0 {
+	if m := cardpolicy.StandingRequestSubmatch(question); len(m) > 0 {
 		action = ruleActionNames[strings.ToLower(m[1])]
 		switch {
 		case !slices.Contains(ruleActions, action):
@@ -183,10 +205,9 @@ func (s *Service) ruleEvidence() ruleEvidenceStore {
 	return st
 }
 
-// ruleStartable: Start on a plan with t in it is an answer about t's kind: a task of its own that changes files. A
-// read-only task never waits for Start, and a task leader's worker is started by its leader.
+// ruleStartable identifies file-changing work that can contribute to a reusable start rule.
 func ruleStartable(t PlanTask) bool {
-	return !t.Readonly && t.Parent == "" && t.Machine != "" && t.Cwd != ""
+	return !t.Readonly && !t.Skipped && t.Parent == "" && t.Machine != "" && t.Cwd != "" && t.OwnerStep != ownerStepIrreversible
 }
 
 // rulePlanRuns counts, per kind (trustKey), the plans (oldest first) the owner started in a row up to the latest; a
@@ -254,13 +275,80 @@ func (s *Service) ownerDecided(todo, decision, whyOwner string) {
 	s.workEvent("", "", ruleDecidedEvent, map[string]any{"todo": todo, "decision": decision, "why_owner": whyOwner})
 }
 
+// ownerMessageSendDecided records an explicit owner approval or decline for a verified larkcli bot
+// group message_send card so 3 consecutive approvals can suggest a standing authorization.
+func (s *Service) ownerMessageSendDecided(ctx context.Context, machine, session, channel, target, scenario, identity string, approved bool, interactionID string) {
+	if !ruleMessageSendEligible(channel, target, scenario, identity) {
+		return
+	}
+	s.workEventNow(context.WithoutCancel(ctx), machine, session, ruleMessageSendEvent, map[string]any{
+		"channel":     channel,
+		"target":      target,
+		"scenario":    scenario,
+		"identity":    identity,
+		"approved":    approved,
+		"interaction": interactionID,
+	})
+	s.rules.forget()
+}
+
+type ruleMessageSendRun struct {
+	n        int
+	messages MessageAuthorization
+}
+
+// ruleMessageSendRuns counts consecutive owner approvals per verified larkcli bot group target
+// within the window (events oldest first). Replayed interaction IDs are deduplicated per scope,
+// and any explicit decline resets that target's streak to 0.
+func ruleMessageSendRuns(events []db.WorkEvent) map[string]*ruleMessageSendRun {
+	runs := map[string]*ruleMessageSendRun{}
+	seenInteractions := map[string]bool{}
+	for _, e := range events {
+		if e.Kind != ruleMessageSendEvent {
+			continue
+		}
+		channel, _ := e.Detail["channel"].(string)
+		target, _ := e.Detail["target"].(string)
+		scenario, _ := e.Detail["scenario"].(string)
+		identity, _ := e.Detail["identity"].(string)
+		approved, hasApproved := e.Detail["approved"].(bool)
+		if !hasApproved || !ruleMessageSendEligible(channel, target, scenario, identity) {
+			continue
+		}
+		k := ruleMessageStandingScope(channel, target, scenario, identity)
+		if ixID, _ := e.Detail["interaction"].(string); ixID != "" {
+			seenKey := k + "\x00" + ixID
+			if seenInteractions[seenKey] {
+				continue
+			}
+			seenInteractions[seenKey] = true
+		}
+		if runs[k] == nil {
+			runs[k] = &ruleMessageSendRun{
+				messages: MessageAuthorization{
+					Channel:  channel,
+					Target:   target,
+					Scenario: scenario,
+					Identity: identity,
+				},
+			}
+		}
+		if !approved {
+			runs[k].n = 0
+			continue
+		}
+		runs[k].n++
+	}
+	return runs
+}
+
 // ruleQuote is what a suggested grant keeps as the owner's words: the option they chose, after the question only when
 // that is a plain confirmation of the action ("Merge the PR now? → Yes"). Both are held to a fixed pattern
 // (standingRequest, ruleActionLabel): the free text an agent or a supervisor wrote around a decision is never quoted,
 // since a grant's quote is read to later agents as what the owner said.
 func ruleQuote(question, choice string) string {
 	question, choice = strings.TrimSpace(question), clip(oneLine(choice), 120)
-	if standingRequest.MatchString(question) {
+	if len(cardpolicy.StandingRequestSubmatch(question)) > 0 {
 		return clip(oneLine(question), 300) + " → " + choice
 	}
 	return choice
@@ -362,14 +450,14 @@ func (s *Service) ruleCandidates(ctx context.Context, fresh bool) (map[string]*r
 	if err != nil {
 		return nil, err
 	}
-	var book ruleSuggestBook
+	var book settingshape.Preserving[ruleSuggestBook]
 	if st := s.store(); st != nil && len(out) > 0 {
 		if _, err := st.Setting(ctx, ruleSuggestKey, &book); err != nil {
 			return nil, err
 		}
 	}
 	for id, c := range out {
-		if at, ok := book.NotNow[id]; ok && now.Sub(at) < ruleQuietFor {
+		if at, ok := book.Value().NotNow[id]; ok && now.Sub(at) < ruleQuietFor {
 			c.quiet = true
 		}
 	}
@@ -412,50 +500,137 @@ func (s *Service) ruleCount(ctx context.Context, now time.Time) (map[string]*rul
 	}
 
 	decisions, err := ev.TodoDecisionsSince(ctx, since)
-	if err != nil || len(decisions) == 0 {
-		return out, err
-	}
-	events, err := ev.WorkEventsBetween(ctx, since, now, []string{"ask_escalated", ruleDecidedEvent})
 	if err != nil {
 		return nil, err
 	}
-	// The scope of a decision is its to-do's: after a restart they may not have been read yet, and a count without
-	// them would find no go-ahead anywhere (and be kept for ruleCacheFor).
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return nil, err
-	}
-	seen := map[string]*TaskPlan{}
-	runs, recommended := ruleDecisionRuns(decisions, ruleEscalations(events), ruleOwnerDecisions(events), func(todo string) (string, string, bool) {
-		t, found := s.todoNow(todo)
-		if !found {
-			return "", "", false
-		}
-		return s.ruleTodoScope(ctx, t, seen)
-	})
 	var grants StandingAuthorizations
-	if len(runs) > 0 {
-		if grants, err = s.standingAuthorizations(ctx); err != nil {
+	grantsLoaded := false
+	loadGrants := func() (StandingAuthorizations, error) {
+		if grantsLoaded {
+			return grants, nil
+		}
+		g, gErr := s.standingAuthorizations(ctx)
+		if gErr != nil {
+			return StandingAuthorizations{}, gErr
+		}
+		grants, grantsLoaded = g, true
+		return grants, nil
+	}
+	if len(decisions) > 0 {
+		events, err := ev.WorkEventsBetween(ctx, since, now, []string{"ask_escalated", ruleDecidedEvent})
+		if err != nil {
 			return nil, err
 		}
-	}
-	for k, r := range runs {
-		if r.n < ruleSuggestAfter || ruleCovered(grants, r.machineID, r.directory, r.action) {
-			continue
+		// The scope of a decision is its to-do's: after a restart they may not have been read yet, and a count without
+		// them would find no go-ahead anywhere (and be kept for ruleCacheFor).
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return nil, err
 		}
-		id := ruleSuggestionID(ruleKindStanding, k)
-		out[id] = &ruleCandidate{id: id, kind: ruleKindStanding, count: r.n,
-			machineID: r.machineID, directory: r.directory, action: r.action, quote: r.quote}
+		// Read the decisions' plans in one batch before the run, so this 30-second recompute makes no per-to-do plan
+		// query. ruleTodoScope still loads on its own when a plan is missing or a caller did not pre-warm its map.
+		seen := s.rulePlansForDecisions(ctx, decisions)
+		runs, recommended := ruleDecisionRuns(decisions, ruleEscalations(events), ruleOwnerDecisions(events), func(todo string) (string, string, bool) {
+			t, found := s.todoNow(todo)
+			if !found {
+				return "", "", false
+			}
+			return s.ruleTodoScope(ctx, t, seen)
+		})
+		if len(runs) > 0 {
+			if _, err = loadGrants(); err != nil {
+				return nil, err
+			}
+		}
+		for k, r := range runs {
+			if r.n < ruleSuggestAfter || ruleCovered(grants, r.machineID, r.directory, r.action) {
+				continue
+			}
+			id := ruleSuggestionID(ruleKindStanding, k)
+			out[id] = &ruleCandidate{id: id, kind: ruleKindStanding, count: r.n,
+				machineID: r.machineID, directory: r.directory, action: r.action, quote: r.quote}
+		}
+		if recommended >= ruleSuggestAfter {
+			id := ruleSuggestionID(ruleKindDelegate, "")
+			out[id] = &ruleCandidate{id: id, kind: ruleKindDelegate, count: recommended}
+		}
 	}
-	if recommended >= ruleSuggestAfter {
-		id := ruleSuggestionID(ruleKindDelegate, "")
-		out[id] = &ruleCandidate{id: id, kind: ruleKindDelegate, count: recommended}
+
+	msgEvents, err := ev.WorkEventsBetween(ctx, since, now, []string{ruleMessageSendEvent})
+	if err != nil {
+		return nil, err
+	}
+	msgRuns := ruleMessageSendRuns(msgEvents)
+	if len(msgRuns) > 0 {
+		if _, err = loadGrants(); err != nil {
+			return nil, err
+		}
+		for k, r := range msgRuns {
+			if r.n < ruleSuggestAfter || ruleMessageCovered(grants, r.messages) {
+				continue
+			}
+			msgCopy := r.messages
+			id := ruleSuggestionID(ruleKindStanding, k)
+			out[id] = &ruleCandidate{id: id, kind: ruleKindStanding, count: r.n, action: "send", messages: &msgCopy}
+		}
 	}
 	return out, nil
 }
 
+// rulePlansForDecisions reads in one batch the plans the decisions' to-dos name, so ruleDecisionRuns' scope callback
+// finds each plan already in its map instead of loading one per to-do. Every named id is present, nil for a plan that
+// does not exist; a read failure logs and answers the empty map, and ruleTodoScope then falls back as it always has,
+// since rule suggestions must not fail on a plan read.
+func (s *Service) rulePlansForDecisions(ctx context.Context, decisions []db.TodoDecisionRow) map[string]*TaskPlan {
+	seen := map[string]*TaskPlan{}
+	ids := make([]string, 0)
+	known := map[string]bool{}
+	for _, d := range decisions {
+		t, found := s.todoNow(d.TodoID)
+		if !found || t.PlanID == "" || known[t.PlanID] {
+			continue
+		}
+		known[t.PlanID] = true
+		ids = append(ids, t.PlanID)
+	}
+	if len(ids) == 0 {
+		return seen
+	}
+	st := s.store()
+	if st == nil {
+		for _, id := range ids {
+			if p, err := s.loadPlan(ctx, id); err == nil {
+				seen[id] = p
+			}
+		}
+		s.markMissingRulePlans(ids, seen)
+		return seen
+	}
+	rows, err := st.TaskPlansByID(ctx, ids)
+	if err != nil {
+		s.logf("rule suggestions: read %d plans: %v", len(ids), err)
+		return seen
+	}
+	for _, row := range rows {
+		seen[row.ID] = planFromRow(row)
+	}
+	s.markMissingRulePlans(ids, seen)
+	return seen
+}
+
+// markMissingRulePlans records an explicit nil for each id the read did not return, so ruleTodoScope treats the plan
+// as absent instead of loading it again per to-do.
+func (s *Service) markMissingRulePlans(ids []string, seen map[string]*TaskPlan) {
+	for _, id := range ids {
+		if _, ok := seen[id]; !ok {
+			seen[id] = nil
+		}
+	}
+}
+
 // ruleTodoScope is where task t works, as a standing authorization names it: the computer and the directory its plan
 // gave it (the repository, whatever checkout its agent got), else its agent's. None for a directory no grant may name,
-// and for a space that confirms what leaves it.
+// and for a space that confirms what leaves it. The plans map is pre-warmed in batches by the rule count's callers; an
+// id it never held still loads here, so callers that pass a fresh map keep working.
 func (s *Service) ruleTodoScope(ctx context.Context, t Todo, plans map[string]*TaskPlan) (machineID, directory string, ok bool) {
 	if t.PlanID != "" {
 		p, seen := plans[t.PlanID]
@@ -500,10 +675,22 @@ func (s *Service) ruleSuggestion(ctx context.Context, c *ruleCandidate, l i18n.L
 		out.Text = i18n.T(l, "assistant-rule_suggest.plan_start", i18n.Args{"n": c.count, "directory": out.Scope.Directory, "machine": out.Scope.Machine})
 	case ruleKindStanding:
 		out.Creates = ruleKindStanding
-		out.Scope = proto.RuleScope{MachineID: c.machineID, Machine: s.machineName(c.machineID), Directory: c.directory,
-			Action: c.action, Conditions: ruleStandingConditions(c.action), Quote: c.quote}
-		out.Text = i18n.T(l, "assistant-rule_suggest."+strings.ReplaceAll(c.action, "-", "_"),
-			i18n.Args{"n": c.count, "directory": c.directory, "machine": out.Scope.Machine})
+		if c.messages != nil {
+			quote := i18n.T(l, "assistant-rule_suggest.message_send_quote", i18n.Args{"channel": c.messages.Channel, "target": c.messages.Target})
+			out.Scope = proto.RuleScope{
+				Machine:    c.messages.Channel,
+				Directory:  c.messages.Target,
+				Action:     "send",
+				Conditions: []string{},
+				Quote:      quote,
+			}
+			out.Text = i18n.T(l, "assistant-rule_suggest.message_send_bot", i18n.Args{"n": c.count, "channel": c.messages.Channel, "target": c.messages.Target})
+		} else {
+			out.Scope = proto.RuleScope{MachineID: c.machineID, Machine: s.machineName(c.machineID), Directory: c.directory,
+				Action: c.action, Conditions: ruleStandingConditions(c.action), Quote: c.quote}
+			out.Text = i18n.T(l, "assistant-rule_suggest."+strings.ReplaceAll(c.action, "-", "_"),
+				i18n.Args{"n": c.count, "directory": c.directory, "machine": out.Scope.Machine})
+		}
 	case ruleKindDelegate:
 		out.Setting = ruleDelegateSetting
 		out.Text = i18n.T(l, "assistant-rule_suggest.delegate", i18n.Args{"n": c.count})
@@ -572,11 +759,27 @@ func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptAsk, l 
 	return nil
 }
 
+// messageSendRuleSuggestion returns the earned standing-authorization suggestion for a verified
+// larkcli bot internal group message_send card, or nil when ineligible, unearned, covered, or quiet.
+func (s *Service) messageSendRuleSuggestion(ctx context.Context, channel, target, scenario, identity string, l i18n.Lang) *proto.RuleSuggestion {
+	if !ruleMessageSendEligible(channel, target, scenario, identity) {
+		return nil
+	}
+	return s.ruleFor(ctx, ruleSuggestionID(ruleKindStanding, ruleMessageStandingScope(channel, target, scenario, identity)), l)
+}
+
 // cardSuggestion is the suggestion on question card ix a supervisor passed up to the owner (ringAsks): the go-ahead
 // they gave ruleSuggestAfter times for the task's directory when the card is a plain confirmation of it, else the
-// agents.delegate setting once they took the supervisors' recommendations that often (and it is off). Only a question
-// gets one: tool permissions and plans are approved each time.
+// agents.delegate setting once they took the supervisors' recommendations that often (and it is off). Verified larkcli
+// bot group message_send cards also retain their standing-authorization suggestion until answered or quieted; other
+// tool permissions, personal/user sends, privacy review cards and plans never get one.
 func (s *Service) cardSuggestion(ctx context.Context, ix proto.Interaction, l i18n.Lang) *proto.RuleSuggestion {
+	if ix.Kind == proto.IxPermission && ix.ToolName == "message_send" && !ix.Private && !ix.Secret && len(ix.Fields) == 0 {
+		if sg := ix.Suggestion; sg != nil && sg.Kind == ruleKindStanding && sg.Scope.Action == "send" {
+			return s.messageSendRuleSuggestion(ctx, sg.Scope.Machine, sg.Scope.Directory, "assistant_message", "bot", l)
+		}
+		return nil
+	}
 	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.Secret || ix.ToolName == "ask_user" {
 		return nil
 	}
@@ -660,18 +863,19 @@ func (s *Service) ruleQuiet(ctx context.Context, id string) error {
 	}
 	s.rules.mu.Lock()
 	defer s.rules.mu.Unlock()
-	var book ruleSuggestBook
+	var book settingshape.Preserving[ruleSuggestBook]
 	if _, err := st.Setting(ctx, ruleSuggestKey, &book); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	kept := map[string]time.Time{id: now}
-	for k, at := range book.NotNow {
+	for k, at := range book.Value().NotNow {
 		if k != id && now.Sub(at) < ruleQuietFor {
 			kept[k] = at
 		}
 	}
-	if err := st.PutSetting(ctx, ruleSuggestKey, ruleSuggestBook{NotNow: kept}); err != nil {
+	// book.With keeps the members a newer build wrote beside not_now (settingshape.Preserving).
+	if err := st.PutSetting(ctx, ruleSuggestKey, book.With(ruleSuggestBook{NotNow: kept})); err != nil {
 		return err
 	}
 	s.rules.at, s.rules.cands = time.Time{}, nil
@@ -721,20 +925,50 @@ func (s *Service) ruleAlways(ctx context.Context, id string, l i18n.Lang) (map[s
 // that no grant covers it yet is made again here, under the lock every change of the registry takes: two taps on
 // Always at once make one grant, and the second is errRuleSuggestionGone.
 func (s *Service) ruleGrant(ctx context.Context, c *ruleCandidate, l i18n.Lang) (StandingAuthorizations, error) {
-	grant := StandingAuthorization{MachineID: c.machineID, Directory: c.directory, Actions: []string{c.action},
-		Conditions: ruleStandingConditions(c.action), Quote: c.quote,
-		Source: i18n.T(l, "assistant-rule_suggest.source", i18n.Args{"n": c.count}), Reversible: true}
+	var grant StandingAuthorization
+	if c.messages != nil {
+		if !ruleMessageSendEligible(c.messages.Channel, c.messages.Target, c.messages.Scenario, c.messages.Identity) {
+			return StandingAuthorizations{}, errRuleSuggestionGone
+		}
+		msg := *c.messages
+		grant = StandingAuthorization{
+			Actions:    []string{"send"},
+			Conditions: []string{},
+			Quote:      i18n.T(l, "assistant-rule_suggest.message_send_quote", i18n.Args{"channel": msg.Channel, "target": msg.Target}),
+			Source:     i18n.T(l, "assistant-rule_suggest.source", i18n.Args{"n": c.count}),
+			Reversible: true,
+			Messages:   &msg,
+		}
+	} else {
+		grant = StandingAuthorization{MachineID: c.machineID, Directory: c.directory, Actions: []string{c.action},
+			Conditions: ruleStandingConditions(c.action), Quote: c.quote,
+			Source: i18n.T(l, "assistant-rule_suggest.source", i18n.Args{"n": c.count}), Reversible: true}
+	}
+	var readIdentity func(machine, dir string) (proto.RepositoryIdentity, bool)
+	if c.messages == nil {
+		id, ok := readStandingIdentity(ctx, s, c.machineID, c.directory)
+		readIdentity = func(machine, dir string) (proto.RepositoryIdentity, bool) {
+			if machine == c.machineID && dir == c.directory {
+				return id, ok
+			}
+			return readStandingIdentity(ctx, s, machine, dir)
+		}
+	}
 	s.standingMu.Lock()
 	defer s.standingMu.Unlock()
 	before, err := s.standingAuthorizations(ctx)
 	if err != nil {
 		return StandingAuthorizations{}, err
 	}
-	if ruleCovered(before, c.machineID, c.directory, c.action) {
+	if c.messages != nil {
+		if ruleMessageCovered(before, *c.messages) {
+			return StandingAuthorizations{}, errRuleSuggestionGone
+		}
+	} else if ruleCovered(before, c.machineID, c.directory, c.action) {
 		return StandingAuthorizations{}, errRuleSuggestionGone
 	}
 	in := StandingAuthorizations{Revision: before.Revision, Authorizations: append(slices.Clone(before.Authorizations), grant)}
-	after, err := prepareStandingChange(before, in, time.Now())
+	after, _, err := prepareStandingChangeWith(before, in, time.Now(), false, nil, readIdentity)
 	if err != nil {
 		return StandingAuthorizations{}, err
 	}
@@ -745,6 +979,15 @@ func (s *Service) ruleGrant(ctx context.Context, c *ruleCandidate, l i18n.Lang) 
 func ruleCovered(grants StandingAuthorizations, machineID, directory, action string) bool {
 	return slices.ContainsFunc(grants.Authorizations, func(g StandingAuthorization) bool {
 		return g.MachineID == machineID && slices.Contains(g.Actions, action) && standingDirectoryContains(g.Directory, directory)
+	})
+}
+
+// ruleMessageCovered: a standing authorization in grants already covers message scope m.
+func ruleMessageCovered(grants StandingAuthorizations, m MessageAuthorization) bool {
+	return slices.ContainsFunc(grants.Authorizations, func(g StandingAuthorization) bool {
+		return g.Messages != nil && g.Messages.Delegation == nil && g.ID != "" && !g.GrantedAt.IsZero() && checkStandingGrant(g) == nil &&
+			g.Messages.Channel == m.Channel && g.Messages.Scenario == m.Scenario &&
+			g.Messages.Identity == m.Identity && (g.Messages.Target == "" || g.Messages.Target == m.Target)
 	})
 }
 

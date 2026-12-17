@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -5,10 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -25,17 +29,7 @@ func extTranscribeFixture(t *testing.T) (*Service, *fakeTranscriber) {
 	m := newMeetingFixture(t)
 	tr := newFakeTranscriber(t)
 	m.s.trans = tr
-	t.Cleanup(func() {
-		m.s.extTr.mu.Lock()
-		jobs := make([]*extJob, 0, len(m.s.extTr.jobs))
-		for _, j := range m.s.extTr.jobs {
-			jobs = append(jobs, j)
-		}
-		m.s.extTr.mu.Unlock()
-		for _, j := range jobs {
-			m.s.endExtJob(j, "test over")
-		}
-	})
+	t.Cleanup(func() { m.s.extTranscribe().EndEveryJob("test over") })
 	return m.s, tr
 }
 
@@ -49,7 +43,10 @@ func extTr(t *testing.T, s *Service, ext, method string, params, out any) error 
 		t.Fatalf("%s: not answered", method)
 	}
 	if err == nil && out != nil {
-		b, _ := json.Marshal(res)
+		b, err := rpc.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := json.Unmarshal(b, out); err != nil {
 			t.Fatal(err)
 		}
@@ -77,26 +74,25 @@ func TestExtensionTranscribesItsAudio(t *testing.T) {
 		f.replay = jobScript{usage: 24, windows: []fakeWindow{
 			{0, 3, false, []fakeLine{{0.5, 1.5, "Crack two eggs."}}},
 			{3, 6, true, nil}, // the sessions did not agree: a gap
-			{6, 8, false, []fakeLine{{6.2, 7, "Serve warm."}}},
+			{6, 8, false, []fakeLine{{6.2, 7, "x < y & z > w"}}},
 		}}
 	})
 	job := startJob(t, s, "example-video", assistantwire.TranscriptionStartParams{Language: "zh-CN", Label: "clip n-1\nsecond line"})
 	for _, sec := range []float64{3, 3, 2} {
+		var ack json.RawMessage
 		if err := extTr(t, s, "example-video", assistantwire.MethodTranscriptionAudio,
-			assistantwire.TranscriptionAudioParams{Job: job, Data: pcmB64(sec)}, nil); err != nil {
-			t.Fatalf("audio: %v", err)
+			assistantwire.TranscriptionAudioParams{Job: job, Data: pcmB64(sec)}, &ack); err != nil || string(ack) != "{}" {
+			t.Fatalf("audio: %s, %v", ack, err)
 		}
 	}
-	var out assistantwire.TranscriptionFinishResult
+	var out json.RawMessage
 	if err := extTr(t, s, "example-video", assistantwire.MethodTranscriptionFinish, assistantwire.TranscriptionJobParams{Job: job}, &out); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	want := []assistantwire.TranscriptionSegment{{From: 0.5, To: 1.5, Text: "Crack two eggs."}, {From: 6.2, To: 7, Text: "Serve warm."}}
-	if len(out.Segments) != 2 || out.Segments[0] != want[0] || out.Segments[1] != want[1] {
-		t.Fatalf("segments %+v", out.Segments)
-	}
-	if len(out.Gaps) != 1 || out.Gaps[0] != (assistantwire.TranscriptionGap{From: 3, To: 6}) || out.Seconds != 8 {
-		t.Fatalf("gaps %+v, seconds %v", out.Gaps, out.Seconds)
+	const want = `{"segments":[{"from":0.5,"to":1.5,"text":"Crack two eggs."},{"from":6.2,"to":7,"text":"x < y & z > w"}],` +
+		`"gaps":[{"from":3,"to":6}],"seconds":8}`
+	if string(out) != want {
+		t.Fatalf("finish: %s, want %s", out, want)
 	}
 	jobs := tr.jobsOf(extwire.TranscriptionReplay)
 	if len(jobs) != 1 {
@@ -116,9 +112,6 @@ func TestExtensionTranscribesItsAudio(t *testing.T) {
 		t.Fatalf("audio after finish: %v", err)
 	}
 	startJob(t, s, "example-video", assistantwire.TranscriptionStartParams{})
-	if transcriptionLabel("clip n-1\nsecond line") != "clip n-1" || transcriptionLabel(strings.Repeat("字", 50)) != strings.Repeat("字", 40)+"…" {
-		t.Fatal("labels")
-	}
 }
 
 func TestExtensionTranscriptionLimits(t *testing.T) {
@@ -152,15 +145,17 @@ func TestExtensionTranscriptionLimits(t *testing.T) {
 		}
 	}
 	// Cancel gives the place back.
-	if err := extTr(t, s, "ext-a", assistantwire.MethodTranscriptionCancel, assistantwire.TranscriptionJobParams{Job: a}, nil); err != nil {
-		t.Fatal(err)
+	var ack json.RawMessage
+	if err := extTr(t, s, "ext-a", assistantwire.MethodTranscriptionCancel, assistantwire.TranscriptionJobParams{Job: a}, &ack); err != nil || string(ack) != "{}" {
+		t.Fatalf("cancel: %s, %v", ack, err)
 	}
 	c := startJob(t, s, "ext-c", assistantwire.TranscriptionStartParams{})
 
 	// Too long ends the job.
-	old := extTranscribeSamplesMost
-	extTranscribeSamplesMost = 2 * kb.AudioRate
-	t.Cleanup(func() { extTranscribeSamplesMost = old })
+	most := exttranscribe.JobSamplesMost()
+	old := *most
+	*most = 2 * kb.AudioRate
+	t.Cleanup(func() { *most = old })
 	if err := extTr(t, s, "ext-c", assistantwire.MethodTranscriptionAudio, assistantwire.TranscriptionAudioParams{Job: c, Data: pcmB64(2)}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -189,13 +184,15 @@ func TestExtensionTranscriptionUnavailable(t *testing.T) {
 				f.infoErr, f.dialErr, f.replay = nil, nil, jobScript{}
 				set(f)
 			})
+			if ready, _, _, _ := exttranscribe.JobWaits(); name == "never ready" { // its length is not what this checks; the others fail for their own reason
+				old := *ready
+				*ready = 50 * time.Millisecond
+				t.Cleanup(func() { *ready = old })
+			}
 			if err := extTr(t, s, "ext-a", assistantwire.MethodTranscriptionStart, assistantwire.TranscriptionStartParams{}, nil); codeOf(err) != "transcription_unavailable" {
 				t.Fatalf("%v", err)
 			}
-			s.extTr.mu.Lock()
-			n := len(s.extTr.jobs)
-			s.extTr.mu.Unlock()
-			if n != 0 {
+			if n := len(s.extTr.JobIDs()); n != 0 {
 				t.Fatalf("%d jobs held after an unavailable start", n)
 			}
 		})
@@ -205,22 +202,19 @@ func TestExtensionTranscriptionUnavailable(t *testing.T) {
 // A job the extension leaves alone is cancelled; one the contribution fails says so with its code.
 func TestExtensionTranscriptionIdleAndFailure(t *testing.T) {
 	s, tr := extTranscribeFixture(t)
-	old := extTranscribeIdle
-	extTranscribeIdle = 150 * time.Millisecond
-	t.Cleanup(func() { extTranscribeIdle = old })
+	_, _, _, idleWait := exttranscribe.JobWaits()
+	old := *idleWait
+	*idleWait = 150 * time.Millisecond
+	t.Cleanup(func() { *idleWait = old })
 	idle := startJob(t, s, "ext-a", assistantwire.TranscriptionStartParams{})
-	waitFor(t, "the idle job cancelled", func() bool {
-		s.extTr.mu.Lock()
-		defer s.extTr.mu.Unlock()
-		return s.extTr.jobs[idle] == nil
-	})
+	waitFor(t, "the idle job cancelled", func() bool { return !slices.Contains(s.extTr.JobIDs(), idle) })
 	if jobs := tr.jobsOf(extwire.TranscriptionReplay); len(jobs) != 1 {
 		t.Fatalf("%d jobs", len(jobs))
 	} else {
 		waitFor(t, "its socket closed", func() bool { return jobs[0].over() })
 	}
 
-	extTranscribeIdle = time.Minute
+	*idleWait = time.Minute
 	tr.set(func(f *fakeTranscriber) { f.replay = jobScript{failAt: 1} })
 	job := startJob(t, s, "ext-a", assistantwire.TranscriptionStartParams{})
 	err := extTr(t, s, "ext-a", assistantwire.MethodTranscriptionAudio, assistantwire.TranscriptionAudioParams{Job: job, Data: pcmB64(2)}, nil)
@@ -235,9 +229,10 @@ func TestExtensionTranscriptionIdleAndFailure(t *testing.T) {
 
 func TestExtensionTranscriptionActiveCallIsNotIdle(t *testing.T) {
 	s, tr := extTranscribeFixture(t)
-	oldIdle, oldWait, oldAhead := extTranscribeIdle, jobDoneWait, replayAhead
-	extTranscribeIdle, jobDoneWait, replayAhead = 150*time.Millisecond, 750*time.Millisecond, time.Second
-	t.Cleanup(func() { extTranscribeIdle, jobDoneWait, replayAhead = oldIdle, oldWait, oldAhead })
+	_, done, ahead, idle := exttranscribe.JobWaits()
+	oldIdle, oldWait, oldAhead := *idle, *done, *ahead
+	*idle, *done, *ahead = 150*time.Millisecond, 750*time.Millisecond, time.Second
+	t.Cleanup(func() { *idle, *done, *ahead = oldIdle, oldWait, oldAhead })
 	tr.set(func(f *fakeTranscriber) { f.replay = jobScript{noAck: true} })
 	job := startJob(t, s, "ext-a", assistantwire.TranscriptionStartParams{})
 	began := time.Now()
@@ -252,8 +247,9 @@ func TestExtensionTranscriptionActiveCallIsNotIdle(t *testing.T) {
 // A contribution that stops answering ends the job with timeout.
 func TestExtensionTranscriptionTimeout(t *testing.T) {
 	s, tr := extTranscribeFixture(t)
-	jobDoneWait = 300 * time.Millisecond
-	replayAhead = time.Second
+	_, done, ahead, _ := exttranscribe.JobWaits()
+	*done = 300 * time.Millisecond
+	*ahead = time.Second
 	tr.set(func(f *fakeTranscriber) { f.replay = jobScript{noAck: true} })
 	job := startJob(t, s, "ext-a", assistantwire.TranscriptionStartParams{})
 	err := extTr(t, s, "ext-a", assistantwire.MethodTranscriptionAudio, assistantwire.TranscriptionAudioParams{Job: job, Data: pcmB64(3)}, nil)

@@ -39,7 +39,10 @@ registerHooks({
     if (specifier === '../platform/LocalStore') return { url: 'demo-stub:local-store', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'demo-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'demo-stub:arkts', shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
+    if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet'))
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.') && !specifier.endsWith('.ts'))
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
   },
@@ -56,6 +59,7 @@ registerHooks({
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { messageDisplay } = await import('../entry/src/main/ets/models/Compatibility.ets');
 const { parseMessageContent } = await import('../entry/src/main/ets/core/MessageContent.ts');
+const { parseStarredIndexResponse, parseStarredListResponse } = await import('../entry/src/main/ets/core/StarredMessages.ts');
 const { loadMessageImage } = await import('../entry/src/main/ets/models/MessageImage.ets');
 const { loadRemoteDocument } = await import('../entry/src/main/ets/models/RemoteDocument.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
@@ -292,6 +296,24 @@ test('unsupported actions and rejected admission do not mutate or touch transpor
   assert.equal(globalThis.__demoTransportCalls, 0);
 });
 
+test('both phone launchers create a writable chat, accept a follow-up, and interrupt the same session', async () => {
+  const repo = new DemoRepository(), [machine] = await repo.machines();
+  const launchers = await repo.sessionLaunchers(machine.id);
+  for (const family of ['codex','claude']) {
+    const launcher = launchers.find(entry => entry.agent === family);
+    const catalog = await repo.call('/api/v1/machines/' + machine.id + '/launchers/' + launcher.name + '/models');
+    const chosen = catalog.models[0].id;
+    const chat = await repo.createAgent('First message',machine,'',launcher.name,'start-'+family,'',undefined,'','',chosen,'','',family);
+    assert.equal(chat.data().agent,family); assert.equal(chat.data().model,chosen);
+    assert.equal(chat.data().capabilities.send,true); assert.equal(chat.data().capabilities.interrupt,true);
+    await repo.send(chat,'Follow-up while working','followup-'+family,'');
+    assert.ok(repo.historyItems(chat).some(item => item.client_msg_id === 'followup-'+family));
+    await repo.stop(chat);
+    const final = (await repo.sessions()).find(row => row.id === chat.id && row.machine === chat.machine);
+    assert.equal(final.data().status,'interrupted');
+  }
+});
+
 test('demo manager permissions, new conversations and the independent AI twin stay local and separate',async()=>{
  const repo=new DemoRepository(),conf='/api/v1/assistant?manager=demo',twin='/api/v1/model-config/purposes/inbox.agent?manager=demo';
  const initial=(await repo.call(conf)).conversations;
@@ -344,5 +366,46 @@ test('read-only demo preview routes serve synthetic files, git diff, screen, met
 
   const usage = await repo.call('/api/v1/usage/windows');
   assert.equal(usage.accounts.length, 2);
+  assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('seeded demo starred fixtures parse cleanly via StarredMessages list and index parsers', async () => {
+  globalThis.__demoTransportCalls = 0;
+  const repo = new DemoRepository();
+  const listRaw = await repo.call('/api/v1/assistant/starred');
+  const indexRaw = await repo.call('/api/v1/assistant/starred?index=1');
+  const list = parseStarredListResponse(listRaw);
+  const index = parseStarredIndexResponse(indexRaw);
+
+  assert.equal(list.canWrite, true);
+  assert.equal(index.canWrite, true);
+  assert.ok(list.stars.length >= 2);
+  assert.ok(index.refs.length >= 2);
+
+  for (const id of ['demo-star-1', 'demo-star-2']) {
+    const star = list.stars.find((entry) => entry.id === id);
+    assert.ok(star, `missing ${id}`);
+    assert.equal(star.role, 'assistant');
+    assert.ok(star.title.trim().length > 0);
+    assert.ok(star.speaker.trim().length > 0);
+    assert.ok(star.text.trim().length > 0);
+    assert.ok(index.refs.some((ref) => ref.id === id));
+  }
+  assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('offline scheduled task edits keep submitted labels through toggles and clear them explicitly', async () => {
+  const repo = new DemoRepository();
+  const path = '/api/v1/assistant/tasks';
+  const {task} = await repo.call(path, 'POST', {title: 'Label test', prompt: 'Review notes',
+    repeat: 'daily', time: '09:00', tags: ['Work', 'Weekly']});
+  const labels = async () => (await repo.call(path)).tasks.find(row => row.id === task.id).tags;
+  assert.deepEqual(await labels(), ['Work', 'Weekly']);
+  await repo.call(path + '/' + task.id, 'PUT', {enabled: false});
+  assert.deepEqual(await labels(), ['Work', 'Weekly']);
+  await repo.call(path + '/' + task.id, 'PATCH', {tags: ['旅行']});
+  assert.deepEqual(await labels(), ['旅行']);
+  await repo.call(path + '/' + task.id, 'PUT', {tags: []});
+  assert.deepEqual(await labels(), []);
   assert.equal(globalThis.__demoTransportCalls, 0);
 });

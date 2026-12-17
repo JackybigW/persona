@@ -8,6 +8,7 @@ import { errorText } from "./api";
 import { AdminIcon, type AdminIconName } from "./icons";
 import { qrPath } from "./logic";
 import { SegmentedTrack } from "../ui/Segmented";
+import { useSidewaysRow } from "../ui/use-sideways-row";
 
 export type Tone = "green" | "red" | "orange" | "accent" | "gray";
 
@@ -342,8 +343,9 @@ export function Segmented<T extends string>({
   label: string;
   className?: string;
 }) {
+  const row = useSidewaysRow({ chosen: value });
   return (
-    <SegmentedTrack role="radiogroup" label={label} className={cx("inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-control p-0.5", className)} thumbClassName="rounded-[7px]">
+    <SegmentedTrack ref={row} role="radiogroup" label={label} className={cx("inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-control p-0.5", className)} thumbClassName="rounded-[6px]">
       {options.map((o) => (
         <button
           key={o.value}
@@ -353,7 +355,7 @@ export function Segmented<T extends string>({
           data-selected={value === o.value}
           onClick={() => onChange(o.value)}
           className={cx(
-            "relative z-[1] flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 text-[12px] transition-colors duration-150",
+            "relative z-[1] flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] px-2.5 text-[12px] transition-colors duration-150",
             value === o.value ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2",
           )}
         >

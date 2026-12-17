@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -50,31 +52,6 @@ func directReadEnv(t *testing.T) *threadEnv {
 	return e
 }
 
-// readLive gives the run id what a followed run has, with a tool call among its steps.
-func (e *threadEnv) readLive(id string) *channel.Run {
-	e.t.Helper()
-	r, _ := e.s.channelRunByID(id)
-	if r == nil {
-		e.t.Fatalf("no run %s", id)
-	}
-	e.s.chans.mu.Lock()
-	if e.s.chans.live == nil {
-		e.s.chans.live = map[string]*chanLive{}
-	}
-	e.s.chans.live[id] = &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{}), items: []proto.Item{
-		{ID: "b", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"lark-cli im +chat-messages-list"}`)},
-		{ID: "c", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1"},
-	}, steps: []string{"运行 `lark-cli im +chat-messages-list`"}}
-	e.s.chans.mu.Unlock()
-	return r
-}
-
-// read hands ev over the way FeishuMessage does for a message marked FeishuFromRead.
-func (e *threadEnv) read(ev botcard.MessageEvent) {
-	e.t.Helper()
-	feishuHand(e.t, e.s, e.f, ev, assistantwire.FeishuFromRead)
-}
-
 func TestFeishuReadSendsTheRequestToTheMainConversation(t *testing.T) {
 	needsLarkLayer(t)
 	e := directReadEnv(t)
@@ -107,7 +84,7 @@ func TestFeishuReadSendsTheRequestToTheMainConversation(t *testing.T) {
 		t.Fatalf("reactions %v", r)
 	}
 	run := e.readLive("fb_om_r1")
-	if run == nil || run.ReplyTo != "om_r1" || run.Ext[readChatKey] != readChat || run.Ext["chat"] != "" || run.Ext["thread"] != "" ||
+	if run == nil || run.ReplyTo != "om_r1" || run.Ext[assistantwire.FeishuReadChatKey] != readChat || run.Ext["chat"] != "" || run.Ext["thread"] != "" ||
 		run.Ext["read_direct"] != "1" {
 		t.Fatalf("run %+v", run)
 	}

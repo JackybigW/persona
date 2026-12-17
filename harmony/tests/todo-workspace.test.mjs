@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { testFixture } from './support/test-resources.mjs';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -11,8 +13,9 @@ registerHooks({
       return { url: 'persona-todo:repository', shortCircuit: true };
     if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
       return { url: 'persona-todo:transport', shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
+      return resolveArkTSImport(specifier, context.parentURL);
+    }
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -38,6 +41,7 @@ registerHooks({
 
 const { todoAgentStateLabel, todoDayKey, todoCalendarDays, todoCalendarDrop, todoDropDue, TodoWorkspace, TodoWorkspaceItem, TodoWorkspaceSpace, TodoWorkspaceSpaceChoice,
   todoWorkspaceStatus, relatedTodoMembers, todoMatchesDue } = await import('../entry/src/main/ets/models/TodoWorkspace.ets');
+const createTodoWorkspace = testFixture(TodoWorkspace, workspace => workspace.close());
 const { reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { TodoPhoneSections } = await import('../entry/src/main/ets/models/TodoPhoneSections.ets');
@@ -145,11 +149,17 @@ function makeHarness(options = {}) {
     scope: 'hub:' + (options.manager || 'work'), connected: true, demo: false,
     todos: (options.todos || []).map((item) => structuredClone(item)),
     sessions: options.sessions || [], machines: options.machines || [machine()], conversations: options.conversations || [],
-    calls: [], views: new Map(), blocked: new Set(), request: options.request, viewLoad: options.viewLoad
+    calls: [], views: new Map(), blocked: new Set(), request: options.request, viewLoad: options.viewLoad,
+    managers: options.managers || [], features: options.features || []
   };
   const repo = {
-    async call(path, method = 'GET', body = {}) {
+    callPersonalTodo(request, admit) {
+      if (admit && !admit()) throw new HttpFailure(0, 'request_updated');
+      return this.call(request.path, request.method, request.body, request.headers);
+    },
+    async call(path, method = 'GET', body = {}, headers = undefined) {
       const call = { path, method, body: structuredClone(body) };
+      if (headers) call.headers = headers;
       state.calls.push(call);
       if (state.request) return state.request(call, state);
       if (path.split('?')[0] === '/api/v1/todos' && method === 'GET') return { todos: structuredClone(state.todos) };
@@ -200,19 +210,195 @@ function makeHarness(options = {}) {
       if (row.manager === state.manager) return client;
       return state.otherClient;
     },
-    todos: [], features: options.features || []
+    todos: [],
+    get managers() { return state.managers; },
+    get features() { return state.features; },
+    rosterDefaultId: state.manager
   };
   return { client, repo, state };
 }
 
 async function opened(options = {}) {
   const harness = makeHarness(options);
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   await workspace.open(harness.client);
   return { ...harness, workspace };
 }
 
 function pathOnly(path) { return path.split('?')[0]; }
+
+const personalItemsPath = '/api/v1/modules/personal-todos/items';
+const coreManager = ResourceRow.from({ id: 'work', online: true, tasks_contracts_v1: true }, 'manager');
+const personalFeatures = ['modules', 'module.personal-todos'];
+
+function personalTodo(id, fields = {}) {
+  return { id, title: 'Personal ' + id, notes: '', created_at: '2026-12-08T10:00:00Z',
+    updated_at: '2026-12-08T10:00:00Z', ...fields };
+}
+
+test('Personal workspace serves list buckets, creation, batch deletion and delegation from the module', async () => {
+  const original = personalTodo('todo_personal');
+  let items = [original];
+  const { workspace, state } = await opened({
+    managers: [coreManager], features: personalFeatures,
+    request({ path, method, body }) {
+      if (path === personalItemsPath && method === 'GET') {
+        return { items, due: { groups: [{ key: 'later', total_count: items.length,
+          visible_count: items.length, todo_ids: items.map(item => item.id) }] } };
+      }
+      if (path === personalItemsPath && method === 'POST') {
+        const item = personalTodo('todo_new', body);
+        items = [...items, item];
+        return { item };
+      }
+      if (path === personalItemsPath + '/todo_personal/delegate') return { task_id: 'todo_core' };
+      if (path === personalItemsPath + '/todo_new' && method === 'DELETE') {
+        items = items.filter(item => item.id !== 'todo_new');
+        return {};
+      }
+      throw new Error('Unexpected route ' + path);
+    }
+  });
+  assert.equal(workspace.source, 'personal_todos');
+  assert.deepEqual(workspace.availableViewModes(), ['list', 'calendar']);
+  assert.equal(workspace.sections()[0]?.key, 'later');
+  assert.equal(workspace.sections()[0]?.rows[0]?.lead.id, original.id);
+  assert.equal(workspace.todoResource(workspace.items[0]).data().item_type, 'personal');
+  assert.equal(await workspace.refreshBoard(), false);
+  assert.deepEqual(await workspace.delegateToCoreTask(workspace.items[0], true), { id: 'todo_core', manager: 'work' });
+  const created = await workspace.createQuick('Add an appointment', '2026-12-20');
+  assert.equal(created?.id, 'todo_new');
+  const detached = workspace.captureBatchOwner();
+  assert.ok(detached);
+  const deleted = await TodoWorkspace.commitDetachedBatchDelete(detached, [{ id: created.id, manager: created.manager }]);
+  assert.equal(deleted.deleted, 1);
+  assert.deepEqual(state.calls.filter(call => call.method !== 'GET').map(call => [call.method, call.path, call.body]), [
+    ['POST', personalItemsPath + '/todo_personal/delegate', {}],
+    ['POST', personalItemsPath, { title: 'Add an appointment', notes: '', due_date: '2026-12-20' }],
+    ['DELETE', personalItemsPath + '/todo_new', {}]
+  ]);
+  assert.ok(state.calls.every(call => call.headers?.['X-Persona-Manager'] === 'work'));
+});
+
+test('Personal detail cold-reads the item and applies edits, completion, marks and deletion to the same address', async () => {
+  let item = personalTodo('todo_detail');
+  const path = personalItemsPath + '/todo_detail';
+  const { client, state } = makeHarness({
+    managers: [coreManager], features: personalFeatures,
+    request(call) {
+      if (call.path === path) {
+        if (call.method === 'PATCH') {
+          if (Object.hasOwn(call.body, 'done')) item = { ...item, done_at: call.body.done ? item.updated_at : undefined };
+          else item = { ...item, ...call.body };
+        }
+        return call.method === 'DELETE' ? {} : { item };
+      }
+      if (call.path === path + '/someday') {
+        item = { ...item, someday_until: call.method === 'PUT' ? '9999-12-31T23:59:59Z' : undefined };
+        return { item };
+      }
+      if (call.path === path + '/restored') {
+        item = { ...item, restored_at: item.updated_at };
+        return { item };
+      }
+      throw new Error('Unexpected route ' + call.path);
+    }
+  });
+  const workspace = createTodoWorkspace();
+  await workspace.open(client, new ResourceRow(item.id, '', 'todo'), false);
+  assert.equal(workspace.selected.id, item.id);
+  workspace.beginEdit(workspace.selected);
+  workspace.setNotesDraft('Pick a time');
+  assert.equal(await workspace.save(), true);
+  assert.equal(workspace.selected.notes, 'Pick a time');
+  assert.equal(await workspace.setDone(workspace.selected, true), true);
+  assert.equal(workspace.selected.isDone(), true);
+  assert.equal(await workspace.setDone(workspace.selected, false), true);
+  assert.equal(workspace.selected.isDone(), false);
+  assert.equal(await workspace.markPersonalTodo(workspace.selected, 'someday'), true);
+  assert.equal(workspace.selected.isSomeday(), true);
+  assert.equal(await workspace.markPersonalTodo(workspace.selected, 'active'), true);
+  assert.equal(workspace.selected.isSomeday(), false);
+  assert.equal(await workspace.markPersonalTodo(workspace.selected, 'restored'), true);
+  assert.equal(workspace.selected.data().restored_at, item.updated_at);
+  assert.equal(await workspace.remove(workspace.selected), true);
+  assert.deepEqual(state.calls.map(call => [call.method, call.path]), [
+    ['GET', path], ['PATCH', path], ['PATCH', path], ['PATCH', path],
+    ['PUT', path + '/someday'], ['DELETE', path + '/someday'], ['PUT', path + '/restored'], ['DELETE', path]
+  ]);
+  assert.ok(state.calls.every(call => call.headers?.['X-Persona-Manager'] === 'work'));
+});
+
+test('Personal calendar keeps the server day, admits schedule edits on mixed items and fences a stale range', async () => {
+  const pending = deferred();
+  const item = personalTodo('todo_mixed', { schedule_only: true, due_at: '2026-12-09T17:00:00Z' });
+  const entry = { id: item.id, title: item.title, day: '2026-12-10', due_at: item.due_at,
+    all_day: false, done: false, reminding: false, schedule_only: true };
+  const { workspace, state } = await opened({
+    managers: [coreManager], features: personalFeatures,
+    request({ path, method, body }) {
+      if (path === personalItemsPath && method === 'GET') return { items: null };
+      if (path.includes('from=2026-12-09')) return pending.promise;
+      if (path.includes('from=2026-12-10')) return { time_zone: 'Asia/Tokyo', entries: [entry] };
+      if (path === personalItemsPath + '/' + item.id) return { item: { ...item, ...body } };
+      throw new Error('Unexpected route ' + path);
+    }
+  });
+  workspace.setCalendar(true, 'day', new Date(2026, 11, 9).getTime());
+  workspace.setCalendar(true, 'day', new Date(2026, 11, 10).getTime());
+  await workspace.refresh();
+  pending.resolve({ time_zone: 'UTC', entries: [] });
+  await pending.promise;
+  const row = workspace.calendarRows()[0];
+  assert.equal(row?.id, item.id);
+  assert.equal(todoDayKey(new Date(row.due)), entry.day);
+  assert.equal(new Date(row.due).getHours(), 2);
+  assert.equal(row.dueBy, Date.parse(item.due_at));
+  assert.equal(workspace.canDelete(row), false);
+  assert.equal(await workspace.setDone(row, true, true), false);
+  await workspace.openRow(row);
+  assert.equal(workspace.selected.scheduleOnly, true);
+  assert.equal(await workspace.updateInlineDetail(workspace.selected, { title: 'Wrong route' }), false);
+  assert.equal(await workspace.updateInlineDetail(workspace.selected, { remind_at: '2026-12-09T16:00:00Z' }), true);
+  assert.ok(state.calls.some(call => call.path.endsWith('/calendar?from=2026-12-10&to=2026-12-11&show_done=true')));
+  assert.ok(state.calls.every(call => call.headers?.['X-Persona-Manager'] === 'work'));
+});
+
+test('Workspace follows the selected Manager when the task contract changes', async () => {
+  const { workspace, client, state } = await opened({
+    managers: [coreManager], features: ['tasks_contracts_v1', 'modules'],
+    todos: [todo('todo_old')]
+  });
+  assert.equal(workspace.source, 'core_tasks');
+  assert.deepEqual(state.calls, []);
+
+  state.managers = [ResourceRow.from({ id: 'work', online: true }, 'manager')];
+  await workspace.open(client);
+  assert.equal(workspace.source, 'legacy');
+  assert.equal(workspace.items[0].id, 'todo_old');
+  assert.equal(state.calls.at(-1).path, '/api/v1/todos?manager=work');
+
+  state.managers = [coreManager];
+  state.features = [];
+  await workspace.open(client);
+  assert.equal(workspace.source, 'core_tasks');
+});
+
+test('Workspace keeps a module failure on that source and refuses a captured deletion after capability loss', async () => {
+  const { workspace, state } = await opened({
+    managers: [coreManager], features: personalFeatures,
+    request() { throw new HttpFailure(404, 'not_found'); }
+  });
+  assert.equal(workspace.source, 'personal_todos');
+  assert.equal(workspace.error, 'todo_gone');
+  assert.deepEqual(state.calls.map(call => call.path), [personalItemsPath]);
+  const owner = workspace.captureBatchOwner();
+  assert.ok(owner);
+  state.features = ['tasks_contracts_v1', 'modules'];
+  const result = await TodoWorkspace.commitDetachedBatchDelete(owner, [{ id: 'todo_old', manager: 'work' }]);
+  assert.equal(result.aborted, true);
+  assert.equal(state.calls.length, 1);
+});
 
 test('Got It files an eligible phone row immediately, preserves its list fields and queues Undo behind the owner acknowledgement',async()=>{
   const when=new Date(Date.now()-60000).toISOString(), gate=deferred();
@@ -226,7 +412,8 @@ test('Got It files an eligible phone row immediately, preserves its list fields 
     assert.equal(method,'DELETE');return {todo:{id:'report'}};
   };
   const first=workspace.markSeen(workspace.items[0]);
-  assert.equal(section(),'done');
+  // #21726: Got It moves an unsupervised seen finished task to Check and close ('check'), still open.
+  assert.equal(section(),'check');
   assert.equal(await workspace.markSeen(workspace.items[0]),false);
   const undo=workspace.undoSeen();
   gate.resolve();
@@ -296,7 +483,7 @@ test('a reopened calendar restores its mode and local date even when the user le
 
 test('the local calendar date can be saved offline and does not depend on a usable write connection',async()=>{
   const e=makeHarness();e.state.connected=false;
-  const ws=new TodoWorkspace();await ws.open(e.client);assert.equal(ws.calendarReady,true);
+  const ws=createTodoWorkspace();await ws.open(e.client);assert.equal(ws.calendarReady,true);
   ws.setCalendar(true,'month',new Date(2026,11,4).getTime());ws.close();await ws.open(e.client);
   assert.equal(ws.calendarMode,'month');assert.equal(todoDayKey(new Date(ws.calendarAnchor)),'2026-12-04');
   assert.deepEqual(e.state.calls,[]);
@@ -410,7 +597,7 @@ test('Hub opt-in files by the authenticated snapshot, ranks distinct rows and us
   ];
   const counts = countsFor({ needs_you: 2, can_wait: 1, working: 1, just_finished: 1, todo: 1 }, 1);
   const { workspace, state } = await opened({ features: ['todo_view'], request: () => ({ todos, counts }) });
-  assert.equal(workspace.effectiveGroup(), 'status', 'released iOS opens the existing list');
+  assert.equal(workspace.effectiveGroup(), 'hub', 'graduated to-dos open Hub view when counts are present');
   workspace.setGroupBy('hub');
   let sections = workspace.sections();
   assert.deepEqual(sections.map(s => s.key), ['needs_you','can_wait','working','todo','just_finished']);
@@ -435,7 +622,7 @@ test('old servers and malformed snapshots restore the existing list and never re
   const modern = makeHarness({ features: ['todo_view'], request: () => structuredClone(raw) });
   const legacy = makeHarness({ manager: 'other', request: () => structuredClone(raw) });
   for (const h of [modern, legacy]) h.state.views.set(h.state.scope + ':todo-workspace', JSON.stringify({group:'hub',hubUnfolded:['can_wait']}));
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   await workspace.open(modern.client);
   assert.equal(workspace.effectiveGroup(), 'hub');
   assert.deepEqual(workspace.hubUnfolded, ['can_wait']);
@@ -487,6 +674,24 @@ test('projects server lifecycle fields into the six native states with SOP prior
   assert.equal(todoWorkspaceStatus(new TodoWorkspaceItem(todo('empty'), 'work'), []), 'not_started');
   const mixed = new TodoWorkspaceItem(todo('mixed', { agents: linked.concat([{ machine_id: 'm1', session_id: 's2' }]) }), 'work');
   assert.equal(todoWorkspaceStatus(mixed, [session('s1', 'working'), session('s2', 'unread')]), 'checking');
+});
+
+test('a deferred turn error falls through to the stopped session state in the workspace and phone list', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/triage/triage.json', import.meta.url), 'utf8'));
+  const { input, expected } = cases.find(({ name }) => name === 'deferred_work_card_after_turn_error');
+  const item = new TodoWorkspaceItem(input.todo, 'work');
+  const [stopped] = input.sessions;
+  const now = Date.parse(input.now);
+  const project = (fields = {}) => {
+    const rows = [ResourceRow.from({ ...stopped, manager: item.manager, ...fields }, 'session')];
+    return [todoWorkspaceStatus(item, rows), new TodoPhoneSections(rows, now).place(item).section];
+  };
+
+  assert.deepEqual(project(), ['followup', expected.section]);
+  assert.deepEqual(project({ work: { ...stopped.work, phase: 'done', on: 'external' } }), ['followup', expected.section]);
+  assert.deepEqual(project({ state: 'unread' }), ['checking', 'just_done']);
+  assert.deepEqual(project({ work: { ...stopped.work, deferred: false } }), ['needs_you', 'needs_you']);
+  assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), ['checking', expected.section]);
 });
 
 test('failed starts remain owner-actionable while related rows follow the server done_at boundary', () => {
@@ -653,7 +858,8 @@ test('existing edits restore and persist only the matching group, manager, and T
   assert.equal(workspace.notesDraft, 'Local notes');
   workspace.setTitleDraft('New local title');
   workspace.setNotesDraft('New local notes');
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(state.views.get(draftKey)), { title: 'Local title', notes: 'Local notes' }, 'draft writes are debounced before 350ms');
+  await workspace.flushSelectedDraft();
   assert.deepEqual(JSON.parse(state.views.get(draftKey)), { title: 'New local title', notes: 'New local notes' });
   workspace.close();
 });
@@ -687,7 +893,7 @@ test('unknown and pending writes stay blocked without a replacement request', as
 
 test('a parent list refresh shows independently completed, renamed, and deleted detail mutations', async () => {
   const harness = makeHarness({ todos: [todo('t1')] });
-  const parent = new TodoWorkspace(), detail = new TodoWorkspace();
+  const parent = createTodoWorkspace(), detail = createTodoWorkspace();
   await parent.open(harness.client);
   const row = new ResourceRow('t1', 'Todo t1', 'todo');
   row.manager = 'work';
@@ -723,6 +929,72 @@ test('a parent list refresh shows independently completed, renamed, and deleted 
   detail.close();
 });
 
+test('TodoWorkspace debounces rapid draft edits by 350ms and flushes immediately on hide() or openRow()', async () => {
+  const draftKey1 = 'hub:work:todo:draft:["profile-1","work","t1"]';
+  const draftKey2 = 'hub:work:todo:draft:["profile-1","work","t2"]';
+  const { workspace, state } = await opened({ todos: [todo('t1'), todo('t2')] });
+  await workspace.openRow(workspace.items[0]);
+
+  workspace.setTitleDraft('Typing 1');
+  workspace.setTitleDraft('Typing 12');
+  workspace.setNotesDraft('Note A');
+  assert.equal(state.views.has(draftKey1), false, 'no synchronous write before 350ms debounce');
+
+  // Switching to another todo flushes the previous todo draft immediately.
+  await workspace.openRow(workspace.items[1]);
+  await workspace.draftWrites;
+  assert.deepEqual(JSON.parse(state.views.get(draftKey1)), { title: 'Typing 12', notes: 'Note A' });
+
+  workspace.setTitleDraft('Second draft');
+  assert.equal(state.views.has(draftKey2), false);
+  workspace.hide();
+  await workspace.draftWrites;
+  assert.deepEqual(JSON.parse(state.views.get(draftKey2)), { title: 'Second draft', notes: '' });
+  workspace.close();
+});
+
+test('rapid A -> B -> A Todo switching awaits draft flush before loadView, and profile switch flushes under the old scope', async () => {
+  const harness = makeHarness({ todos: [todo('t1'), todo('t2')] });
+  const workspace = createTodoWorkspace();
+  const flushers = new Set();
+  harness.client.registerBackgroundFlush = (fn) => flushers.add(fn);
+  harness.client.unregisterBackgroundFlush = (fn) => flushers.delete(fn);
+
+  let releaseSave;
+  const origSaveView = harness.client.saveView.bind(harness.client);
+  let delayNextSave = false;
+  harness.client.saveView = async (key, value, epoch) => {
+    if (delayNextSave) {
+      delayNextSave = false;
+      await new Promise((r) => { releaseSave = r; });
+    }
+    return origSaveView(key, value, epoch);
+  };
+
+  await workspace.open(harness.client);
+  await workspace.openRow(workspace.items[0]);
+  workspace.setTitleDraft('Flushed before A->B->A');
+  delayNextSave = true;
+
+  // Rapid A -> B -> A: openRow(B) starts slow saveView, then openRow(A) must await that flush before reading loadView(A)!
+  const openB = workspace.openRow(workspace.items[1]);
+  const openA = workspace.openRow(workspace.items[0]);
+  releaseSave();
+  await openB;
+  await openA;
+  assert.equal(workspace.titleDraft, 'Flushed before A->B->A');
+
+  // Pending debounced draft flushes synchronously under the old hub scope when background flushers run before profile change.
+  workspace.setTitleDraft('Old hub pending draft');
+  const oldScopeKey = 'hub:work:todo:draft:["profile-1","work","t1"]';
+  const flushing = Promise.all([...flushers].map((fn) => fn()));
+  harness.state.profile = { id: 'profile-2', manager: 'other' };
+  harness.state.scope = 'hub:other';
+  await flushing;
+  assert.deepEqual(JSON.parse(harness.state.views.get(oldScopeKey)), { title: 'Old hub pending draft', notes: '' });
+  workspace.close();
+});
+
 for (const editorOpen of [false, true]) {
   test(`a deleted Todo detail stays selected, keeps its draft, and blocks writes when editorOpen=${editorOpen}`, async () => {
     const linked = todo('t1', {
@@ -730,12 +1002,12 @@ for (const editorOpen of [false, true]) {
       spaces: [{ machine_id: 'm1', space: 'space-old', linked_at: '2026-11-11T10:00:00Z' }]
     });
     const harness = makeHarness({ todos: [linked], sessions: [session('s2', 'working')] });
-    const workspace = new TodoWorkspace(), row = new ResourceRow('t1', 'Todo t1', 'todo');
+    const workspace = createTodoWorkspace(), row = new ResourceRow('t1', 'Todo t1', 'todo');
     row.manager = 'work';
     await workspace.open(harness.client, row, false);
     workspace.setTitleDraft('Keep title draft');
     workspace.setNotesDraft('Keep notes draft');
-    await workspace.draftWrites;
+    await workspace.flushSelectedDraft();
     workspace.editorOpen = editorOpen;
     harness.state.todos = [];
 
@@ -770,7 +1042,7 @@ test('only the latest Todo list request replaces rows or clears the loading stat
     requests.push(pending);
     return pending.promise;
   } });
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   const opening = workspace.open(harness.client);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(requests.length, 1);
@@ -806,7 +1078,7 @@ test('an initial detail open waits for the newest list read before restoring its
     getCount++;
     return getCount === 1 ? firstRead.promise : secondRead.promise;
   } });
-  const workspace = new TodoWorkspace(), row = new ResourceRow('t1', 'Todo t1', 'todo');
+  const workspace = createTodoWorkspace(), row = new ResourceRow('t1', 'Todo t1', 'todo');
   row.manager = 'work';
   const opening = workspace.open(harness.client, row, false);
   await new Promise((resolve) => setImmediate(resolve));
@@ -872,7 +1144,7 @@ test('a list read from a replaced root source cannot replace the new source rows
     return { ok: true };
   } });
   const newHarness = makeHarness({ manager: 'detail', todos: [todo('detail-source', { title: 'Detail source', manager: 'detail' })] });
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   const oldOpen = workspace.open(oldHarness.client);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(oldHarness.state.calls.length, 1);
@@ -922,7 +1194,7 @@ test('a delayed draft restore from a previous owner cannot replace the new targe
 });
 
 test('source conversation, chat thread, projects, and lineage preserve their owning identifiers', () => {
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   workspace.managerId = 'work';
   workspace.conversations = [ResourceRow.from({ id: 'origin-1', manager: 'work', title: 'Chat' }, 'conversation')];
   const item = new TodoWorkspaceItem(todo('t1', { origin: 'origin-1', project: 'persona',
@@ -970,12 +1242,12 @@ test('Todo Agent association excludes Persona and Health assistant conversations
 
 
 test('a Todo detail restored before the first connection binds after the owner becomes available',async()=>{
- const harness=makeHarness({todos:[todo('t1')]}),workspace=new TodoWorkspace(),row=new ResourceRow('t1','Task','todo');row.manager='work';harness.state.connected=false;
+ const harness=makeHarness({todos:[todo('t1')]}),workspace=createTodoWorkspace(),row=new ResourceRow('t1','Task','todo');row.manager='work';harness.state.connected=false;
  await workspace.open(harness.client,row,false);assert.equal(workspace.error,'offline');harness.state.connected=true;harness.state.generation++;await workspace.refresh();assert.equal(workspace.error,'');assert.equal(workspace.selected.id,'t1');workspace.close();
 });
 
 test('a same-owner reconnect rebinds reads while retaining and saving an offline Todo editor draft',async()=>{
- const {workspace,client,state}=await opened({todos:[todo('t1')]});await workspace.openRow(workspace.items[0]);workspace.editorOpen=true;state.connected=false;state.generation++;workspace.setTitleDraft('Offline draft');workspace.setNotesDraft('Keep after reconnect');await workspace.draftWrites;
+ const {workspace,client,state}=await opened({todos:[todo('t1')]});await workspace.openRow(workspace.items[0]);workspace.editorOpen=true;state.connected=false;state.generation++;workspace.setTitleDraft('Offline draft');workspace.setNotesDraft('Keep after reconnect');await workspace.flushSelectedDraft();
  assert.ok([...state.views.values()].some(value=>value.includes('Offline draft')));state.connected=true;await workspace.refresh();assert.equal(workspace.error,'');assert.equal(workspace.editorOpen,true);assert.equal(workspace.titleDraft,'Offline draft');assert.equal(workspace.notesDraft,'Keep after reconnect');workspace.close();
 });
 
@@ -1028,7 +1300,7 @@ test('date and priority sort use the earliest date and highest priority of the v
 });
 
 test('the due warning counts hidden owner actions once per manager and respects the active search', () => {
-  const due = new TodoWorkspace();
+  const due = createTodoWorkspace();
   const now = new Date(2026,10,21,12).getTime();
   const item = (id, manager, dates = {}) => new TodoWorkspaceItem(todo(id,{manager,title:'Widget '+manager,
     delivery:{state:'pr',unblock:'user'},...dates}),manager);
@@ -1043,7 +1315,7 @@ test('the due warning counts hidden owner actions once per manager and respects 
 });
 
 test('the phone status list uses the seven iPhone sections; owner-gated delivery, unseen turns and shelved work file independently',()=>{
-  const ws=new TodoWorkspace(), now=Date.parse('2026-11-22T12:00:00Z'), recent='2026-11-22T10:00:00Z', older='2026-11-17T10:00:00Z';
+  const ws=createTodoWorkspace(), now=Date.parse('2026-11-22T12:00:00Z'), recent='2026-11-22T10:00:00Z', older='2026-11-17T10:00:00Z';
   const item=(id,fields={})=>new TodoWorkspaceItem(todo(id,{title:id,created_at:recent,updated_at:recent,...fields}),'work');
   const link=id=>[{machine_id:'m1',session_id:id}];
   ws.sessions=[session('reading','unread'),session('doing','working'),session('needs','needs_you')];
@@ -1058,7 +1330,7 @@ test('the phone status list uses the seven iPhone sections; owner-gated delivery
 });
 
 test('a failed start whose finished sibling is filtered out never re-enters Needs You, and open concerns remain separate rows',()=>{
-  const ws=new TodoWorkspace(),recent='2026-11-22T10:00:00Z',now=Date.parse('2026-11-22T11:00:00Z');
+  const ws=createTodoWorkspace(),recent='2026-11-22T10:00:00Z',now=Date.parse('2026-11-22T11:00:00Z');
   const make=(id,fields)=>new TodoWorkspaceItem(todo(id,{title:id,updated_at:recent,...fields}),'work');
   ws.items=[make('failed',{start_error:'unavailable',done_at:recent,plan_id:'p'}),make('completed',{done_at:recent,plan_id:'p',due_date:'2026-11-22'}),
     make('open-concern',{kind:'concern',plan_id:'shared'}),make('unrelated',{plan_id:'shared'})];
@@ -1068,7 +1340,7 @@ test('a failed start whose finished sibling is filtered out never re-enters Need
 });
 
 test('ordinary completions file immediately while unaccepted work and recent unseen concern reports retain their sections', () => {
-  const workspace = new TodoWorkspace();
+  const workspace = createTodoWorkspace();
   const now = Date.parse('2026-11-23T10:00:00Z');
   const recent = '2026-11-23T09:00:00Z', older = '2026-11-19T09:00:00Z';
   const item = (id, values) => new TodoWorkspaceItem(todo(id, { title:id, created_at:older, updated_at:recent, ...values }), 'work');
@@ -1104,9 +1376,10 @@ test('every live, legacy and unknown linked Agent state resolves to a localized 
 });
 
 const {PhoneTodoDetailEditor,PhoneTodoPlan,todoDetailPatchAccepted}=await import('../entry/src/main/ets/models/PhoneTodoDetailEditor.ets');
+const createTodoEditor = testFixture(PhoneTodoDetailEditor, editor => editor.reset());
 test('the detail title commits once on submit/blur/back, discards an empty edit and keeps another device’s untouched rename', async()=>{
   const env=await opened({todos:[todo('entry',{notes:'preserve me'})]});await env.workspace.openRow(env.workspace.items[0]);
-  const edit=new PhoneTodoDetailEditor();edit.sync(env.workspace);
+  const edit=createTodoEditor();edit.sync(env.workspace);
   edit.focus(env.workspace);edit.type('  ');edit.commitTitle(env.workspace);await edit.flush(env.workspace);
   assert.equal(edit.title,'Todo entry');assert.equal(env.state.calls.filter(c=>c.method==='PATCH').length,0);
   edit.focus(env.workspace);env.workspace.selected.title='Changed elsewhere';edit.commitTitle(env.workspace);await edit.flush(env.workspace);assert.equal(edit.title,'Changed elsewhere');
@@ -1116,7 +1389,7 @@ test('the detail title commits once on submit/blur/back, discards an empty edit 
 });
 test('the native plan coalesces edits, clears a due date or reminder with null and saves the KB project separately',async()=>{
   const env=await opened({todos:[todo('one',{due_at:'2026-11-25T10:00:00Z'})]});await env.workspace.openRow(env.workspace.items[0]);
-  const edit=new PhoneTodoDetailEditor();edit.sync(env.workspace);
+  const edit=createTodoEditor();edit.sync(env.workspace);
   env.state.request=({path,method,body},state)=>{
     assert.equal(method,'PATCH');assert.equal(path,'/api/v1/todos/one?manager=work');const x=state.todos[0];
     if ('due_date' in body) delete x.due_at;if ('due_at' in body) delete x.due_date;Object.assign(x,body);return {todo:structuredClone(x)};
@@ -1132,7 +1405,7 @@ test('the native plan coalesces edits, clears a due date or reminder with null a
 });
 test('an older Hub ignoring a plan field rolls it back, a read-only or retired owner cannot write, and wrong-task responses never replace the open card',async()=>{
   const env=await opened({todos:[todo('first'),todo('other')]});await env.workspace.openRow(env.workspace.items[0]);
-  const e=new PhoneTodoDetailEditor();e.sync(env.workspace);
+  const e=createTodoEditor();e.sync(env.workspace);
   env.state.request=()=>({todo:structuredClone(env.state.todos[0])});
   let p=e.plan.copy();p.priority='high';e.change(env.workspace,p,'priority');await e.flush(env.workspace);
   assert.equal(e.plan.priority,'');assert.equal(env.workspace.error,'todo_detail_unsupported');assert.deepEqual(e.unavailable,['priority']);
@@ -1160,7 +1433,7 @@ test('a related disclosure in the phone lead toggles its own group and leaves th
   const block = (start,end) => page.slice(page.indexOf(start), page.indexOf(end,page.indexOf(start)));
   const layout = block('@Builder phoneRowWords(', '@Builder todoRow(');
   assert.match(layout, /if \(binding\.value\.members\.length>1\) Button/);
-  assert.match(layout, /height\(this\.phoneMeasure\(44,57\.7\)\)/);
+  assert.match(layout, /(?:minHeight:|height\()this\.phoneMeasure\(44,57\.7\)/);
   assert.match(layout, /onClick\(\(\) => this\.toggleGroup\(binding\.value\.key\)\)/);
   const methods = block('private toggleGroup(', 'private completionShown(') + block('private openLeadAt(', '@Builder phoneStatusWords(');
   const Harness = new Function('return ' + stripTypeScriptTypes('class TodoList {'+methods+'}'))();
@@ -1193,7 +1466,7 @@ test('the phone related count uses proportional numerals wherever its translatio
   const page=readFileSync(new URL('../entry/src/main/ets/components/TodoWorkspacePage.ets',import.meta.url),'utf8');
   const label=page.slice(page.indexOf('@Builder phoneRelatedLabel('),page.indexOf('@Builder phoneRowWords('));
   assert.match(label,/Span\(parts\[0\]\)[\s\S]*Span\(String\(count\)\)\.fontFamily\('Noto Sans'\)[\s\S]*Span\(parts\.slice\(1\)\.join\('\{count\}'\)\)/);
-  assert.match(label,/fontFeature\('pnum 1'\)/);assert.doesNotMatch(label,/\.(?:width|maxWidth)\(/);
+  assert.match(label,/fontFeature\((?:['"]pnum 1['"]|Tokens\.proportionalNumerals)\)/);assert.doesNotMatch(label,/\.(?:width|maxWidth)\(/);
   for (const dir of ['base','en_US','ja_JP']) {
     const resource=new URL('../entry/src/main/resources/'+dir+'/element/phone_todo_list.json',import.meta.url);
     const data=JSON.parse(readFileSync(resource,'utf8')).string;
@@ -1202,4 +1475,30 @@ test('the phone related count uses proportional numerals wherever its translatio
     assert.equal(parts.length,2);
     for(const count of [1,5,12,137])assert.equal(parts[0]+String(count)+parts[1],format.replace('{count}',String(count)));
   }
+});
+
+test('a parent to-do with running subtasks rolls up to working instead of not_started', async () => {
+  const parent = todo('todo_parent', { title: 'Parent umbrella goal' });
+  const child = todo('todo_child', {
+    title: 'Running child work',
+    part_of: 'todo_parent',
+    agents: [{ machine_id: 'm1', session_id: 's1', title: 'Worker' }],
+  });
+  const runningSession = session('s1', 'working', { updated_at: '2026-11-30T12:00:00Z' });
+  const { workspace } = await opened({ todos: [parent, child], sessions: [runningSession] });
+  const parentRow = workspace.items.find(item => item.id === 'todo_parent');
+  assert.ok(parentRow);
+  assert.equal(workspace.state(parentRow), 'working');
+  assert.equal(workspace.hasActiveSubtasks(parentRow), true);
+
+  const serverRolledParent = todo('todo_parent_v2', {
+    title: 'Server rolled parent',
+    child_summary: { total: 1, open: 1, needs_you: 0, working: 1, done: 0 },
+    view: { phase: 'working', section: 'working', reason: 'agent_running', rank: 0, steps: { done: 0, total: 1 } },
+  });
+  const { workspace: ws2 } = await opened({ todos: [serverRolledParent] });
+  const v2Parent = ws2.items.find(item => item.id === 'todo_parent_v2');
+  assert.ok(v2Parent);
+  assert.equal(ws2.state(v2Parent), 'working');
+  assert.equal(ws2.hasActiveSubtasks(v2Parent), true);
 });

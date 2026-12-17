@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -84,10 +85,10 @@ func (s *Service) inferredSharedBranchContainerRepos(ctx context.Context, t Plan
 	if _, ok := st.(todoRepositoryStore); !ok {
 		return nil
 	}
-	if _, ok := st.(workspaceNamingStore); !ok {
+	if _, ok := st.(managedworkspace.PlanStore); !ok {
 		return nil
 	}
-	if _, ok := st.(taskWorkspaceStore); !ok {
+	if _, ok := st.(managedworkspace.OperationStore); !ok {
 		return nil
 	}
 	todoID := firstNonEmpty(t.TodoID, t.ReuseTodo)
@@ -98,12 +99,15 @@ func (s *Service) inferredSharedBranchContainerRepos(ctx context.Context, t Plan
 		return nil
 	}
 	set, err := s.savedTodoRepositories(ctx, todoID)
-	if err != nil || len(set.Repositories) < 2 {
+	if err != nil {
 		return nil
 	}
 	hasShared := false
 	ids := make([]string, 0, len(set.Repositories))
 	for _, row := range set.Repositories {
+		if !managedworkspace.AutomaticRepository(row) {
+			continue
+		}
 		ids = append(ids, row.RepoID)
 		if b, found := s.bindingForTaskRepo(doc, row); found {
 			switch b.TaskWorkflow {
@@ -114,7 +118,7 @@ func (s *Service) inferredSharedBranchContainerRepos(ctx context.Context, t Plan
 			}
 		}
 	}
-	if !hasShared {
+	if !hasShared || len(ids) < 2 {
 		return nil
 	}
 	return ids
@@ -133,10 +137,8 @@ func (s *Service) resolvedTaskWorkflow(ctx context.Context, t PlanTask) string {
 	}
 	if todoID := firstNonEmpty(t.TodoID, t.ReuseTodo); todoID != "" {
 		if _, hasStore := s.store().(todoRepositoryStore); hasStore {
-			if set, err := s.savedTodoRepositories(ctx, todoID); err == nil && len(set.Repositories) == 1 {
-				if b, found := s.bindingForTaskRepo(doc, set.Repositories[0]); found {
-					return b.TaskWorkflow
-				}
+			if b, found := s.singleTaskRepoBinding(ctx, doc, todoID); found {
+				return b.TaskWorkflow
 			}
 		}
 	}
@@ -150,12 +152,32 @@ func (s *Service) resolvedTaskWorkflow(ctx context.Context, t PlanTask) string {
 	}
 	if t.PartOf != "" {
 		if _, hasStore := s.store().(todoRepositoryStore); hasStore {
-			if set, err := s.savedTodoRepositories(ctx, t.PartOf); err == nil && len(set.Repositories) == 1 {
-				if b, found := s.bindingForTaskRepo(doc, set.Repositories[0]); found {
-					return b.TaskWorkflow
-				}
+			if b, found := s.singleTaskRepoBinding(ctx, doc, t.PartOf); found {
+				return b.TaskWorkflow
 			}
 		}
 	}
 	return ""
+}
+
+func (s *Service) singleTaskRepoBinding(ctx context.Context, doc repositoryDocument, todoID string) (RepositoryBinding, bool) {
+	set, err := s.savedTodoRepositories(ctx, todoID)
+	if err != nil {
+		return RepositoryBinding{}, false
+	}
+	var chosen *repository.TaskRepository
+	for i := range set.Repositories {
+		row := &set.Repositories[i]
+		if !managedworkspace.AutomaticRepository(*row) {
+			continue
+		}
+		if chosen != nil {
+			return RepositoryBinding{}, false
+		}
+		chosen = row
+	}
+	if chosen == nil {
+		return RepositoryBinding{}, false
+	}
+	return s.bindingForTaskRepo(doc, *chosen)
 }

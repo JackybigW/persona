@@ -236,7 +236,7 @@ func (e *Engine) judgeDuplicate(ctx context.Context, c dedupeCandidate) (same, k
 	}
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	if err := e.modelFor("kb.dedupe").JSONMax(cctx, prompts.RenderKBDedupe(owner), in, 600, &d); err != nil {
+	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.dedupe"), prompts.RenderKBDedupe(owner), in, 600, &d); err != nil {
 		return false, false, "", err
 	}
 	reason = oneLine(d.Reason)
@@ -462,6 +462,7 @@ func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual bool) erro
 		return err
 	}
 	e.index(KindProject, keep.Slug, keep.Name, keep.Tagging, keep.OneLine, keep.Updated)
+	e.Store.syncIndexIfRelevant()
 	return nil
 }
 
@@ -540,7 +541,7 @@ func (e *Engine) relinkRefs(p *Project, manual bool, f func(ref string, projects
 			if r, ok := e.Store.Recording(id); ok {
 				if l, changed := f(ref, r.Projects); changed {
 					r.Projects = l
-					err = e.Store.putEntity(KindRecording, r.ID, r, &r.Tagging, manual)
+					err = e.Store.putEntity(KindRecording, string(r.ID), r, &r.Tagging, manual)
 				}
 			}
 			e.Store.recMu.Unlock()
@@ -617,8 +618,8 @@ func rank(p string) int {
 
 // mergeLogs rewrites keep's timeline with drop's lines in it, by time (the lines start with "- 2006-01-02 15:04").
 func (e *Engine) mergeLogs(keepSlug, dropSlug string) error {
-	lines := e.Store.Log(keepSlug, math.MaxInt) // both in the archive's zone
-	other := e.Store.Log(dropSlug, math.MaxInt)
+	lines := e.Store.projectLog(keepSlug, math.MaxInt) // both in the archive's zone
+	other := e.Store.projectLog(dropSlug, math.MaxInt)
 	if len(other) == 0 {
 		return nil
 	}

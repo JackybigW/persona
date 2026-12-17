@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -19,7 +21,7 @@ func TestFleetReconnectPreservesAnUnansweredAskUser(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		answer, toolErr = ft.s.toolAskUser(ctx, "mac", "conversation", []byte(`{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B"}]}]}`))
+		answer, toolErr = ft.s.toolAskUser(ctx, "mac", "conversation", []byte(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"A","question":"Which?","options":[{"label":"A"},{"label":"B"}]}]}`))
 	}()
 	defer func() { cancel(); <-done }()
 	ix := ft.waitPending(1)[0]
@@ -144,7 +146,7 @@ type delayedStartupStore struct {
 	persisted chan struct{}
 }
 
-func (s *delayedStartupStore) ExpireStaleInteractions(ctx context.Context) ([]proto.Interaction, []string, error) {
+func (s *delayedStartupStore) ExpireStaleInteractions(ctx context.Context) ([]proto.Interaction, []proto.Interaction, error) {
 	close(s.scanning)
 	<-s.release
 	return s.restoreMem.ExpireStaleInteractions(ctx)
@@ -171,7 +173,7 @@ func TestFirstInteractionCannotBeExpiredByStartup(t *testing.T) {
 	restored := make(chan struct{})
 	go func() { svc.restoreInteractions(ctx); close(restored) }()
 	<-store.scanning
-	card := proto.Interaction{ID: "new-process-card", MachineID: "mac", SessionID: "new", Kind: proto.IxPermission}
+	card := proto.Interaction{ID: "new-process-card", MachineID: "mac", SessionID: "new", Kind: proto.IxPermission, OutwardWrite: true}
 	done := make(chan struct{})
 	go func() { _, _ = svc.waitInteraction(ctx, card); close(done) }()
 	select {

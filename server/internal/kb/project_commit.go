@@ -3,7 +3,6 @@ package kb
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"strings"
 	"time"
 
@@ -83,8 +82,14 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	summary := input.Summary
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
 		path := s.path(KindProject, current.Slug, "summary.md")
-		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+d.Summary) + "\n")
-		old, _ := os.ReadFile(path)
+		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+stripLeadingH1(d.Summary)) + "\n")
+		old, _, err := readRegularFileStrict(path)
+		if err != nil {
+			return err
+		}
+		if err := s.beginUnkeyedSummaryWrite(KindProject, current.Slug); err != nil {
+			return err
+		}
 		if !bytes.Equal(old, next) {
 			if err = writeFile(path, next); err != nil {
 				return err
@@ -95,6 +100,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 			}
 		}
 		summary = string(next)
+		current.SummaryOrigin = OriginAgent
 		current.recordProjectField("summary", summary, "persona", "kb.project", &input)
 	}
 	if wroteOneLine {
@@ -104,9 +110,23 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		current.FieldCoverage["one_line"] = rec
 		current.OneLineNeedsReview = false
 	}
-	if err = writeJSON(s.entityPath(KindProject, current.Slug), current); err != nil {
+	if err = s.writeProjectReplayMetadata(current); err != nil {
 		return err
 	}
 	metadataChanged = true
 	return nil
+}
+
+// stripLeadingH1 removes a redundant top-level "# ..." heading from a model-generated summary body
+// so commitProject does not emit duplicate H1 headers above the project's canonical title.
+func stripLeadingH1(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "# ") {
+		return s
+	}
+	_, rest, ok := strings.Cut(s, "\n")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }

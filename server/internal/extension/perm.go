@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -18,6 +19,10 @@ import (
 // Permissions are what a plugin asks for (docs/plans/plan-extensions.md "Key decisions"). The vocabulary is closed: a manifest naming
 // a permission this hub does not know does not install, so nobody is shown one the hub cannot explain.
 type Permissions struct {
+	// Browser are the exact HTTPS origins browser.run may open in an extension's task space. Declared with
+	// {"browser":{"sites":[...]}}; a browser.run grant without it keeps the old all-site behavior for one
+	// compatibility release and is shown with a warning.
+	Browser *BrowserPermission `json:"browser,omitempty"`
 	// Network are the hosts it reaches ("api.example.com", "*.example.com"). Shown and recorded; the hub does not
 	// enforce them yet.
 	Network []string `json:"network,omitempty"`
@@ -44,17 +49,26 @@ type Permissions struct {
 	ErrorReports bool `json:"error_reports,omitempty"`
 	// RoutineFacts allows a host routine to request briefing material for its date and language.
 	RoutineFacts bool `json:"routine_facts,omitempty"`
+	// MeetingAudio allows the manager to stream decoded meeting audio from this extension into the meeting recording
+	// capture port and supply per-meeting endpoints when requested (contributes.meeting_audio).
+	MeetingAudio bool `json:"meeting_audio,omitempty"`
 	// AuthRelay: it is handed the authorization links the user's Agents stop at, the ones its contributes.auth_relay
 	// names, to complete them with the account it is signed in with (docs/operations/auth-relay.md).
 	AuthRelay bool `json:"auth_relay,omitempty"`
 	// Storage is installation-scoped logical data, separate from credentials.
 	Storage *StoragePermission `json:"storage,omitempty"`
+	Secrets *SecretsPermission `json:"secrets,omitempty"`
 }
 
 var hostPattern = lazyre.New(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func (p Permissions) validate() error {
 	var errs []error
+	if p.Browser != nil {
+		if err := validateBrowser(p.Browser, p.Hub); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, h := range p.Network {
 		if _, ok := ParseConfigNetwork(h); ok {
 			continue // a settings field, held to the schema by the manifest (checkConfigured)
@@ -65,27 +79,47 @@ func (p Permissions) validate() error {
 	}
 	for _, s := range p.Hub {
 		if _, ok := ScopeTitle(s); !ok {
-			errs = append(errs, fmt.Errorf("permissions.hub: %q is not a scope of the hub's API (%s, %s<extension id>)", s,
-				strings.Join(HubScopes, ", "), ScopeCallPrefix))
+			errs = append(errs, fmt.Errorf("permissions.hub: %q is not a scope of the hub's API (%s, %s<extension id>, %s<channel>)", s,
+				strings.Join(HubScopes, ", "), ScopeCallPrefix, ScopeDeviceRelayPrefix))
 		}
 	}
 	if err := p.Storage.validate(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := p.Secrets.validate(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 
-// normalized is p with the hosts and scopes sorted and once each.
+// normalized is p with the browser origins, hosts and scopes sorted and once each.
 func (p Permissions) normalized() Permissions {
 	out := p
+	if p.Browser != nil {
+		out.Browser = normalizedBrowser(p.Browser)
+	}
 	out.Network = slices.Compact(slices.Sorted(slices.Values(p.Network)))
 	out.Hub = slices.Compact(slices.Sorted(slices.Values(p.Hub)))
 	out.Storage = p.Storage.normalized()
+	if p.Secrets != nil {
+		out.Secrets = &SecretsPermission{Keys: slices.Sorted(slices.Values(p.Secrets.Keys))}
+	}
 	return out
 }
 
 // FullHub says whether it gets the hub's full token: hub_api, the old way, without scopes.
 func (p Permissions) FullHub() bool { return p.HubAPI && len(p.Hub) == 0 }
+
+// HasAnyScope says whether p grants one of anyOf (true for none): by name, or through the legacy full-hub grant for a
+// scope in every scope (InEveryScope). What an event of EventScopes needs.
+func (p Permissions) HasAnyScope(anyOf []string) bool {
+	if len(anyOf) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(anyOf, func(s string) bool {
+		return p.FullHub() && InEveryScope(s) || slices.Contains(p.Hub, s)
+	})
+}
 
 // Covers says whether p grants everything q asks (an upgrade asking for no more needs no new consent). The full token
 // covers only inherited scope consent; named-only scopes and remote personal ledger reads need a grant naming them.
@@ -94,7 +128,8 @@ func (p Permissions) Covers(q Permissions) bool {
 	if q.FullHub() && !p.FullHub() || q.LauncherKeys && !p.LauncherKeys || q.GhLogin && !p.GhLogin ||
 		q.UsageGateways && !p.UsageGateways || q.AgentRuntimes && !p.AgentRuntimes || q.ErrorReports && !p.ErrorReports ||
 		q.RoutineFacts && !p.RoutineFacts ||
-		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) {
+		q.MeetingAudio && !p.MeetingAudio ||
+		q.AuthRelay && !p.AuthRelay || !p.Storage.covers(q.Storage) || len(q.Secrets.addedSince(p.Secrets)) != 0 || !p.browserCovers(q) {
 		return false
 	}
 	for _, s := range q.Hub {
@@ -112,8 +147,11 @@ func (p Permissions) Covers(q Permissions) bool {
 
 // A legacy full-hub reader retains its existing co-location path, but upgrading
 // to a manifest that names assistant.entries.read must ask before enabling remote personal reads.
+// agents.read covers agents.attention: the two events it opens are agents.read's too (#19435), so narrowing to it asks
+// nothing new.
 func (p Permissions) coversScopeConsent(scope string) bool {
-	return slices.Contains(p.Hub, scope) || scope != ScopeAssistantEntriesRead && p.FullHub() && InEveryScope(scope)
+	return slices.Contains(p.Hub, scope) || scope != ScopeAssistantEntriesRead && p.FullHub() && InEveryScope(scope) ||
+		scope == ScopeAgentsAttention && slices.Contains(p.Hub, ScopeAgentsRead)
 }
 
 // nodeConsent is what the user agrees to of a program on computers: the systems it runs on, what it asks for there,
@@ -147,14 +185,19 @@ func (r *NodeRuntime) consent() *nodeConsent {
 // A plugin without a node program digests as it did before there were any (what installed plugins were granted holds),
 // and so does one whose connectors do not send as the user.
 func Digest(m *Manifest) string {
+	return digestWithWebBundles(m, webBundleCapabilities(m))
+}
+
+func digestWithWebBundles(m *Manifest, pages []webBundleCapability) string {
 	b, _ := json.Marshal(struct {
-		RunsCode    bool         `json:"runs_code"`
-		Permissions Permissions  `json:"permissions"`
-		Events      []string     `json:"events,omitempty"`
-		Surfaces    []string     `json:"surfaces,omitempty"`
-		Node        *nodeConsent `json:"node,omitempty"`
-		Tools       []string     `json:"tools,omitempty"`
-		SendsAsUser []string     `json:"sends_as_user,omitempty"`
+		RunsCode        bool         `json:"runs_code"`
+		Permissions     Permissions  `json:"permissions"`
+		Events          []string     `json:"events,omitempty"`
+		Surfaces        []string     `json:"surfaces,omitempty"`
+		Node            *nodeConsent `json:"node,omitempty"`
+		Tools           []string     `json:"tools,omitempty"`
+		SendsAsUser     []string     `json:"sends_as_user,omitempty"`
+		OutboundSenders []string     `json:"outbound_senders,omitempty"`
 		// HostIntegrations are existing configured CLI profiles, not downloaded
 		// tools or arbitrary host commands; a new integration needs consent.
 		HostIntegrations []string `json:"host_integrations,omitempty"`
@@ -164,10 +207,46 @@ func Digest(m *Manifest) string {
 		// RepositoryHosts: being asked about the repositories and links on these hosts is agreed to like a permission
 		// (empty for any other extension, so their digests are what they were).
 		RepositoryHosts []string `json:"repository_hosts,omitempty"`
-	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m),
-		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m)})
+		// WebShells: rendering a custom Web/Desktop UI on the Hub origin is agreed to like a permission
+		// (empty for any other extension, so their digests are what they were).
+		WebShells []string `json:"web_shells,omitempty"`
+		// AgentSkills: skills the Agents on every computer get too (skills[].agents, #16265) are agreed to like a
+		// permission (empty for any other extension, so their digests are what they were).
+		AgentSkills []string `json:"agent_skills,omitempty"`
+		// MCPTools: each assistant tool's name, access (read/write) and whether coding Agents get it
+		// (contributes.mcp_tools, #13401) are agreed to like a permission (empty for an extension without tools, so
+		// every other digest is what it was).
+		MCPTools []string `json:"mcp_tools,omitempty"`
+		// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
+		// permission (nil when there are none, so every other digest stays byte-identical).
+		Schedules  []string              `json:"schedules,omitempty"`
+		WebBundles []webBundleCapability `json:"web_bundles,omitempty"`
+		// Uploads: the files each page takes from the user (contributes.ui[].upload, #29546) are agreed to like a
+		// permission (nil when no page takes any, so every other digest stays byte-identical).
+		Uploads []string `json:"uploads,omitempty"`
+		// LarkTokenKinds: supplying the access tokens of the user's Feishu / Lark apps (contributes.lark_token_providers)
+		// is agreed to like a permission (nil for any other extension, so every other digest stays byte-identical).
+		LarkTokenKinds []string `json:"lark_token_kinds,omitempty"`
+	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m), pages, uploadConsent(m),
+		m.LarkTokenKinds()})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func AutoUpgradeNeedsConsent(current *Extension, next *Manifest) bool {
+	if MorePermissions(current, next) {
+		return true
+	}
+	granted := current.Record.GrantedDigest
+	if granted == "" {
+		granted = Digest(current.Full)
+	}
+	prior := webBundleCapabilities(current.Full)
+	if digestWithWebBundles(next, prior) == granted {
+		return false
+	}
+	return len(prior) == 0 || digestWithWebBundles(next, nil) != granted
 }
 
 // hostIntegrationConsent identifies the integration without its version: a
@@ -193,6 +272,138 @@ func sortedRepositoryHosts(m *Manifest) []string {
 	out := slices.Clone(m.RepositoryHosts())
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// sortedWebShellIDs are the consent identities ("id:dir") of m's web_shells contributions, sorted: what the digest holds of them.
+func sortedWebShellIDs(m *Manifest) []string {
+	var out []string
+	for _, ws := range m.WebShells() {
+		key := string(ws.ID) + ":" + ws.Dir
+		if !slices.Contains(out, key) {
+			out = append(out, key)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// agentSkillIDs are the ids of m's skills the Agents on every computer get too (Manifest.AgentSkills), sorted: what the
+// digest holds of them.
+func agentSkillIDs(m *Manifest) []string {
+	var out []string
+	for _, s := range m.AgentSkills() {
+		out = append(out, s.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// newAgentSkills are m's skills for the Agents on every computer that old did not give them (old nil: all of them): a
+// skill that only the assistant had, or a new one.
+func newAgentSkills(old, m *Manifest) []SkillItem {
+	var had []string
+	if old != nil {
+		had = agentSkillIDs(old)
+	}
+	var out []SkillItem
+	for _, s := range m.AgentSkills() {
+		if !slices.Contains(had, s.ID) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// agentSkillsLine is the line for skills the Agents on every computer get, each by its title (its id without one).
+func agentSkillsLine(l i18n.Lang, title string, list []SkillItem) PermissionLine {
+	names := make([]string, 0, len(list))
+	for _, s := range list {
+		name := s.Title
+		if name == "" {
+			name = s.ID
+		}
+		names = append(names, name)
+	}
+	return PermissionLine{Key: "skills_agents", Title: title,
+		Detail: permissionText(l, "skills_agents_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
+}
+
+// newWebShells are m's web_shells whose consent identity ("id:dir") old did not declare (old nil: all of them).
+func newWebShells(old, m *Manifest) []WebShellItem {
+	var had []string
+	if old != nil {
+		had = sortedWebShellIDs(old)
+	}
+	var out []WebShellItem
+	for _, ws := range m.WebShells() {
+		if !slices.Contains(had, string(ws.ID)+":"+ws.Dir) {
+			out = append(out, ws)
+		}
+	}
+	return out
+}
+
+func webShellsLine(l i18n.Lang, title string, list []WebShellItem) PermissionLine {
+	names := make([]string, 0, len(list))
+	for _, ws := range list {
+		names = append(names, ws.Name)
+	}
+	return PermissionLine{Key: "web_shells", Title: title,
+		Detail: permissionText(l, "web_shells_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
+}
+
+func webBundlesLine(lang i18n.Lang, title string, pages []webBundleCapability) PermissionLine {
+	var details []string
+	for _, page := range pages {
+		tier := "web_bundle_static"
+		if page.Tier == wire.WebBundleTierPrivileged {
+			tier = "web_bundle_privileged"
+		}
+		detail := permissionText(lang, tier, i18n.Args{"page": page.Page})
+		var operations []string
+		for _, action := range page.AllowedActions {
+			policy := page.ActionMetadata[action]
+			key := "web_bundle_action"
+			switch {
+			case policy.Verify == wire.WebBundleVerificationBiometric:
+				key = "web_bundle_biometric"
+			case policy.Verify == wire.WebBundleVerificationBiometricOrConfirm:
+				key = "web_bundle_biometric_or_confirm"
+			case policy.Destructive:
+				key = "web_bundle_destructive"
+			case policy.Confirm:
+				key = "web_bundle_confirm"
+			}
+			if policy.Destructive && policy.Verify != "" {
+				action = permissionText(lang, "web_bundle_destructive", i18n.Args{"action": action})
+			}
+			operations = append(operations, permissionText(lang, key, i18n.Args{"action": action}))
+		}
+		for _, query := range page.AllowedQueries {
+			operations = append(operations, permissionText(lang, "web_bundle_query", i18n.Args{"query": query}))
+		}
+		if len(operations) > 0 {
+			detail += permissionText(lang, "label_separator") + strings.Join(operations, permissionText(lang, "list_separator"))
+		}
+		details = append(details, detail)
+	}
+	return PermissionLine{Key: "web_bundles", Title: permissionText(lang, title), Detail: strings.Join(details, permissionText(lang, "sentence_separator"))}
+}
+
+// newLarkTokenKinds are the clouds m's lark_token_providers supply tokens for that old's did not (old nil: all of
+// them).
+func newLarkTokenKinds(old, m *Manifest) []string {
+	var had []string
+	if old != nil {
+		had = old.LarkTokenKinds()
+	}
+	var out []string
+	for _, k := range m.LarkTokenKinds() {
+		if !slices.Contains(had, k) {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // newRepositoryHosts are the hosts m's repository_providers claim that old's did not (old nil: all of them).
@@ -242,6 +453,43 @@ func sendsAsUserLine(l i18n.Lang, title string, list []ConnectorItem) Permission
 	}
 	return PermissionLine{Key: "sends_as_user", Title: title,
 		Detail: permissionText(l, "sends_as_user_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
+}
+
+// outboundSenderIDs are the ids of m's connectors declaring outbound_send, sorted: what the digest holds of them.
+func outboundSenderIDs(m *Manifest) []string {
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range m.OutboundSenders() {
+		if !slices.Contains(out, c.ID) {
+			out = append(out, c.ID)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// newOutboundSenders are m's connectors declaring outbound_send that old did not declare so.
+func newOutboundSenders(old, m *Manifest) []ConnectorItem {
+	was := outboundSenderIDs(old)
+	var out []ConnectorItem
+	for _, c := range m.OutboundSenders() {
+		if !slices.Contains(was, c.ID) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// outboundSendersLine is the line for connectors participating in outbound sender selection.
+func outboundSendersLine(l i18n.Lang, title string, list []ConnectorItem) PermissionLine {
+	var names []string
+	for _, c := range list {
+		names = append(names, c.Name)
+	}
+	return PermissionLine{Key: "outbound_send", Title: title,
+		Detail: permissionText(l, "outbound_send_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
 }
 
 // toolsLine is the tools as the install screen shows them.
@@ -303,12 +551,69 @@ func secretProviderLine(l i18n.Lang, title string, schemes []string) PermissionL
 		Detail: permissionText(l, "secret_provider_detail", i18n.Args{"schemes": strings.Join(shown, permissionText(l, "list_separator"))})}
 }
 
+// larkTokenProviderLine is the line for an extension that supplies the access tokens of the user's apps on these
+// clouds (lark_token_providers): Persona gives it the authorization codes and refresh tokens of the accounts the user
+// connects, so it can act as those apps and accounts.
+func larkTokenProviderLine(l i18n.Lang, title string, kinds []string) PermissionLine {
+	shown := make([]string, len(kinds))
+	for i, k := range kinds {
+		shown[i] = permissionText(l, "lark_token_kind_"+k)
+	}
+	return PermissionLine{Key: "lark_token_provider", Title: permissionText(l, title),
+		Detail: permissionText(l, "lark_token_provider_detail", i18n.Args{"kinds": strings.Join(shown, permissionText(l, "list_separator"))})}
+}
+
 // repositoryProviderLine is the line for an extension that is a code-hosting source on these hosts
 // (repository_providers): Persona asks it about the addresses, repositories and links there, so it learns which ones
 // the user adds.
 func repositoryProviderLine(l i18n.Lang, title string, hosts []string) PermissionLine {
 	return PermissionLine{Key: "repository_provider", Title: permissionText(l, title),
 		Detail: permissionText(l, "repository_provider_detail", i18n.Args{"hosts": strings.Join(hosts, permissionText(l, "list_separator"))})}
+}
+
+// browserSitesLine is the disclosure beside browser.run: the exact origins an extension declared, or the warning
+// for a legacy grant that has no declaration yet.
+func browserSitesLine(l i18n.Lang, p Permissions) (PermissionLine, bool) {
+	if !slices.Contains(p.normalized().Hub, ScopeBrowserRun) {
+		return PermissionLine{}, false
+	}
+	browser := p.normalized().Browser
+	if browser == nil {
+		return permissionLine(l, "browser_sites_legacy"), true
+	}
+	return PermissionLine{Key: "browser_sites", Title: permissionText(l, "browser_sites_title"),
+		Detail: permissionText(l, "browser_sites_detail", i18n.Args{"sites": strings.Join(browser.Sites, permissionText(l, "list_separator"))})}, true
+}
+
+// browserSitesAddedLine is what an upgrade adds or widens about browser.run's sites.
+func browserSitesAddedLine(l i18n.Lang, old, current Permissions) (PermissionLine, bool) {
+	old, current = old.normalized(), current.normalized()
+	if !slices.Contains(current.Hub, ScopeBrowserRun) {
+		return PermissionLine{}, false
+	}
+	if current.Browser == nil {
+		if slices.Contains(old.Hub, ScopeBrowserRun) && old.Browser == nil {
+			return PermissionLine{}, false
+		}
+		return permissionLine(l, "browser_sites_legacy"), true
+	}
+	if old.Browser == nil {
+		if slices.Contains(old.Hub, ScopeBrowserRun) {
+			return PermissionLine{}, false // a legacy all-site grant narrowed to named sites
+		}
+		return browserSitesLine(l, current)
+	}
+	var added []string
+	for _, site := range current.Browser.Sites {
+		if !slices.Contains(old.Browser.Sites, site) {
+			added = append(added, site)
+		}
+	}
+	if len(added) == 0 {
+		return PermissionLine{}, false
+	}
+	return PermissionLine{Key: "browser_sites", Title: permissionText(l, "browser_sites_more_title"),
+		Detail: permissionText(l, "browser_sites_detail", i18n.Args{"sites": strings.Join(added, permissionText(l, "list_separator"))})}, true
 }
 
 // nodeRunsCode is the line for a program that runs on the computers the user picks.
@@ -365,6 +670,17 @@ func nodeSecrets(m, old *Manifest) []string {
 	return out
 }
 
+// ImpliedEventsLine is the line for the events an extension installed before they needed a scope keeps hearing through
+// the extension manager's one-time implied grant (#19435): shown with its permissions so the owner can revoke it.
+func ImpliedEventsLine(l i18n.Lang, topics []string) PermissionLine {
+	var what []string
+	for _, t := range topics {
+		what = append(what, permissionText(l, "event_"+strings.ReplaceAll(t, ".", "_")))
+	}
+	return PermissionLine{Key: "implied_events", Title: permissionText(l, "implied_events_title"),
+		Detail: permissionText(l, "implied_events_detail", i18n.Args{"events": strings.Join(what, permissionText(l, "sentence_separator"))})}
+}
+
 // NodeAdds says whether m's program on computers asks for more than old's: a first one, more systems, hosts,
 // permissions or secrets sent to the computers.
 func NodeAdds(old, m *Manifest) bool {
@@ -380,6 +696,17 @@ func ExplainIn(l i18n.Lang, m *Manifest) []PermissionLine { return ExplainWith(l
 // ExplainWith is ExplainIn naming the address an installed extension's settings hold now (config, nil when not
 // installed yet) for each "config:" entry of permissions.network.
 func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionLine {
+	return explainWith(l, m, config, nil)
+}
+
+// ExplainWithTranslations is ExplainWith with the package's l10n translations applied to extension-authored
+// contribution titles (the schedules job titles). The translations only localize the presentation lines; the
+// manifest and the consent digest are not changed.
+func ExplainWithTranslations(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return explainWith(l, m, config, ts)
+}
+
+func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	out := []PermissionLine{} // never null on the wire: nothing to agree to is an empty list
 	if m.Runtime != nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -393,6 +720,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 		out = append(out, permissionLine(l, "hub_api"))
 	} else if hub := m.Permissions.normalized().Hub; len(hub) > 0 {
 		out = append(out, hubLine(l, permissionText(l, "hub_title"), hub))
+	}
+	if line, ok := browserSitesLine(l, m.Permissions); ok {
+		out = append(out, line)
 	}
 	if m.Permissions.LauncherKeys {
 		out = append(out, permissionLine(l, "launcher_keys"))
@@ -409,17 +739,26 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	if m.Permissions.RoutineFacts {
 		out = append(out, permissionLine(l, "routine_facts"))
 	}
+	if m.Permissions.MeetingAudio {
+		out = append(out, permissionLine(l, "meeting_audio"))
+	}
 	if m.Permissions.ErrorReports {
 		out = append(out, permissionLine(l, "error_reports"))
 	}
 	if grant := m.Permissions.Storage; grant != nil {
 		out = append(out, storageLine(l, grant))
 	}
+	if grant := m.Permissions.Secrets; grant != nil {
+		out = append(out, managedSecretsLine(l, grant.Keys))
+	}
 	if m.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
 	}
 	if schemes := m.Schemes(); len(schemes) > 0 {
 		out = append(out, secretProviderLine(l, "secret_provider_title", schemes))
+	}
+	if kinds := m.LarkTokenKinds(); len(kinds) > 0 {
+		out = append(out, larkTokenProviderLine(l, "lark_token_provider_title", kinds))
 	}
 	if hosts := newRepositoryHosts(nil, m); len(hosts) > 0 {
 		out = append(out, repositoryProviderLine(l, "repository_provider_title", hosts))
@@ -438,6 +777,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	}
 	if sends := m.SendsAsUser(); len(sends) > 0 {
 		out = append(out, sendsAsUserLine(l, permissionText(l, "sends_as_user_title"), sends))
+	}
+	if outbounds := m.OutboundSenders(); len(outbounds) > 0 {
+		out = append(out, outboundSendersLine(l, permissionText(l, "outbound_send_title"), outbounds))
 	}
 	// What it can take back is shown, not agreed to: only here, never in the digest, in AddedIn or in MorePermissions, as a
 	// recall happens only once the user asked for it on their own device.
@@ -464,6 +806,12 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	if len(m.DiskOffloads()) > 0 {
 		out = append(out, permissionLine(l, "disk_offload"))
 	}
+	// Speaking for a cloud vendor is shown, like recalls not agreed to here: it lists the servers of the accounts the
+	// user set it up with, and Persona asks it to change one only after the user confirmed that action
+	// (cloud_hosts.go, docs/design/machine-cloud-ops.md).
+	if len(m.CloudHosts()) > 0 {
+		out = append(out, permissionLine(l, "cloud_hosts"))
+	}
 	if topics := m.Topics(); len(topics) > 0 {
 		var what []string
 		for _, t := range topics {
@@ -477,6 +825,40 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 			title = permissionText(l, "surfaces_external_title")
 		}
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: title, Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if pages := webBundleCapabilities(m); len(pages) > 0 {
+		out = append(out, webBundlesLine(l, "web_bundles_title", pages))
+	}
+	if shells := m.WebShells(); len(shells) > 0 {
+		out = append(out, webShellsLine(l, permissionText(l, "web_shells_title"), shells))
+	}
+	if ups := uploadItems(m, nil); len(ups) > 0 {
+		out = append(out, uploadsLine(l, permissionText(l, "uploads_title"), ups))
+	}
+	if skills := m.AgentSkills(); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_title"), skills))
+	}
+	var agentMCPTools []MCPToolItem
+	for _, t := range m.MCPTools() {
+		if mcpToolReachesAgents(t) {
+			agentMCPTools = append(agentMCPTools, t)
+		}
+	}
+	out = append(out, mcpToolLines(l, m.MCPTools(), agentMCPTools, false)...)
+	if sections := m.PromptSections(); len(sections) > 0 {
+		out = append(out, PermissionLine{Key: "prompt_sections",
+			Title:  permissionText(l, "prompt_sections_title"),
+			Detail: permissionText(l, "prompt_sections_detail")})
+	}
+	if jobs := m.Schedules(); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_title"), jobs))
+	}
+	// Notification categories are shown but not agreed to: a category only labels alerts the notify scope (or the
+	// hub_api full token) already allows, so they are deliberately not in the Digest struct, AddedWith or
+	// MorePermissions — adding a category never asks the owner again. Each category still has its own contribution
+	// switch, which later becomes the owner's mute for that kind of alert (#13402).
+	if cats := m.NotificationCategories(); len(cats) > 0 {
+		out = append(out, notificationCategoriesLine(l, ts, permissionText(l, "notification_categories_title"), cats))
 	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
@@ -503,8 +885,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 
 // Added is what upgrading from old to m adds to what the plugin may do, in Explain's words: running a program when old
 // ran none, the hosts and secrets old did not have, the hub's token or launchers' keys when old did not get them, the
-// channels and the extensions it contributes to that old did not have, and the connectors that send as the user
-// that old did not. Nil when nothing is added.
+// channels and the extensions it contributes to that old did not have, the connectors that send as the user
+// that old did not, and the assistant tools that are new, turn a read into a write or are opened to coding Agents.
+// Removing a tool, turning a write into a read or clearing the Agents flag asks nothing. Nil when nothing is added.
 func Added(old, m *Manifest) []PermissionLine { return AddedIn(i18n.Default, old, m) }
 
 // AddedIn generates only the permissions added by an upgrade, in the requested language.
@@ -513,6 +896,16 @@ func AddedIn(l i18n.Lang, old, m *Manifest) []PermissionLine { return AddedWith(
 // AddedWith is AddedIn naming, for each "config:" entry it adds, the address the installed extension's saved settings
 // hold (config, nil when there are none), as ExplainWith does.
 func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []PermissionLine {
+	return addedWith(l, old, m, config, nil)
+}
+
+// AddedWithTranslations is AddedWith with the new package's l10n translations applied to the added jobs' titles.
+// It only localizes the presentation lines; the manifests and the consent digest are not changed.
+func AddedWithTranslations(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return addedWith(l, old, m, config, ts)
+}
+
+func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	var out []PermissionLine
 	if m.Runtime != nil && old.Runtime == nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -558,6 +951,9 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 			out = append(out, hubLine(l, permissionText(l, "hub_more_title"), more))
 		}
 	}
+	if line, ok := browserSitesAddedLine(l, old.Permissions, m.Permissions); ok {
+		out = append(out, line)
+	}
 	if m.Permissions.LauncherKeys && !old.Permissions.LauncherKeys {
 		out = append(out, permissionLine(l, "launcher_keys"))
 	}
@@ -573,11 +969,17 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	if m.Permissions.RoutineFacts && !old.Permissions.RoutineFacts {
 		out = append(out, permissionLine(l, "routine_facts"))
 	}
+	if m.Permissions.MeetingAudio && !old.Permissions.MeetingAudio {
+		out = append(out, permissionLine(l, "meeting_audio"))
+	}
 	if m.Permissions.ErrorReports && !old.Permissions.ErrorReports {
 		out = append(out, permissionLine(l, "error_reports"))
 	}
 	if !old.Permissions.Storage.covers(m.Permissions.Storage) {
 		out = append(out, storageLine(l, m.Permissions.Storage))
+	}
+	if added := m.Permissions.Secrets.addedSince(old.Permissions.Secrets); len(added) != 0 {
+		out = append(out, managedSecretsLine(l, added))
 	}
 	if m.Permissions.AuthRelay && !old.Permissions.AuthRelay {
 		out = append(out, permissionLine(l, "auth_relay"))
@@ -590,6 +992,9 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	if len(schemes) > 0 {
 		out = append(out, secretProviderLine(l, "secret_provider_more_title", schemes))
+	}
+	if kinds := newLarkTokenKinds(old, m); len(kinds) > 0 {
+		out = append(out, larkTokenProviderLine(l, "lark_token_provider_more_title", kinds))
 	}
 	if hosts := newRepositoryHosts(old, m); len(hosts) > 0 {
 		out = append(out, repositoryProviderLine(l, "repository_provider_more_title", hosts))
@@ -615,6 +1020,9 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	if sends := newSendsAsUser(old, m); len(sends) > 0 {
 		out = append(out, sendsAsUserLine(l, permissionText(l, "sends_as_user_more_title"), sends))
 	}
+	if outbounds := newOutboundSenders(old, m); len(outbounds) > 0 {
+		out = append(out, outboundSendersLine(l, permissionText(l, "outbound_send_more_title"), outbounds))
+	}
 	var topics []string
 	for _, t := range m.Topics() {
 		if !slices.Contains(old.Topics(), t) {
@@ -632,6 +1040,22 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	if len(surfaces) > 0 {
 		out = append(out, PermissionLine{Key: "ui_surfaces", Title: permissionText(l, "surfaces_more_title"), Detail: surfacesDetail(l, m, surfaces)})
+	}
+	if pages := expandedWebBundles(old, m); len(pages) > 0 {
+		out = append(out, webBundlesLine(l, "web_bundles_more_title", pages))
+	}
+	if shells := newWebShells(old, m); len(shells) > 0 {
+		out = append(out, webShellsLine(l, permissionText(l, "web_shells_more_title"), shells))
+	}
+	if ups := uploadItems(m, old); len(ups) > 0 {
+		out = append(out, uploadsLine(l, permissionText(l, "uploads_more_title"), ups))
+	}
+	if skills := newAgentSkills(old, m); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_more_title"), skills))
+	}
+	out = append(out, mcpToolLines(l, newMCPTools(old, m), newAgentMCPTools(old, m), true)...)
+	if jobs := newSchedules(old, m); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_more_title"), jobs))
 	}
 	var names []string
 	for _, s := range newSecrets(old, m) {
@@ -789,4 +1213,65 @@ func configuredLines(l i18n.Lang, m *Manifest, cs []ConfiguredNetwork, config js
 			Detail: permissionText(l, key, args)})
 	}
 	return out
+}
+
+// uploadConsent is what the digest holds of the files m's pages take: each page's id, extensions, size limit and file
+// count, sorted (nil when none takes any).
+func uploadConsent(m *Manifest) []string {
+	var out []string
+	for _, u := range uploadItems(m, nil) {
+		out = append(out, fmt.Sprintf("%s:%s:%d:%d", u.ID, strings.Join(u.Upload.Accept, ","), u.Upload.MaxBytes, UploadFiles(u.Upload)))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// uploadItems are m's ui contributions that take files, leaving out those old already took as they are now (nil: all).
+func uploadItems(m *Manifest, old *Manifest) []UIItem {
+	var out []UIItem
+	for _, u := range m.UIs() {
+		if u.Upload == nil {
+			continue
+		}
+		if old != nil && slices.ContainsFunc(old.UIs(), func(o UIItem) bool {
+			return o.ID == u.ID && o.Upload != nil && uploadCovers(o.Upload, u.Upload)
+		}) {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+// uploadCovers says whether agreeing to was takes in now: the same or more extensions, no smaller limits.
+func uploadCovers(was, now *UIUpload) bool {
+	for _, a := range now.Accept {
+		if !slices.Contains(was.Accept, a) {
+			return false
+		}
+	}
+	return now.MaxBytes <= was.MaxBytes && UploadFiles(now) <= UploadFiles(was)
+}
+
+// uploadsLine says which files each page takes: its title, the extensions and the size limit.
+func uploadsLine(l i18n.Lang, title string, items []UIItem) PermissionLine {
+	var parts []string
+	for _, u := range items {
+		parts = append(parts, permissionText(l, "uploads_item", i18n.Args{"page": u.Title,
+			"types": strings.Join(u.Upload.Accept, permissionText(l, "list_separator")), "size": uploadSize(u.Upload.MaxBytes)}))
+	}
+	return PermissionLine{Key: "uploads", Title: title, Detail: strings.Join(parts, permissionText(l, "sentence_separator"))}
+}
+
+// uploadSize is a size limit in the largest whole unit (200 MB, 1 GB, 512 KB, 12 bytes as "12 B").
+func uploadSize(n int) string {
+	switch {
+	case n >= 1<<30 && n%(1<<30) == 0:
+		return fmt.Sprintf("%d GB", n>>30)
+	case n >= 1<<20:
+		return fmt.Sprintf("%d MB", (n+(1<<20)-1)>>20)
+	case n >= 1<<10:
+		return fmt.Sprintf("%d KB", (n+(1<<10)-1)>>10)
+	}
+	return fmt.Sprintf("%d B", n)
 }

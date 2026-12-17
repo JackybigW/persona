@@ -7,12 +7,10 @@
 //
 // Which cards there are is the hub's list (lib/extension-slots.ts, in its order: by extension, then the manifest's);
 // the sections are SECTIONS, above the cards by default (the cards last, #11147). A card or section the arrangement
-// names comes in its place. A card it does not name (an extension installed since) comes after the last card it names
-// (none: at the end, where the cards are by default), half a row and shown, in the hub's order; a section it does not
-// name (one added since) where it is by default, right after the section before it by default (Needs you: first), so
-// a section the user put first stays first. An entry naming a card that is not
-// there now is passed over, and kept until the user saves another arrangement (it holds only the cards there are
-// then); one naming a section this web does not have (a newer web's) is kept where it is. Changing it is
+// names comes in its place. New items in a saved arrangement appear only in the editor until shown. A cards-only
+// arrangement (#9745) implicitly includes the sections shipped before that rule. An entry naming a card that is not
+// there now (such as another assistant's card) is passed over when drawing and kept at its anchor when another
+// arrangement is saved; one naming a section this web does not have (a newer web's) is kept where it is. Changing it is
 // lib/overview-edit.ts's, loaded with Overview's editor: the first screen only draws.
 import { useSyncExternalStore } from "react";
 import { feedCacheScope, scopedKey } from "./feed-cache";
@@ -28,12 +26,16 @@ export type CardEntry = { extension: string; id: string; hidden?: boolean; span?
 export type SectionEntry = { section: string; hidden?: boolean };
 export type OverviewEntry = CardEntry | SectionEntry;
 
-/** Overview's own sections under the greeting (views/Home.tsx), by the ids the arrangement names them by, in their
- *  default order: Needs you, Stuck (waiting on a computer), Tasks in progress, Working, Unread, Computers. */
-export const SECTIONS = ["needs_you", "waiting_on_computer", "in_progress", "working", "unread", "computers"] as const;
+/** Overview's own sections (views/Home.tsx, the morning glance's right column), by the ids the arrangement names them
+ *  by, in their default order: Computers, Tokens, Knowledge, Persona's own running. The ids of the sections before the
+ *  morning glance (needs_you, waiting_on_computer, in_progress, working, unread) may still be in a saved arrangement:
+ *  they are passed over here and kept there, as a newer web's are. */
+export const SECTIONS = ["computers", "tokens", "knowledge", "persona"] as const;
 export type SectionId = (typeof SECTIONS)[number];
-/** The sections that are only moved, never hidden: their rows need the user (docs/design/DESIGN_SYSTEM.md 3.4). */
-export const ALWAYS_SHOWN: readonly string[] = ["needs_you", "waiting_on_computer"];
+const DEFAULT_SECTIONS: readonly SectionId[] = ["computers", "tokens", "knowledge", "persona"];
+/** The sections that are only moved, never hidden: none since what needs the user is the main chat's
+ *  (docs/design/DESIGN_SYSTEM.md 3.4). */
+export const ALWAYS_SHOWN: readonly string[] = [];
 
 /** A card as Overview draws it: the hub's card, whether it is hidden, its width. */
 export type ArrangedCard<T> = { card: T; key: string; hidden: boolean; span: CardSpan };
@@ -52,11 +54,20 @@ export const entryKey = (e: OverviewEntry) => (isSection(e) ? sectionKey(e.secti
 export const readOverview = (v: unknown): OverviewEntry[] =>
   Array.isArray(v) ? v.filter((e) => typeof e?.section === "string" || (typeof e?.extension === "string" && typeof e.id === "string")) : [];
 
+type OverviewCard = { extension: string; id: string; placement?: string };
+
+// Only the installed extensions' original slot gets the empty-layout default. The hub reserves
+// leading "-" for its own providers (extmgr/pages_hook.go). A kept page is offered only after
+// "Show on Overview", itself a choice. Explicit layout entries always win, including hidden ones.
+function showUnplacedCard(card: OverviewCard, customized: boolean): boolean {
+  if (card.extension === "-pages" && /^g_[0-9a-f]{16}$/.test(card.id)) return true;
+  return !customized && card.placement === "overview_card" && !card.extension.startsWith("-");
+}
+
 /** Overview's cards and sections in the user's arrangement: the named ones in their place, hidden and wide as chosen;
- *  the sections it does not name each after the one before it by default (Needs you: first); the cards it does not
- *  name after the last one it names (none: at the end), in the hub's order, half a row and shown. Without an
- *  arrangement, Overview's default (#11147): the sections in their order, then the cards. */
-export function arrangeOverview<T extends { extension: string; id: string }>(cards: readonly T[], prefs: readonly OverviewEntry[]): ArrangedItem<T>[] {
+ *  new sections follow their default predecessor and new cards follow the last named card in the editor.
+ *  Empty and reset layouts share the original defaults. Newly added Core entries start hidden. */
+export function arrangeOverview<T extends OverviewCard>(cards: readonly T[], prefs: readonly OverviewEntry[]): ArrangedItem<T>[] {
   const byKey = new Map<string, T>();
   for (const c of cards) if (!byKey.has(cardKey(c))) byKey.set(cardKey(c), c);
   const out: ArrangedItem<T>[] = [];
@@ -74,14 +85,20 @@ export function arrangeOverview<T extends { extension: string; id: string }>(car
     }
     placed.add(key);
   }
-  // in their order: the one before each is in place by then
+  const customized = prefs.length > 0;
+  // Only this web's sections count: a newer web's, kept after Reset, does not make it an arrangement of sections.
+  const hasSections = out.some((i) => "section" in i);
   SECTIONS.forEach((id, i) => {
     const key = sectionKey(id);
-    if (!placed.has(key)) out.splice(i ? out.findIndex((x) => x.key === sectionKey(SECTIONS[i - 1])) + 1 : 0, 0, { section: id, key, hidden: false });
+    if (placed.has(key)) return;
+    const hidden = hasSections || !DEFAULT_SECTIONS.includes(id);
+    out.splice(i ? out.findIndex((x) => x.key === sectionKey(SECTIONS[i - 1])) + 1 : 0, 0, { section: id, key, hidden });
   });
   const last = out.findLastIndex((i) => "card" in i);
   let at = last < 0 ? out.length : last + 1;
-  for (const [key, card] of byKey) if (!placed.has(key)) out.splice(at++, 0, { card, key, hidden: false, span: "half" });
+  for (const [key, card] of byKey) {
+    if (!placed.has(key)) out.splice(at++, 0, { card, key, hidden: !showUnplacedCard(card, customized), span: "half" });
+  }
   return out;
 }
 

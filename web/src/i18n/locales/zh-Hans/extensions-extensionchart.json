@@ -2,11 +2,11 @@
   "titled": "{title}：{text}",
   "kind_bar": "柱状图",
   "kind_line": "折线图",
-  "summary_other": "{kind}，{count} 个点",
-  "summary_series_other": "{kind}，{count} 个点，{series}",
+  "summary_other": "{kind}，共 {count} 个数据点",
+  "summary_series_other": "{kind}，共 {count} 个数据点，{series}",
   "series_sep": "、",
   "label": "标签",
-  "value": "值",
+  "value": "数值",
   "kind_area": "面积图",
   "kind_candlestick": "K 线图",
   "kind_donut": "环形图",
@@ -15,5 +15,10 @@
   "high": "最高",
   "low": "最低",
   "close": "收盘",
-  "volume": "成交量"
+  "volume": "成交量",
+  "references": "参考注记：{references}",
+  "reference_line": "参考线 {value}",
+  "reference_line_labeled": "{label}，参考线 {value}",
+  "reference_band": "参考区间 {from} 至 {to}",
+  "reference_band_labeled": "{label}，参考区间 {from} 至 {to}"
 }

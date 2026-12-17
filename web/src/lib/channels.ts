@@ -8,6 +8,7 @@
 import { formatList, t } from "../i18n";
 import { api, enc } from "./api";
 import type { ConnectorPrompt } from "./connectors";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 // ── wire types (server/internal/channel) ─────────────────
 
@@ -34,9 +35,9 @@ export interface ChannelTarget {
   title?: string;
 }
 
-export type ChannelThreadMode = "channel_default" | "per_group_and_topic" | "per_topic";
+export type ChannelThreadMode = "channel_default" | "per_group_and_topic" | "per_topic" | "per_chat_and_topic";
 
-export const CHANNEL_THREAD_MODES: readonly ChannelThreadMode[] = ["channel_default", "per_group_and_topic", "per_topic"];
+export const CHANNEL_THREAD_MODES: readonly ChannelThreadMode[] = ["channel_default", "per_group_and_topic", "per_topic", "per_chat_and_topic"];
 
 /** Matches channel.MaxThreadIdleHours on the hub (10 years). 0 means the default 30-day timeout. */
 export const MAX_THREAD_IDLE_HOURS = 3650 * 24;
@@ -68,6 +69,8 @@ export interface Channel {
   thread_mode?: ChannelThreadMode;
   /** Inactivity timeout in hours before a routed group/topic starts a new conversation (0 = default 30 days). */
   thread_idle_hours?: number;
+  /** Deterministic server-computed revision of committed writable channel routing state; omitted on older hubs. */
+  revision?: string;
   features?: ChannelFeature[];
   bind: "none" | "qr" | "code" | "fields" | "config";
   surfaces?: string[];
@@ -76,7 +79,7 @@ export interface Channel {
 }
 
 export interface ChannelTargetOverride {
-  mode: "topics" | "groups_and_topics" | "threads" | (string & {});
+  mode: "topics" | "groups_and_topics" | "chats_and_topics" | "threads" | (string & {});
 }
 
 /** GET /api/v1/channels/{id} (channel.Detail). */
@@ -94,8 +97,9 @@ export type ChannelPrompt = ConnectorPrompt;
 
 // ── the hub's interface ──────────────────────────────────
 
-export function channelDetail(id: string): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}`);
+export function channelDetail(id: string, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}`);
 }
 
 export interface ChannelUpdateBody {
@@ -104,15 +108,18 @@ export interface ChannelUpdateBody {
   features?: Record<string, boolean>;
   thread_mode?: ChannelThreadMode;
   thread_idle_hours?: number;
+  /** Server-supplied revision for optimistic concurrency; omit when talking to older hubs without revision. */
+  expected_revision?: string;
 }
 
-export function updateChannel(id: string, body: ChannelUpdateBody): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}`, { method: "PUT", json: body });
+export function updateChannel(id: string, body: ChannelUpdateBody, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}`, { method: "PUT", json: body });
 }
 
 /** Normalizes a channel's thread_mode, falling back to channel_default when absent or unknown. */
 export function normalizeThreadMode(mode?: string): ChannelThreadMode {
-  if (mode === "per_group_and_topic" || mode === "per_topic" || mode === "channel_default") return mode;
+  if (mode === "per_group_and_topic" || mode === "per_topic" || mode === "per_chat_and_topic" || mode === "channel_default") return mode;
   return "channel_default";
 }
 
@@ -126,12 +133,14 @@ export function isValidThreadIdleHours(hours: number): boolean {
   return Number.isInteger(hours) && hours >= 0 && hours <= MAX_THREAD_IDLE_HOURS;
 }
 
-export function bindChannel(id: string, step: string, values: Record<string, string>): Promise<ChannelPrompt> {
-  return api<ChannelPrompt>(`/channels/${enc(id)}/bind`, { method: "POST", json: { step, values } });
+export function bindChannel(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ChannelPrompt> {
+  const request = client?.request ?? api;
+  return request<ChannelPrompt>(`/channels/${enc(id)}/bind`, { method: "POST", json: { step, values } });
 }
 
-export function unbindChannel(id: string): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}/binding`, { method: "DELETE" });
+export function unbindChannel(id: string, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}/binding`, { method: "DELETE" });
 }
 
 export interface ChannelTestResult {
@@ -140,8 +149,9 @@ export interface ChannelTestResult {
   note?: string;
 }
 
-export function testChannel(id: string): Promise<ChannelTestResult> {
-  return api<ChannelTestResult>(`/channels/${enc(id)}/test`, { method: "POST" });
+export function testChannel(id: string, client?: ScopedAssistantClient): Promise<ChannelTestResult> {
+  const request = client?.request ?? api;
+  return request<ChannelTestResult>(`/channels/${enc(id)}/test`, { method: "POST" });
 }
 
 // ── words ────────────────────────────────────────────────
@@ -174,25 +184,6 @@ export function channelSubtitle(c: Channel): string {
   if (c.kind === "app" && c.surfaces?.length) return c.surfaces.join(" · ");
   if (c.account?.name && c.state !== "not_installed") return c.account.name;
   return c.description ?? "";
-}
-
-/** The list's sections: the apps, the installed ones, those a market has. Empty sections are left out. */
-export function channelSections(list: Channel[]): { title: string; footer?: string; channels: Channel[] }[] {
-  const apps = list.filter((c) => c.kind === "app");
-  const installed = list.filter((c) => c.kind !== "app" && c.source !== "market");
-  const market = list.filter((c) => c.source === "market");
-  return [
-    { title: "Persona", footer: t("lib-channels.section_apps_footer"), channels: apps },
-    { title: t("lib-channels.section_installed"), footer: t("lib-channels.section_installed_footer"), channels: installed },
-    { title: t("lib-channels.section_market"), footer: t("lib-channels.section_market_footer"), channels: market },
-  ].filter((s) => s.channels.length > 0);
-}
-
-/** "3 connected", with the ones that went wrong. */
-export function channelsSummary(list: Channel[]): string {
-  const on = list.filter((c) => c.kind !== "app" && c.state === "connected").length;
-  const bad = list.filter((c) => c.state === "error").length;
-  return bad > 0 ? t("settings-channels.summary_with_errors", { on, bad }) : t("settings-channels.summary", { count: on });
 }
 
 export function targetText(target?: ChannelTarget): string {

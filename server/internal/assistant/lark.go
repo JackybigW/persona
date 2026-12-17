@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -44,7 +46,7 @@ type larkLayer struct {
 func (s *Service) larkModule() larkhost.Layer {
 	s.lark.once.Do(func() {
 		s.lark.layer = larkhost.None{}
-		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s}); ok { // nothing when built out or switched off
+		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })}); ok { // nothing when built out or switched off
 			s.lark.layer = l
 		}
 	})
@@ -103,7 +105,25 @@ func (f feishuSink) recalled(ctx context.Context, m channel.Folded) {
 }
 
 func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) error {
-	return f.s.larkModule().TurnAnswer(ctx, r, answer, note, took, final, quiet, end)
+	module := f.s.larkModule()
+	if quiet || !larkhost.InBuild(f.s.moduleSwitch) {
+		_, err := module.TurnAnswer(ctx, r, answer, note, took, final, quiet, end, false)
+		return err
+	}
+	out := f.s.outboundRunReply(ctx, r, answer)
+	prepared, err := f.s.prepareOutbound(ctx, out, time.Now())
+	if err != nil {
+		return err
+	}
+	delivery, err := module.TurnAnswer(ctx, r, answer, note, took, final, quiet, end, f.s.outboundTracksTopic(out))
+	if err == nil && delivery.Complete {
+		if receiptErr := f.s.finishOutbound(ctx, out, time.Now()); receiptErr != nil {
+			f.s.logf("bot reply delivered; commitment receipt not saved: %v", receiptErr)
+		}
+	} else if delivery.AllRefused {
+		f.s.rejectOutbound(ctx, out, prepared)
+	}
+	return err
 }
 
 func (f feishuSink) progressAfter(r *channel.Run) time.Duration {
@@ -128,16 +148,20 @@ func (s *Service) answerCards(l i18n.Lang, name func(*url.URL) string, answer st
 }
 
 // larkHost is the core as the lark module reaches it (larkhost.Host).
-type larkHost struct{ s *Service }
+type larkHost struct {
+	s *Service
+	overviewdigest.CardPort
+}
 
+func (h larkHost) SecondOpinion() assistantwire.CardReview { return h.s.sessionReviews.scoped }
+
+func (h larkHost) AnswerDefinitelyRejected(err error) bool { return outboundDefinitelyRejected(err) }
 func (h larkHost) Post(ctx context.Context, to larkhost.Target, replyTo string, card *botcard.Card, fallback, key string) (string, error) {
 	return h.s.botPostTo(ctx, to, replyTo, card, fallback, key)
 }
-
 func (h larkHost) Note(ctx context.Context, to larkhost.Target, replyTo, text string) {
 	h.s.botNoteTo(ctx, to, replyTo, text)
 }
-
 func (h larkHost) UpdateCard(ctx context.Context, messageID string, card *botcard.Card) error {
 	return h.s.botUpdateCard(ctx, messageID, card)
 }
@@ -152,7 +176,19 @@ func (h larkHost) ThreadOf(todoID string) (string, string, bool) {
 	return th.ChatID, th.ThreadID, true
 }
 
-func (h larkHost) TodoLink(web, todoID string) string  { return todoLink(web, todoID) }
+func (h larkHost) DeliverTopicLine(ctx context.Context, todoID, chatID, threadID, anchor, key, text string, send func() error) error {
+	if h.s.threadPostBlocked(ctx, todoID, "", "", "", text) {
+		return nil
+	}
+	reply := outboundReply{ID: key, TodoID: todoID, Topic: "lark-bot/" + chatID + "/" + threadID,
+		URL: outboundTopicURL(chatID, threadID, anchor), Text: text}
+	return h.s.deliverOutbound(ctx, reply, send)
+}
+
+func (h larkHost) TodoLink(web, todoID string) string { return todoLink(web, todoID) }
+func (h larkHost) ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int) {
+	h.s.reportTodoRecipientInvalid(ctx, todoID, code)
+}
 func (h larkHost) PostNow() time.Time                  { return h.s.tposts.clock() }
 func (h larkHost) PostLater(d time.Duration, f func()) { h.s.tposts.later(d, f) }
 
@@ -189,7 +225,9 @@ func (h larkHost) Unreachable(err error) bool { return unreachable(err) }
 func (h larkHost) Offline(err error) bool     { return errors.Is(err, bus.ErrOffline) }
 func (h larkHost) Answered(err error) bool    { return answered(err) }
 
-func (h larkHost) StepParts(l i18n.Lang, it proto.Item) (string, string) { return botStepParts(l, it) }
+func (h larkHost) StepParts(l i18n.Lang, it proto.Item) (string, string) {
+	return turnread.BotStepParts(l, it)
+}
 
 func (h larkHost) RunProgress(r *channel.Run) assistantwire.RunProgress { return h.s.runProgress(r) }
 
@@ -206,8 +244,6 @@ func (h larkHost) SetLiveRunExt(r *channel.Run, key, value string) {
 	}
 	h.s.setRunExt(r, key, value)
 }
-
-func (h larkHost) RunTo(ext map[string]string) larkhost.Target { return runTo(ext) }
 
 func (h larkHost) RunState(id string, kept bool, make func() any) (any, <-chan struct{}, bool) {
 	c := &h.s.chans
@@ -277,24 +313,11 @@ func (h larkHost) Location(ctx context.Context) *time.Location { return h.s.loca
 func (h larkHost) ClipFallback(text string) string             { return clip(text, reportFallbackMax) }
 
 func (h larkHost) WorkbenchAgents(ctx context.Context, now time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent) {
-	c, busy := h.s.workbenchCount(ctx, now)
-	out := make([]assistantwire.WorkbenchAgent, len(busy))
-	for i, b := range busy {
-		out[i] = assistantwire.WorkbenchAgent{Machine: b.d.ID, MachineName: b.d.Name, Session: b.sess}
-	}
-	return assistantwire.WorkbenchCounts{Working: c.working, Unread: c.unread, Idle: c.idle, Pending: c.pending,
-		Online: c.online, Machines: c.machines}, out
+	return h.s.workbenchCount(ctx, now)
 }
-
-func (h larkHost) WorkbenchInbox() []assistantwire.WorkbenchItem {
-	open := h.s.workbenchInbox()
-	out := make([]assistantwire.WorkbenchItem, len(open))
-	for i, it := range open {
-		out[i] = workbenchItemOf(it)
-	}
-	return out
+func (h larkHost) WorkbenchInbox(ctx context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
+	return h.s.workbenchInbox(ctx, l, projectLimit)
 }
-
 func (h larkHost) WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool) {
 	it, ok := h.s.workbenchItem(id)
 	if !ok {
@@ -302,11 +325,9 @@ func (h larkHost) WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool) {
 	}
 	return workbenchItemOf(it), true
 }
-
 func (s *Service) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
 	return s.larkModule().WorkbenchInboxAction(ctx, a)
 }
-
 func (s *Service) draftCard(ctx context.Context, it InboxItem, text string, err error, list string) *botcard.Card {
 	return s.larkModule().WorkbenchDraftCard(ctx, workbenchItemOf(it), text, err, list)
 }
@@ -356,7 +377,7 @@ func (h larkHost) TodayBody(ctx context.Context) json.RawMessage {
 		return nil
 	}
 	it, _, err := h.s.ensureToday(ctx, main)
-	if err != nil {
+	if err != nil || h.s.conversationIDAvailable(ctx, it.Conversation) != nil {
 		return nil
 	}
 	return it.Body
@@ -375,6 +396,10 @@ func (h larkHost) TasksOverview(ctx context.Context) ([]*botcard.Card, []string)
 		cards, fallbacks = append(cards, oc.card), append(fallbacks, oc.fallback)
 	}
 	return cards, fallbacks
+}
+
+func (h larkHost) DecisionGroupsCards(ctx context.Context) ([]*botcard.Card, []string) {
+	return h.s.decisionGroupsCards(ctx)
 }
 
 func (h larkHost) InboxDone(ctx context.Context, id string, dismissed bool) error {

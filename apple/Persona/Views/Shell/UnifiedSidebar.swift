@@ -26,6 +26,10 @@ import PersonaWire
     /// The Persona rows' search and dialogs (`AssistantSidebarUI`), shared by the head, the rows in the Agents list and
     /// the presenters around the column. Lazy: made when the column is first drawn (P3).
     @ObservationIgnored lazy var ui = AssistantSidebarUI()
+    /// The new conversation's page id beside this sidebar (`StarterCall.page`, #31254): one per window, kept here because
+    /// the page (`AssistantView`, the split's root) is drawn anew when the window's width crosses compact and regular and
+    /// the split becomes one stack, while a call from it is on its way (`StarterDialer.pageDisappeared`).
+    @ObservationIgnored lazy var starterPage = UUID()
     /// The Separate layout's Agents tab (#8596): the Persona tab's part, whose Pages heading gives the line the head's face
     /// stands on (`AssistantSidebarUI.rowsLeading`). The Agents tab has no Pages heading, and its own list's rows start at
     /// another inset on the iPad than on the open Duo, so it takes the Persona tab's line once that is measured.
@@ -34,6 +38,8 @@ import PersonaWire
     /// (#8359, `SidebarPageRoots`). A pick replaces the root; only what is opened inside the page is pushed.
     /// Starts as a constant, no call: `RootView` holds a `UnifiedSidebar` in `@State` (performance rule P3).
     private(set) var roots = SidebarPageRoots.start
+    /// The direction Agent pushed over the Assistant conversation beside or under the sidebar.
+    var directionAgent: SessionKey?
     /// The root in front.
     var root: SidebarPageRoot { roots.current }
     // The column's one selected row (#11032) is the root in front, read by each kind of row below: at most one of them
@@ -54,6 +60,7 @@ import PersonaWire
     @discardableResult
     func select(_ root: SidebarPageRoot, path: Binding<NavigationPath>, contentChanged: Bool = false,
                 fresh: Bool = false) -> SidebarPageRoots.Step {
+        if directionAgent != nil { directionAgent = nil }
         if root != askedFromOutside { askedFromOutside = nil }
         return apply(path: path) { roots.select(root, path: path.wrappedValue, contentChanged: contentChanged, fresh: fresh) }
     }
@@ -67,6 +74,7 @@ import PersonaWire
     /// switch; a notification's chat of another assistant stays, as `AppModel.assistantManagerChanged` keeps it).
     func forget(path: Binding<NavigationPath>, keepingAsked: Bool = false) {
         if keepingAsked, let asked = askedFromOutside, roots.current == asked { return }
+        if directionAgent != nil { directionAgent = nil }
         askedFromOutside = nil
         // Nothing to forget: written again all the same, the roots drew everything that reads them again, on every
         // choice of the Agents tab, in the frame the tab bar's lens starts in (#10270).
@@ -141,8 +149,7 @@ struct SidebarWaitingBadge: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
                 .offset(x: Theme.Space.xs, y: -Theme.Space.xs)
                 .allowsHitTesting(false)
@@ -167,7 +174,7 @@ nonisolated extension ShellPage {
     /// A place the sidebar lists, its row shaded while it is beside the sidebar.
     var isSidebarPlace: Bool {
         switch self {
-        case .inbox, .todos, .routines, .knowledge, .machines, .health, .recordings, .extensionPage, .messages, .space, .newSpace: true
+        case .overview, .inbox, .todos, .routines, .knowledge, .machines, .terminal, .health, .recordings, .publishedPages, .extensionPage, .messages, .space, .newSpace: true
         #if os(iOS)
         case .starred: true
         #endif
@@ -205,7 +212,11 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             switch state.part {
             case .whole:
                 persona(.main).frame(minWidth: .zero, maxWidth: .infinity)
+                // A row scrolled up under the main conversation fades out above its line instead of being cut by it
+                // (#18438). At rest nothing is under the fog: the Pages heading's own room above its name. The foot's
+                // fog is the Agents list's own, under the notice it floats there.
                 list(persona(.rows))
+                    .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
                 SidebarNeedsJump(state: state)
             case .persona:
                 persona(.main).frame(minWidth: .zero, maxWidth: .infinity)
@@ -236,12 +247,18 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             .scrollContentBackground(.hidden)
             .contentMargins(.horizontal, Theme.Space.l, for: .scrollContent)
             .environment(\.defaultMinListRowHeight, Theme.Space.flush)
+            // Under the main conversation's line and down to the foot, as the whole sidebar's list (#18438), with the
+            // fog's room at the end so the last row can scroll clear of it.
+            .contentMargins(.bottom, ListEdgeFog.height, for: .scrollContent)
+            .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
+            .overlay(alignment: .bottom) { ListEdgeFog(edge: .bottom, color: UnifiedSidebar.columnColor) }
     }
 
     /// A piece of the Persona sidebar, every place it lists opening beside the sidebar.
     private func persona(_ part: AssistantSidebarPart) -> AssistantSidebar {
         AssistantSidebar(current: state.atRoot ? model.assistantCurrent : nil,
                          open: open,
+                         openDirectionAgent: { openDirectionAgent($0) },
                          newConversation: { show(.newConversation) },
                          openProfile: { show(.profile) },
                          openRoutines: { show(.routines) },
@@ -250,14 +267,17 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          drawer: inDrawer ? state.drawer : nil,
                          openInbox: { show(.inbox) },
                          openTodos: { show(.todos) },
+                         onOverview: { show(.overview) },
                          onMachines: { show(.machines) },
+                         openTerminal: { show(.terminal) },
                          onOpenExtension: { show(.extensionPage($0)) },
                          openHealth: { show(.health) },
                          openSpace: { show(.space($0)) },
                          openNewSpace: { show(.newSpace) },
                          openRecordingsPage: { show(.recordings) },
-                         openMessages: LarkHomePreference.shared.shows ? { show(.messages) } : nil,
+                         openMessages: MessagesPreference.shared.shows ? { show(.messages) } : nil,
                          openStarred: { show(.starred) },
+                         openPublishedPages: { show(.publishedPages) },
                          part: part, shared: state.ui, shownPlace: state.shownPlace,
                          foldColumn: inDrawer ? nil : showList?.hide)
     }
@@ -265,6 +285,11 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     private func open(_ key: SessionKey) {
         model.assistantCurrent = key
         show(.conversation)
+    }
+
+    private func openDirectionAgent(_ key: SessionKey) {
+        router?.sidebarDirectionAgent = key
+        if !inDrawer { showList?.hideOverlay?() }
     }
 
     private func show(_ page: ShellPage) {
@@ -287,8 +312,7 @@ struct SidebarNeedsJump: View {
     let state: UnifiedSidebar
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if waiting > 0 {
+        if let waiting = model.agentsWaiting, waiting > 0 {
             Button {
                 Haptics.tap()
                 state.scrollToNeeds?()
@@ -316,9 +340,9 @@ struct SidebarNeedsJump: View {
     }
 }
 
-/// The subscription usage at the foot (the web sidebar's, #2432): the two fullest accounts (`UsageWindows.top`), each
-/// its name, how full and a bar. Nothing until a hub has numbers. A tap opens Machines, whose Subscription Usage card
-/// has every window.
+/// The subscription usage at the foot (the web sidebar's, #2432), only while an account has left the calm headroom band:
+/// the two fullest of those (`UsageWindows.top`), each its name, how full and a bar. Below it nothing takes the room. A
+/// tap opens Machines, whose Subscription Usage card has every window.
 struct SidebarUsageStrip: View {
     @Environment(AppModel.self) private var model
     /// Not `openMachines`: a stored property's name stays in the Release binary, and that is a DEBUG launch switch (#8306).
@@ -326,7 +350,7 @@ struct SidebarUsageStrip: View {
     private let store = UsageWindowsStore.shared
 
     var body: some View {
-        let accounts = UsageWindows.top(UsageWindows.live(store.accounts))
+        let accounts = UsageWindows.top(UsageWindows.live(store.accounts).filter(UsageWindows.needsAttention))
         VStack(spacing: 0) {
             // Always in the column, so the numbers are asked for before there are any (a task on nothing never runs).
             Color.clear.frame(height: Theme.Size.nonvisualProbe)
@@ -344,7 +368,7 @@ struct SidebarUsageStrip: View {
                                 }
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
-                                UsageMeter(used: used)
+                                UsageMeter(used: used, tone: UsageWindows.tone(a))
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel([a.name, UsageWindows.percentText(used)]
@@ -374,6 +398,7 @@ struct SidebarRouteDestinations<Page: View>: ViewModifier {
     func body(content: Content) -> some View {
         if enabled {
             content.navigationDestination(for: SidebarRoute.self) { route in page(route).splitDetailPage() }
+                .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
                 // A task's detail opened from inside the page (#13156), pushed as `detailPresentation` pushed it by view.
                 .navigationDestination(for: TaskDetailRoute.self) { r in
                     Group {

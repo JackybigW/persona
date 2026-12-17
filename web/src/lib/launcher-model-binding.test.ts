@@ -1,8 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { agyModels, claudeModels, codexModels, neon } from "./launcher-model-binding.fixture";
-import { foldLauncherModels, launcherBindingState } from "./launcher-model-binding";
+import { agyModels, claudeModels, codexDefaultModels, codexModels, neon } from "./launcher-model-binding.fixture";
+import { exactModelMatch, foldLauncherModels, launcherBindingState } from "./launcher-model-binding";
+import { modelRows } from "./launcher-models";
 
 describe("launcher model and effort bindings", () => {
+  it("finds the exact concrete default ID even when the follow-default row also matches", () => {
+    const options = foldLauncherModels(codexDefaultModels().models);
+    const id = "gpt-6.2-sol";
+    const { showDefault, rows } = modelRows(options, id);
+    expect(showDefault).toBe(true);
+    expect(exactModelMatch(rows, id)?.id).toBe(id);
+  });
+
+  it("keeps a binding pinned to the concrete default when the launcher default changes", () => {
+    const list = codexDefaultModels();
+    const follow = launcherBindingState(list, {}).pickModel("");
+    const pin = launcherBindingState(list, {}).pickModel("gpt-6.2-sol");
+    expect(follow).toEqual({ model: "" });
+    expect(pin).toEqual({ model: "gpt-6.2-sol" });
+    expect(launcherBindingState(list, follow).effectiveModel).toBe("gpt-6.2-sol");
+
+    const updated = codexDefaultModels("gpt-6.2-astra");
+    expect(launcherBindingState(updated, follow).effectiveModel).toBe("gpt-6.2-astra");
+    expect(launcherBindingState(updated, pin).effectiveModel).toBe("gpt-6.2-sol");
+  });
+
   it("chooses the listed Medium variant by default and preserves a compatible user's choice", () => {
     const [row] = foldLauncherModels(agyModels.models);
     expect(row).toMatchObject({ name: "Gemini 4 Neon", id: `${neon}-medium`, resolved: neon });
@@ -62,5 +84,69 @@ describe("launcher model and effort bindings", () => {
     expect(state.legacy).toBeUndefined();
     expect(state.pickModel(model)).toEqual({ model });
     expect(state.pickEffort("medium")).toEqual({ effort: "medium" });
+  });
+
+  describe("purpose effort fields", () => {
+    const preserveEmpty = { keepEffortField: true, preserveEmptyEffort: true } as const;
+
+    it("does not rewrite a consistent variant whose saved effort matches its suffix", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "medium" }, {}, { keepEffortField: true });
+      expect(state.legacy).toBeUndefined();
+      expect(state.value).toBe("medium");
+    });
+
+    it("canonicalizes a conflicting legacy effort while keeping the concrete level field", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "high" }, {}, { keepEffortField: true });
+      expect(state.legacy).toEqual({ model: `${neon}-high`, effort: "high" });
+      expect(state.model).toBe(`${neon}-high`);
+    });
+
+    it("keeps an empty effort untouched instead of materializing the variant recommended level", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "" }, {}, preserveEmpty);
+      expect(state.legacy).toBeUndefined();
+      expect(state.value).toBe("");
+      expect(state.defaultEffort).toBeUndefined();
+      // The model id still follows the existing sibling rule (the saved suffix level is medium),
+      // but the effort stays empty instead of becoming the picked sibling's default.
+      expect(state.pickModel(`${neon}-high`)).toEqual({ model: `${neon}-medium`, effort: "" });
+    });
+
+    it.each(["off", "none"])("preserves the explicit %s token through display and model picks", (token) => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: token }, {}, preserveEmpty);
+      expect(state.legacy).toBeUndefined();
+      expect(state.value).toBe(token);
+      expect(state.defaultEffort).toBeUndefined();
+      expect(state.pickModel(`${neon}-high`)).toMatchObject({ effort: token });
+    });
+
+    it("materializes the level only when the user explicitly chooses one", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "medium" }, {}, { keepEffortField: true });
+      expect(state.pickEffort("low")).toEqual({ model: `${neon}-low`, effort: "low" });
+      const high = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "high" }, {}, { keepEffortField: true });
+      expect(high.pickModel(`${neon}-high`)).toEqual({ model: `${neon}-high`, effort: "high" });
+    });
+
+    it("clears the carried level when switching from a variant to a plain model", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "medium" }, {}, { keepEffortField: true });
+      expect(state.pickModel("gemini-4-flash")).toEqual({ model: "gemini-4-flash", effort: "" });
+    });
+
+    it("does not switch model or fill a default when an allow-off effort is cleared", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-high`, effort: "high" }, {}, preserveEmpty);
+      expect(state.pickEffort("")).toEqual({ effort: "" });
+      expect(state.pickEffort("off")).toEqual({ effort: "off" });
+    });
+
+    it("keeps the recommended level when a non-allow-off purpose clears effort on an explicit variant", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "high" }, {}, { keepEffortField: true });
+      expect(state.pickEffort("")).toEqual({ model: `${neon}-medium`, effort: "medium" });
+    });
+
+    it("keeps the suffix-only patch shape when the new options are absent", () => {
+      const state = launcherBindingState(agyModels, { model: `${neon}-medium`, effort: "high" });
+      expect(state.legacy).toEqual({ model: `${neon}-high`, effort: "" });
+      expect(state.pickModel("gemini-4-flash")).toEqual({ model: "gemini-4-flash" });
+      expect(state.pickEffort("low")).toEqual({ model: `${neon}-low`, effort: "" });
+    });
   });
 });

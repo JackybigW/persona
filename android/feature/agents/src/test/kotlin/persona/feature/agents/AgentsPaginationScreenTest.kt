@@ -164,10 +164,11 @@ class AgentsPaginationScreenTest {
         assertTrue("the reader is below the beginning of the viewport", before > viewport.top + viewport.height / 4)
         rule.onNodeWithText(first.title.orEmpty()).assertIsDisplayed()
 
-        // The first visible session stays Working. The reader and its neighbors move well above it when they become Unread.
+        // The first visible session stays Working. The reader and its neighbors move well above it when the manager ranks
+        // their unseen replies first (`view.rank`, #15397).
         rule.runOnIdle {
             repository.sessions.value = repository.sessions.value.map { session ->
-                if (session.key in promoted) session.copy(state = "unread", status = "done") else session
+                if (session.key in promoted) session.copy(state = "unread", status = "done", view = promotedView) else session
             }
         }
         rule.waitUntil(5_000) {
@@ -235,7 +236,10 @@ class AgentsPaginationScreenTest {
         val detailed = firstRow.fetchSemanticsNode().boundsInRoot
 
         rule.onNodeWithContentDescription(rule.activity.getString(R.string.agents_action_list_settings)).performClick()
-        rule.onNodeWithText(rule.activity.getString(R.string.agents_menu_compact)).performClick()
+        val compactListLabel = rule.activity.getString(persona.core.designsystem.R.string.designsystem_row_style_list)
+        rule.onNode(hasText(compactListLabel) and hasAnyAncestor(isDialog()))
+            .performScrollTo()
+            .performClick()
         rule.waitUntil(5_000) { model.page.value.preferences.compact }
         val compact = firstRow.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue("the user chose a shorter row layout", compact.height < detailed.height)
@@ -252,7 +256,7 @@ class AgentsPaginationScreenTest {
 
         rule.runOnIdle {
             repository.sessions.value = repository.sessions.value.map { session ->
-                if (session.key in promoted) session.copy(state = "unread", status = "done") else session
+                if (session.key in promoted) session.copy(state = "unread", status = "done", view = promotedView) else session
             }
         }
         rule.waitUntil(5_000) {
@@ -414,4 +418,8 @@ class AgentsPaginationScreenTest {
         override fun back() = Unit
         override fun selectTab(tab: AppTab) = Unit
     }
+
+    /** An unseen reply the manager ranks above the working rows (the list sorts by `view.rank` only). */
+    private val promotedView = persona.core.contracts.generated.AgentView(persona.core.contracts.generated.AgentPhase.Done,
+        persona.core.contracts.generated.ReasonUnseen(), rank = 5)
 }

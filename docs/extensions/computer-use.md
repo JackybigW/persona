@@ -279,11 +279,12 @@ Only through the hub tunnel, no new externally exposed port:
 
 - **Loading**: on `/screen/…`, the web entry bypasses login and sidebar and dynamically loads only this page: the screen-share module's page of its own (`standalonePages`, `docs/web/web.md` "Modules"). With the module off (Settings › Labs › Features, or a hub that publishes module flags without `module.screen-share`, read from one hello before anything of the page loads) the machine page has no **View screen** and the address is an unknown one. noVNC ([noVNC](https://github.com/novnc/noVNC) 1.7, MPL-2.0, `@novnc/novnc`) lives in a separate chunk, not the main bundle.
 - **Token**:
-  - The App opens it with its device token in `#token=…&embed=1`: URL fragments aren't sent to the server; the page removes it from the address bar immediately on load, keeping it only in memory.
+  - An app that embeds the page opens it with its device token in `#token=…&embed=1`: URL fragments aren't sent to the server; the page removes it from the address bar immediately on load, keeping it only in memory, and signs the screen's socket with it (`signSocketURL`).
+    - The Apple apps never open this page: the iOS app draws the screen itself ("Native client in the App" below) and authenticates that socket with `Authorization`, so no Apple app puts its long-lived token into an address.
     - Includes the machine's display name in `name=` (Mac Studio), used before the hub responds instead of displaying its id.
-    - Each value is percent-encoded only once (`ScreenViewer.url`, `percentEncodedFragment`). Before #1498, double encoding turned `jd_` device tokens into `jd%5F…` on the page, and the hub returned invalid token.
-    - Hub side unchanged: device tokens use `Authorization` or WebSocket `?token=`; devices that may answer but not type (the watch) get 403.
-    - Tests: `ScreenViewerTests`, `screen.test.ts`, `TestTheLiveScreenTakesTheAppsDeviceToken`. The last uses a stand-in Screen Sharing server to verify its version greeting is received through forwarding with a device token, while incorrect and double-encoded tokens are rejected before dialing.
+    - Each value is percent-encoded only once. Before #1498, double encoding turned `jd_` device tokens into `jd%5F…` on the page, and the hub returned invalid token.
+    - Hub side: device tokens use `Authorization`, a short-lived `?sig=` from `POST /api/v1/auth/url-sign`, or the legacy WebSocket `?token=` that older clients still send ([protocol.md](../protocol/protocol.md) "Authentication"); devices that may answer but not type (the watch) get 403.
+    - Tests: `screen.test.ts`, `TestTheLiveScreenTakesTheAppsDeviceToken`. The last uses a stand-in Screen Sharing server to verify its version greeting is received through forwarding with a device token, while incorrect and double-encoded tokens are rejected before dialing.
   - Doesn't exchange for a new browser token like web login links (which would add a device token on every open).
   - Users already logged into the web use their own token directly.
 - **Ask the hub first**: does the machine exist, is it online, is the extension enabled, is Screen Sharing on? Each has a user-facing explanation. Only then connect.
@@ -299,6 +300,13 @@ Only through the hub tunnel, no new externally exposed port:
   - Tests: three FIPS-197 standard vectors and byte-for-byte comparison with WebCrypto.
   - HTTPS or localhost uses the browser's implementation, without the substitute.
 - **View**: Cua Driver operates in the background without taking focus, so the view is the real desktop. Its agent cursor is a topmost window and visible.
+- **Embedded in the Android headset app** (PICO Space Pro, #21529): `toApp` also posts each message as a JSON string to
+  `window.personaScreenAndroid.postMessage` (an Android JavaScript interface takes strings only), beside the Apple apps'
+  `webkit.messageHandlers.screen`. `window.personaScreen` gains three methods for an app whose own keyboard cannot reach
+  the page: `focus()` (noVNC's `focus`), `sendKeys(keysyms)` and `pressKey(keysym, modifiers)` (modifiers down in order,
+  the key, modifiers up in reverse). Both key methods do nothing while the page is View Only. The app sends keysyms only,
+  never text (`ScreenKeysyms` on Android, the same rule as `keysymsOf`), and treats a page without `sendKeys` as an older
+  hub ("Update the hub to type from the headset"). Tests: `screen.test.ts`, `ScreenView.keys.test.tsx`.
 
 #### Connection stats on the web (#6558)
 
@@ -421,7 +429,7 @@ Where the layout comes from (`VNCDisplays`), most trusted first:
 1. **The server's screens**: the client asks for ExtendedDesktopSize (-308); a server that supports it sends every screen's rectangle in
    framebuffer pixels with the first full update and on changes. Used when it lists two or more screens that lie on the framebuffer.
 2. **The node's arrangement**: macOS's server is not known to send ExtendedDesktopSize, so while Screen Sharing answers the node reads
-   `NSScreen` through `osascript -l JavaScript` (about 0.2 s; `server/internal/node/displays.go`) and reports `displays` in
+   `NSScreen` through `osascript -l JavaScript` (about 0.2 s; `server/internal/node/displays/displays.go`) and reports `displays` in
    `computer.status` / `browser.status`: id (macOS's display number), x, y, width, height in points in the global display space (origin
    at the main display's top-left corner, y down), `main`. No display names. The app scales the arrangement's bounding box onto the
    framebuffer; when the box's aspect ratio is more than 2% off the framebuffer's (a display changed since the last status, or a server
@@ -1322,6 +1330,40 @@ keeps its notice, `THIRD_PARTY_NOTICES.md`).
   display replaces the default one (Snug). Windows in another Space or in full screen in their own Space are not listed
   yet. With displays of mixed scales chained away from the main display, RFB may still not find the virtual display
   (video captures it by id either way).
+
+## Linux desktops
+
+A Linux computer's own desktop can be viewed and controlled from the app over VNC (#18142), independently of Cua
+Driver and the plugins `cua` and `ego`, and without any of a Mac's controls (no displays, video channel, Phone Screen,
+pixel scrolling, clipboard extras or unlock).
+
+- **Capability report (node).** `desktop.status` reads the RFB handshake of a server on the node's loopback: its
+  greeting and the security types it offers. It never chooses a type, signs in, keeps a credential or opens a
+  listener (`server/internal/node/desktop.go`). The port is configurable: `PERSONA_DESKTOP_VNC_PORT` in the node's
+  environment names it, and only it is checked; without it the node checks 5900 (the documented default, display
+  `:0`) then 5901-5909 (displays `:1`-`:9`, where TigerVNC's `vncserver` puts a desktop) and reports the first that
+  greets, with its `port`.
+- **Projection (manager, hub).** While the `screen-share` module is on, the manager asks each online Linux node when
+  it connects and when the machine page asks (`GET /api/v1/machines/{mid}/desktop`), and reports
+  `proto.Machine.desktop` `{vnc, port?, version?, security_types?, checked?}` (`server/internal/extmgr/desktop.go`).
+  An offline computer reports no VNC. A server that greeted sets the report's `screen_port`, so the hub's existing
+  port relay (`…/ports/{port}/connect`, a full device only) opens that one port and no other for the computer
+  (`server/internal/hub/ports.go`); a Mac's live screen keeps 5900 and its plugin gate unchanged.
+- **App (iOS).** The machine page shows **Desktop** with a **VNC** button only for an online computer whose VNC
+  answered while the live screen (the `screen-share` module) is on and whose offered sign-in the client can do
+  (`DesktopSection.entry`); no server gets a line on setting one up, unsupported sign-ins a line, an offline computer
+  or a switched-off module nothing. VNC opens the same live screen with the reported port. The client now also speaks
+  VNC Authentication (type 2, password only), after ARD and VeNCrypt, so a Mac signs in as before.
+- **Web.** The machine page follows the same rules (`web/src/lib/desktop.ts` `desktopEntry`, `DesktopSection.tsx`):
+  **Desktop** with **Open desktop**, and the top bar's **View screen**, for VNC that answered with a sign-in noVNC
+  can do (the first type noVNC knows in the server's order; XVP counts as unsupported, since noVNC also wants a
+  target the form does not ask for); the setup or unsupported line otherwise. `/screen/<mid>` asks the node again (`GET …/desktop`) and opens the
+  hub's port relay on the reported port (5900 only when none is reported) with the page's own token, drawn by noVNC
+  with no displays menu or video channel. A server that asks for a password only (VNC Authentication) gets no
+  account field; the account is guessed from `/home/<name>` when one is asked for.
+
+The node's report is a tested RFB handshake, not an authenticated session: whether the sign-in and the first frame
+work is only known once the live screen connects with the user's password.
 
 ## Locking, preventing sleep and per-App approval (plan, #1507, decided)
 

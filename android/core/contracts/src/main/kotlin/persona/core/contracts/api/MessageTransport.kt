@@ -2,8 +2,11 @@ package persona.core.contracts.api
 
 import persona.core.contracts.ProtocolCompatibility
 
+import persona.core.contracts.HeldAgentMessage
 import persona.core.contracts.HubScope
+import persona.core.contracts.ImagePayload
 import persona.core.contracts.SessionKey
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
 
@@ -26,6 +29,10 @@ data class MessageRequest(
     val applySwitch: Boolean = false,
     /** External provenance ([MessageVia]); null for the user's typed words. Restored and retried per message. */
     val via: String? = null,
+    /** Inline image payloads sent alongside [text] (e.g. recovered compact-and-resend messages). */
+    val images: List<ImagePayload> = emptyList(),
+    /** Explicit follow-up delivery intent (`true` = steer, `false` = queue, `null` = omit). */
+    val steer: Boolean? = null,
 ) {
     val headers: Map<String, String> get() = ProtocolCompatibility.operationHeaders(opId) + ("X-Persona-Features" to AgentMessageHoldFeature)
 }
@@ -53,13 +60,24 @@ interface MessageTransport {
     /** True only after the connection's initial catch-up has completed. */
     val readyToSend: StateFlow<Boolean>
     val supportsClientOps: Boolean
+    /** Emits false as soon as the connection can no longer hold queued messages in a reconnect or connect send grace. */
+    val canHoldInSendGrace: StateFlow<Boolean> get() = AlwaysFalseSendGrace
+    /**
+     * How long (in milliseconds) a message aged [messageAgeMillis] should stay queued as Sending while waiting for
+     * [readyToSend] during a reconnect or foreground catch-up (#1574). Zero when offline or past the grace window.
+     */
+    fun sendGraceRemainingMillis(messageAgeMillis: Long): Long = 0L
     /** Forward request.headers, including X-Persona-Op-Id, on every attempt. */
     suspend fun send(request: MessageRequest): MessageTransportResult
     /** Shared by transports/decorators after confirmed success, including a first message's returned session. */
     suspend fun onAccepted(session: SessionKey, reply: JsonObject?) = Unit
+    /** Shared by transports/decorators when the hub keeps or holds a message (`delivered == "later"`). */
+    suspend fun onUndelivered(session: SessionKey, kept: HeldAgentMessage) = Unit
     /** Read authoritative evidence even before readyToSend is released. Null means unresolved. */
     suspend fun reconcile(request: MessageRequest, createdAt: Long, allowTextMatch: Boolean = true): MessageEvidence? = null
 }
+
+private val AlwaysFalseSendGrace: StateFlow<Boolean> = MutableStateFlow(false)
 
 sealed interface MessageEvidence {
     data object Shown : MessageEvidence

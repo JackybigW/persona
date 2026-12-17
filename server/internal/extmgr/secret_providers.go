@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,8 +26,6 @@ var (
 	// secretResolvesMost resolutions per provider per secretResolveWindow; more are refused before reaching it.
 	secretResolvesMost  = 60
 	secretResolveWindow = time.Minute
-	// secretDescribeKeep is how long a reference's words (item and field names) are kept.
-	secretDescribeKeep = 10 * time.Minute
 )
 
 // SecretError is why a reference did not resolve. Code is for callers (no_provider, provider_off, not_found,
@@ -35,14 +35,42 @@ type SecretError struct {
 	// RetryAfter is the provider's own wait for rate_limited, in seconds (0: unknown).
 	RetryAfter float64
 	err        error
+	// authorization keeps the structured data of secrets.store's authorization_required code. It never contains a
+	// reference, item name, account or secret value.
+	authorization *storeAuthorizationRequired
 }
 
-func (e *SecretError) Error() string { return e.err.Error() }
+// StoreAuthorizationRequired reports the structured recovery data of a cold/lapsed resident-process lease. ok is
+// false for every legacy code, including locked with similar-looking data: only the top-level authorization_required
+// code changes the guidance.
+func (e *SecretError) StoreAuthorizationRequired() (state, reason, legacyCode, action string, ok bool) {
+	if e == nil || e.Code != opAuthorizeStoreCode || e.authorization == nil {
+		return "", "", "", "", false
+	}
+	d := e.authorization
+	return d.State, d.Reason, d.LegacyCode, d.Action, true
+}
+
+// Error is the error's words; one made with only a Code (a test's) is its code.
+func (e *SecretError) Error() string {
+	if e.err == nil {
+		return e.Code
+	}
+	return e.err.Error()
+}
 
 func (e *SecretError) Unwrap() error { return e.err }
 
 // Text is the error in l.
-func (e *SecretError) Text(l i18n.Lang) string { return i18n.Localize(e.err, l) }
+func (e *SecretError) Text(l i18n.Lang) string {
+	if e.err == nil {
+		return e.Code
+	}
+	return i18n.Localize(e.err, l)
+}
+
+// NewSecretError is the SecretError of code with its words (hub-extension_secrets.<code>), for a fake provider.
+func NewSecretError(code string, args i18n.Args) *SecretError { return secretErr(code, args) }
 
 func secretErr(code string, args i18n.Args) *SecretError {
 	return &SecretError{Code: code, err: i18n.Err("hub-extension_secrets."+code, args)}
@@ -54,16 +82,23 @@ type SecretDescription struct {
 	Title, Detail          string
 }
 
-// secretWords keeps references' descriptions for a while: settings pages and cards show them often, and asking the
-// provider each time costs its service a request.
+// secretWords keeps references' descriptions (secret_words.go): settings pages and cards show them often, and asking
+// the provider each time costs its service a request, or the user an authorization.
 type secretWords struct {
 	mu   sync.Mutex
 	kept map[string]keptWords
+	// gen counts the edits: words described while one happened are not kept (their provider may have just gone).
+	gen uint64
+	// loaded: the sealed words were read from the database; nothing is written before.
+	loaded bool
+	saveMu sync.Mutex
 }
 
 type keptWords struct {
 	d  SecretDescription
 	at time.Time
+	// stale: the provider stored a secret since: asked again at the next describe, answering while it cannot be.
+	stale bool
 }
 
 // ResolveSecret is reference's value for purpose, from the provider that claims its scheme. approvedBy is who approved
@@ -71,15 +106,21 @@ type keptWords struct {
 // approved its hand-off card); it goes into the record of the use with the reference and the purpose. Errors are
 // *SecretError.
 func (h *Manager) ResolveSecret(ctx context.Context, reference string, purpose wire.SecretPurpose, approvedBy string) (string, error) {
-	if h.extensions == nil || !h.ready(ctx) {
+	return h.resolveSecret(ctx, reference, purpose, approvedBy, false)
+}
+
+// resolveSecret is ResolveSecret; quiet: the caller still holds an earlier value and uses it if this fails, so the
+// provider must not ask the user (SecretsResolveParams.Quiet).
+func (h *Manager) resolveSecret(ctx context.Context, reference string, purpose wire.SecretPurpose, approvedBy string, quiet bool) (string, error) {
+	if !h.startedNow() || h.extensions == nil {
 		return "", secretErr("provider_off", i18n.Args{"provider": schemeOf(reference)})
 	}
-	return h.extensions.resolveSecret(ctx, reference, purpose, approvedBy)
+	return h.extensions.resolveSecret(ctx, reference, purpose, approvedBy, quiet)
 }
 
 // DescribeSecret is reference in words (cards, settings), from its provider. Errors are *SecretError.
 func (h *Manager) DescribeSecret(ctx context.Context, reference string) (SecretDescription, error) {
-	if h.extensions == nil || !h.ready(ctx) {
+	if !h.startedNow() || h.extensions == nil {
 		return SecretDescription{}, secretErr("provider_off", i18n.Args{"provider": schemeOf(reference)})
 	}
 	return h.extensions.describeSecret(ctx, reference)
@@ -88,7 +129,7 @@ func (h *Manager) DescribeSecret(ctx context.Context, reference string) (SecretD
 // SecretProviderOf is the enabled provider of reference's scheme; false for no such provider or text that is not a
 // reference.
 func (h *Manager) SecretProviderOf(reference string) (extension.SecretProvider, bool) {
-	if h.extensions == nil {
+	if !h.startedNow() || h.extensions == nil {
 		return extension.SecretProvider{}, false
 	}
 	scheme, ok := extension.ReferenceScheme(reference)
@@ -122,15 +163,17 @@ func (ps *extensions) secretProvider(reference string) (extension.SecretProvider
 	return prov, hp, nil
 }
 
-func (ps *extensions) resolveSecret(ctx context.Context, reference string, purpose wire.SecretPurpose, approvedBy string) (string, error) {
+func (ps *extensions) resolveSecret(ctx context.Context, reference string, purpose wire.SecretPurpose, approvedBy string, quiet bool) (string, error) {
 	prov, hp, err := ps.secretProvider(reference)
 	if prov.Extension == "" {
-		ps.kept.forgetReference(reference)
-		return "", err // no provider to record it on
+		ps.forgetReference(ctx, reference) // no provider claims it (secret_kept.go)
+		return "", err                     // no provider to record it on
 	}
 	detail := map[string]any{"reference": reference, "purpose": purpose}
 	fail := func(e *SecretError) (string, error) {
-		ps.kept.forgetReference(reference) // a kept launcher key of it is not trusted any more (secret_kept.go)
+		if revokes(e.Code) {
+			ps.forgetReference(ctx, reference) // gone or refused: a kept launcher key of it is not trusted any more (secret_kept.go)
+		} // one that may pass (not signed in, off, rate limited, a timeout) leaves what is kept
 		detail["code"] = e.Code
 		ps.h.audit(ctx, prov.Extension, "secret_resolve_failed", approvedBy, detail)
 		ps.logf("plugin %s: secrets.resolve for %s %s: %s", prov.Extension, purpose.Kind, purpose.ID, e.Code)
@@ -144,9 +187,8 @@ func (ps *extensions) resolveSecret(ctx context.Context, reference string, purpo
 	}
 	cctx, cancel := context.WithTimeout(ctx, secretCallTimeout)
 	defer cancel()
-	var res wire.SecretsResolveResult
-	err = hp.proc.Call(cctx, "secrets.resolve",
-		wire.SecretsResolveParams{Contribution: prov.Contribution, Reference: reference, Purpose: purpose}, &res)
+	res, err := buswire.Call(cctx, hp.proc, extwire.SecretsResolveMethod,
+		wire.SecretsResolveParams{Contribution: prov.Contribution, Reference: reference, Purpose: purpose, Quiet: quiet})
 	switch {
 	case err != nil:
 		return fail(providerError(prov, err, cctx.Err() != nil && ctx.Err() == nil))
@@ -168,16 +210,23 @@ func (ps *extensions) describeSecret(ctx context.Context, reference string) (Sec
 	if err != nil {
 		return SecretDescription{}, err
 	}
+	ps.loadWords(ctx)
 	ps.words.mu.Lock()
 	k, ok := ps.words.kept[reference]
+	gen := ps.words.gen
 	ps.words.mu.Unlock()
-	if ok && time.Since(k.at) < secretDescribeKeep && k.d.Provider == prov.Extension {
-		return k.d, nil
+	ok = ok && k.d.Provider == prov.Extension
+	if ok && !k.stale {
+		return k.d, nil // kept at any age: the words of a reference do not lapse (secret_words.go)
 	}
 	cctx, cancel := context.WithTimeout(ctx, secretCallTimeout)
 	defer cancel()
-	var res wire.SecretsDescribeResult
-	if err := hp.proc.Call(cctx, "secrets.describe", wire.SecretsDescribeParams{Contribution: prov.Contribution, Reference: reference}, &res); err != nil {
+	res, err := buswire.Call(cctx, hp.proc, extwire.SecretsDescribeMethod,
+		wire.SecretsDescribeParams{Contribution: prov.Contribution, Reference: reference})
+	if err != nil {
+		if ok {
+			return k.d, nil // stale, and the provider cannot say otherwise now
+		}
 		return SecretDescription{}, providerError(prov, err, cctx.Err() != nil && ctx.Err() == nil)
 	}
 	d := SecretDescription{Provider: prov.Extension, ProviderName: prov.Name, Title: providerWords(res.Title, 200),
@@ -185,24 +234,8 @@ func (ps *extensions) describeSecret(ctx context.Context, reference string) (Sec
 	if d.Title == "" {
 		d.Title = reference
 	}
-	ps.words.mu.Lock()
-	if ps.words.kept == nil {
-		ps.words.kept = map[string]keptWords{}
-	}
-	ps.words.kept[reference] = keptWords{d: d, at: time.Now()}
-	ps.words.mu.Unlock()
+	ps.keepWords(ctx, reference, d, gen)
 	return d, nil
-}
-
-// forgetSecretWords drops the kept descriptions of provider's references (it was switched off, upgraded or removed).
-func (ps *extensions) forgetSecretWords(provider string) {
-	ps.words.mu.Lock()
-	defer ps.words.mu.Unlock()
-	for ref, k := range ps.words.kept {
-		if k.d.Provider == provider {
-			delete(ps.words.kept, ref)
-		}
-	}
 }
 
 // providerError is a provider's failure as a SecretError: its code when it is one the protocol names, its words (one

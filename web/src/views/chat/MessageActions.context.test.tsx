@@ -3,6 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
+import { Markdown } from "../../ui/Markdown";
+import { closePanel, getPanel } from "../../lib/panel";
 import { addContext, getContexts, registerComposer, removeContext } from "../../lib/links";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
 import { MessageActions, messageContextActions } from "./MessageActions";
@@ -137,6 +139,52 @@ describe("message context actions", () => {
 });
 
 describe("message context interaction paths", () => {
+  it.each([
+    ["darwin", "video", false],
+    ["darwin", "p", true],
+    ["win32", "video", true],
+  ] as const)("routes a context click on %s %s to the expected menu", async (platform, selector, messageMenu) => {
+    vi.stubGlobal("personaDesktop", { platform });
+    try {
+      await act(async () => root.render(
+        <ChatActionsContext.Provider value={chat}>
+          <MessageActions text="Sample" messageId="r1#0">
+            <p>Sample</p><video controls />
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      ));
+      const event = new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true });
+      await act(async () => { host.querySelector(selector)!.dispatchEvent(event); });
+      await settle();
+      expect(event.defaultPrevented).toBe(messageMenu);
+      expect(!!document.querySelector('[role="menu"]')).toBe(messageMenu);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("leaves a right-click on the file in an Agent reply to the desktop without opening the preview", async () => {
+    const text = "[Play sample](file:///tmp/sample%20video.mp4)";
+    closePanel();
+    await act(async () => root.render(
+      <ChatActionsContext.Provider value={chat}>
+        <MessageActions text={text} messageId="r1#0"><Markdown mid="mac" text={text} /></MessageActions>
+      </ChatActionsContext.Provider>,
+    ));
+    const link = host.querySelector<HTMLAnchorElement>("a")!;
+    const target = new URL(link.href);
+    expect(target.pathname).toBe("/file");
+    expect(target.searchParams.get("path")).toBe("/tmp/sample video.mp4");
+    const event = new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true });
+    await act(async () => { link.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
+    expect(document.querySelector('[role="menu"], video')).toBeNull();
+    expect(getPanel()).toBeNull();
+    await act(async () => link.click());
+    expect(getPanel()).toMatchObject({ kind: "file", mid: "mac", path: "/tmp/sample video.mp4" });
+    closePanel();
+  });
+
   it("switches between More and the full context menu without opening two overlays", async () => {
     act(() => root.render(
       <ChatActionsContext.Provider value={chat}>
@@ -224,7 +272,7 @@ describe("message context interaction paths", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     await settle();
     act(() => item("回退到这里").click());
-    await act(async () => item("只回退对话").click());
+    await act(async () => item("仅回退对话").click());
     expect(run).toHaveBeenCalledExactlyOnceWith("u1#0", selected, "conversation");
   });
 
@@ -240,7 +288,7 @@ describe("message context interaction paths", () => {
       ));
       const open = () => act(() => void host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
       const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === label)!;
-      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="改后重发"]')!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="编辑并重发"]')!.click());
       expect(received).toHaveBeenCalledWith({ type: "replace", text: selected });
       open();
       await settle();
@@ -348,7 +396,7 @@ describe("message context interaction paths", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     const menu = document.querySelector('[role="menu"]')!;
     expect([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
-      "转发", "作为上下文", "回退到这里", "存为常用提示词…",
+      "转发", "作为上下文", "回退到这里", "保存为常用提示词…",
     ]);
     expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(1);
   });

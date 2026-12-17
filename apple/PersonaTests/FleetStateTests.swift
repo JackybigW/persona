@@ -17,6 +17,17 @@ struct FleetStateTests {
         #expect(s.items.first?.key?.session == "s")
     }
 
+    @Test func decodesTheExactInteractionOccurrence() throws {
+        let occurrence = "2026-01-02T03:04:05.000000001Z"
+        let item = try JSONDecoder().decode(FleetState.Item.self, from: Data(
+            #"{"id":"m/s","kind":"permission","interaction":"ix","interactionCreatedAt":"2026-01-02T03:04:05.000000001Z"}"#.utf8))
+        #expect(item.interactionCreatedAt == occurrence)
+        #expect(try JSONDecoder().decode(FleetState.Item.self, from: JSONEncoder().encode(item)).interactionCreatedAt == occurrence)
+        let legacy = try JSONDecoder().decode(FleetState.Item.self, from: Data(
+            #"{"id":"m/s","kind":"permission","interaction":"ix"}"#.utf8))
+        #expect(legacy.interactionCreatedAt == nil)
+    }
+
     /// A newer hub must never kill the activity: unknown phases / kinds and missing fields decode to something.
     @Test func lenientDecoding() throws {
         let s = try JSONDecoder().decode(FleetState.self, from: Data(#"{"phase":"later","items":[{"id":"a/b","kind":"teleport"}]}"#.utf8))
@@ -134,11 +145,14 @@ struct FleetStateTests {
         let working = FleetState.Item(id: "box/w", title: "W", kind: .working)
         func tap(_ s: FleetState, stale: Bool = false) -> String? { FleetLink.lockScreen(s, stale: stale)?.absoluteString }
 
-        // The request with buttons is the one row, names shown or not.
+        // A restored ID cannot expose buttons or hijack a tap when only counts are shown.
         let buttons = FleetState(phase: .needsYou, needsYou: 1, working: 1, items: [working, permission])
-        #expect(tap(buttons) == "persona://open?machine=box&session=a")
+        #expect(buttons.lockScreenAction(stale: false) == nil)
+        #expect(tap(buttons) == "persona://open")
         var named = buttons
         named.details = true
+        #expect(named.lockScreenAction(stale: false) == permission)
+        #expect(named.lockScreenAction(stale: true) == nil)
         #expect(tap(named) == "persona://open?machine=box&session=a")
         // Stale: no buttons, two rows drawn, so just the app.
         #expect(tap(named, stale: true) == "persona://open")
@@ -215,7 +229,7 @@ struct FleetStateTests {
         #expect(FleetText.short(999_999) == "1M")
         #expect(FleetText.short(999_499_999) == "999M")
         #expect(FleetText.short(999_600_000) == "1B")
-        #expect(FleetText.stat(.tpm(12000)) == "12k/分")
+        #expect(FleetText.stat(.tpm(12000)) == "12K/分") // tokens: TokenFormat.count, as every token count
         #expect(FleetText.stat(.tokens(42_000_000)) == "今日 42M")
     }
 
@@ -258,12 +272,15 @@ struct FleetStateTests {
     /// #12982: without names on the Lock Screen a request has no Allow / Deny (as the hub's forDevice): nobody can tell
     /// who asks or what approving does. With names the buttons stay.
     @Test func noButtonsWithoutDetails() {
-        let ask = FleetState.Item(id: "m/s", title: "Infra lead", kind: .permission, detail: "Mark the to-do done", interaction: "ix_1")
+        let ask = FleetState.Item(id: "m/s", title: "Infra lead", kind: .permission, detail: "Mark the to-do done",
+                                  interaction: "ix_1", interactionCreatedAt: "2026-01-02T03:04:05.000000001Z")
         let s = FleetState(phase: .needsYou, needsYou: 1, items: [ask])
         let hidden = s.tailored(island: IslandPrefs(), details: false)
         #expect(hidden.firstActionable == nil)
+        #expect(hidden.items.first?.interactionCreatedAt == nil)
         #expect(hidden.needsYou == 1 && hidden.items.count == 1)
         #expect(FleetLink.lockScreen(hidden, stale: false) == FleetLink.url(ask)) // a tap opens the request in the app
         #expect(s.tailored(island: IslandPrefs(), details: true).firstActionable?.interaction == "ix_1")
+        #expect(s.tailored(island: IslandPrefs(), details: true).firstActionable?.interactionCreatedAt == ask.interactionCreatedAt)
     }
 }

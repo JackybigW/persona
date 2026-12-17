@@ -39,6 +39,8 @@ var capabilities = []capability{
 	{CapInboxVisibility, nil, false},
 	{CapHistory, reflect.TypeFor[History](), true},
 	{CapHistoryAnchors, reflect.TypeFor[HistoryAnchors](), true},
+	{CapHistoryLocalAnchors, nil, false},
+	{CapOutboundSend, reflect.TypeFor[OutboundSender](), false},
 }
 
 // Known says whether this hub has capability cp (Check refuses a connector declaring one it does not).
@@ -112,6 +114,18 @@ func Check(c Connector) error {
 	}
 	if m.Has(CapHistoryAnchors) && !m.Has(CapHistory) {
 		errs = append(errs, errors.New("declares history_anchors without history"))
+	}
+	if m.Has(CapHistoryLocalAnchors) && !m.Has(CapHistoryAnchors) {
+		errs = append(errs, errors.New("declares history_local_anchors without history_anchors"))
+	}
+	if err := CheckVisibleWritePolicies(c.ID(), m.VisibleWrites); err != nil {
+		errs = append(errs, err)
+	}
+	if err := CheckHandlePrefixes(m.HandlePrefixes); err != nil {
+		errs = append(errs, err)
+	}
+	if err := CheckAutolinks(m.Autolinks); err != nil {
+		errs = append(errs, err)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("connector %s: %w", c.ID(), err)

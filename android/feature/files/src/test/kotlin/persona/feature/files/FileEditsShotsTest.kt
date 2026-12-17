@@ -275,6 +275,12 @@ class FileEditsTest {
             HubFailure(HubError.Server, "taken", 409, "exists", requestId = "r-2", body = """{"error":"taken","code":"exists","name":"b 2.txt"}"""), "b.txt")))
         assertEquals("“b.txt” already exists there", editRefusalText(resources, editRefusal(
             HubFailure(HubError.Server, "taken", 409, "exists", body = """{"error":"taken","code":"exists"}"""), "b.txt")))
+        // When the hub sends a localized user_message on 5xx, prefer it over the generic service-unavailable line.
+        val um = "Studio couldn’t complete this request. Check the Agent or terminal on Studio, then try again."
+        assertEquals("$um (HTTP 502) (request r-3)", editRefusalText(resources, editRefusal(
+            HubFailure(HubError.Server, "raw", 502, "internal", requestId = "r-3", userMessage = um, machineName = "Studio"), "a")))
+        assertEquals("$um (HTTP 502)", filesLoadError(resources,
+            HubFailure(HubError.Server, "raw", 502, "internal", requestId = "r-3", userMessage = um, machineName = "Studio")))
     }
 
     @Config(sdk = [35], qualifiers = "en-w320dp-h800dp")
@@ -331,5 +337,5 @@ class FileEditsShotsTest {
     @Test fun english() = shots("en", mapOf("rename" to "Name", "trash" to "Move “README.md” to the Trash?"))
 
     @Config(sdk = [35], qualifiers = "zh-w320dp-h800dp-xhdpi")
-    @Test fun simplifiedChinese() = shots("zh", mapOf("rename" to "名称", "trash" to "把「README.md」移到废纸篓？"))
+    @Test fun simplifiedChinese() = shots("zh", mapOf("rename" to "名称", "trash" to "将「README.md」移至废纸篓？"))
 }

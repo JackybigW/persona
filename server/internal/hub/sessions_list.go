@@ -55,8 +55,13 @@ const (
 	// featureSessionsSideFold: the rows carry the side-session fold (folded_as "side", folded_side, the children's
 	// sides rollup; docs/protocol/protocol.md "Session hierarchy", #7944), and a client folds side sessions into their
 	// parent's chat. The fold is the managers' (assistant/fleet_fold.go): the hub lists the feature only while every
-	// manager that carries Agents names it (sessionsSideFoldFeatures).
+	// manager that carries Agents names it (sessionsManagerFeatures).
 	featureSessionsSideFold = assistantwire.CapabilitySessionsSideFold
+	// featureSessionsSpaceOrder: a paged GET /api/v1/sessions takes with_space_order=1 and answers with the page plus
+	// the Agents list's spaces in order (space_order, sessions_space_order.go; docs/protocol/agent-states.md "Space
+	// order"). The order is the managers' (assistant/spaceorder): the hub lists the feature only while every manager
+	// that carries Agents names it (sessionsManagerFeatures).
+	featureSessionsSpaceOrder = assistantwire.CapabilitySessionsSpaceOrder
 	// featureSessionsCatalog: a paged GET /api/v1/sessions takes catalog=1 (the projects and spaces of the filtered
 	// list, a repository's directories on every computer as one project: sessions_catalog.go), and
 	// place=["<machine>","<project>"] and space=["<machine>","<group>"], both repeatable (the sessions at those
@@ -79,24 +84,36 @@ const (
 	// "Just finished rows" (#9751). An older hub ignores the key and lists every seen row, so an app sends it only to a
 	// hub that says this.
 	featureSessionsJustFinished = "sessions_just_finished"
+	// featureSessionsAgentIntroduced: a paged GET /api/v1/sessions takes agent_introduced=0|1 and counts
+	// agent_introduced_unread (#19545). An older hub ignores the key.
+	featureSessionsAgentIntroduced = "sessions_agent_introduced"
 )
 
-// sessionsSideFoldFeatures is sessions_side_fold while every manager that carries Agents (the default one, each
-// connected one and each computer's owner) is connected and folds side sessions, as agent_session_archives is: a
-// hub-wide feature cannot promise the fold for part of the fleet, so mixed versions keep side sessions as rows.
-func (h *Hub) sessionsSideFoldFeatures() []string {
+// sessionsManagerFeatures are the list features the managers make, each while every manager that carries Agents (the
+// default one, each connected one and each computer's owner) is connected and names it, as agent_session_archives is
+// (one look at the managers for both): a hub-wide feature cannot promise them for part of the fleet. Until then mixed
+// versions keep side sessions as rows (sessions_side_fold) and clients order spaces themselves (sessions_space_order).
+func (h *Hub) sessionsManagerFeatures() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ids := h.archiveManagers(ctx)
 	if len(ids) == 0 {
 		return nil
 	}
+	side, order := true, true
 	for _, id := range ids {
-		if h.archiveManagerHas(id, assistantwire.CapabilitySessionsSideFold) != http.StatusOK {
-			return nil
-		}
+		side = side && h.archiveManagerHas(id, assistantwire.CapabilitySessionsSideFold) == http.StatusOK
+		order = order && h.archiveManagerHas(id, assistantwire.CapabilitySessionsSpaceOrder) == http.StatusOK
 	}
-	return []string{featureSessionsSideFold}
+	switch {
+	case side && order:
+		return []string{featureSessionsSideFold, featureSessionsSpaceOrder}
+	case side:
+		return []string{featureSessionsSideFold}
+	case order:
+		return []string{featureSessionsSpaceOrder}
+	}
+	return nil
 }
 
 // runtimeList is a transport cache of the manager's already-decorated rows. It
@@ -366,7 +383,7 @@ func indexedRow(mid, id string, row *proto.Session, stamp bool, manager, root, r
 		State: row.State, BackgroundWaiting: row.BackgroundWaiting, JustFinished: row.Work != nil && row.Work.JustFinished,
 		Source: row.SourceKind, Provider: row.Agent, UpdatedAt: row.UpdatedAt,
 		Fold: indexedFold(mid, row, root, rootMachine, todo, localKids, indexed.Fold), Private: spaceSession(row), Assistant: row.Assistant,
-		Subagent: row.IsSubagent || row.IsCodexSubagent(),
+		Subagent: row.IsSubagent || row.IsCodexSubagent(), AgentIntroduced: row.IsAgentIntroduced(),
 	}
 	// What q finds a row by: the fields the apps' own searches read, the branch too (#4770).
 	text := [...]string{row.Title, row.Cwd, row.RepoRoot, row.Branch, row.SpaceName, row.SlotName, row.AgentName, row.LastText}
@@ -526,10 +543,34 @@ func rowText(s string, max int) string {
 	return s
 }
 
+func planNeedsListCut(p *proto.PlanInfo) bool {
+	if p == nil {
+		return false
+	}
+	if len(p.Current) > 180 && utf8.RuneCountInString(p.Current) > 180 {
+		return true
+	}
+	if len(p.Items) > proto.PlanItemsMax {
+		return true
+	}
+	for _, it := range p.Items {
+		if !it.Status.Valid() {
+			return true
+		}
+		t := it.Text
+		if t == "" || strings.ContainsAny(t, "\r\n") || t != strings.TrimSpace(t) ||
+			(len(t) > proto.PlanCurrentMaxRunes && utf8.RuneCountInString(t) > proto.PlanCurrentMaxRunes) {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyListCut bounds a whole-list answer's row in place (http.go writeSessionLists): the legacy keys only, none of
 // the summary's additions (pane_source, the counts scalars), but bounded like one — the long texts cut and the task
-// arrays (subagents, background, workflows, queued, ports) left out, what the chat routes serve. s's pointer fields
-// stay untouched: only scalars and slices change, and writeSessionLists encodes through a scratch copy.
+// arrays (subagents, background, workflows, queued, ports) left out, what the chat routes serve. Pointed-to structs
+// stay untouched: pointer fields are shallow-copied on write before mutating, and writeSessionLists encodes through a
+// scratch copy.
 func legacyListCut(s *proto.Session) {
 	s.Title = rowText(s.Title, proto.TitleMax)
 	s.LastText = rowText(s.LastText, 180)
@@ -539,27 +580,62 @@ func legacyListCut(s *proto.Session) {
 	s.TurnError = rowText(s.TurnError, 180)
 	s.Suggestion = rowText(s.Suggestion, 180)
 	if s.Work != nil {
-		s.Work.Line = rowText(s.Work.Line, 180)
-		s.Work.Wait = rowText(s.Work.Wait, 180)
-		s.Work.Then = rowText(s.Work.Then, 180)
-		if s.Work.Closeout != nil {
-			s.Work.Closeout.Waiting = rowText(s.Work.Closeout.Waiting, 180)
-			s.Work.Closeout.Missing = rowText(s.Work.Closeout.Missing, 180)
+		line := rowText(s.Work.Line, 180)
+		wait := rowText(s.Work.Wait, 180)
+		then := rowText(s.Work.Then, 180)
+		var closeout *proto.Closeout
+		if c := s.Work.Closeout; c != nil {
+			waiting := rowText(c.Waiting, 180)
+			missing := rowText(c.Missing, 180)
+			if waiting != c.Waiting || missing != c.Missing {
+				cc := *c
+				cc.Waiting = waiting
+				cc.Missing = missing
+				closeout = &cc
+			}
+		}
+		if line != s.Work.Line || wait != s.Work.Wait || then != s.Work.Then || closeout != nil {
+			cp := *s.Work
+			cp.Line = line
+			cp.Wait = wait
+			cp.Then = then
+			if closeout != nil {
+				cp.Closeout = closeout
+			}
+			s.Work = &cp
 		}
 	}
 	if s.Todo != nil {
-		s.Todo.Title = rowText(s.Todo.Title, 256)
+		if title := rowText(s.Todo.Title, 256); title != s.Todo.Title {
+			cp := *s.Todo
+			cp.Title = title
+			s.Todo = &cp
+		}
 	}
-	if s.Plan != nil {
-		s.Plan.Current = rowText(s.Plan.Current, 180)
+	if planNeedsListCut(s.Plan) {
+		cp := *s.Plan
+		cp.Current = rowText(cp.Current, 180)
+		cp.Items = proto.SanitizePlanSteps(s.Plan.Items)
+		s.Plan = &cp
 	}
 	if s.Goal != nil {
-		s.Goal.Objective = rowText(s.Goal.Objective, 180)
-		s.Goal.Reason = rowText(s.Goal.Reason, 180)
+		obj := rowText(s.Goal.Objective, 180)
+		reason := rowText(s.Goal.Reason, 180)
+		if obj != s.Goal.Objective || reason != s.Goal.Reason {
+			cp := *s.Goal
+			cp.Objective = obj
+			cp.Reason = reason
+			s.Goal = &cp
+		}
 	}
 	if s.Loop != nil {
-		s.Loop.Prompt = ""
-		s.Loop.Reason = rowText(s.Loop.Reason, 120)
+		reason := rowText(s.Loop.Reason, 120)
+		if s.Loop.Prompt != "" || reason != s.Loop.Reason {
+			cp := *s.Loop
+			cp.Prompt = ""
+			cp.Reason = reason
+			s.Loop = &cp
+		}
 	}
 	s.Queued = nil
 	s.Background = nil
@@ -628,11 +704,12 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		Status: s.Status, State: s.State, UpdatedAt: s.UpdatedAt, StateSince: s.StateSince, SeenAt: s.SeenAt,
 		LastText: rowText(s.LastText, 180), Activity: rowText(s.Activity, 120), ActivityAt: s.ActivityAt,
 		AwaitsReply: s.AwaitsReply, BackgroundWorking: s.BackgroundWorking, BackgroundWaiting: s.BackgroundWaiting, BackgroundStalledSince: s.BackgroundStalledSince,
-		Agent: s.Agent, AgentLabel: s.AgentLabel, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
+		ForegroundStalledSince: s.ForegroundStalledSince,
+		Agent:                  s.Agent, AgentLabel: s.AgentLabel, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
 		SourceKind: s.SourceKind, SourceThreadID: s.SourceThreadID, SourceInstanceID: s.SourceInstanceID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID, IsSubagent: s.IsSubagent,
-		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending,
-		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex,
+		Capabilities: s.Capabilities, Attached: s.Attached, CanFork: s.CanFork, BypassPending: s.BypassPending, AutoDegraded: s.AutoDegraded,
+		SpaceKind: s.SpaceKind, SpaceID: s.SpaceID, SpaceName: s.SpaceName, SpaceIndex: s.SpaceIndex, SpaceRole: s.SpaceRole,
 		ParentSpaceID: s.ParentSpaceID, SlotID: s.SlotID, SlotName: s.SlotName, SlotIndex: s.SlotIndex, PaneIndex: s.PaneIndex,
 		WorkspaceID: s.WorkspaceID, TabID: s.TabID, PaneID: s.PaneID,
 		Assistant: s.Assistant, Archived: s.Archived, ArchiveChangedAt: s.ArchiveChangedAt, Space: s.Space, ModelPick: s.ModelPick,
@@ -641,15 +718,25 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		ReadOnlyReason: rowText(s.ReadOnlyReason, 180), Origin: s.Origin, OriginRef: s.OriginRef, OpenedBy: s.OpenedBy,
 		TurnError: rowText(s.TurnError, 180), TurnErrorKind: s.TurnErrorKind, TurnErrorCode: s.TurnErrorCode,
 		TurnErrorResetsAt: s.TurnErrorResetsAt, TurnErrorResumes: s.TurnErrorResumes,
-		PendingInteractions: s.PendingInteractions, Rev: s.Rev, Quiet: s.Quiet,
+		PendingInteractions: s.PendingInteractions, UnseenResult: s.UnseenResult, Rev: s.Rev, Quiet: s.Quiet,
 		Model: s.Model, RequestedModel: s.RequestedModel, Effort: s.Effort, PendingEffort: s.PendingEffort, EffortChangeFailed: s.EffortChangeFailed,
 		ContextTokens: s.ContextTokens, ContextWindow: s.ContextWindow,
 		ContextRestartRecommended: s.ContextRestartRecommended,
 		Hierarchy:                 s.Hierarchy, // folded_under, children, started_at: the child cards and the parent's state (#5120)
 	}
-	out.SetBackgroundEnded(nil)
+	// Complete session rows carry context_breakdown, context_sample_at, and output_tokens for usage detail.
+	// Summary rows still carry prompt_cache because a list refresh can update a chat's cache warning.
+	if h := out.Hierarchy; h != nil && (len(h.BackgroundEnded) != 0 || h.ContextBreakdown != nil || !h.ContextSampleAt.IsZero() || h.OutputTokens != 0) {
+		hierarchy := *h
+		hierarchy.BackgroundEnded = nil
+		hierarchy.ContextBreakdown = nil
+		hierarchy.ContextSampleAt = time.Time{}
+		hierarchy.OutputTokens = 0
+		out.Hierarchy = &hierarchy
+	}
 	if s.Work != nil {
 		out.Work = &proto.WorkState{Phase: s.Work.Phase, On: s.Work.On, Line: rowText(s.Work.Line, 180),
+			Running: s.Work.Running, NeedsYou: s.Work.NeedsYou, Failed: s.Work.Failed, DoneRecent: s.Work.DoneRecent,
 			Wait: rowText(s.Work.Wait, 180), Then: rowText(s.Work.Then, 180), WakeAt: s.Work.WakeAt, ResetsAt: s.Work.ResetsAt,
 			Attempts: s.Work.Attempts, Max: s.Work.Max, Deferred: s.Work.Deferred, JustFinished: s.Work.JustFinished, Agent: s.Work.Agent}
 		if c := s.Work.Closeout; c != nil { // the row's part of it: where it stands, not the account of what it did
@@ -666,6 +753,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 	if s.Plan != nil {
 		cp := *s.Plan
 		cp.Current = rowText(cp.Current, 180)
+		cp.Items = proto.SanitizePlanSteps(s.Plan.Items)
 		out.Plan = &cp
 	}
 	if s.Goal != nil {
@@ -681,14 +769,25 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 		out.Loop = &cp
 	}
 	out.Host = s.Host
-	row := runtimeRowSummary{Session: out, PaneSource: sessionorigin.Of(s), BackgroundCount: len(s.Background)}
+	row := runtimeRowSummary{Session: out, PaneSource: sessionorigin.Of(s)}
 	for _, sub := range s.Subagents {
 		if sub.Running {
 			row.RunningSubagents++
 		}
 	}
-	for _, task := range s.Background {
-		if task.Kind != "workflow" && task.Kind != "agent" {
+	for task := range s.BlockingBackground() {
+		row.BackgroundCount++
+		// Legacy runtimes can report only a background entry for a workflow or subagent.
+		switch task.Kind {
+		case proto.BackgroundTaskKindWorkflow:
+			if len(s.Workflows) == 0 {
+				row.RunningWorkflows++
+			}
+		case proto.BackgroundTaskKindAgent:
+			if len(s.Subagents) == 0 {
+				row.RunningSubagents++
+			}
+		default:
 			row.BackgroundTasksCount++
 		}
 	}
@@ -699,7 +798,7 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 				// A single bounded projection, newest running run first: no agent, phase or tool arrays.
 				row.WorkflowProgress = &proto.Workflow{
 					TaskID: flow.TaskID, Name: rowText(flow.Name, 256), Summary: rowText(flow.Summary, 180),
-					Status: flow.Status, Running: true, Phase: rowText(flow.Phase, 120),
+					Status: flow.Status, Running: true, Phase: proto.WorkflowPhase(rowText(flow.Phase.String(), 120)),
 					PhaseIndex: flow.PhaseIndex, PhaseCount: flow.PhaseCount,
 					AgentsStarted: flow.AgentsStarted, AgentsDone: flow.AgentsDone, AgentsRunning: flow.AgentsRunning,
 					StartedAt: flow.StartedAt,
@@ -710,24 +809,9 @@ func runtimeSummary(s proto.Session) runtimeRowSummary {
 			}
 		}
 	}
-	// Legacy runtimes can report only a background entry for a workflow or subagent.
-	if len(s.Workflows) == 0 {
-		for _, task := range s.Background {
-			if task.Kind == "workflow" {
-				row.RunningWorkflows++
-			}
-		}
-	}
-	if len(s.Subagents) == 0 {
-		for _, task := range s.Background {
-			if task.Kind == "agent" {
-				row.RunningSubagents++
-			}
-		}
-	}
 	row.Waiting = s.Loop != nil || row.BackgroundCount > 0 || row.RunningSubagents > 0 || row.RunningWorkflows > 0 ||
 		(s.Work != nil && s.Work.Phase == "blocked" && s.Work.On != "user" &&
-			(s.Work.WakeAt != nil || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
+			(!s.Work.WakeAt.IsZero() || (s.Work.On == "external" && s.Work.Wait == "" && s.Work.Agent == nil)))
 	return row
 }
 
@@ -760,6 +844,11 @@ func (h *Hub) sessionsManager(w http.ResponseWriter, r *http.Request) (string, b
 
 func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager string) {
 	opts, err := sessionlist.Parse(r.URL.Query())
+	if err != nil {
+		sessionListErr(w, err)
+		return
+	}
+	withSpaceOrder, err := spaceOrderAsked(r.URL.Query()) // a page's only: counts, a catalog and a search leave it out
 	if err != nil {
 		sessionListErr(w, err)
 		return
@@ -814,7 +903,7 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 			opts.AllowedMachines = append([]string{}, own...)
 		}
 		if opts.Cursor == "" {
-			opts.SearchContext, err = h.runtimeSearchContext(r, opts.Search)
+			opts.SearchContext, err = h.runtimeSearchContext(r, opts)
 			if err != nil {
 				writeErr(w, http.StatusServiceUnavailable, err)
 				return
@@ -861,24 +950,37 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 		sessionListErr(w, err)
 		return
 	}
+	if opts.ID != "" && opts.IncludeArchived && len(page.Sessions) == 0 {
+		if row, ok := h.archivedExactRow(opts, r.URL.Query().Get("session_id")); ok {
+			page.Sessions = []any{row}
+			page.Total = 1
+		}
+	}
 	if limited {
 		if page, err = ownPage(index, opts, own, page); err != nil {
 			sessionListErr(w, err)
 			return
 		}
 	}
+	var counts *sessionlist.Counts
 	if with := r.URL.Query().Get("with_counts"); with == "1" || with == "true" {
 		o := opts
 		o.Since, o.Cursor = "", "" // current membership, as the separate counts read asks for it
-		counts, err := h.countsWithHeld(index, o, own, limited)
+		c, err := h.countsWithHeld(index, o, own, limited)
 		if err != nil {
 			sessionListErr(w, err)
 			return
 		}
-		writeJSON(w, sessionlist.PageWithCounts{Page: page, Counts: counts})
-		return
+		counts = &c
 	}
-	writeJSON(w, page)
+	switch {
+	case withSpaceOrder:
+		writeJSON(w, spaceOrderedPage{Page: page, Counts: counts, SpaceOrder: h.spaceOrder(opts, own, limited)})
+	case counts != nil:
+		writeJSON(w, sessionlist.PageWithCounts{Page: page, Counts: *counts})
+	default:
+		writeJSON(w, page)
+	}
 }
 
 // extensionMachines are the machines of the manager whose extension's token r carries, and whether that limits what
@@ -921,6 +1023,9 @@ func (h *Hub) heldNeedsIDs(crossMachine bool) (held, supervised []string) {
 	}
 	byHome := map[[2]string]flags{}
 	for _, ix := range interactions {
+		if ix.MirrorOf != "" {
+			continue
+		}
 		home := ix.FoldedUnder
 		homeMachine := ix.FoldedUnderMachineID
 		if home == "" || (!crossMachine && homeMachine != "" && homeMachine != ix.MachineID) {
@@ -1036,11 +1141,11 @@ func ownCounts(index *sessionlist.Index, opts sessionlist.Options, own []string)
 func ownPage(index *sessionlist.Index, opts sessionlist.Options, own []string, page sessionlist.Page) (sessionlist.Page, error) {
 	keep := func(mid string) bool { return slices.Contains(own, mid) }
 	page.Sessions = slices.DeleteFunc(page.Sessions, func(v any) bool {
-		raw, _ := json.Marshal(v)
-		var s struct {
-			MachineID string `json:"machine_id"`
+		if row, ok := v.(proto.Session); ok {
+			return !keep(row.MachineID)
 		}
-		return json.Unmarshal(raw, &s) != nil || !keep(s.MachineID)
+		mid, ok := sessionlist.RowMachineID(v)
+		return !ok || !keep(mid)
 	})
 	page.Remove = slices.DeleteFunc(page.Remove, func(id string) bool {
 		var k [2]string
@@ -1169,7 +1274,7 @@ func (h *Hub) broadcastSessionListNotice() {
 	defer h.mu.Unlock()
 	for c := range h.clients {
 		if c.listMode {
-			c.sendJSON(map[string]any{"type": "sessions_list", "revision": revision})
+			c.sendJSON(proto.NewSessionsListEvent(revision))
 		}
 	}
 }
@@ -1189,5 +1294,5 @@ func sessionListErr(w http.ResponseWriter, err error) {
 // A paginated subscriber gets no whole list, including on reconnect. The HTTP
 // page/revision is authoritative; this event only wakes a delta/count request.
 func (h *Hub) sessionListNotice(c *client) {
-	c.sendJSON(map[string]any{"type": "sessions_list", "revision": h.sessionListIndex().Revision()})
+	c.sendJSON(proto.NewSessionsListEvent(h.sessionListIndex().Revision()))
 }

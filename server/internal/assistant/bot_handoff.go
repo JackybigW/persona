@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -45,7 +46,7 @@ func (s *Service) StartHandoffGuest(ctx context.Context, handoff, text, launcher
 
 // botHandoffCaller raises a proxy reply's confirmation. Its name is the owner's language, filled in at the call.
 func botHandoffCaller(name string) *outsideCaller {
-	return &outsideCaller{key: "bot:feishu", kind: "app", name: name}
+	return &outsideCaller{key: "bot:feishu", kind: assistantwire.OutsideDecisionSourceKindApp, name: name}
 }
 
 // RaiseHandoffDecision asks the owner to approve one draft. The caller is the bot, so an extension's decision never
@@ -73,6 +74,10 @@ func (s *Service) WithdrawHandoffDecision(ctx context.Context, id string) {
 // handoffDecided delivers the owner's answer to its handoff, for the bot's own decisions only. An empty option (a typed
 // answer, a fixed response) declines. caller is the decision's own caller key.
 func (s *Service) handoffDecided(ctx context.Context, caller, handoff, option string) {
+	if caller == larkxdm.DecisionCallerKey {
+		larkxDMDecisionDecided(s, ctx, handoff, option)
+		return
+	}
 	if caller != botHandoffCaller("").key {
 		return
 	}

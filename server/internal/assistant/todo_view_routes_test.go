@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -24,7 +26,7 @@ func TestTodoViewBusHelloCapabilities(t *testing.T) {
 	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "t"})
 	p, _ := b.client.HelloParams().(map[string]any)
 	caps, _ := p["capabilities"].([]string)
-	for _, c := range []string{assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoTimeline, "todo_images"} {
+	for _, c := range []string{assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoDecisionLater, "todo_images"} {
 		if !slices.Contains(caps, c) {
 			t.Errorf("the manager does not name %s: %v", c, caps)
 		}
@@ -40,7 +42,9 @@ func todoViewRows(t *testing.T, e *todoEnv) (plain, worked, closed, failed strin
 	plain, worked, closed, failed = e.create("Water the roses").ID, e.create("Prune the hedge").ID, e.create("Order compost").ID,
 		e.create("Book the ferry").ID
 	e.must("PUT", "/api/v1/todos/"+worked+"/agents/server/s1", "")
-	e.must("PATCH", "/api/v1/todos/"+closed, `{"done":true}`)
+	if done, err := e.s.reviewDoneTodoWithSupervision(t.Context(), closed, "Reviewed the delivery", true, nil, true); err != nil || !done {
+		t.Fatalf("accept delivery: closed=%v err=%v", done, err)
+	}
 	if err := e.s.failTodo(context.Background(), failed, "The computer is offline"); err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +56,7 @@ func todoViewRows(t *testing.T, e *todoEnv) (plain, worked, closed, failed strin
 // own reads exactly as its row, an unknown one 404.
 func TestTodosListCarriesTheView(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		plain, worked, closed, failed := todoViewRows(t, e)
 		body := e.must("GET", "/api/v1/todos", "").Body.Bytes()
@@ -80,7 +85,7 @@ func TestTodosListCarriesTheView(t *testing.T) {
 		if !reflect.DeepEqual(*got.Counts, p.counts()) || got.Counts.Open != 3 || got.Counts.InProgress != 1 || got.Counts.NeedsYou != 1 {
 			t.Fatalf("the list's counts %+v, the projection's %+v", *got.Counts, p.counts())
 		}
-		for id, reason := range map[string]string{plain: assistantwire.TodoReasonRest, worked: assistantwire.TodoReasonAgentRunning,
+		for id, reason := range map[string]assistantwire.TodoReason{plain: assistantwire.TodoReasonRest, worked: assistantwire.TodoReasonAgentRunning,
 			closed: assistantwire.TodoReasonClosedUnseen, failed: assistantwire.TodoReasonFailedStart} {
 			if views[id].Reason != reason {
 				t.Errorf("%s: %s, want %s", id, views[id].Reason, reason)

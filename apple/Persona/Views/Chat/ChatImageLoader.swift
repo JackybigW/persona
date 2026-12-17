@@ -63,10 +63,10 @@ nonisolated enum ChatImageLoader {
         return img
     }
 
-    private static func decode(_ data: Data, side: CGFloat?) async -> UIImage? {
+    static func decode(_ data: Data, side: CGFloat?) async -> UIImage? {
         await Task.detached(priority: .userInitiated) {
             guard let full = UIImage(data: data) else { return nil }
-            guard let side else { return full.preparingForDisplay() ?? full }
+            guard let side, max(full.size.width, full.size.height) > side else { return full.preparingForDisplay() ?? full }
             return full.preparingThumbnail(of: ZoomMath.fittedSize(image: full.size, in: CGSize(width: side, height: side))) ?? full
         }.value
     }
@@ -205,8 +205,9 @@ nonisolated enum ChatImageLoader {
     }
 }
 
-/// A square thumbnail filling its frame (the caller sizes and clips it). One that did not load says so; its caller's
-/// button asks again (`ImageRetries`).
+/// A square thumbnail filling its frame (the caller sizes and clips it, and keeps taps and VoiceOver's frame to it with
+/// `.contentShape([.interaction, .accessibility], .rect)`: the picture is laid out past the frame, #18234). One that did
+/// not load says so; its caller's button asks again (`ImageRetries`).
 struct ChatThumbnail: View {
     var payload: ImagePayload
     var side: CGFloat = 360

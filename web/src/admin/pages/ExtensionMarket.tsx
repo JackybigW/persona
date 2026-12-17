@@ -10,6 +10,7 @@ import { ago } from "../../lib/format";
 import { agreeLabel, canUninstall, isGitMarket, itemState, MARKET_SPEC_HINT, MARKET_SPEC_PLACEHOLDER, marketKind, marketKeys, marketLine, parseKeyList, specLabel, wantsGitHubToken, GITHUB_TOKEN_URL, isGitHubMarket, type CatalogItem, type Catalog, type Market } from "../../lib/extension-market";
 import { Button, cx, Dialog, IconButton, toast, useNow } from "../../ui/atoms";
 import { addMarket, addMarketKey, AdminError, errorText, getCatalog, getMarkets, installExtension, previewFromMarket, refreshMarket, removeMarket, removeMarketKey, setMarketToken, upgradeExtension } from "../api";
+import { useAdminExtensionAssistant } from "../extension-scope";
 import { AdminIcon } from "../icons";
 import { devDialog } from "../router";
 import type { ExtensionPreview } from "../types";
@@ -20,7 +21,7 @@ import { PreviewBody } from "./ExtensionPreview";
 function TokenHint({ onFix }: { onFix: () => void }) {
   return (
     <div className="mt-1 flex flex-wrap items-center gap-2">
-      <p className="min-w-[200px] flex-1 text-[12px] leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.token_rate_limit_hint")}</p>
+      <p className="min-w-[200px] flex-1 text-label leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.token_rate_limit_hint")}</p>
       <Button tone="quiet" className="h-7 px-2" onClick={onFix}>
         <AdminIcon name="key" size={13} />
         {t("admin-pages-extensionmarket.set_token")}
@@ -31,6 +32,7 @@ function TokenHint({ onFix }: { onFix: () => void }) {
 
 /** The markets and their catalog; `onChanged` when an extension was installed or upgraded (the list above reloads). */
 export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [markets, setMarkets] = useState<Market[] | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [gone, setGone] = useState(false);
@@ -39,24 +41,42 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   const [keysFor, setKeysFor] = useState<Market | null>(null);
   const [refreshing, setRefreshing] = useState("");
   const [catalogKey, setCatalogKey] = useState(0);
+  const loadSeq = useRef(0);
 
-  const load = () =>
-    getMarkets().then(
-      (l) => (setMarkets(l), setError(null)),
+  const load = () => {
+    const n = ++loadSeq.current;
+    return getMarkets(assistantId).then(
+      (l) => {
+        if (n !== loadSeq.current) return;
+        setGone(false);
+        setMarkets(l);
+        setError(null);
+      },
       (e) => {
+        if (n !== loadSeq.current) return;
         // a hub without markets (older: 404; no extension base or database: 503): no section at all
         if (e instanceof AdminError && (e.status === 404 || e.status === 503)) setGone(true);
         else setError(e);
       },
     );
-  useEffect(() => void load(), []);
+  };
+  useEffect(() => {
+    setMarkets(null);
+    setError(null);
+    setGone(false);
+    void load();
+    return () => {
+      loadSeq.current++;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assistantId]);
   const put = (m: Market) => setMarkets((l) => (l ?? []).map((x) => (x.id === m.id ? m : x)));
   const changed = () => (void load(), setCatalogKey((k) => k + 1));
 
   const refresh = async (m: Market) => {
     setRefreshing(m.id);
     try {
-      put(await refreshMarket(m.id));
+      put(await refreshMarket(m.id, assistantId));
       setCatalogKey((k) => k + 1);
       toast(t("admin-pages-extensionmarket.reread", { name: m.name }), "ok");
     } catch (e) {
@@ -68,7 +88,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
   };
   const remove = async (m: Market) => {
     try {
-      await removeMarket(m.id);
+      await removeMarket(m.id, assistantId);
       toast(t("admin-pages-extensionmarket.removed", { name: m.name }), "ok");
       changed();
     } catch (e) {
@@ -118,19 +138,19 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
                     </Tag>
                   )}
                 </div>
-                <div className="mt-0.5 font-mono text-[11.5px] break-all text-ink-3">{specLabel(m.spec)}</div>
-                <div className="mt-0.5 text-[11.5px] text-ink-3">{marketLine(m, (iso) => ago(iso))}</div>
+                <div className="mt-0.5 font-mono text-submeta break-all text-ink-3">{specLabel(m.spec)}</div>
+                <div className="mt-0.5 text-submeta text-ink-3">{marketLine(m, (iso) => ago(iso))}</div>
                 {m.error &&
                   // the official market out of reach is the network's (rate limits, no route), not this hub's fault: grey,
                   // like Settings › Extensions (docs/assistant/onboarding.md 4.5); the reason stays on hover
                   (m.official ? (
-                    <p title={m.error} className="mt-1 text-[12px] leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.official_unreachable")}</p>
+                    <p title={m.error} className="mt-1 text-label leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.official_unreachable")}</p>
                   ) : (
-                    <p className="mt-1 text-[12px] leading-relaxed break-words text-red">{t("admin-pages-extensionmarket.read_failed", { error: m.error })}</p>
+                    <p className="mt-1 text-label leading-relaxed break-words text-red">{t("admin-pages-extensionmarket.read_failed", { error: m.error })}</p>
                   ))}
                 {m.error && wantsGitHubToken(m) && <TokenHint onFix={() => setTokenFor(m)} />}
                 {(m.warnings ?? []).map((w) => (
-                  <p key={w} className="mt-1 flex items-start gap-1.5 text-[11.5px] leading-relaxed break-words text-orange">
+                  <p key={w} className="mt-1 flex items-start gap-1.5 text-submeta leading-relaxed break-words text-orange">
                     <AdminIcon name="alert" size={12} className="mt-0.5 shrink-0" />
                     {w}
                   </p>
@@ -165,6 +185,7 @@ export function ExtensionMarkets({ onChanged }: { onChanged: () => void }) {
 }
 
 function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [q, setQ] = useState("");
   const [market, setMarket] = useState("");
   const [data, setData] = useState<Catalog | null>(null);
@@ -175,7 +196,7 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
   const load = (refresh = false) => {
     const n = ++seq.current;
     setLoading(true);
-    getCatalog(q, market, refresh).then(
+    getCatalog(q, market, refresh, assistantId).then(
       (c) => {
         if (n !== seq.current) return;
         setData(c);
@@ -189,9 +210,12 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
   };
   useEffect(() => {
     const timer = setTimeout(() => load(), q ? 250 : 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      seq.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, market]);
+  }, [q, market, assistantId]);
 
   return (
     <Card
@@ -208,7 +232,7 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
             placeholder={t("admin-pages-extensionmarket.search_placeholder")}
             aria-label={t("admin-pages-extensionmarket.search_label")}
             spellCheck={false}
-            className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
+            className="h-full min-w-0 flex-1 bg-transparent text-meta text-ink outline-none placeholder:text-ink-3"
           />
         </label>
         {markets.length > 1 && (
@@ -218,7 +242,7 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
       {!data ? (
         error ? <ErrorBox error={error} onRetry={() => load()} /> : <Loader />
       ) : data.extensions.length === 0 ? (
-        <p className="px-4 py-6 text-center text-[12.5px] text-ink-3">{q.trim()
+        <p className="px-4 py-6 text-center text-tree-row text-ink-3">{q.trim()
             ? t("admin-pages-extensionmarket.not_found", { query: q.trim() })
             : markets.some((m) => m.error && (!market || m.id === market))
               ? t("admin-pages-extensionmarket.catalog_unreadable")
@@ -234,10 +258,10 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
               <div className="min-w-[200px] flex-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="text-[13.5px] font-medium text-ink">{it.name}</span>
-                  <span className="font-mono text-[11.5px] text-ink-3">{it.version}</span>
+                  <span className="font-mono text-submeta text-ink-3">{it.version}</span>
                   <Tag tone={st.tone}>{st.label}</Tag>
                 </div>
-                <div className="mt-0.5 text-[11.5px] text-ink-3">
+                <div className="mt-0.5 text-submeta text-ink-3">
                   {[it.publisher, it.market_name].filter(Boolean).join(" · ")}
                   {it.description && <span className="text-ink-2"> — {it.description}</span>}
                 </div>
@@ -248,8 +272,8 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
                     ))}
                   </div>
                 )}
-                {it.problem && <p className="mt-1 text-[12px] leading-relaxed text-orange">{it.problem}</p>}
-                {canUninstall(it) && st.kind !== "upgrade" && <p className="mt-1 text-[11.5px] text-ink-3">{t("admin-pages-extensionmarket.manage_above")}</p>}
+                {it.problem && <p className="mt-1 text-label leading-relaxed text-orange">{it.problem}</p>}
+                {canUninstall(it) && st.kind !== "upgrade" && <p className="mt-1 text-submeta text-ink-3">{t("admin-pages-extensionmarket.manage_above")}</p>}
               </div>
               {(st.kind === "install" || st.kind === "upgrade") && (
                 <Button tone={st.kind === "upgrade" ? "primary" : "secondary"} className="ml-auto h-7 px-2.5" onClick={() => setPicked(it)}>
@@ -268,32 +292,57 @@ function MarketCatalog({ markets, onChanged }: { markets: Market[]; onChanged: (
 
 /** Previews a catalog extension, then installs or upgrades exactly that preview. */
 function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | null; onClose: () => void; onDone: () => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [pv, setPv] = useState<ExtensionPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const seq = useRef(0);
   const look = () => {
-    if (!item) return;
+    const n = ++seq.current;
     setPv(null);
     setError("");
+    if (!item) {
+      setBusy(false);
+      return;
+    }
     setBusy(true);
-    previewFromMarket(item.market, item.id)
-      .then(setPv, (e) => setError(errorText(e)))
-      .finally(() => setBusy(false));
+    previewFromMarket(item.market, item.id, assistantId)
+      .then(
+        (next) => {
+          if (n !== seq.current) return;
+          setPv(next);
+        },
+        (e) => {
+          if (n !== seq.current) return;
+          setError(errorText(e));
+        },
+      )
+      .finally(() => {
+        if (n === seq.current) setBusy(false);
+      });
   };
-  useEffect(look, [item]);
+  useEffect(() => {
+    look();
+    return () => {
+      seq.current++;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item, assistantId]);
   const now = useNow(1000);
   const agree = async () => {
-    if (!item || !pv) return;
+    if (!item || !pv || busy) return;
+    const n = ++seq.current;
     setBusy(true);
     setError("");
     try {
-      const p = pv.upgrade ? await upgradeExtension(item.id, pv) : await installExtension(pv);
+      const p = pv.upgrade ? await upgradeExtension(item.id, pv, assistantId) : await installExtension(pv, assistantId);
+      if (n !== seq.current) return;
       toast(pv.upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
     } catch (e) {
-      setError(errorText(e));
+      if (n === seq.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (n === seq.current) setBusy(false);
     }
   };
   return (
@@ -324,12 +373,13 @@ function MarketInstallDialog({ item, onClose, onDone }: { item: CatalogItem | nu
       ) : busy ? (
         <Loader label={t("admin-pages-extensionmarket.previewing")} />
       ) : null}
-      {error && <p className={cx("text-[12.5px] leading-relaxed break-words text-red", pv && "mt-3")}>{error}</p>}
+      {error && <p className={cx("text-tree-row leading-relaxed break-words text-red", pv && "mt-3")}>{error}</p>}
     </Dialog>
   );
 }
 
 function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [spec, setSpec] = useState("");
   const [token, setToken] = useState("");
   const [keys, setKeys] = useState("");
@@ -344,7 +394,7 @@ function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: (
     setBusy(true);
     setError("");
     try {
-      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined, parseKeyList(keys)));
+      onAdded(await addMarket(spec.trim(), git ? undefined : token.trim() || undefined, parseKeyList(keys), assistantId));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -400,14 +450,15 @@ function AddMarketDialog({ open, onClose, onAdded }: { open: boolean; onClose: (
           autoCapitalize="off"
           hint={t("admin-pages-extensionmarket.keys_hint")}
         />
-        {busy && <p className="text-[12px] text-ink-3">{t("admin-pages-extensionmarket.adding")}</p>}
-        {error && <p className="text-[12.5px] leading-relaxed break-words text-red">{error}</p>}
+        {busy && <p className="text-label text-ink-3">{t("admin-pages-extensionmarket.adding")}</p>}
+        {error && <p className="text-tree-row leading-relaxed break-words text-red">{error}</p>}
       </div>
     </Dialog>
   );
 }
 
 function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClose: () => void; onDone: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "clear">("");
   const [error, setError] = useState("");
@@ -417,7 +468,7 @@ function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClo
     setBusy(kind);
     setError("");
     try {
-      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "");
+      const m = await setMarketToken(market.id, kind === "save" ? token.trim() : "", assistantId);
       toast(kind === "save" ? t("admin-pages-extensionmarket.token_saved", { name: m.name }) : t("admin-pages-extensionmarket.token_cleared", { name: m.name }), "ok");
       onDone(m);
     } catch (e) {
@@ -461,13 +512,13 @@ function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClo
         />
         {market && isGitHubMarket(market) && (
           <div className="flex flex-wrap items-center gap-2 rounded-[8px] bg-hover px-3 py-2">
-            <p className="min-w-[200px] flex-1 text-[12px] leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.token_create_hint")}</p>
+            <p className="min-w-[200px] flex-1 text-label leading-relaxed text-ink-3">{t("admin-pages-extensionmarket.token_create_hint")}</p>
             <Button tone="secondary" icon="external" href={GITHUB_TOKEN_URL}>
               {t("admin-pages-extensionmarket.token_create")}
             </Button>
           </div>
         )}
-        {error && <p className="text-[12.5px] leading-relaxed break-words text-red">{error}</p>}
+        {error && <p className="text-tree-row leading-relaxed break-words text-red">{error}</p>}
       </div>
     </Dialog>
   );
@@ -476,6 +527,7 @@ function TokenDialog({ market, onClose, onDone }: { market: Market | null; onClo
 /** A private market's trusted public keys (docs/extensions/extensions.md "Private market keys"): listed whole (they are
  *  public), removed one at a time, added one at a time. Every change verifies the market's saved index again at once. */
 function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onClose: () => void; onChanged: (m: Market) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -507,7 +559,7 @@ function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onC
           <Button tone="quiet" onClick={onClose}>
             {t("admin-pages-extensionmarket.done")}
           </Button>
-          <Button tone="primary" busy={busy === "add"} disabled={!key.trim() || !!busy} onClick={() => market && void run("add", () => addMarketKey(market.id, key.trim()))}>
+          <Button tone="primary" busy={busy === "add"} disabled={!key.trim() || !!busy} onClick={() => market && void run("add", () => addMarketKey(market.id, key.trim(), assistantId))}>
             {t("admin-pages-extensionmarket.add_key")}
           </Button>
         </>
@@ -530,7 +582,7 @@ function KeysDialog({ market, onClose, onChanged }: { market: Market | null; onC
                 <ConfirmButton
                   label={t("admin-pages-extensionmarket.remove_key_label", { key: k.key_id })}
                   confirm={t("admin-pages-extensionmarket.remove")}
-                  onConfirm={() => (market ? run("remove:" + k.key_id, () => removeMarketKey(market.id, k.key_id)) : undefined)}
+                  onConfirm={() => (market ? run("remove:" + k.key_id, () => removeMarketKey(market.id, k.key_id, assistantId)) : undefined)}
                 />
               </li>
             ))}

@@ -94,7 +94,7 @@ enum PhoneDataSource: String, CaseIterable, Identifiable, Codable {
         case .photos: String(localized: "Recent photos and screenshots")
         case .device: String(localized: "Battery, storage, OS version, network")
         case .clipboard: String(localized: "Read and write the clipboard")
-        case .notifications: String(localized: "Let Claude send you local notifications")
+        case .notifications: String(localized: "Let Persona send you local notifications")
         case .alarms: String(localized: "Set alarms and timers once you confirm")
         case .messages: String(localized: "Prepare a message for you to send yourself")
         case .calls: String(localized: "Start a call once you confirm")
@@ -145,7 +145,7 @@ enum PhoneToolError: LocalizedError {
 
     /// Where the user turns a source on. iOS shows its prompt only once, so a source refused before can only be
     /// allowed in the iOS Settings app.
-    nonisolated static let grantHint = "请在 iPhone 的 Persona › 设置 › 连接器 › 这台 iPhone 里打开；以前拒绝过的，到 iOS 设置 › Persona 里允许。" // i18n-ignore
+    nonisolated static let grantHint = "请在 iPhone 的 Persona › 设置 › 设备与 Persona 服务器 › 这台 iPhone 里打开；以前拒绝过的，到 iOS 设置 › Persona 里允许。" // i18n-ignore
 
     var errorDescription: String? {
         switch self {

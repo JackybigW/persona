@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/egress"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -41,8 +43,8 @@ var (
 // settingsCheckMessageMost is the most of an extension's refusal that goes back to the user (runes).
 const settingsCheckMessageMost = 300
 
-// settingsCheckFailed is the extension's refusal of a change, its words already scrubbed (the route answers
-// check_failed).
+// settingsCheckFailed carries the summary shown to the person saving settings in a check_failed response.
+// The text is the extension's scrubbed refusal or an already localized hub message.
 type settingsCheckFailed struct{ msg string }
 
 func (e settingsCheckFailed) Error() string { return e.msg }
@@ -125,8 +127,7 @@ func (ps *extensions) settingsCheck(ctx context.Context, p *extension.Extension,
 	}
 	cctx, cancel := context.WithTimeout(ctx, settingsCheckTimeout)
 	defer cancel()
-	var out wire.SettingsCheckResult
-	err = hp.proc.Call(cctx, "settings.check", params, &out)
+	out, err := buswire.Call(cctx, hp.proc, extwire.SettingsCheckMethod, params)
 	switch {
 	case cctx.Err() != nil && ctx.Err() == nil:
 		return settingsCheckFailed{i18n.T(lang, "hub-extension_settings.check_timeout", i18n.Args{"seconds": int(settingsCheckTimeout / time.Second)})}

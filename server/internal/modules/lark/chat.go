@@ -27,6 +27,7 @@ type (
 	FeishuStatus   = assistantwire.FeishuStatus
 	FeishuFeatures = assistantwire.FeishuFeatures
 	FeishuMessage  = assistantwire.FeishuMessage
+	FeishuMenu     = assistantwire.FeishuMenu
 	FeishuAction   = assistantwire.FeishuAction
 	FeishuOwner    = assistantwire.FeishuOwner
 	FeishuRecalled = assistantwire.FeishuRecalled
@@ -60,25 +61,6 @@ var (
 	firstLine = textfmt.FirstLine
 	short     = textfmt.Short
 )
-
-// feishuTopic is the chat and thread a message was said in (the core's feishu_route.go names it too).
-type feishuTopic struct {
-	Chat, Thread string
-	UnboundMode  assistantwire.TopicTodoMode
-	Pairing      string
-}
-
-// target is where what is sent for that topic goes: its chat, as a reply into the thread. The zero topic (nil) is the
-// private chat, where nothing changes.
-func (t *feishuTopic) target() feishuTarget {
-	if t == nil {
-		return feishuTarget{}
-	}
-	return feishuTarget{ChatID: t.Chat, InThread: true}
-}
-
-// readThreadKey is the run's channel value of the thread a "/read" was asked in (the core's feishu_route.go).
-const readThreadKey = "read_thread"
 
 // endedAskFor is how long a question card that ended elsewhere is remembered for an option typed for it late: the
 // channels' own (the core's channels_plugin.go).
@@ -126,9 +108,10 @@ func botTargetOf(r *channel.Run) botTarget {
 
 // ---- the transport, over the host's ----
 
-// botPost posts a card into the owner's chat, or as a reply to replyTo.
+// botPost posts a card into the owner's chat, or as a reply to replyTo. It goes through
+// botPostTo so the 230028 sensitive-content guard applies to every owner-DM card send.
 func (s core) botPost(ctx context.Context, replyTo string, card *botcard.Card, fallback string) (string, error) {
-	return s.h.Post(ctx, feishuTarget{}, replyTo, card, fallback, "")
+	return s.botPostTo(ctx, feishuTarget{}, replyTo, card, fallback, "")
 }
 
 // botNote writes a line of text under a message of the owner's chat.

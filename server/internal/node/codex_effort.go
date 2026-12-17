@@ -46,12 +46,18 @@ type codexModelEfforts struct {
 // session an app-server lists (joined when the phone first writes to it) or a herdr pane already joined. Not a pane on
 // the terminal route (its messages are typed), not a subagent (its parent drives it).
 func (n *Node) codexEffortThread(id string) (*codexRemote, remoteThread, bool) {
-	c, t, err := n.codexOwner(id)
+	return n.codexEffortThreadCtx(context.Background(), id)
+}
+
+func (n *Node) codexEffortThreadCtx(ctx context.Context, id string) (*codexRemote, remoteThread, bool) {
+	c, t, err := n.codexOwnerCtx(ctx, id)
 	if err != nil || t.parent != "" {
 		return nil, remoteThread{}, false
 	}
-	if a, live := n.agent(id); live && a.Agent == "codex" && !t.joined {
-		return nil, remoteThread{}, false
+	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteAppServer {
+		if a, live := n.agent(id); live && a.Agent == "codex" && !t.joined {
+			return nil, remoteThread{}, false
+		}
 	}
 	return c, t, true
 }
@@ -170,6 +176,7 @@ func (n *Node) codexEffortNow(id string, c *codexRemote, t remoteThread, rollout
 // connection (conn: its generation) and thread it was made on.
 type codexPending struct {
 	model, effort, conn, thread string
+	clearEffort                 bool
 }
 
 func (n *Node) codexPendingTurn(id string, c *codexRemote, t remoteThread) (model, effort string) {
@@ -229,11 +236,14 @@ func (n *Node) mergeCodexPending(id, conn, thread, model, effort string, clearEf
 	}
 	if model != "" {
 		next.model = model
+		next.clearEffort = false
 	}
 	if clearEffort {
 		next.effort = ""
+		next.clearEffort = true
 	} else if effort != "" {
 		next.effort = effort
+		next.clearEffort = false
 	}
 	if next.model == "" && next.effort == "" {
 		m.Codex = nil
@@ -382,10 +392,13 @@ func (n *Node) metaOf(id string) quickMeta {
 
 // codexTurnSettingsTaken: a turn/start carried the pending model and/or effort; the thread runs with them from now on.
 func (n *Node) codexTurnSettingsTaken(id string, c *codexRemote, thread, model, effort string) {
+	clearEffort := false
 	n.mu.Lock()
 	if m, ok := n.modes[id]; ok && m.Codex != nil {
 		if model != "" && m.Codex.model == model {
+			clearEffort = m.Codex.clearEffort
 			m.Codex.model = ""
+			m.Codex.clearEffort = false
 		}
 		if effort != "" && m.Codex.effort == effort {
 			m.Codex.effort = ""
@@ -396,7 +409,10 @@ func (n *Node) codexTurnSettingsTaken(id string, c *codexRemote, thread, model, 
 		n.modes[id] = m
 	}
 	n.mu.Unlock()
-	c.noteThreadSettings(thread, model, effort, effort != "")
+	if !clearEffort && model != "" && effort == "" && len(c.efforts(model)) == 0 {
+		clearEffort = true
+	}
+	c.noteThreadSettings(thread, model, effort, effort != "" || clearEffort)
 }
 
 // codexEffortTaken: a turn/start carried the pending effort; the thread runs with it from now on.

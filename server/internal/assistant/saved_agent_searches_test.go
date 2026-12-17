@@ -18,12 +18,19 @@ import (
 
 const savedSearchPath = "/api/v1/saved-agent-searches"
 
+// savedSearchMemoryStore keeps the saved searches' setting itself; every other store call goes to the in-memory Store
+// it wraps (newSavedSearchMemoryStore), never to a nil one that would crash the test binary from the service's
+// background work.
 type savedSearchMemoryStore struct {
 	Store
 	mu                    sync.Mutex
 	raw                   []byte
 	readError, writeError bool
 	saves                 int
+}
+
+func newSavedSearchMemoryStore() *savedSearchMemoryStore {
+	return &savedSearchMemoryStore{Store: &memStore{}}
 }
 
 func (st *savedSearchMemoryStore) Setting(_ context.Context, key string, out any) (bool, error) {
@@ -68,18 +75,20 @@ func (st *savedSearchMemoryStore) CompareSetting(_ context.Context, key string, 
 }
 
 type savedSearchEventHub struct {
-	Hub
 	mu     sync.Mutex
 	events []map[string]any
 }
 
-func (h *savedSearchEventHub) Broadcast(_ context.Context, event Broadcast) {
+func (h *savedSearchEventHub) broadcast(_ context.Context, event Broadcast) {
 	var value map[string]any
 	_ = json.Unmarshal(event.Message, &value)
 	h.mu.Lock()
 	h.events = append(h.events, value)
 	h.mu.Unlock()
 }
+
+// hello answers like a hub that has sent no hello yet: New reads the user's language through it (#24886).
+func (h *savedSearchEventHub) hello(context.Context) (Hello, error) { return Hello{}, nil }
 func (h *savedSearchEventHub) messages() []map[string]any {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -87,7 +96,7 @@ func (h *savedSearchEventHub) messages() []map[string]any {
 }
 func savedSearchService(st Store) (*Service, *savedSearchEventHub) {
 	h := &savedSearchEventHub{}
-	return New(Options{Hub: h, Store: func() Store { return st }}), h
+	return New(Options{Hub: &hubOver{broadcast: h.broadcast, hello: h.hello}, Store: func() Store { return st }}), h
 }
 func savedSearchResponseOf(t *testing.T, s *Service, method string, body any) saved.SearchResponse {
 	t.Helper()
@@ -114,7 +123,7 @@ func searchMutation(revision, action string, fields map[string]any) map[string]a
 	return out
 }
 func TestSavedAgentSearchLifecycleAndRestore(t *testing.T) {
-	store := &savedSearchMemoryStore{}
+	store := newSavedSearchMemoryStore()
 	s, h := savedSearchService(store)
 	empty := savedSearchResponseOf(t, s, "GET", nil)
 	if empty.Revision != "0" || len(empty.Searches) != 0 || !empty.CanWrite {
@@ -172,7 +181,7 @@ func TestSavedAgentSearchLifecycleAndRestore(t *testing.T) {
 	}
 }
 func TestSavedAgentSearchInvalidRequestsNeverWrite(t *testing.T) {
-	s, h := savedSearchService(&savedSearchMemoryStore{})
+	s, h := savedSearchService(newSavedSearchMemoryStore())
 	validID := "search_" + strings.Repeat("a", 24)
 	invalid := []string{
 		`null`, `{}`, `{"revision":0,"action":"add","name":"x","query":"y"}`, `{"revision":"00","action":"add","name":"x","query":"y"}`, `{"revision":"-1","action":"add","name":"x","query":"y"}`,
@@ -214,7 +223,7 @@ func TestSavedAgentSearchInvalidRequestsNeverWrite(t *testing.T) {
 	}
 }
 func TestSavedAgentSearchConflictsBoundsAndTimestamps(t *testing.T) {
-	store := &savedSearchMemoryStore{}
+	store := newSavedSearchMemoryStore()
 	s, h := savedSearchService(store)
 	doc := savedSearchResponseOf(t, s, "POST", searchMutation("0", "add", map[string]any{"name": "Queue", "query": "is:error"}))
 	first := doc.Searches[0]
@@ -268,7 +277,7 @@ func TestSavedAgentSearchConflictsBoundsAndTimestamps(t *testing.T) {
 	}
 }
 func TestSavedAgentSearchStoreFailuresKeepData(t *testing.T) {
-	for _, st := range []Store{nil, &memStore{}} {
+	for _, st := range []Store{nil, struct{ Store }{&memStore{}}} { // a store without CompareSetting
 		s, _ := savedSearchService(st)
 		for _, method := range []string{"GET", "POST"} {
 			w := serve(s, method, savedSearchPath, `{"revision":"0","action":"add","name":"x","query":"y"}`)
@@ -277,7 +286,7 @@ func TestSavedAgentSearchStoreFailuresKeepData(t *testing.T) {
 			}
 		}
 	}
-	store := &savedSearchMemoryStore{}
+	store := newSavedSearchMemoryStore()
 	s, h := savedSearchService(store)
 	before := savedSearchResponseOf(t, s, "POST", searchMutation("0", "add", map[string]any{"name": "Kept", "query": "x"}))
 	rawBefore := slices.Clone(store.raw)

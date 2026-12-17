@@ -2,6 +2,7 @@ package persona.core.domain.sort
 
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.CoreText
+import persona.core.contracts.AgentState
 import persona.core.contracts.Session
 import persona.core.contracts.Interaction
 
@@ -14,8 +15,21 @@ import persona.core.contracts.Interaction
 
 val Session.hasSource: Boolean get() = !sourceKind.isNullOrEmpty()
 val Session.canRead: Boolean get() = !hasSource || capabilities?.read == true
-val Session.canSend: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.send == true)
-val Session.canInterrupt: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.interrupt == true)
+val Session.canSend: Boolean get() = !isArchivedAgent && !isStoppedAgent && (!hasSource || capabilities?.send == true)
+/**
+ * Working only because background work (tasks, subagents, workflows, or waiting commands) outlived the foreground turn:
+ * there is no active foreground turn to interrupt or queue behind (aligned with Web #17647 / #17656).
+ */
+fun Session.isBackgroundOnly(): Boolean =
+    agentState == AgentState.Working &&
+        (backgroundWorking == true || backgroundWaiting || view?.reason?.kind == "background")
+
+/** Active foreground turn (not merely background tasks or waiting commands). */
+val Session.isForegroundWorking: Boolean
+    get() = status == "working" && !isBackgroundOnly()
+
+val Session.canInterrupt: Boolean
+    get() = !isStoppedAgent && !isBackgroundOnly() && (!hasSource || capabilities?.interrupt == true)
 val Session.canApprove: Boolean get() = !isStoppedAgent && (!hasSource || capabilities?.approve == true)
 
 /** A desktop Codex async question is answered by sending a message to its owning window. */
@@ -46,6 +60,20 @@ val Session.canTakeover: Boolean get() = canContinueCodex && capabilities?.takeo
 /** A declared modes capability wins; an older hub that omits it keeps the agent-based rule. */
 val Session.canChangeModes: Boolean get() = isLive && canSend && (capabilities?.modes ?: isClaude)
 /**
+ * Whether this session is a stopped or offline Claude Code terminal session whose permission mode, model,
+ * and effort can be saved now to take effect on its next start (web `stoppedClaudeModes`, #28557 / #28559).
+ */
+val Session.stoppedClaudeModes: Boolean
+    get() {
+        if (assistant || isArchivedAgent || starting || hasSource || agentSurface == "desktop") return false
+        if (!isClaude) return false
+        if (capabilities?.modes == false && capabilities?.model == false) return false
+        return isStoppedAgent || agentState == AgentState.Offline || !isLive
+    }
+/** Whether a stopped or offline Claude Code terminal session can save permission mode / effort for its next start. */
+val Session.canConfigureStoppedClaudeModes: Boolean
+    get() = stoppedClaudeModes && capabilities?.modes != false
+/**
  * The permission modes the chat switches it between when they are not Claude Code's (#8261, the node's
  * `capabilities.permission_modes`: Paseo's Grok, OpenCode or Codex): its own approval (`default`) and Allow everything.
  * Null with fewer than two, for a Persona conversation, and where Claude Code's modes stand ([canChangeModes]' rule),
@@ -64,10 +92,18 @@ val Session.canChangeEffortOnly: Boolean get() = isLive && !isClaude && !assista
 /** /model and /clear are typed into Claude's pane: Claude in a terminal engine, not Persona's conversations. */
 val Session.canTypeClaudeCommands: Boolean get() = canChangeModes && !assistant && !paneId.isNullOrBlank() && canTerminal
 /**
- * Its queue can be sent now and reordered (iOS `Session.steersQueue`; `docs/protocol/protocol.md`, POST …/queue/send-now): Claude Code in a terminal pane, whose own
- * send-now the node presses. Other agents refuse it (`send_now_unsupported`).
+ * Its queue can be sent now (iOS `Session.steersQueue`; `docs/protocol/protocol.md`, POST …/queue/send-now):
+ * honors `capabilities.queue_send_now` when the node declares it (including runtimes like Cursor ACP),
+ * else falls back to Claude Code in a terminal pane.
  */
-val Session.steersQueue: Boolean get() = isClaude && !assistant && !hasSource && !paneId.isNullOrBlank() && canSend
+val Session.steersQueue: Boolean
+    get() = canSend && (capabilities?.queueSendNow ?: (isClaude && !assistant && !hasSource && !paneId.isNullOrBlank()))
+/**
+ * Its queue can be edited, deleted or reordered through `POST …/queue`: honors `capabilities.queue_edit` when declared,
+ * else falls back to a Persona conversation or Claude Code in a terminal pane.
+ */
+val Session.canEditQueue: Boolean
+    get() = canSend && (capabilities?.queueEdit ?: (assistant || (isClaude && !hasSource && !paneId.isNullOrBlank())))
 /**
  * How many of [Session.queued] are the user's own (iOS `Session.ownQueuedCount`): they come first, and only they are
  * taken back, moved, deleted or sent now. The rest, a Persona conversation's last `queued_relayed`, came from other
@@ -131,8 +167,11 @@ fun Session.resumeCommand(cwd: String = this.cwd, id: String = sourceThreadId?.t
     return (cwd.takeIf(String::isNotBlank)?.let { "cd -- ${quote(it)} && " } ?: "") + "$command ${quote(id)}"
 }
 
-/** Where an agent was opened (#2526): a botmux session is a Feishu group's topic, a herdr or Tern pane a terminal. */
-enum class AgentSource { Feishu, Terminal }
+/**
+ * Where an agent was opened (#2526): a botmux session is a Feishu group's topic, a terminal engine's pane (herdr, Herdr App,
+ * Orca, Tern, Rex) a terminal, an Orca chat (Orca's own, with no terminal) a desktop app (#17054, the web's `sessionSource`).
+ */
+enum class AgentSource { Feishu, Terminal, Desktop }
 
 /**
  * The terminal host a pane id names (`orca:…`, `tern:…`, `botmux:…`), herdr for a bare id; empty without a pane (web
@@ -149,13 +188,17 @@ val Session.isBotmux: Boolean get() = hostKind == "botmux"
 val Session.isTern: Boolean get() = hostKind == "tern"
 /** A pane of Rex: its tab is renamed in Rex, not herdr (the rename dialogs say so, as on iOS). */
 val Session.isRex: Boolean get() = hostKind == "rex"
-/** Null for the rest (Orca, runtimes, apps), which carry no source label (iOS `Session.source`). */
+/** Null for the rest (other runtimes and apps), which carry no source label (iOS `Session.source`). */
 val Session.agentSource: AgentSource?
-    get() = when (hostKind) {
-        "botmux" -> AgentSource.Feishu
-        "herdr", "herdr-core", "tern", "rex" -> AgentSource.Terminal
+    get() = when {
+        isOrcaChat -> AgentSource.Desktop
+        hostKind == "botmux" -> AgentSource.Feishu
+        hostKind in TERMINAL_HOSTS -> AgentSource.Terminal
         else -> null
     }
+private val TERMINAL_HOSTS = setOf("herdr", "herdr-core", "orca", "tern", "rex")
+/** An Orca chat: Orca's own conversation around an agent, listed by the node's Orca bridge with no terminal (#17054). */
+val Session.isOrcaChat: Boolean get() = sourceKind == "runtime" && sourceInstanceId == "orca"
 // The kinds a pane id may be prefixed with: keep in step with Kinds in server/internal/host/host.go.
 private val HOST_KINDS = setOf("orca", "herdr-core", "tern", "rex", "botmux")
 

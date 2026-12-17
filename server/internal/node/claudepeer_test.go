@@ -69,7 +69,7 @@ func TestOutsideClaudeListedLive(t *testing.T) {
 		t.Errorf("SDK claude listed live: %+v", s)
 	}
 	_ = os.Remove(filepath.Join(home, ".claude", "sessions", strconv.Itoa(os.Getpid())+".json"))
-	writeClaudeProc(t, home, 999999, map[string]any{"sessionId": sidA, "cwd": home, "kind": "interactive", "entrypoint": "cli", "status": "busy"})
+	writeClaudeProc(t, home, deadPID, map[string]any{"sessionId": sidA, "cwd": home, "kind": "interactive", "entrypoint": "cli", "status": "busy"})
 	if s, ok := byID(listSessions(t, n))[sidA]; ok && s.Status != proto.StatusOffline {
 		t.Errorf("exited claude listed live: %+v", s)
 	}
@@ -588,7 +588,15 @@ func TestOutsideClaudeModesRefused(t *testing.T) {
 		}
 	}
 	_ = os.Remove(filepath.Join(home, ".claude", "sessions", strconv.Itoa(os.Getpid())+".json"))
-	if _, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": "plan"}); !isRefusal(err, proto.CodeModesNotRunning) {
+	// Once closed outside, a transcript-backed Claude session saves its mode for next start instead of failing.
+	ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": "plan"})
+	if err != nil {
+		t.Errorf("stopped transcript session: %v", err)
+	} else if str(ans["applied"]) != "resume" {
+		t.Errorf("stopped transcript session applied = %q, want resume", str(ans["applied"]))
+	}
+	// An unknown session with no transcript or state still returns modes_not_running.
+	if _, err := request(t, n, "session.modes", map[string]any{"session_id": sidB, "permission_mode": "plan"}); !isRefusal(err, proto.CodeModesNotRunning) {
 		t.Errorf("not running: %v", err)
 	}
 }
@@ -607,5 +615,38 @@ func TestOwnerInputExactRejectsDuplicateKeys(t *testing.T) {
 	}
 	if !ownerInputExact(json.RawMessage(`{"owner_input":true,"nested":{"owner_input":false}}`)) {
 		t.Error("a nested key counted as a top-level owner mark")
+	}
+}
+
+// Manager-created card answers use the same authenticated send as typed input.
+// Both selected and free-text answers must be taken by an external bypass CLI.
+func TestOutsideClaudeTriageOwnerAnswers(t *testing.T) {
+	for _, text := range []string{"Which color? → Blue", "Which color? → Use the neutral shade instead"} {
+		t.Run(text, func(t *testing.T) {
+			n, f, home := herdrNode(t)
+			noPaneEnv(t)
+			shortPeerWait(t, 2*time.Second)
+			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+			path := modeTranscript(t, home, home, "bypassPermissions")
+			inbox := newFakeInbox(t, path)
+			inbox.setMode(peerModeBypass)
+			writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
+			params := map[string]any{"session_id": sidA, "text": text, "client_msg_id": "work-answer:card", "owner_input": true}
+			if _, err := request(t, n, "session.send", params); err != nil {
+				t.Fatal(err)
+			}
+			if got := envelopeHead(t, inbox, 0); !strings.Contains(got, `from-mode="bypass"`) {
+				t.Fatalf("unattested answer: %s", got)
+			}
+			if peerHeldSeen(path, 0) {
+				t.Fatal("owner answer held")
+			}
+			if _, err := request(t, n, "session.send", params); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(inbox.users()); got != 1 {
+				t.Fatalf("answer sent %d times", got)
+			}
+		})
 	}
 }

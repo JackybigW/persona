@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -12,29 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// setQuietForTest makes quietModeOn answer on without the store; nil goes back to reading it.
-func (s *Service) setQuietForTest(on *bool) {
-	s.pushQuiet.mu.Lock()
-	s.pushQuiet.force = on
-	s.pushQuiet.mu.Unlock()
-}
-
-func pushQuietFor(t *testing.T, s *Service, on bool) {
-	t.Helper()
-	s.setQuietForTest(&on)
-	t.Cleanup(func() { s.setQuietForTest(nil) })
-}
-
-// cardPushes are the pushes of card id with the level each carried.
-func (e *routeEnv) cardPushes(id string) (levels []string) {
-	for _, p := range e.f.pushed() {
-		if p.Interaction != nil && p.Interaction.ID == id {
-			levels = append(levels, p.Level)
-		}
-	}
-	return levels
-}
 
 // heldNotices are the P1 notices the assistant gave the hub for task todo's held cards.
 func (e *routeEnv) heldNotices(todo string) []Notification {
@@ -72,14 +51,12 @@ func (e *routeEnv) announced(id string) bool {
 }
 
 // With the switch on, a tool permission card of a supervised task stays off the owner's phone: it climbs leader → main
-// conversation, then goes back to the leader (the owner gets one P1 notice the hub holds for the briefing, never the
-// card's push), then stays with the leader, which is reminded again at each hold. Each step is a subtest of its own,
+// conversation, then goes back to the leader with internal reminders and no owner notification.
+// It stays with the leader, which is reminded again at each hold. Each step is a subtest of its own,
 // so a failure names the step.
 func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	step := func(name string, f func(t *testing.T)) bool {
 		return t.Run(name, func(st *testing.T) {
@@ -110,11 +87,10 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	}) {
 		return
 	}
-	if !step("held_notice", func(t *testing.T) {
-		waitFor(t, "the held notice", func() bool { return len(e.heldNotices(e.todo.ID)) == 1 })
-		n := e.heldNotices(e.todo.ID)[0]
-		if n.Level != assistantwire.LevelP1 || n.Kind != assistantwire.NotifyPush || !strings.Contains(n.Title, "修登录崩溃") {
-			t.Fatalf("held notice %+v", n)
+	if !step("internal_reminder", func(t *testing.T) {
+		waitFor(t, "the internal reminder event", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
+		if len(e.heldNotices(e.todo.ID)) != 0 {
+			t.Fatal("internal reminder was lost or constructed an owner notification")
 		}
 	}) {
 		return
@@ -136,9 +112,9 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 			t.Fatalf("the owner was pushed the card: %v", got)
 		}
 	})
-	step("one_held_notice", func(t *testing.T) {
-		if len(e.heldNotices(e.todo.ID)) != 1 {
-			t.Fatalf("held notice more than once: %+v", e.heldNotices(e.todo.ID))
+	step("no_owner_held_notice", func(t *testing.T) {
+		if len(e.heldNotices(e.todo.ID)) != 0 {
+			t.Fatalf("unexpected owner held notice: %+v", e.heldNotices(e.todo.ID))
 		}
 	})
 	step("still_delegating", func(t *testing.T) {
@@ -158,7 +134,7 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	})
 	// The supervisor may still escalate what is the owner's alone.
 	step("escalated", func(t *testing.T) {
-		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "要推远端",
+		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "要推远端",
 			"why_owner": "irreversible"}); err != nil {
 			t.Fatal(err)
 		}
@@ -170,12 +146,10 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 }
 
 // An owner-only card parked with its leader has no deadline that hands it to the owner: it stays there at 15 minutes
-// and long after, even with its supervisor busy, and the held notice is not repeated.
+// and long after, even with its supervisor busy, without an owner notification.
 func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -184,7 +158,7 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	e.s.askTick(start.Add(2 * askHoldFor)) // leader → main conversation
 	e.s.askTick(start.Add(4 * askHoldFor)) // main conversation → back to the leader, parked
 	e.s.askTick(start.Add(6 * askHoldFor)) // the hold expires again: the leader is reminded again
-	waitFor(t, "the held notice", func() bool { return len(e.heldNotices(e.todo.ID)) == 1 })
+	waitFor(t, "the internal reminder", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
 	e.supervisorState(proto.StatusIdle, proto.StatusWorking)
 	e.s.askTick(start.Add(15 * time.Minute))
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
@@ -200,18 +174,16 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	if !e.lastShown("ix1").Delegating {
 		t.Fatal("the card is no longer shown as the supervisor's")
 	}
-	if got := len(e.heldNotices(e.todo.ID)); got != 1 {
+	if got := len(e.heldNotices(e.todo.ID)); got != 0 {
 		t.Fatalf("the held notice was sent %d times", got)
 	}
 }
 
 // Ordinary questions have no deadline either: low-distraction mode keeps one with its supervisor after the same
-// elapsed time, with one held notice and no owner push.
+// elapsed time, with internal reminders and no owner push.
 func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askQuestion("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -225,8 +197,8 @@ func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	if got := e.cardPushes("ix1"); len(got) != 0 {
 		t.Fatalf("the ordinary question reached the owner on a timeout: %v", got)
 	}
-	if got := len(e.heldNotices(e.todo.ID)); got != 1 {
-		t.Fatalf("the question had %d quiet reminders, want one", got)
+	if got := len(e.heldNotices(e.todo.ID)); got != 0 {
+		t.Fatalf("the question constructed %d owner notifications, want none", got)
 	}
 	if !e.lastShown("ix1").Delegating {
 		t.Fatal("the ordinary question left its supervisors")
@@ -268,9 +240,7 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 // A parked card stays with its supervisor when the switch goes off: no timeout hands it to the owner either way.
 func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, time.Minute)
 	on := true
 	e.s.setQuietForTest(&on)
 	t.Cleanup(func() { e.s.setQuietForTest(nil) })
@@ -300,9 +270,7 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 // leader, not to the owner; and nothing goes to the owner's held list either (a P1 would push with the switch off).
 func TestQuietOffPermissionCardGoesBackToItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold := askHoldFor
-	askHoldFor = 2 * time.Minute
-	t.Cleanup(func() { askHoldFor = oldHold })
+	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, false)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -351,7 +319,7 @@ func TestEscalateLevelByWhyOwner(t *testing.T) {
 			cards := e.feishuCards()
 			e.raise(askPermission("ix1", "worker-1"))
 			e.noticeWith("lead1", "interaction_id=ix1")
-			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支"}
+			args := map[string]any{"todo_id": e.todo.ID, "reason": "要推到远端分支", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
 			for k, v := range tc.args {
 				args[k] = v
 			}
@@ -387,7 +355,7 @@ func TestEscalateRejectsAnUnknownWhyOwner(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x",
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "urgent"}); err == nil || !strings.Contains(err.Error(), "why_owner") {
 		t.Fatalf("err %v", err)
 	}
@@ -453,7 +421,7 @@ func TestQuietPleaseVerifyPostsNoCard(t *testing.T) {
 	s.ownerVerifiesAll = true
 	f.judge = `{"changed":"设置里多了开关","link":"https://hub.example.com/settings","how":"打开设置看开关"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
+	turnWithRecordedDeployment(t, s, f)
 	waitFor(t, "the ask", func() bool { a := askOf(s, todo.ID); return a != nil && !a.AskedAt.IsZero() })
 	waitFor(t, "the cardless ask", func() bool { a := askOf(s, todo.ID); return a != nil && a.NoCard && a.MessageID == "" })
 	if n := countAcceptCards(posts()); n != 0 {
@@ -476,7 +444,7 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
-	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "x",
+	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "priority"})
 	if err != nil || !strings.Contains(res, "without a push") {
 		t.Fatalf("first escalation: %s %v", res, err)
@@ -513,7 +481,7 @@ func TestHeldEscalationIsNotReEscalatable(t *testing.T) {
 	// An urgent P0 escalation stamps P0 on the Interaction as well.
 	e.raise(askPermission("ix2", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix2")
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "urgent", "p0": true}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "urgent", "p0": true}); err != nil {
 		t.Fatalf("P0 escalation: %v", err)
 	}
 	waitFor(t, "P0 interaction shown", func() bool {
@@ -570,14 +538,14 @@ func TestLeaderReportLevel(t *testing.T) {
 	}
 }
 
-// A plan waiting for the owner's Start is P1 (23:12 ruling): its push names no level, so the hub holds it for the
-// briefing with the switch on; a task that failed to start is P1 as well.
-func TestPlanWaitingForStartIsNotP0(t *testing.T) {
+// A real owner-step plan keeps the existing P1 priority. Missing ordinary dispatch authority alone
+// no longer produces a phone notification; it is covered by TestNonOwnerPlanWaitsDoNotPush.
+func TestOwnerPlanWaitingForStartIsNotP0(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	f.hello.Assistant.MachineID = "box"
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
-	if _, err := s.toolTaskPlan(ctx, "side1", planArgs(false)); err != nil {
+	if _, err := s.toolTaskPlan(ctx, "side1", planArgsWithStep(t, ownerStepMoney)); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the push", func() bool { return len(f.pushed()) == 1 })

@@ -179,6 +179,14 @@ func TestWhatTheOwnerIsShown(t *testing.T) {
 		if resp.NeedsApproval || !strings.HasPrefix(r.Steps[0].Detail, "refused:") || h.f.count("tap") != 0 {
 			t.Fatalf("%s", resp.Text)
 		}
+		resp, r = h.do(`{"steps":[{"action":"terminate","app":"` + selfApp.BundleID + `"}]}`)
+		if !strings.HasPrefix(r.Steps[0].Detail, "refused:") || h.f.count("terminate_app") != 0 {
+			t.Fatalf("%s", resp.Text)
+		}
+		resp, r = h.do(`{"steps":[{"action":"terminate","app":"`+selfApp.BundleID+`"}]}`, withConfirm)
+		if resp.NeedsApproval || !strings.HasPrefix(r.Steps[0].Detail, "refused:") || h.f.count("terminate_app") != 0 {
+			t.Fatalf("%s", resp.Text)
+		}
 	})
 }
 
@@ -307,4 +315,57 @@ func TestConfirmNamesTheStepsTargetsAsOnScreen(t *testing.T) {
 	if a.Steps[3].Target != nil || a.Steps[3].At == nil || *a.Steps[3].At != (Point{10, 20}) {
 		t.Errorf("a point: %+v", a.Steps[3])
 	}
+}
+
+func TestSelfNamesRefusesLaunchAndTerminate(t *testing.T) {
+	devSelf := App{BundleID: "com.example.persona.dev", Name: "Persona"}
+
+	t.Run("foreground_terminate_and_launch_refused_without_prior_look", func(t *testing.T) {
+		for _, tc := range []struct {
+			action string
+			bridge string
+		}{
+			{ActTerminate, "terminate_app"},
+			{ActLaunch, "launch_app"},
+		} {
+			t.Run(tc.action, func(t *testing.T) {
+				h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+					tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+				resp, r := h.do(`{"steps":[{"action":"` + tc.action + `","app":"` + devSelf.BundleID + `"}]}`)
+				if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || !strings.Contains(r.Steps[0].Detail, "Persona's own app") ||
+					h.f.count(tc.bridge) != 0 || resp.Refused != "" {
+					t.Fatalf("%s on SelfNames foreground app was not refused: calls=%v resp=%s", tc.action, h.f.calls(), resp.Text)
+				}
+			})
+		}
+	})
+
+	t.Run("learned_bundle_id_stays_blocked_after_leaving_self_app", func(t *testing.T) {
+		h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+			tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+		h.look()
+		h.f.set(notes())
+		for _, tc := range []struct {
+			action string
+			bridge string
+		}{
+			{ActLaunch, "launch_app"},
+			{ActTerminate, "terminate_app"},
+		} {
+			resp, r := h.do(`{"steps":[{"action":"` + tc.action + `","app":"` + devSelf.BundleID + `"}]}`)
+			if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || !strings.Contains(r.Steps[0].Detail, "Persona's own app") ||
+				h.f.count(tc.bridge) != 0 {
+				t.Fatalf("%s after leaving Persona was not refused: calls=%v resp=%s", tc.action, h.f.calls(), resp.Text)
+			}
+		}
+	})
+
+	t.Run("launching_another_app_from_self_foreground_remains_allowed", func(t *testing.T) {
+		h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+			tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+		resp, r := h.do(`{"steps":[{"action":"launch","app":"` + exampleApp.BundleID + `"}]}`)
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliverySent || h.f.count("launch_app") != 1 {
+			t.Fatalf("launching another app while Persona is in front failed: calls=%v resp=%s", h.f.calls(), resp.Text)
+		}
+	})
 }

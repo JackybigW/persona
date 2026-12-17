@@ -28,7 +28,9 @@ const MARK_ALIASES: Record<string, MarkedAgent> = {
   grokcli: "grok",
   antigravity: "agy",
   antigravitycli: "agy",
+  antigravitydesktop: "agy",
   googleantigravity: "agy",
+  deepseek: "dsh",
   deepseekharness: "dsh",
   kimicli: "kimi",
   copilotcli: "copilot",
@@ -89,6 +91,12 @@ export function agentName(raw: string | undefined | null, label?: string): strin
   const id = agentId(raw);
   if ((NAMED_AGENTS as readonly string[]).includes(id) || id === "omp") return t(`agent-mark.${id}`); // spec/fixtures/agent-names
   return label?.trim() || (raw ?? "").trim() || t("agent-mark.unknown");
+}
+
+/** A name for role bindings and dispatch receipts, where a launcher may have no display label. */
+export function collaborationAgentName(raw: string, label?: string): string {
+  const name = markId(raw) === "agy" ? label?.trim() || t("agent-mark.agy") : label;
+  return agentName(raw, name);
 }
 
 /** The agent of a session, the same way `agentLabel` (lib/mentions.ts) tells: a Codex thread read off the app-server or history is Codex whatever it reports;

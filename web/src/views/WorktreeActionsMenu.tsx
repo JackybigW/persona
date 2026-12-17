@@ -4,6 +4,9 @@ import { byAttention } from "../lib/format";
 import { NO_PINS, isPinned, pinnedSessions, type AgentPins } from "../lib/pins";
 import { api, credentialOwner } from "../lib/api";
 import { MANAGER_HEADER } from "../lib/manager-choice";
+import { openCloseSpace, spaceCloseScope } from "../lib/close-space-request";
+import { isCloseSpaceWorkspace } from "../lib/close-space";
+import { hasFullDeviceAccess } from "../lib/full-device-access";
 import { openNewAgent } from "../lib/new-agent";
 import { navigate } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
@@ -15,10 +18,13 @@ import { closeWorktreeActions, worktreeActionsCurrent, type OwnedWorkspaceTarget
 import { firstDirectWorktreeAgent, resolveWorktreeAction, worktreeActionKey, worktreeSafetyStamp, type WorktreeActionContext } from "../lib/worktree-actions-context";
 import { WorktreeMutation, type WorktreeActionPost, type WorktreeMutationState } from "../lib/worktree-actions-state";
 import type { WorktreeStatus } from "../lib/worktree";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { PHONE, useMedia } from "../lib/viewport";
 import { copyText, Menu, toast } from "../ui/atoms";
 import type { MenuAt, MenuItem } from "../ui/menu-model";
 import type { WorktreeActionsHostProps, WorktreeMutationRegistry } from "./WorktreeActions";
 import { DeleteWorktreeDialog, RenameWorktreeDialog } from "./WorktreeActionDialogs";
+import { applyWorktreeActionsPlacements, projectWorktreeActions } from "./worktree-actions-placements";
 
 export type WorktreeActionsViewMode = "menu" | "rename" | "delete" | "close";
 export type WorktreeActionsAccess = "loading" | "full" | "readOnly";
@@ -143,6 +149,7 @@ export interface WorktreeActionsMenuDeps {
 export interface ActiveWorktreeActionsProps extends WorktreeActionsHostProps {
   request: WorktreeActionsRequest;
   registry: WorktreeMutationRegistry;
+  closeSpaces?: boolean;
   deps?: WorktreeActionsMenuDeps;
 }
 
@@ -248,7 +255,8 @@ export function WorktreeActionsMenuView({
   return <>
     {view === "menu" && (renderMenu
       ? renderMenu({ anchor: menuAnchor, point: at?.point, onClose, header, headerAsWritten, items, menuKey: viewKey })
-      : <Menu key={viewKey} anchor={menuAnchor} point={at?.point} onClose={onClose} align="right"
+      : /* menu rendering projected core/agents.worktree-actions items */
+        <Menu key={viewKey} anchor={menuAnchor} point={at?.point} onClose={onClose} align="right"
           header={header} headerAsWritten={headerAsWritten} items={items} />)}
     {view === "rename" && (renderRenameDialog
       ? renderRenameDialog({ target, name: renameName, model, onClose, dialogKey: viewKey })
@@ -307,6 +315,7 @@ interface WorktreeActionsBodyProps {
   onOpenWorkspace?: (target: WorkspaceTarget) => void;
   sessions?: readonly Session[];
   readOnly: boolean;
+  closeSpaces: boolean;
   deps?: WorktreeActionsMenuDeps;
   depsRef: { current?: WorktreeActionsMenuDeps };
   catalog: WorkspaceCatalogSnapshot;
@@ -336,6 +345,7 @@ function WorktreeActionsBody({
   onOpenWorkspace,
   sessions,
   readOnly,
+  closeSpaces,
   deps,
   depsRef,
   catalog,
@@ -363,6 +373,10 @@ function WorktreeActionsBody({
   const writable = access === "full" && !readOnly;
   const resolveAction = deps?.resolveAction ?? resolveWorktreeAction;
   const context = resolveAction(target, { catalog, machines, writable, linkedWorktree: linkedWorktree === true });
+  const closeScope = closeSpaces ? spaceCloseScope() : -1;
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(PHONE) ? "compact" : "regular";
+  const worktreePlacements = useMemo(() => projectWorktreeActions(publicPlacements, formFactor), [publicPlacements, formFactor]);
 
   useLayoutEffect(() => {
     liveCatalogRef.current = catalog;
@@ -407,7 +421,8 @@ function WorktreeActionsBody({
     action();
   };
 
-  const items: MenuItem[] = [
+  const rawItems: MenuItem[] = [
+    // projected core/agents.worktree-open menu row
     {
       key: "open",
       label: t("worktree-actions.open"),
@@ -418,6 +433,7 @@ function WorktreeActionsBody({
         else (depsRef.current?.openNewAgent ?? openNewAgent)({ workspace: target });
       }, !agent),
     },
+    // projected core/agents.worktree-new-agent menu row
     {
       key: "new-agent",
       label: t("worktree-actions.new_agent"),
@@ -425,44 +441,51 @@ function WorktreeActionsBody({
       disabled: !context.writable,
       onSelect: () => run(() => (depsRef.current?.openNewAgent ?? openNewAgent)({ workspace: target }), true),
     },
-    ...(context.canCreate ? [{
-      key: "child",
-      label: t("worktree-actions.new_child"),
-      icon: "git" as const,
-      inline: true,
-      onSelect: async () => {
-        if (!isCurrent() || pendingChildRef.current === scopeEpoch) return;
-        pendingChildRef.current = scopeEpoch;
-        try {
-          // Recheck the originating target after loading the child composer.
-          const openChild = depsRef.current?.openChildWorktree
-            ?? (await import("../lib/worktree-creation")).openChildWorktree;
-          if (!isCurrent() || !resolveRef.current().canCreate) return;
-          close();
-          await openChild(target, {
-            changed: () => {
-              if (!isOwnerScopeCurrent()) return;
-              if (resolveRef.current().writable) {
-                try {
-                  void Promise.resolve((depsRef.current?.refreshWorkspaceCatalog ?? refreshWorkspaceCatalog)()).catch(() => {});
-                } catch { /* non-blocking refresh */ }
-              }
-            },
-          });
-        } catch (error) {
-          if (isCurrent()) throw error;
-        } finally {
-          if (pendingChildRef.current === scopeEpoch) pendingChildRef.current = 0;
-        }
+    ...(context.canCreate ? [
+      // projected core/agents.worktree-new-child menu row
+      {
+        key: "child",
+        label: t("worktree-actions.new_child"),
+        icon: "git" as const,
+        inline: true,
+        onSelect: async () => {
+          if (!isCurrent() || pendingChildRef.current === scopeEpoch) return;
+          pendingChildRef.current = scopeEpoch;
+          try {
+            // Recheck the originating target after loading the child composer.
+            const openChild = depsRef.current?.openChildWorktree
+              ?? (await import("../lib/worktree-creation")).openChildWorktree;
+            if (!isCurrent() || !resolveRef.current().canCreate) return;
+            close();
+            await openChild(target, {
+              changed: () => {
+                if (!isOwnerScopeCurrent()) return;
+                if (resolveRef.current().writable) {
+                  try {
+                    void Promise.resolve((depsRef.current?.refreshWorkspaceCatalog ?? refreshWorkspaceCatalog)()).catch(() => {});
+                  } catch { /* non-blocking refresh */ }
+                }
+              },
+            });
+          } catch (error) {
+            if (isCurrent()) throw error;
+          } finally {
+            if (pendingChildRef.current === scopeEpoch) pendingChildRef.current = 0;
+          }
+        },
       },
-    }] : []),
-    ...(context.canRename && !state.dispatched ? [{
-      key: "rename",
-      label: t("worktree-actions.rename"),
-      icon: "pencil" as const,
-      keepOpen: true,
-      onSelect: () => changeView("rename"),
-    }] : []),
+    ] : []),
+    ...(context.canRename && !state.dispatched ? [
+      // projected core/agents.worktree-rename menu row
+      {
+        key: "rename",
+        label: t("worktree-actions.rename"),
+        icon: "pencil" as const,
+        keepOpen: true,
+        onSelect: () => changeView("rename"),
+      },
+    ] : []),
+    // projected core/agents.worktree-copy-name menu row
     {
       key: "copy-name",
       label: t("worktree-actions.copy_name"),
@@ -483,6 +506,7 @@ function WorktreeActionsBody({
         }
       },
     },
+    // projected core/agents.worktree-copy-path menu row
     {
       key: "copy-path",
       label: t("worktree-actions.copy_path"),
@@ -501,44 +525,81 @@ function WorktreeActionsBody({
         }
       },
     },
-    ...(context.parent && onOpenWorkspace ? [{
-      key: "parent",
-      label: t("worktree-actions.open_parent"),
-      icon: "folder" as const,
-      onSelect: () => {
-        if (!isCurrent()) return;
-        const parent = resolveRef.current().parent;
-        if (parent) {
-          close();
-          onOpenWorkspace(parent);
-        }
+    ...(context.parent && onOpenWorkspace ? [
+      // projected core/agents.worktree-parent menu row
+      {
+        key: "parent",
+        label: t("worktree-actions.open_parent"),
+        icon: "folder" as const,
+        onSelect: () => {
+          if (!isCurrent()) return;
+          const parent = resolveRef.current().parent;
+          if (parent) {
+            close();
+            onOpenWorkspace(parent);
+          }
+        },
       },
-    }] : []),
-    ...(target.host === "herdr" && (!state.dispatched || state.preview?.close_only) ? [{
-      key: "close",
-      label: t(state.dispatched ? "worktree-actions.check_status" : "worktree-actions.close_workspace"),
-      icon: "x" as const,
-      divider: true,
-      danger: true,
-      keepOpen: true,
-      disabled: state.dispatched ? !context.canReconcile : !context.canClose,
-      onSelect: () => changeView("close"),
-    }] : []),
-    ...(["orca", "herdr", "paseo"].includes(target.host) && !(state.dispatched && state.preview?.close_only) ? [{
-      key: "delete",
-      label: t(state.dispatched ? "worktree-actions.check_status" : "worktree-actions.delete"),
-      icon: "trash" as const,
-      divider: true,
-      danger: true,
-      keepOpen: true,
-      disabled: state.dispatched ? !context.canReconcile : !context.canDelete,
-      onSelect: () => changeView("delete"),
-    }] : []),
-    ...(target.host === "herdr" && linkedWorktree === false ? [{ key: "linked-only", label: t("worktree-actions.linked_only"), note: true, onSelect: () => {} }] : []),
-    ...(target.host === "herdr" && linkedWorktree === null ? [{ key: "git-unavailable", label: t("worktree-actions.unavailable"), note: true, onSelect: () => {} }] : []),
-    ...(!context.writable ? [{ key: "availability", label: access === "loading" ? t("worktree-actions.checking_access") : context.reason, note: true, onSelect: () => {} }] : []),
-    ...(context.workspace?.is_main || context.hasChildren ? [{ key: "protected", label: t(context.hasChildren ? "worktree-actions.has_children" : "worktree-actions.protected"), note: true, onSelect: () => {} }] : []),
+    ] : []),
+    ...(target.host === "herdr" && (!state.dispatched || state.preview?.close_only) ? [
+      // projected core/agents.worktree-close menu row
+      {
+        key: "close",
+        label: t(state.dispatched ? "worktree-actions.check_status" : "worktree-actions.close_workspace"),
+        icon: "x" as const,
+        divider: true,
+        danger: true,
+        keepOpen: true,
+        disabled: state.dispatched ? !context.canReconcile : !context.canClose,
+        onSelect: () => changeView("close"),
+      },
+    ] : []),
+    ...(["orca", "herdr", "paseo"].includes(target.host) && !(state.dispatched && state.preview?.close_only) ? [
+      // projected core/agents.worktree-delete menu row
+      {
+        key: "delete",
+        label: t(state.dispatched ? "worktree-actions.check_status" : "worktree-actions.delete"),
+        icon: "trash" as const,
+        divider: true,
+        danger: true,
+        keepOpen: true,
+        disabled: state.dispatched ? !context.canReconcile : !context.canDelete,
+        onSelect: () => changeView("delete"),
+      },
+    ] : []),
+    ...(closeSpaces && context.writable && !state.dispatched && isCloseSpaceWorkspace(target.host) ? [
+      // projected core/agents.worktree-close-space menu row
+      {
+        key: "close-space",
+        label: t("close-space.menu"),
+        icon: "x" as const,
+        danger: true,
+        divider: true,
+        onSelect: () => {
+          if (!isCurrent() || !resolveRef.current().writable) return;
+          openCloseSpace({ machineId: target.machineId, manager: target.manager,
+            name: context.workspace?.title || context.workspace?.branch || t("worktree-actions.worktree"), workspace: { id: target.workspaceId, kind: target.host } }, closeScope);
+        },
+      },
+    ] : []),
+    ...(target.host === "herdr" && linkedWorktree === false ? [
+      // informational status note row
+      { key: "linked-only", label: t("worktree-actions.linked_only"), note: true, onSelect: () => {} },
+    ] : []),
+    ...(target.host === "herdr" && linkedWorktree === null ? [
+      // informational status note row
+      { key: "git-unavailable", label: t("worktree-actions.unavailable"), note: true, onSelect: () => {} },
+    ] : []),
+    ...(!context.writable ? [
+      // informational status note row
+      { key: "availability", label: access === "loading" ? t("worktree-actions.checking_access") : context.reason, note: true, onSelect: () => {} },
+    ] : []),
+    ...(context.workspace?.is_main || context.hasChildren ? [
+      // informational status note row
+      { key: "protected", label: t(context.hasChildren ? "worktree-actions.has_children" : "worktree-actions.protected"), note: true, onSelect: () => {} },
+    ] : []),
   ];
+  const items = applyWorktreeActionsPlacements(rawItems, worktreePlacements);
 
   const viewProps: WorktreeActionsMenuViewProps = {
     view,
@@ -567,6 +628,7 @@ export function ActiveWorktreeActions({
   onOpenWorkspace,
   sessions,
   readOnly = false,
+  closeSpaces = false,
   deps,
 }: ActiveWorktreeActionsProps) {
   const { target, id, anchor } = request;
@@ -938,13 +1000,8 @@ export function ActiveWorktreeActions({
           setAccessState({ gen: runGen, value: next });
           return;
         }
-        // This route is full-device-only on existing hubs. No role is guessed from a token's spelling or saved device id.
-        const result = await api<{ tokens: { id: string; role?: string }[]; current: string }>("/auth/tokens", {
-          signal: controller.signal, headers: { [MANAGER_HEADER]: runTarget.manager },
-        });
+        const full = await hasFullDeviceAccess(runTarget.manager, controller.signal);
         if (!isProbeCurrent()) return;
-        const full = Array.isArray(result.tokens) && typeof result.current === "string"
-          && (result.current === "" || result.tokens.some((token) => token.id === result.current && token.role === "full"));
         setAccessState({ gen: runGen, value: full ? "full" : "readOnly" });
       } catch {
         if (isProbeCurrent()) setAccessState({ gen: runGen, value: "readOnly" });
@@ -1019,6 +1076,7 @@ export function ActiveWorktreeActions({
       onOpenWorkspace={onOpenWorkspace}
       sessions={sessions}
       readOnly={readOnly}
+      closeSpaces={closeSpaces}
       deps={deps}
       depsRef={depsRef}
       catalog={catalog}

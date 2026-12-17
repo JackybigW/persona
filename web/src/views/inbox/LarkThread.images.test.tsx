@@ -20,6 +20,9 @@ vi.mock("../../lib/store", async (original) => {
   };
 });
 
+import { setToken } from "../../lib/api";
+import { resetSignedURLCache } from "../../lib/url-sign";
+import { mockUrlSignResponse } from "../../test/url-sign-fixture";
 import { LarkThread } from "./LarkThread";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -38,11 +41,16 @@ class FakeObserver {
 }
 
 beforeEach(() => {
+  resetSignedURLCache();
   page = { messages: [] };
   vi.stubGlobal("IntersectionObserver", FakeObserver);
   Element.prototype.scrollIntoView = vi.fn();
   localStorage.clear();
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+  setToken("tok-test");
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/auth/url-sign")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(mockUrlSignResponse(init)), headers: new Headers() };
+    }
     const body = url.includes("/conversations/f1/messages?") ? page : { error: "not found" };
     const status = url.includes("/conversations/f1/messages?") ? 200 : 404;
     return { ok: status < 400, status, text: async () => JSON.stringify(body), headers: new Headers() };
@@ -55,6 +63,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetSignedURLCache();
   vi.unstubAllGlobals();
 });
 
@@ -150,5 +159,43 @@ describe("chat pictures load eagerly with a reserved box", () => {
     expect(thumb.className).toContain("size-5");
     // the reply strip still names the quoted sender
     expect(row.textContent).toContain("Example B");
+  });
+
+  it("blocks mailto:, cross-origin blob:, and traversal URLs in images/quotes and rejects malformed mailto: links", async () => {
+    const sameOriginBlob = `blob:${location.origin}/local-preview`;
+    page = {
+      messages: [
+        {
+          id: "om_sec",
+          position: "3",
+          sender_name: "Example A",
+          sender_id: "u1",
+          reply_to: {
+            id: "om_q",
+            sender_name: "Example B",
+            text: "[Image]",
+            parts: [{ kind: "image", url: "mailto:team@example.com" }],
+          },
+          parts: [
+            { kind: "image", url: "mailto:team@example.com" },
+            { kind: "image", url: "blob:https://evil.example/x" },
+            { kind: "image", url: "/api/v1/lark/media/../../admin" },
+            { kind: "image", url: sameOriginBlob },
+            { kind: "link", text: "bad-slash", url: "mailto://evil.example" },
+            { kind: "link", text: "bad-backslash", url: "mailto:\\evil.example" },
+            { kind: "link", text: "good-mail", url: "mailto:team@example.com" },
+          ],
+        },
+      ],
+    };
+    await open();
+
+    const row = host.querySelector('[data-mid="om_sec"]')!;
+    const imgs = [...row.querySelectorAll("img")];
+    expect(imgs.map((img) => img.getAttribute("src"))).toEqual([sameOriginBlob]);
+    const anchors = [...row.querySelectorAll("a")];
+    expect(anchors.map((a) => a.getAttribute("href"))).toEqual(["mailto:team@example.com"]);
+    expect(row.textContent).toContain("bad-slash");
+    expect(row.textContent).toContain("bad-backslash");
   });
 });

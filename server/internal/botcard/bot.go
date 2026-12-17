@@ -14,7 +14,7 @@ import (
 // Domains of the two clouds; a hub.json domain may also be a full URL (a private deployment).
 const (
 	DomainFeishu = "https://open.feishu.cn"
-	DomainLark   = "https://open" + ".larksuite.com" // two parts: the joined host trips the source name scan
+	DomainLark   = "https://open.larksuite.com"
 )
 
 // ResolveDomain turns the configured domain ("", "feishu", "lark" or a URL) into a base URL.
@@ -26,6 +26,19 @@ func ResolveDomain(d string) string {
 		return DomainLark
 	}
 	return strings.TrimRight(strings.TrimSpace(d), "/")
+}
+
+type officialConnectionKey struct{}
+
+// WithOfficialConnection marks callbacks from a TLS WebSocket obtained from an official bot endpoint.
+// Only the WebSocket client sets it after verifying both connections.
+func WithOfficialConnection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, officialConnectionKey{}, true)
+}
+
+// FromOfficialConnection reports whether the WebSocket client verified the callback transport.
+func FromOfficialConnection(ctx context.Context) bool {
+	return ctx.Value(officialConnectionKey{}) == true
 }
 
 // BotInfo is the app's bot: its name and open id (GET /open-apis/bot/v3/info). Asking for it also checks the app's
@@ -111,7 +124,7 @@ func AppConsoleURL(domain, appID string) string {
 // The accounts sites of the two clouds (device-code registration).
 const (
 	AccountsFeishu = "https://accounts.feishu.cn"
-	AccountsLark   = "https://accounts" + ".larksuite.com" // two parts: the joined host trips the source name scan
+	AccountsLark   = "https://accounts.larksuite.com"
 )
 
 // Registration polling's answers (RegisterTicket.Status).
@@ -149,6 +162,17 @@ type RegisterTicket struct {
 	OpenID    string
 	Brand     string
 	ErrorText string
+}
+
+// TokenSource is where an app's tokens come from when the owner chose an extension to supply them instead of the
+// app secret (docs/extensions/lark-token-providers.md). The bot's client asks it for every tenant token it would
+// otherwise exchange the secret for, and for every long connection's address; it keeps what comes back for as long as
+// it lasts, as with the secret. A failure is final for that call: nothing falls back to a secret.
+type TokenSource interface {
+	// TenantToken is a new tenant access token and how long it lasts.
+	TenantToken(ctx context.Context) (token string, lifetime time.Duration, err error)
+	// Endpoint is the long connection's address and the ping interval the platform asked for (0: its default).
+	Endpoint(ctx context.Context) (url string, ping time.Duration, err error)
 }
 
 // Handler takes one event's payload (the JSON Feishu would POST to a webhook) and returns what to answer: nil for an

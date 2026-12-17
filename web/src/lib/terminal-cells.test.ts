@@ -44,9 +44,25 @@ describe("ANSI rows", () => {
     expect(applySGR({}, "38;5;208")).toEqual({ fg: 208 });
     expect(applySGR({}, "48;2;255;0;16")).toEqual({ bg: "#ff0010" });
     expect(applySGR({}, "38:2::1:2:3")).toEqual({ fg: "#010203" });
+    expect(applySGR({}, "38:2:0:255:128:64")).toEqual({ fg: "#ff8040" });
+    expect(applySGR({}, "48:2:16:32:48")).toEqual({ bg: "#102030" });
+    expect(applySGR({}, "38:5:196;48:5:21")).toEqual({ fg: 196, bg: 21 });
     expect(applySGR({}, "92;104")).toEqual({ fg: 10, bg: 12 });
     expect(applySGR({ fg: 1, bold: true, underline: true }, "22;24;39")).toEqual({});
     expect(applySGR({ fg: 1 }, "")).toEqual({});
+  });
+
+  it("handles colon underline modes and underline colors without leaking subparameters", () => {
+    expect(applySGR({ fg: 2, bold: true }, "4:3")).toEqual({ fg: 2, bold: true, underline: true });
+    expect(applySGR({ fg: 2, bold: true }, "4:2")).toEqual({ fg: 2, bold: true, underline: true });
+    expect(applySGR({ fg: 2, bold: true, underline: true }, "4:0")).toEqual({ fg: 2, bold: true });
+    expect(applySGR({ fg: 2, bold: true }, "58;5;0;4:3;58:2::0:31:42")).toEqual({ fg: 2, bold: true, underline: true });
+    expect(applySGR({ fg: 2 }, "58;2;0;31;42;59")).toEqual({ fg: 2 });
+    const [row] = parseAnsiRows("\x1b[1;32;4:3;58:5:196mwarn\x1b[4:0;59m ok");
+    expect(row.runs).toEqual([
+      { text: "warn", cells: 4, style: { bold: true, fg: 2, underline: true } },
+      { text: " ok", cells: 3, style: { bold: true, fg: 2 } },
+    ]);
   });
 
   it("drops other escapes and expands tabs", () => {
@@ -138,10 +154,16 @@ describe("colors", () => {
     expect(colorCss("#123456")).toBe("#123456");
   });
 
-  it("swaps colors when inverted and brightens bold ones", () => {
+  it("swaps colors when inverted, brightens bold ones, and keeps black/dim foregrounds readable", () => {
     expect(runCss({ inverse: true })).toEqual({ color: "var(--tbg)", background: "var(--tfg)" });
     expect(runCss({ fg: 1, bold: true })).toEqual({ color: "var(--tc9)", fontWeight: "700" });
-    expect(runCss({ dim: true, underline: true, strike: true })).toEqual({ opacity: "0.55", textDecoration: "underline line-through" });
+    expect(runCss({ fg: 0 })).toEqual({ color: "var(--tc8)" });
+    expect(runCss({ fg: 0, bg: 7 })).toEqual({ color: "var(--tc0)", background: "var(--tc7)" });
+    expect(runCss({ fg: 4 })).toEqual({ color: "var(--tc12)" });
+    expect(runCss({ fg: 4, dim: true })).toEqual({ color: "color-mix(in srgb, var(--tc12) 72%, var(--tc8))" });
+    expect(runCss({ dim: true, underline: true, strike: true })).toEqual({ color: "var(--tc8)", textDecoration: "underline line-through" });
+    expect(runCss({ fg: 1, dim: true })).toEqual({ color: "color-mix(in srgb, var(--tc1) 72%, var(--tc8))" });
+    expect(runCss({ fg: 7, bg: 0, dim: true })).toEqual({ color: "var(--tc7)", background: "var(--tc0)", opacity: "0.78" });
   });
 
   it("keys rows by their text and styles", () => {

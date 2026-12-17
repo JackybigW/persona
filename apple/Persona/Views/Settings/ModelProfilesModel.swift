@@ -7,17 +7,37 @@ nonisolated enum ModelProfileRules {
     static let launcherModelFields = [
         "model", "small_model", "subagent_model", "opus_model", "sonnet_model", "haiku_model", "fable_model", "effort",
     ]
-    static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
+    static let effortLevels = SessionModes.startEffortLevels.map(\.id)
+    static let codexEffortLevels = SessionModes.codexEffortLevels.map(\.id)
     static let tierSpeeds = ["", "fast", "ultrafast"]
     static let validSpeeds: Set<String> = ["", "standard", "fast", "ultrafast"]
     static let permissionModes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
     static let validPermissionModes: Set<String> = Set(permissionModes)
 
     static let maxTiers = 12
+    static let maxProfiles = 20
+    static let maxProfileID = 32
     static let maxName = 40
     static let maxDescription = 300
     static let maxTierDescription = 100
     static let maxValueBytes = 200
+    static let reservedProfileIDs: Set<String> = ["rollback"]
+    static let autoAvoidProfileIDs: Set<String> = ["rollback", "deactivate"]
+
+    /// Matches `^[a-z0-9][a-z0-9_-]{0,31}$` and excludes reserved route IDs (`rollback`).
+    static func isValidProfileID(_ id: String) -> Bool {
+        guard !reservedProfileIDs.contains(id) else { return false }
+        let bytes = Array(id.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxProfileID else { return false }
+        let first = bytes[0]
+        guard (first >= UInt8(ascii: "a") && first <= UInt8(ascii: "z"))
+            || (first >= UInt8(ascii: "0") && first <= UInt8(ascii: "9")) else { return false }
+        return bytes.dropFirst().allSatisfy { b in
+            (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+                || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
+        }
+    }
 
     /// Matches `^[a-z][a-z0-9_-]{0,23}$` without runtime regex compilation.
     static func isValidTierName(_ name: String) -> Bool {
@@ -83,6 +103,7 @@ nonisolated struct ModelProfilePurposeDraft: Equatable, Sendable {
     var model = ""
     var effort = ""
     var permissionMode = ""
+    var orchestrator: OrchestratorConfig? = nil
 }
 
 nonisolated struct ModelProfileTierDraft: Identifiable, Equatable, Sendable {
@@ -96,6 +117,11 @@ nonisolated struct ModelProfileTierDraft: Identifiable, Equatable, Sendable {
     var permissionMode = ""
     var speed = ""
     var description = ""
+    var orchestrator: OrchestratorConfig? = nil
+    /// Role policy carried through an edit of the saved profile, canonical on save.
+    var candidatePolicy: ModelRolePolicy.FallbackPolicy = .pace
+    var delegationMode: ModelRolePolicy.DelegationMode = .prefer
+    var readonly = false
 }
 
 nonisolated struct ModelProfileDraft: Equatable, Sendable {
@@ -170,7 +196,8 @@ nonisolated enum ModelProfilesLogic {
                     provider: binding.provider ?? "",
                     model: binding.model ?? "",
                     effort: binding.effort ?? "",
-                    permissionMode: binding.permissionMode ?? ""
+                    permissionMode: binding.permissionMode ?? "",
+                    orchestrator: binding.orchestrator?.normalized()
                 )
             } else {
                 purposes[id] = ModelProfilePurposeDraft(included: false)
@@ -188,7 +215,11 @@ nonisolated enum ModelProfilesLogic {
                 effort: tier.effort ?? "",
                 permissionMode: tier.permissionMode ?? "",
                 speed: tier.speed == "standard" ? "" : (tier.speed ?? ""),
-                description: tier.description ?? ""
+                description: tier.description ?? "",
+                orchestrator: tier.orchestrator?.normalized(),
+                candidatePolicy: ModelRolePolicy.fallbackPolicy(tier.candidatePolicy),
+                delegationMode: ModelRolePolicy.delegationMode(tier.delegationMode),
+                readonly: tier.readonly
             )
         }
         return ModelProfileDraft(
@@ -201,8 +232,43 @@ nonisolated enum ModelProfilesLogic {
         )
     }
 
-    static func draftProblems(_ draft: ModelProfileDraft) -> [String] {
+    static func effortProviderID(_ selected: String, purpose: ModelPurpose?, resolved: ResolvedBinding?) -> String? {
+        trim(selected) ?? trim(purpose?.effective.provider) ?? trim(resolved?.provider)
+    }
+
+    static func effortAgent(providerID: String?, provider: ModelProvider?, purposeKind: String? = nil,
+                            catalog: LauncherModels? = nil) -> String? {
+        guard let providerID else { return nil }
+        guard providerID.hasPrefix("launcher."), provider == nil || provider?.kind == "launcher",
+              purposeKind != "api" || provider?.api != "messages" else { return "api" }
+        if let agent = trim(provider?.agent) ?? trim(catalog?.agent) { return agent }
+        let launcher = String(providerID.dropFirst("launcher.".count))
+        switch launcher {
+        case "codex", "claude", "traex", "agy", "omp", "pi", "cursor": return launcher
+        default: return nil
+        }
+    }
+
+    static func defaultEffortLevels(agent: String?, purposeKind: String? = nil) -> [String] {
+        agent == "codex" || (agent == "traex" && purposeKind == "launcher")
+            ? ModelProfileRules.codexEffortLevels : ModelProfileRules.effortLevels
+    }
+
+    private static func validDraftEffort(_ effort: String, agent: String?, purposeKind: String? = nil) -> Bool {
+        // An unresolved custom launcher may be Codex. Preserve its existing draft value for the hub to validate.
+        let levels = agent == nil ? ModelProfileRules.codexEffortLevels : defaultEffortLevels(agent: agent, purposeKind: purposeKind)
+        return levels.contains(effort) || (purposeKind == "api" && (effort == "off" || effort == "none"))
+    }
+
+    static func draftProblems(_ draft: ModelProfileDraft, providers: [ModelProvider] = [],
+                              purposes: [ModelPurpose] = [], resolvedPurposes: [String: ResolvedBinding] = [:]) -> [String] {
         var problems: [String] = []
+        let isAgyProvider: (String) -> Bool = { providerID in
+            if let provider = providers.first(where: { $0.id == providerID }) {
+                return provider.kind == "launcher" && (provider.agent == "agy" || provider.id == "launcher.agy")
+            }
+            return providerID.hasPrefix("launcher.agy")
+        }
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty || name.unicodeScalars.count > ModelProfileRules.maxName
             || name.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) {
@@ -221,8 +287,24 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             let effort = entry.effort.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !effort.isEmpty && !ModelProfileRules.effortLevels.contains(effort) {
-                problems.append(String(localized: "\(id) thinking effort “\(effort)” is not supported."))
+            let modelID = entry.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerID = entry.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !effort.isEmpty {
+                let purpose = purposes.first { $0.id == id }
+                let activeProviderID = effortProviderID(providerID, purpose: purpose, resolved: resolvedPurposes[id])
+                let provider = providers.first { $0.id == activeProviderID }
+                let agent = effortAgent(providerID: activeProviderID, provider: provider, purposeKind: purpose?.kind)
+                if OrchestratorModelLogic.isOrchestratorModelID(modelID)
+                    || !validDraftEffort(effort, agent: agent, purposeKind: purpose?.kind) {
+                    problems.append(String(localized: "\(id) thinking effort “\(effort)” is not supported."))
+                }
+            }
+            if let orch = entry.orchestrator?.normalized() {
+                if (!providerID.isEmpty && !isAgyProvider(providerID))
+                    || (!modelID.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(modelID)) {
+                    problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
+                }
+                problems.append(contentsOf: OrchestratorModelLogic.validationProblems(for: orch, selectedModel: modelID, models: []))
             }
             let mode = entry.permissionMode.trimmingCharacters(in: .whitespacesAndNewlines)
             if !mode.isEmpty && (!ModelProfileRules.isValidValue(mode) || !ModelProfileRules.validPermissionModes.contains(mode)) {
@@ -255,12 +337,27 @@ nonisolated enum ModelProfilesLogic {
                 }
             }
             let effort = tier.effort.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !effort.isEmpty && !ModelProfileRules.effortLevels.contains(effort) {
-                problems.append(String(localized: "\(label) thinking effort “\(effort)” is not supported."))
+            if !effort.isEmpty {
+                let providerID = "launcher.\(launcher)"
+                let provider = providers.first { $0.id == providerID }
+                let agent = effortAgent(providerID: providerID, provider: provider)
+                if OrchestratorModelLogic.isOrchestratorModelID(model) || !validDraftEffort(effort, agent: agent) {
+                    problems.append(String(localized: "\(label) thinking effort “\(effort)” is not supported."))
+                }
+            }
+            if let orch = tier.orchestrator?.normalized() {
+                if (!launcher.isEmpty && !isAgyProvider("launcher.\(launcher)"))
+                    || (!model.isEmpty && !OrchestratorModelLogic.isOrchestratorModelID(model)) {
+                    problems.append(String(localized: "Planner and Executor roles require an Orchestrator model."))
+                }
+                problems.append(contentsOf: OrchestratorModelLogic.validationProblems(for: orch, selectedModel: model, models: []))
             }
             let mode = tier.permissionMode.trimmingCharacters(in: .whitespacesAndNewlines)
             if !mode.isEmpty && (!ModelProfileRules.isValidValue(mode) || !ModelProfileRules.validPermissionModes.contains(mode)) {
                 problems.append(String(localized: "\(label) permission mode is invalid."))
+            }
+            if tier.readonly, !ModelRolePolicy.isReadonlyPermission(mode) {
+                problems.append(String(localized: "Preset “\(label)” is read-only, so its permission must be Plan or read-only."))
             }
             let speed = tier.speed.trimmingCharacters(in: .whitespacesAndNewlines)
             if !ModelProfileRules.validSpeeds.contains(speed) {
@@ -279,12 +376,15 @@ nonisolated enum ModelProfilesLogic {
         var purposes: [String: ModelBinding] = [:]
         for id in draft.purposeOrder {
             guard let entry = draft.purposes[id], entry.included else { continue }
+            let modelID = trim(entry.model)
+            let isOrch = OrchestratorModelLogic.isOrchestratorModelID(modelID)
             purposes[id] = ModelBinding(
                 provider: trim(entry.provider),
-                model: trim(entry.model),
-                effort: trim(entry.effort),
+                model: modelID,
+                effort: isOrch ? nil : trim(entry.effort),
                 runtime: nil,
-                permissionMode: trim(entry.permissionMode)
+                permissionMode: trim(entry.permissionMode),
+                orchestrator: isOrch || modelID == nil ? entry.orchestrator?.normalized() : nil
             )
         }
         let launchers = draft.launchers.filter { !$0.value.isEmpty }
@@ -292,14 +392,20 @@ nonisolated enum ModelProfilesLogic {
         for entry in draft.tiers {
             guard let tierName = trim(entry.name) else { continue }
             let speed = trim(entry.speed)
+            let tierModelID = trim(entry.model)
+            let tierIsOrch = OrchestratorModelLogic.isOrchestratorModelID(tierModelID)
             tiers[tierName] = ModelProfileTier(
                 launcher: entry.launcher.trimmingCharacters(in: .whitespacesAndNewlines),
-                model: trim(entry.model),
-                effort: trim(entry.effort),
+                model: tierModelID,
+                effort: tierIsOrch ? nil : trim(entry.effort),
                 // Omit default/standard speed so older hubs using strict JSON decoding accept saves cleanly.
                 speed: speed == "standard" ? nil : speed,
                 permissionMode: trim(entry.permissionMode),
-                description: trim(entry.description)
+                description: trim(entry.description),
+                orchestrator: tierIsOrch || tierModelID == nil ? entry.orchestrator?.normalized() : nil,
+                candidatePolicy: entry.candidatePolicy == .ordered ? ModelRolePolicy.FallbackPolicy.ordered.rawValue : nil,
+                delegationMode: entry.delegationMode == .always ? ModelRolePolicy.DelegationMode.always.rawValue : nil,
+                readonly: entry.readonly
             )
         }
         return ModelProfileSaveInput(
@@ -369,23 +475,47 @@ nonisolated enum ModelProfilesLogic {
         providers.first(where: { $0.id == "launcher.\(launcher)" })?.name ?? launcher
     }
 
-    static func purposeSummary(_ binding: ModelBinding, providers: [ModelProvider]) -> String {
-        let providerLabel = trim(binding.provider).map { providerDisplayName($0, providers: providers) }
-            ?? String(localized: "Follow default [Model Profiles]")
+    static func purposeSummary(_ binding: ModelBinding, providers: [ModelProvider], resolved: ResolvedBinding? = nil) -> String {
+        let resolvedProvider = trim(resolved?.providerName) ?? trim(resolved?.provider).map { providerDisplayName($0, providers: providers) }
+        let rawModel = trim(binding.model) ?? trim(resolved?.model)
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(rawModel)
+        let resolvedModel = ModelConfigurationModel.resolvedModelDisplay(resolved)
+        let resolvedEffort = isOrch ? nil : resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) }
+        let resolvedOrch = isOrch ? trim(OrchestratorModelLogic.formatSummary(binding.orchestrator ?? resolved?.orchestrator)) : nil
+        let resolvedDetail = [resolvedProvider, resolvedModel, resolvedEffort, resolvedOrch].compactMap { $0 }.joined(separator: " · ")
+        let providerLabel: String
+        if let pid = trim(binding.provider) {
+            providerLabel = [
+                providerDisplayName(pid, providers: providers),
+                trim(binding.model) ?? resolvedModel,
+                isOrch ? nil : (trim(binding.effort).map(effortLabel) ?? resolvedEffort),
+                resolvedOrch,
+                trim(binding.permissionMode).map(permissionModeLabel),
+            ].compactMap { $0 }.joined(separator: " · ")
+            return providerLabel
+        }
+        let followLabel = resolvedDetail.isEmpty
+            ? String(localized: "Follow default [Model Profiles]")
+            : String(localized: "Follow default (\(resolvedDetail))")
         return [
-            providerLabel,
+            followLabel,
             trim(binding.model),
-            trim(binding.effort).map(effortLabel),
+            isOrch ? nil : trim(binding.effort).map(effortLabel),
+            isOrch ? trim(OrchestratorModelLogic.formatSummary(binding.orchestrator)) : nil,
             trim(binding.permissionMode).map(permissionModeLabel),
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
-    static func tierRunsSummary(_ tier: ModelProfileTier, providers: [ModelProvider]) -> String {
+    static func tierRunsSummary(_ tier: ModelProfileTier, providers: [ModelProvider], resolved: ResolvedBinding? = nil) -> String {
         let speedLabel = trim(tier.speed).flatMap { ($0 == "fast" || $0 == "ultrafast") ? tierSpeedLabel($0) : nil }
+        let rawModel = trim(tier.model) ?? trim(resolved?.model)
+        let isOrch = OrchestratorModelLogic.isOrchestratorModelID(rawModel)
+        let orchSummary = isOrch ? trim(OrchestratorModelLogic.formatSummary(tier.orchestrator ?? resolved?.orchestrator)) : nil
         return [
             trim(tier.launcher).map { launcherDisplayName($0, providers: providers) },
-            trim(tier.model),
-            trim(tier.effort).map(effortLabel),
+            trim(tier.model) ?? ModelConfigurationModel.resolvedModelDisplay(resolved),
+            isOrch ? nil : (trim(tier.effort).map(effortLabel) ?? resolved?.effort.flatMap { ModelConfigurationModel.resolvedEffortDisplay($0) }),
+            orchSummary,
             trim(tier.permissionMode).map(permissionModeLabel),
             speedLabel,
         ].compactMap { $0 }.joined(separator: " · ")
@@ -433,17 +563,95 @@ nonisolated enum ModelProfilesLogic {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
         return trimmed
     }
+
+    static func suggestProfileID(from name: String, existingIDs: [String]) -> String {
+        let taken = Set(existingIDs).union(ModelProfileRules.autoAvoidProfileIDs)
+        var cleaned = ""
+        var prevHyphen = false
+        for scalar in name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().unicodeScalars {
+            let v = scalar.value
+            let isAlnum = (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39)
+            let isUnderscore = v == 0x5F
+            if isAlnum || isUnderscore {
+                cleaned.unicodeScalars.append(scalar)
+                prevHyphen = false
+            } else if !prevHyphen && !cleaned.isEmpty {
+                cleaned.append("-")
+                prevHyphen = true
+            }
+        }
+        while cleaned.last == "-" || cleaned.last == "_" {
+            cleaned.removeLast()
+        }
+        let base = String(cleaned.prefix(ModelProfileRules.maxProfileID))
+        if !base.isEmpty, ModelProfileRules.isValidProfileID(base), !taken.contains(base) {
+            return base
+        }
+        let stem = base.isEmpty ? "profile" : base
+        let start = base.isEmpty ? 1 : 2
+        for index in start..<1000 {
+            let suffix = "-\(index)"
+            let prefixLen = max(1, ModelProfileRules.maxProfileID - suffix.count)
+            let candidate = "\(String(stem.prefix(prefixLen)))\(suffix)"
+            if ModelProfileRules.isValidProfileID(candidate), !taken.contains(candidate) {
+                return candidate
+            }
+        }
+        return "profile-new"
+    }
+
+    struct NewProfileValidation: Equatable, Sendable {
+        var ok: Bool
+        var id = ""
+        var name = ""
+        var description = ""
+        var nameError: String? = nil
+        var idError: String? = nil
+        var descriptionError: String? = nil
+    }
+
+    static func validateNewProfile(name rawName: String, id rawID: String, description rawDescription: String,
+                                   existingIDs: [String]) -> NewProfileValidation {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = rawDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var nameError: String?
+        var idError: String?
+        var descriptionError: String?
+
+        if name.isEmpty || name.unicodeScalars.count > ModelProfileRules.maxName
+            || name.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) {
+            nameError = String(localized: "Scheme name is required and must be at most \(ModelProfileRules.maxName) characters.")
+        }
+        if !ModelProfileRules.isValidProfileID(id) {
+            idError = String(localized: "ID must start with a lowercase letter or digit and use only a-z, 0-9, _ or - (max 32 chars).")
+        } else if existingIDs.contains(id) {
+            idError = String(localized: "A scheme with ID “\(id)” already exists.")
+        }
+        if description.unicodeScalars.count > ModelProfileRules.maxDescription || description.contains("\0") {
+            descriptionError = String(localized: "Description must be at most \(ModelProfileRules.maxDescription) characters.")
+        }
+
+        let ok = nameError == nil && idError == nil && descriptionError == nil
+        return NewProfileValidation(ok: ok, id: id, name: name, description: description,
+                                    nameError: nameError, idError: idError, descriptionError: descriptionError)
+    }
 }
 
-/// Manages `GET/PUT /api/v1/model-profiles`, apply, rollback, live capture (`capture: true`), and
-/// capture-active-before-apply flows for Settings › Models.
+/// Manages `GET/PUT/DELETE /api/v1/model-profiles`, apply, deactivate, rollback, live capture (`capture: true`), and
+/// capture-active-before-apply / save-and-apply flows for Settings › Models.
 @Observable final class ModelProfilesModel {
     enum BusyAction: Equatable, Sendable {
-        case apply, rollback, save, capture, captureAndApply
+        case apply, rollback, save, saveAndApply, capture, captureAndApply, create, deactivate, delete
     }
 
     enum CaptureAndApplyResult: Equatable, Sendable {
         case applied, captureFailed, applyFailedAfterCapture
+    }
+
+    enum SaveAndApplyResult: Equatable, Sendable {
+        case applied, saveFailed, applyFailedAfterSave
     }
 
     struct Deps {
@@ -676,6 +884,154 @@ nonisolated enum ModelProfilesLogic {
             actionError = String(localized: "Saved current configuration into \(active.displayName), but applying failed: \(reason)")
             await deps.updated()
             return .applyFailedAfterCapture
+        }
+    }
+
+    /// Saves `input` into `id` and immediately applies it so edits to the active scheme take effect in one action.
+    func saveAndApply(id: String, input: ModelProfileSaveInput) async -> SaveAndApplyResult {
+        guard !busy else { return .saveFailed }
+        busyAction = .saveAndApply
+        actionError = nil
+        conflict = false
+        defer { busyAction = nil }
+        let api: APIClient
+        do {
+            api = try resolveAPI()
+        } catch {
+            actionError = Self.errorMessage(error)
+            return .saveFailed
+        }
+        do {
+            switch try await api.saveModelProfile(id, input: input) {
+            case .conflict:
+                conflict = true
+                actionError = String(localized: "Profiles were changed elsewhere. Your edits are kept; reload to review the latest version before saving.")
+                return .saveFailed
+            case .saved(let saved):
+                catalog = saved
+                unsupported = false
+                error = nil
+                actionError = nil
+                conflict = false
+                syncKey += 1
+            }
+        } catch {
+            actionError = Self.errorMessage(error)
+            return .saveFailed
+        }
+        do {
+            let applied = try await api.applyModelProfile(id)
+            catalog = applied
+            unsupported = false
+            error = nil
+            actionError = nil
+            conflict = false
+            await deps.updated()
+            return .applied
+        } catch {
+            let reason = Self.errorMessage(error)
+            actionError = String(localized: "Saved changes, but applying failed: \(reason)")
+            await deps.updated()
+            return .applyFailedAfterSave
+        }
+    }
+
+    /// Creates a new scheme by capturing current live settings under `id`.
+    func create(id: String, name: String, description: String) async -> Bool {
+        guard !busy else { return false }
+        busyAction = .create
+        actionError = nil
+        conflict = false
+        defer { busyAction = nil }
+        let rev = catalog?.revision ?? 0
+        let input = ModelProfileSaveInput.capture(
+            revision: rev,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            description: description.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        do {
+            let api = try resolveAPI()
+            switch try await api.saveModelProfile(id, input: input) {
+            case .saved(let updated):
+                catalog = updated
+                unsupported = false
+                error = nil
+                actionError = nil
+                conflict = false
+                syncKey += 1
+                await deps.updated()
+                return true
+            case .conflict:
+                conflict = true
+                actionError = String(localized: "Profiles were changed elsewhere. Your edits are kept; reload to review the latest version before saving.")
+                return false
+            }
+        } catch {
+            actionError = Self.errorMessage(error)
+            return false
+        }
+    }
+
+    /// Turns off the active scheme without altering live model settings.
+    func deactivate() async -> Bool {
+        guard !busy else { return false }
+        busyAction = .deactivate
+        actionError = nil
+        conflict = false
+        defer { busyAction = nil }
+        do {
+            let api = try resolveAPI()
+            let updated = try await api.deactivateModelProfile()
+            catalog = updated
+            unsupported = false
+            error = nil
+            actionError = nil
+            conflict = false
+            syncKey += 1
+            await deps.updated()
+            return true
+        } catch {
+            if let apiErr = error as? APIError, apiErr.status == 404 || apiErr.status == 405 {
+                actionError = String(localized: "This hub does not support turning off the active scheme yet. Update the hub and try again.")
+            } else {
+                actionError = Self.errorMessage(error)
+            }
+            return false
+        }
+    }
+
+    /// Deletes a saved scheme permanently without altering live model settings.
+    func delete(id: String, revision: Int64? = nil) async -> Bool {
+        guard !busy else { return false }
+        busyAction = .delete
+        actionError = nil
+        conflict = false
+        defer { busyAction = nil }
+        let rev = revision ?? catalog?.revision
+        do {
+            let api = try resolveAPI()
+            switch try await api.deleteModelProfile(id, revision: rev) {
+            case .saved(let updated):
+                catalog = updated
+                unsupported = false
+                error = nil
+                actionError = nil
+                conflict = false
+                syncKey += 1
+                await deps.updated()
+                return true
+            case .conflict:
+                conflict = true
+                actionError = String(localized: "Schemes were changed elsewhere. Reloaded the latest list — review and try deleting again.")
+                return false
+            }
+        } catch {
+            if let apiErr = error as? APIError, apiErr.status == 404 || apiErr.status == 405 {
+                actionError = String(localized: "This hub does not support deleting this scheme yet. Update the hub and try again.")
+            } else {
+                actionError = Self.errorMessage(error)
+            }
+            return false
         }
     }
 

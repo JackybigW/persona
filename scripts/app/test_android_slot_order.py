@@ -62,6 +62,112 @@ class SlotOrderTest(unittest.TestCase):
         '''
         self.assertEqual([('JPublic', 'waiting', 'avatar')], violations(source))
 
+    def test_generic_bounds_and_nullable_or_generic_receivers(self):
+        source = '''
+            @Composable
+            fun <T : Comparable<T>> JPicker(
+                items: List<T>,
+                itemContent: @Composable (T) -> Unit,
+                enabled: Boolean = true,
+            ) { }
+
+            @Composable
+            fun RowScope?.JNullableItem(slot: @Composable () -> Unit, trailing: Int = 0) { }
+
+            @Composable
+            fun Map<String, List<Int>>.JGenericItem(slot: @Composable () -> Unit, flag: Boolean = false) { }
+        '''
+        self.assertEqual([
+            ('JPicker', 'enabled', 'itemContent'),
+            ('JNullableItem', 'trailing', 'slot'),
+            ('JGenericItem', 'flag', 'slot'),
+        ], violations(source))
+
+    def test_multiline_annotations_and_qualified_composable(self):
+        source = '''
+            @Composable
+            @OptIn(
+                ExperimentalFoundationApi::class,
+            )
+            @Deprecated("old", ReplaceWith("JNew()"))
+            internal fun JMultiLine(slot: @Composable () -> Unit, flag: Boolean = false) { }
+
+            @androidx.compose.runtime.Composable
+            fun JQualified(
+                slot: @androidx.compose.runtime.Composable () -> Unit,
+                flag: Boolean = false,
+            ) { }
+
+            @Composable
+            fun JQualifiedSlot(
+                slot: (@androidx.compose.runtime.Composable RowScope.() -> Unit)? = null,
+                flag: Boolean = false,
+            ) { }
+
+            @Composable
+            @OptIn(
+                ExperimentalFoundationApi::class,
+            )
+            private fun JPrivateMultiLine(slot: @Composable () -> Unit, flag: Boolean = false) { }
+        '''
+        self.assertEqual([
+            ('JMultiLine', 'flag', 'slot'),
+            ('JQualified', 'flag', 'slot'),
+            ('JQualifiedSlot', 'flag', 'slot'),
+        ], violations(source))
+
+    def test_comparison_operators_in_defaults_and_annotations_do_not_corrupt_parameters(self):
+        source = '''
+            @Composable
+            fun JLambdaGt(
+                values: Map<String, List<Int>> = mapOf<String, List<Int>>(),
+                pick: (String, Int) -> Boolean = { _, n -> n > 0 },
+                slot: @Composable () -> Unit,
+                trailing: Int = 0,
+            ) { }
+
+            @Composable
+            fun JDefaultGt(
+                enabled: Boolean = count > 0,
+                slot: @Composable () -> Unit,
+                trailing: Int = 0,
+            ) { }
+
+            @Composable
+            fun JDefaultLtBefore(
+                enabled: Boolean = count < 10,
+                slot: @Composable () -> Unit,
+                trailing: Int = 0,
+            ) { }
+
+            @Composable
+            fun JDefaultLtAroundSlot(
+                enabled: Boolean = count < 10,
+                slot: @Composable () -> Unit,
+                other: Boolean = limit >= 0,
+            ) { }
+
+            @Composable
+            fun JDefaultLtAfter(
+                slot: @Composable () -> Unit,
+                enabled: Boolean = count < 10,
+            ) { }
+
+            @Composable
+            fun JAnnotatedComparison(
+                @Check(limit > 0) slot: (@Check(min < 10) @Composable () -> Unit)? = null,
+                trailing: Int = 0,
+            ) { }
+        '''
+        self.assertEqual([
+            ('JLambdaGt', 'trailing', 'slot'),
+            ('JDefaultGt', 'trailing', 'slot'),
+            ('JDefaultLtBefore', 'trailing', 'slot'),
+            ('JDefaultLtAroundSlot', 'other', 'slot'),
+            ('JDefaultLtAfter', 'enabled', 'slot'),
+            ('JAnnotatedComparison', 'trailing', 'slot'),
+        ], violations(source))
+
     def test_the_baseline_may_only_shrink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -2,6 +2,7 @@ package node
 
 import (
 	"crypto/sha256"
+	"maps"
 	"os"
 	"sync"
 
@@ -20,6 +21,94 @@ import (
 type bgCarry struct {
 	mu    sync.Mutex
 	scans map[string]*bgScan
+}
+
+// finishedCarry preserves a resident node's in-memory finished-terminal grace clocks and ownership fallbacks across
+// hub reconnects (attach.go) so a transient reconnect never resets a 30-minute idle reclaim timer to zero. A full
+// node process restart still starts fresh in memory.
+type finishedCarry struct {
+	mu            sync.Mutex
+	finishedSince map[string]finishedClock
+	agentTerms    map[string]string
+	agentRoots    map[string]bool
+	herdrTabMarks map[string]herdrTabMark
+}
+
+// adoptFinishedTerminals restores the finished-terminal grace clocks and ownership records handed over by the previous
+// connection's Node. Called before Serve while nothing else runs on n.
+func (n *Node) adoptFinishedTerminals(c *finishedCarry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	since := c.finishedSince
+	terms := c.agentTerms
+	roots := c.agentRoots
+	marks := c.herdrTabMarks
+	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks = nil, nil, nil, nil
+	c.mu.Unlock()
+	if len(since) == 0 && len(terms) == 0 && len(roots) == 0 && len(marks) == 0 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(since) > 0 {
+		if n.finishedSince == nil {
+			n.finishedSince = map[string]finishedClock{}
+		}
+		for pane, clk := range since {
+			if _, exists := n.finishedSince[pane]; !exists {
+				n.finishedSince[pane] = clk
+			}
+		}
+	}
+	if len(terms) > 0 {
+		if n.agentTerms == nil {
+			n.agentTerms = map[string]string{}
+		}
+		for pane, id := range terms {
+			if _, exists := n.agentTerms[pane]; !exists {
+				n.agentTerms[pane] = id
+			}
+		}
+	}
+	if len(roots) > 0 {
+		if n.agentRoots == nil {
+			n.agentRoots = map[string]bool{}
+		}
+		for pane, ok := range roots {
+			if ok {
+				n.agentRoots[pane] = true
+			}
+		}
+	}
+	if len(marks) > 0 {
+		if n.herdrTabMarks == nil {
+			n.herdrTabMarks = map[string]herdrTabMark{}
+		}
+		for pane, mark := range marks {
+			if _, exists := n.herdrTabMarks[pane]; !exists {
+				n.herdrTabMarks[pane] = mark
+			}
+		}
+	}
+}
+
+// handOverFinishedTerminals saves n's finished-terminal grace clocks and ownership records for the next connection's
+// Node once Serve returns.
+func (n *Node) handOverFinishedTerminals(c *finishedCarry) {
+	if c == nil {
+		return
+	}
+	n.mu.Lock()
+	since := maps.Clone(n.finishedSince)
+	terms := maps.Clone(n.agentTerms)
+	roots := maps.Clone(n.agentRoots)
+	marks := maps.Clone(n.herdrTabMarks)
+	n.mu.Unlock()
+	c.mu.Lock()
+	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks = since, terms, roots, marks
+	c.mu.Unlock()
 }
 
 // adoptBgScans gives n the scans the last connection's Node handed over: none on the first connection, nor when that
@@ -87,6 +176,14 @@ func (s *bgSeen) note(f *os.File, st os.FileInfo, off int64) {
 	s.file, s.headLen, s.head = st, n, head
 }
 
+func (s *bgSeen) matches(f *os.File, st os.FileInfo, off int64) bool {
+	if f == nil || st == nil || s.file == nil || !os.SameFile(s.file, st) || st.Size() < off {
+		return false
+	}
+	head, ok := headSum(f, s.headLen)
+	return ok && head == s.head
+}
+
 // checkCarried is a carried scan's first use on the new connection (caller holds sc.mu): it keeps its offset and meta
 // only when f, the path opened now (st its Stat), is the file it read, not shorter than what it read, and starts with
 // the same bytes. f nil: the path could not be read. A scan whose big first read still runs is checked once it is done.
@@ -95,10 +192,8 @@ func (sc *bgScan) checkCarried(f *os.File, st os.FileInfo) {
 		return
 	}
 	sc.seen.carried = false
-	if f != nil && sc.seen.file != nil && os.SameFile(sc.seen.file, st) && st.Size() >= sc.off {
-		if head, ok := headSum(f, sc.seen.headLen); ok && head == sc.seen.head {
-			return
-		}
+	if sc.seen.matches(f, st, sc.off) {
+		return
 	}
 	sc.off, sc.meta, sc.seen = 0, transcript.Meta{}, bgSeen{}
 }

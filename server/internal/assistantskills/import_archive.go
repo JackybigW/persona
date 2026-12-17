@@ -52,7 +52,7 @@ type importPackage struct {
 var importName = lazyre.New(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 func windowsReserved(s string) bool {
-	base := strings.ToLower(strings.SplitN(s, ".", 2)[0])
+	base := strings.ToLower(strings.TrimRight(strings.SplitN(s, ".", 2)[0], " "))
 	switch base {
 	case "con", "prn", "aux", "nul", "clock$", "conin$", "conout$":
 		return true
@@ -137,9 +137,13 @@ func inspectArchive(ctx context.Context, data []byte) (importPackage, error) {
 			}
 			seen[key] = entry{prefix, isDir, explicit}
 		}
-		// Internal provisioning stamps are not user package resources.
-		if strings.HasPrefix(path.Base(name), ".persona-") || path.Base(name) == legacyStamp {
-			return out, importErr("skill_zip_path")
+		// Internal provisioning stamps are not user package resources; check every path segment
+		// with case/Unicode folding so case variants and implicit directories cannot bypass it.
+		for _, part := range parts {
+			folded := foldPathKey(part)
+			if strings.HasPrefix(folded, ".persona-") || folded == foldPathKey(legacyStamp) {
+				return out, importErr("skill_zip_path")
+			}
 		}
 		if strings.EqualFold(path.Base(name), "SKILL.md") {
 			manifests++

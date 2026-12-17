@@ -17,6 +17,10 @@ vi.mock("../lib/store", async (original) => ({
 import { forgetProviderNames } from "../lib/provider-names";
 import { StartingAgent } from "./StartingAgent";
 
+// the app's own confirmation (#18014)
+const askConfirm = vi.hoisted(() => vi.fn(async (_request: { title: string; message?: string; confirmLabel: string }) => false));
+vi.mock("../ui/confirm", () => ({ askConfirm }));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const launch = (o: Partial<AgentLaunch>): AgentLaunch => ({
@@ -50,6 +54,26 @@ describe("starting an agent", () => {
     expect(line().textContent).toBe("Mac · /code/app · 我的中转 站 · glm-5");
     expect(line().title).toBe("Mac · /code/app · 我的中转 站 (relay-example-com) · glm-5");
     expect(host.querySelector("input")!.value).toBe("relay-example-com");
+  });
+
+  it("opens a picture going with the first message full size, and Esc leaves the failed start as it was (#26878)", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    const picture = { id: "p", name: "shot.png", mime: "image/png", file: new File(["x"], "shot.png", { type: "image/png" }), url: "blob:shot" };
+    const notes = { id: "d", name: "notes.txt", mime: "text/plain", file: new File(["x"], "notes.txt") };
+    const opener = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-viewableattachmenttray.open", { name })}"]`);
+    const viewer = () => document.querySelector<HTMLElement>("[role=dialog][data-viewer-backdrop]");
+    act(() => root.render(<StartingAgent launch={launch({ attachments: [picture, notes] })} />));
+    await flush();
+    expect(opener("notes.txt")).toBeNull();
+    await act(async () => opener("shot.png")!.click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(viewer()?.querySelector('img[src="blob:shot"]')).not.toBeNull();
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(viewer()).toBeNull();
+    expect(host.querySelectorAll("[data-attachment-id]")).toHaveLength(2);
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.includes(t("startingagent.retry")))).toBe(true);
   });
 
   it("names an rc alias by its ID, with no tooltip", async () => {
@@ -132,11 +156,14 @@ it("keeps a repeat-only TRAE CLI target locked", async () => {
 });
 
 it("keeps an uncertain target without dispatch when confirmation is declined", async () => {
-  vi.stubGlobal("confirm", vi.fn(() => false));
+  askConfirm.mockClear();
+  askConfirm.mockResolvedValueOnce(false);
   const fixture = await retryFixture({ uncertain: true });
   expect(host.querySelector("input")).toBeNull();
   await retry(fixture, 0);
   expect(fixture.starts()).toHaveLength(0);
+  expect(askConfirm).toHaveBeenCalledOnce();
+  expect(askConfirm.mock.calls[0][0].confirmLabel).not.toBe("");
   expect(getState().launches[fixture.item.id].agentType).toBe("traex");
 });
 

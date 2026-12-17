@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type assistantProfileSaveState struct {
@@ -61,9 +64,9 @@ func (h *Hub) loadAssistantProfile(ctx context.Context) {
 	a.mu.Unlock()
 }
 
-// keepAssistantProfile stores p as the hub's copy (assistantProfileKey).
-func (h *Hub) keepAssistantProfile(ctx context.Context, p *assistantwire.Profile) {
-	if h.store == nil || p == nil {
+// queueAssistantProfile stages p in snapshot order before the snapshot lock is released.
+func (h *Hub) queueAssistantProfile(p *assistantwire.Profile) {
+	if h.store == nil {
 		return
 	}
 	cp := *p
@@ -71,7 +74,6 @@ func (h *Hub) keepAssistantProfile(ctx context.Context, p *assistantwire.Profile
 	h.assistantProfileSave.pending = &cp
 	h.assistantProfileSave.gen++
 	h.assistantProfileSave.mu.Unlock()
-	h.flushAssistantProfile(ctx)
 }
 
 func (h *Hub) flushAssistantProfile(ctx context.Context) {
@@ -156,13 +158,41 @@ func (h *Hub) assistantProfileOf(id string) assistantwire.Profile {
 	return h.assistantProfile()
 }
 
+// rosterMainConversation reads the startup hint from this manager's own snapshot state.
+// It requires a profile reported in the current hub process.
+func (h *Hub) rosterMainConversation(id string) (string, string) {
+	a := &h.assistant
+	if id != assistantwire.AssistantID {
+		h.others.mu.Lock()
+		a = h.others.by[id]
+		h.others.mu.Unlock()
+		if a == nil {
+			return "", ""
+		}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	p := a.profile
+	if !a.profileReported || p == nil || p.Main == "" {
+		return "", ""
+	}
+	machineID := p.MainMachineID
+	if machineID == "" {
+		machineID = cmp.Or(a.sessions[p.Main].MachineID, p.MachineID)
+	}
+	if machineID == "" {
+		return "", ""
+	}
+	return p.Main, machineID
+}
+
 // isMainOn: session on machine is the assistant's main conversation, as it reported.
 func (h *Hub) isMainOn(machine, session string) bool { return h.mainOf(machine, session) }
 
 // defaultAssistantMachine is where the hub would run the assistant: the hub's own machine, else the first one; never a
 // computer waiting to be confirmed (machine_trust.go). The manager's manager.json assistant.machine goes over it.
 func (h *Hub) defaultAssistantMachine() string {
-	machines := slices.DeleteFunc(h.machinesNow(), func(m *Machine) bool { return h.machineUntrusted(m.cfg.ID) || h.machineIsWork(m.cfg.ID) })
+	machines := slices.DeleteFunc(h.machinesNow(), func(m *Machine) bool { return h.machineUntrusted(m.cfg.ID) })
 	for _, m := range machines {
 		if m.cfg.Kind == "local" {
 			return m.cfg.ID
@@ -178,10 +208,8 @@ func (h *Hub) defaultAssistantMachine() string {
 
 // Start asks the assistant to start a conversation (assistant.start).
 func (a assistantRemote) Start(ctx context.Context, p assistantwire.StartParams) (*proto.Session, error) {
-	var res struct {
-		Session proto.Session `json:"session"`
-	}
-	if err := a.call(ctx, assistantwire.MethodStart, p, &res); err != nil {
+	res, err := callAssistant(ctx, a, assistantwire.StartMethod, p)
+	if err != nil {
 		return nil, err
 	}
 	return &res.Session, nil
@@ -194,8 +222,23 @@ func (a assistantRemote) SendParams(ctx context.Context, machine, session string
 		Params       map[string]any `json:"params"`
 		LauncherNote string         `json:"launcher_note"` // the main chat ran on another launcher, and why (#4659)
 	}
-	err := a.call(ctx, assistantwire.MethodSendParams, assistantwire.SendParams{MachineID: machine, SessionID: session, Params: params,
-		Lang: string(a.h.contextLang(ctx)), Human: personSent(ctx), ReplyInput: legacyAppOwner(ctx)}, &res)
+	sp := assistantwire.SendParams{
+		MachineID:      machine,
+		SessionID:      session,
+		Params:         params,
+		Lang:           string(a.h.contextLang(ctx)),
+		Human:          personSent(ctx),
+		ReplyInput:     legacyAppOwner(ctx),
+		OriginDeviceID: wireids.DeviceID(originDeviceID(ctx)),
+	}
+	if tok := shareTurnTokenOf(ctx); tok != "" {
+		if c := devicewire.CallerOf(ctx); c.Kind == devicewire.CallerKindDevice && c.OwnerSubject != "" {
+			cc := c
+			sp.Caller = &cc
+			sp.ShareTurnToken = tok
+		}
+	}
+	err := a.call(ctx, assistantwire.MethodSendParams, sp, &res)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +300,7 @@ func withLauncherNote(status int, body []byte, note string) []byte {
 
 // writeAssistantErr answers an app's request the assistant could not take: 503 assistant_offline while it is not
 // connected, 400 when it says the request is wrong, else as a node call's error.
-func writeAssistantErr(w http.ResponseWriter, err error) {
+func writeAssistantErr(w http.ResponseWriter, r *http.Request, err error) {
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		switch re.Code {
@@ -271,14 +314,14 @@ func writeAssistantErr(w http.ResponseWriter, err error) {
 			writeErrCode(w, http.StatusConflict, assistantwire.CodeMeetingEnded, errors.New(re.Message))
 			return
 		case assistantwire.CodeMachineOffline: // as the hub's own call to that machine would answer
-			callErr(w, fmt.Errorf("%s: %w", re.Message, errOffline))
+			callErr(w, r, fmt.Errorf("%s: %w", re.Message, errOffline))
 			return
 		case assistantwire.CodeNodeClosed:
-			callErr(w, fmt.Errorf("%s: %w", re.Message, rpc.ErrClosed))
+			callErr(w, r, fmt.Errorf("%s: %w", re.Message, rpc.ErrClosed))
 			return
 		}
 	}
-	callErr(w, err)
+	callErr(w, r, err)
 }
 
 // renameSession is POST /api/v1/sessions/{mid}/{sid}/rename ({"title", "tab_name"}): the node renames the tab and /
@@ -305,7 +348,7 @@ func (h *Hub) renameSession(w http.ResponseWriter, r *http.Request, m *Machine) 
 		}
 		res, err := h.asstOf(h.sessionOwner(m.cfg.ID, sid)).Rename(ctx, m.cfg.ID, sid, p, ext)
 		if err != nil {
-			writeAssistantErr(w, err)
+			writeAssistantErr(w, r, err)
 			return
 		}
 		if len(res) > 0 {
@@ -314,7 +357,7 @@ func (h *Hub) renameSession(w http.ResponseWriter, r *http.Request, m *Machine) 
 	} else if p["title"] != nil || p["tab_name"] != nil {
 		p["session_id"] = sid
 		if err := m.call(ctx, "session.rename", p, &out); err != nil {
-			callErr(w, err)
+			callErr(w, r, err)
 			return
 		}
 	}

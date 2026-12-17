@@ -509,9 +509,10 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 	unread.SessionID = "s_unread"
 	unread.State = proto.StateUnread
 	unread.Loop = nil
-	// The fleet as the manager works it out (assistant/fleet_live.go buildFleet) from these three agents and the first card.
+	// The fleet as the manager works it out (assistant/fleetlive/fleet_live.go buildFleet) from these three agents and
+	// the first card.
 	fleet := FleetState{Phase: "needsYou", NeedsYou: 1, Working: 1, Unread: 1, WorkingSince: float64(now.Unix()), Details: true, Items: []FleetItem{
-		{ID: "m1/s1", Title: sessions[0].Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: ixs[0].Kind, Detail: ixs[0].Questions[0].Question,
+		{ID: "m1/s1", Title: sessions[0].Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: assistantwire.FleetItemKind(ixs[0].Kind), Detail: ixs[0].Questions[0].Question,
 			Interaction: ixs[0].ID, Since: float64(ixs[0].CreatedAt.Unix())},
 		{ID: "m1/s_working", Title: working.Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: "working", Since: float64(now.Unix())},
 		{ID: "m1/s_unread", Title: unread.Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: "unread", Since: float64(unread.UpdatedAt.Unix())},
@@ -683,7 +684,7 @@ func wireErrors(t *testing.T, add wireAdder) {
 			data = json.RawMessage(`{"delivered":"none","draft":"❯ 示例草稿","clearable":"示例草稿"}`)
 		}
 		w := httptest.NewRecorder()
-		callErr(w, &rpc.Error{Code: code, Message: "请先处理示例终端状态。", Data: data})
+		callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), &rpc.Error{Code: code, Message: "请先处理示例终端状态。", Data: data})
 		fields := map[string]any{"/error": "请先处理示例终端状态。", "/code": code, "/delivered": "none"}
 		if code == "input_draft" {
 			fields["/draft"] = "❯ 示例草稿"
@@ -772,6 +773,6 @@ func wireFeed(t *testing.T, add func(file, name, description, decoder string, in
 		map[string]any{"/items/0/kind": "answered", "/items/0/body/answer": "放到独立仓库（推荐） 先只迁一个；example-plugin",
 			"/items/0/body/items/0/answer": "放到独立仓库（推荐）\n先只迁一个", "/items/0/body/items/1/question": "示例插件叫什么？",
 			"/items/1/body/answer": "批准了", "/items/1/body/items": nil},
-		"server/internal/assistant/answered.go: answeredBody, answeredItems", "apple/Shared/Tasks.swift: FeedItem.answeredItems",
+		"server/internal/assistantwire/feed.go: FeedAnsweredBody", "server/internal/assistant/cardanswer/answered.go: FeedBody, answeredItems", "apple/Shared/Tasks.swift: FeedItem.answeredItems",
 		"docs/protocol/protocol.md: 任务和对话动态")
 }

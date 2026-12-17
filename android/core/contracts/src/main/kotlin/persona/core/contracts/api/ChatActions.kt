@@ -6,6 +6,7 @@ import persona.core.contracts.ModelPrice
 import persona.core.contracts.QueueEdit
 import persona.core.contracts.Session
 import persona.core.contracts.SessionInfo
+import persona.core.contracts.SessionKey
 
 sealed interface ChatAction {
     data object Interrupt : ChatAction
@@ -22,7 +23,9 @@ sealed interface ChatAction {
          * `launcher_switch`); the session's own launcher drops one that waits. [from] is the launcher the app saw it on.
          */
         val launcher: String? = null,
-        val from: String? = null) : ChatAction
+        val from: String? = null,
+        /** Native speed tier sent in its own standalone `POST …/modes` request (`session.speed`, #14495). */
+        val serviceTier: String? = null) : ChatAction
     data object Close : ChatAction
     /** Join a Codex app-server thread live (POST …/attach); only for a session whose capabilities offer it. */
     data object Attach : ChatAction
@@ -32,9 +35,23 @@ sealed interface ChatAction {
 
 sealed interface ChatActionResult {
     data object Done : ChatActionResult
+    /** A `POST …/modes` response that reported how the change was applied (`"now"`, `"restart"`, `"resume"`). */
+    data class ModesDone(val applied: String) : ChatActionResult
     data object Unknown : ChatActionResult
     data class Failed(val reason: CoreText, val cause: Throwable? = null) : ChatActionResult
+
+    companion object {
+        const val APPLIED_NOW = "now"
+        const val APPLIED_RESTART = "restart"
+        const val APPLIED_RESUME = "resume"
+    }
 }
+
+val ChatActionResult.isDone: Boolean
+    get() = this is ChatActionResult.Done || this is ChatActionResult.ModesDone
+
+val ChatActionResult.modesApplied: String?
+    get() = (this as? ChatActionResult.ModesDone)?.applied
 
 /** Scope one instance to the paired hub. Unknown operations must be verified before another of the same kind. */
 interface ChatActions {
@@ -73,6 +90,13 @@ interface ChatActions {
         throw UnsupportedOperationException("Kept message deletion unavailable")
 
     /**
+     * Stop running background tasks or monitors holding back a kept assistant message and send it immediately
+     * (POST …/assistant/conversations/{id}/undelivered/{msg}/stop-background-and-send).
+     */
+    suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String): Unit =
+        throw UnsupportedOperationException("Stop background tasks and send unavailable")
+
+    /**
      * "Branch to new chat" (#2137, POST …/fork): the node copies the conversation up to the end of [atItemId]'s turn (a reply's
      * transcript item, `<uuid>#<n>`) into a new session on the same machine; returns its session id. Only for
      * `Session.canFork`. Not idempotent: a failure is reported, never retried.
@@ -80,11 +104,25 @@ interface ChatActions {
     suspend fun fork(session: Session, atItemId: String): String = throw UnsupportedOperationException("Fork unavailable")
 
     /**
-     * "Rewind to here" (#2436, POST …/rewind): the node drives Claude Code's own /rewind to before [target], restoring
-     * [restore]. Up to a minute and a half (the node walks the TUI). Not idempotent: a failure is reported, never retried.
+     * "Rewind to here" (#2436, #18238, POST …/rewind): truncates conversation context (or code+conversation when allowed)
+     * to before [target]. Up to a minute and a half (the node walks the TUI). Not idempotent: a failure is reported, never retried.
      */
     suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore): RewindResult =
         throw UnsupportedOperationException("Rewind unavailable")
+
+    /**
+     * Send the replacement message for an in-place edit (`POST /api/v1/sessions/{mid}/{sid}/messages`, #18238) after
+     * [rewind] has succeeded. Carries `client_msg_id` / `X-Persona-Op-Id` for idempotency and optional [editGroupId],
+     * [reuseImagesFromItemId], and [clearDraft]. Retrying on failure calls only this method, never [rewind].
+     */
+    suspend fun sendEditedMessage(
+        session: Session,
+        text: String,
+        clientMessageId: String,
+        editGroupId: String? = null,
+        reuseImagesFromItemId: String? = null,
+        clearDraft: String? = null,
+    ): Unit = throw UnsupportedOperationException("In-place edit send unavailable")
 
     /** What the node reads from the session's transcript (GET …/info). */
     suspend fun info(session: Session): SessionInfo = throw UnsupportedOperationException("Session info unavailable")
@@ -96,6 +134,12 @@ interface ChatActions {
      * hub has no such row.
      */
     suspend fun completeRow(session: Session): Session? = null
+
+    /**
+     * Complete row lookup optionally opting into archived Agent rows (`include_archived=1`) with an older-hub `/info`
+     * fallback when the hub omits archived rows from `/api/v1/sessions`.
+     */
+    suspend fun completeRow(session: Session, includeArchived: Boolean): Session? = completeRow(session)
 
     /** Every depth folded under this parent; callers gate on sessions_hierarchy. */
     suspend fun childRows(session: Session): List<Session> = emptyList()
@@ -109,6 +153,20 @@ interface ChatActions {
      * info's questions the assistant answered. A hub that keeps the history from this device (403) or has none (404) gives none.
      */
     suspend fun interactionHistory(session: Session): List<persona.core.contracts.InteractionRecord> = emptyList()
+
+    /**
+     * Standing authorizations on the hub/manager owning [session] (`GET /api/v1/assistant/standing-authorizations`),
+     * used by Session Info to inspect scoped Agent communication grants.
+     * Returns null when the route is unavailable (404/405/501) or the device lacks full access (403).
+     */
+    suspend fun standingAuthorizations(session: Session): persona.core.contracts.StandingAuthorizationList? = null
+
+    /**
+     * Revokes one standing authorization (`DELETE /api/v1/assistant/standing-authorizations/{id}`) on the hub/manager
+     * owning [session].
+     */
+    suspend fun revokeStandingAuthorization(session: Session, id: String): Unit =
+        throw UnsupportedOperationException("Standing authorizations unavailable")
 
     /**
      * "Back to the configured model" after a refusal fallback (#2528, POST …/restore-model, no body): the node closes a
@@ -140,32 +198,84 @@ interface ChatActions {
     /** Reconcile an unconfirmed Codex continuation start (`GET /api/v1/ops/{operationId}`). */
     suspend fun codexContinuationOperation(session: Session, operationId: String): AgentStartResult =
         throw UnsupportedOperationException("Codex continuation receipt unavailable")
+
+    /**
+     * Load the conversation's per-question read marks (`GET /api/v1/sessions/{mid}/{sid}/question-reads`,
+     * docs/protocol/protocol.md "Question reads", #18592). Older hubs without the route (HTTP 404/405) return
+     * [QuestionReadsResult.Unsupported]; transient network or server errors throw.
+     */
+    suspend fun questionReads(session: SessionKey): QuestionReadsResult<QuestionReadsSnapshot> =
+        QuestionReadsResult.Unsupported
+
+    /**
+     * Record completed answers as read (`POST /api/v1/sessions/{mid}/{sid}/question-reads`, at most
+     * [QUESTION_READS_MAX_BATCH] ids per request). Older hubs without the route (HTTP 404/405) return
+     * [QuestionReadsResult.Unsupported]; transient network or server errors throw.
+     */
+    suspend fun markQuestionsRead(session: SessionKey, ids: List<String>): QuestionReadsResult<Unit> =
+        QuestionReadsResult.Unsupported
+}
+
+/** Server limits for `POST /api/v1/sessions/{mid}/{sid}/question-reads`. */
+const val QUESTION_READS_MAX_BATCH = 200
+const val QUESTION_READS_MAX_ID_BYTES = 256
+
+/** Per-question read marks loaded from the hub for a conversation. */
+@kotlinx.serialization.Serializable
+data class QuestionReadsSnapshot(
+    val since: String? = null,
+    val ids: List<String> = emptyList(),
+)
+
+/** Outcome of a hub `question-reads` call: either a value or HTTP 404/405 (older hub / unsupported route). */
+sealed interface QuestionReadsResult<out T> {
+    data class Ok<T>(val value: T) : QuestionReadsResult<T>
+    data object Unsupported : QuestionReadsResult<Nothing>
 }
 
 /** What "Rewind to here" restores: the conversation alone, or the files changed after the message too. */
 enum class RewindRestore(val wire: String) { Conversation("conversation"), CodeAndConversation("code_and_conversation") }
 
-/**
- * One of your messages as Claude Code lists it in /rewind (docs/protocol/protocol.md): its text as the transcript has it, which
- * of the messages with that text it is counting from the end (1 = the last), and how many of yours came after it.
- */
-data class RewindTarget(val prompt: String, val occurrence: Int, val promptsAfter: Int)
+/** Whether a rewind was triggered directly ("rewind") or as phase 1 of an in-place edit ("edit", #18238). */
+enum class RewindReason(val wire: String) { Rewind("rewind"), Edit("edit") }
 
-/** A rewind that went through: whether files went back ([codeRestored]) and Claude's input box was emptied. */
+/**
+ * One of your messages to rewind before (docs/protocol/protocol.md "Rewinding to a message"): its text, occurrence from the
+ * end (1 = the last), how many user messages came after it, and optional exact [targetItemId], optimistic-lock
+ * [expectedHistory], and [reason] (#18238).
+ */
+data class RewindTarget(
+    val prompt: String,
+    val occurrence: Int,
+    val promptsAfter: Int,
+    val targetItemId: String? = null,
+    val expectedHistory: String? = null,
+    val reason: RewindReason = RewindReason.Rewind,
+)
+
+/** A rewind that went through: whether files went back ([codeRestored]), input box state, and optional saved branch metadata (#18238). */
 @kotlinx.serialization.Serializable
 data class RewindResult(
     val prompt: String = "",
     val restore: String = "",
     @kotlinx.serialization.SerialName("code_restored") val codeRestored: Boolean = false,
     @kotlinx.serialization.SerialName("input_cleared") val inputCleared: Boolean = false,
+    @kotlinx.serialization.SerialName("branch_id") val branchId: String? = null,
+    @kotlinx.serialization.SerialName("branch_group_id") val branchGroupId: String? = null,
+    val history: String? = null,
 )
 
 /**
  * A rewind the hub or node turned down: [reason] says which way, [hubMessage] is the node's own words for a refusal
- * (dialog_open, rewind_mismatch…, already in the user's language). Network failures are thrown as they are.
+ * (dialog_open, rewind_mismatch…, already in the user's language), and [code] is the wire error code when provided.
+ * Network failures are thrown as they are.
  */
-class RewindFailure(val reason: Reason, val hubMessage: String? = null, cause: Throwable? = null) :
-    Exception(hubMessage ?: reason.name, cause) {
+class RewindFailure(
+    val reason: Reason,
+    val hubMessage: String? = null,
+    cause: Throwable? = null,
+    val code: String? = null,
+) : Exception(hubMessage ?: reason.name, cause) {
     enum class Reason {
         /** The hub has no rewind route yet (404 / 405). */
         HubUnsupported,

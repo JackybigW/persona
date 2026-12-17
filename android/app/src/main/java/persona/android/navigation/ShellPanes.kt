@@ -13,6 +13,8 @@ import persona.feature.inbox.InboxItemDetailRoute
 import persona.feature.inbox.LarkMomentRoute
 import persona.feature.inbox.LarkRoute
 import persona.feature.inbox.MailRoute
+import persona.feature.inbox.collab.CollabGroupsRoute
+import persona.feature.inbox.collab.CollabThreadRoute
 import persona.platform.phonetools.PhoneToolsRoute
 
 /**
@@ -21,25 +23,30 @@ import persona.platform.phonetools.PhoneToolsRoute
  */
 internal fun isDetailDestination(key: NavKey): Boolean = when (key) {
     is ChatRoute, is InteractionRoute, is TerminalRoute, is LarkRoute, is LarkMomentRoute, is MailRoute, is InboxItemRoute, is LarkChatRoute,
-    is InboxItemUiRoute, is InboxItemDetailRoute, is InboxEventRoute,
-    is SettingsPageRoute, PairingRoute, PhoneToolsRoute, MachinesRoute, is MachineDetailRoute, is AddComputerRoute, TerminalPanesRoute,
-    is EngineRoute, is ModelPurposeRoute, is ModelProviderRoute, AssistantSettingsRoute, is ExtensionRoute, is ExtensionUiRoute,
-    ExtensionMarketRoute, is ExtensionCatalogRoute, ExtensionMarketsRoute, is LauncherRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute -> true
+    is InboxItemUiRoute, is InboxItemDetailRoute, is InboxEventRoute, is CollabGroupsRoute, is CollabThreadRoute,
+    is SettingsPageRoute, PairingRoute, PhoneToolsRoute, MachinesRoute, is MachineDetailRoute, is AddComputerRoute, TerminalPanesRoute, is HomeTerminalRoute,
+    is EngineRoute, is ModelPurposeRoute, is ModelProviderRoute, AssistantSettingsRoute, SavedPromptsRoute, AssistantRepositoriesRoute, AssistantSkillsRoute, is ExtensionRoute, is ExtensionUiRoute,
+    ExtensionMarketRoute, is ExtensionCatalogRoute, ExtensionMarketsRoute, is LauncherRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute, is CapabilityDetailRoute,
+    is WeeklyReviewSettingsRoute -> true
     // A space's page and a computer's projects open beside the Agents list too; a conversation opened from them goes on top.
-    is SpaceRoute, is MachineSpacesRoute -> true
+    is SpaceRoute, is MachineSpacesRoute, is CompareRunsRoute -> true
     else -> false
 }
 
 /** The Inbox list and every detail that replaces it in the Assistant's single right-hand stack. */
 internal fun isInboxDestination(key: NavKey): Boolean = when (key) {
     InboxRoute, is LarkRoute, is LarkMomentRoute, is MailRoute, is InboxItemRoute, is LarkChatRoute,
-    is InboxItemUiRoute, is InboxItemDetailRoute, is InboxEventRoute, is ConnectorThreadRoute -> true
+    is InboxItemUiRoute, is InboxItemDetailRoute, is InboxEventRoute, is ConnectorThreadRoute,
+    is CollabGroupsRoute, is CollabThreadRoute -> true
     else -> false
 }
 
 /** Secondary Settings/Inbox lists never inherit the primary Agents page's collapse policy. */
 internal fun canCollapseList(stack: List<NavKey>): Boolean =
     stack.lastOrNull { it == AgentsRoute || it == InboxRoute || it == SettingsRoute } == AgentsRoute
+
+internal fun inboxListVisible(hostShown: Boolean, detailOpen: Boolean, twoPanes: Boolean, listHidden: Boolean, settingsOpen: Boolean = false): Boolean =
+    hostShown && !settingsOpen && !listHidden && (!detailOpen || twoPanes)
 
 internal data class AgentsTabSplit(
     val stack: List<NavKey>,

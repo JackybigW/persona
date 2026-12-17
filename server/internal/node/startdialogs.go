@@ -30,17 +30,31 @@ type startDialog struct {
 	// OnlyAcceptBypass: answered only on a start Persona itself asked for Bypass Permissions mode (probe.acceptBypass,
 	// the user chose Allow all); any other start meets it as firstRunScreen's refusal.
 	OnlyAcceptBypass bool
+	// OnlyDeclineExternalImports leaves the decision to the user outside disposable plugin worktrees.
+	OnlyDeclineExternalImports bool
 }
 
 // The names of the rows a caller treats specially.
 const (
-	startDialogBypass   = "claude_bypass_confirm"
-	startDialogAutoMode = "claude_auto_mode_default"
+	startDialogBypass          = "claude_bypass_confirm"
+	startDialogAutoMode        = "claude_auto_mode_default"
+	startDialogAutoCompact     = "claude_autocompact_threshold"
+	startDialogExternalImports = "claude_external_imports"
 )
+
+type startDialogPolicy struct {
+	AcceptBypass           bool
+	DeclineExternalImports bool
+}
+
+func (p startDialogPolicy) permits(d *startDialog) bool {
+	return (!d.OnlyAcceptBypass || p.AcceptBypass) && (!d.OnlyDeclineExternalImports || p.DeclineExternalImports)
+}
 
 // claudeStartDialogs are Claude Code's start-up dialogs, in the order a start looks for them (claudeready.go
 // waitReady, assistant_tui_term.go awaitReady): the folder's trust, the first-run style picker and security notes, the
-// Bypass Permissions confirmation on a start that asked for it, and the offer to make auto mode the default.
+// Bypass Permissions confirmation on a start that asked for it, and the offers to make auto mode the default or
+// import external instructions.
 var claudeStartDialogs = []startDialog{
 	{Name: "claude_folder_trust", Keys: trustKeys, ChangesUserSettings: true, Started: true,
 		Shows: func(s string) bool {
@@ -51,6 +65,8 @@ var claudeStartDialogs = []startDialog{
 	{Name: "claude_security_notes", Keys: securityNotesKeys},
 	{Name: startDialogBypass, Keys: bypassConfirmKeys, ChangesUserSettings: true, Started: true, OnlyAcceptBypass: true},
 	{Name: startDialogAutoMode, Keys: autoModeDefaultKeys, Started: true, Shows: autoModeDefaultShown},
+	{Name: startDialogAutoCompact, Keys: autoCompactOfferKeys, Started: true},
+	{Name: startDialogExternalImports, Keys: externalImportsKeys, Started: true, Shows: externalImportsShown, OnlyDeclineExternalImports: true},
 }
 
 // codexStartDialogs are Codex's: its folder trust dialog and its update offer, skipped (codex_start.go,
@@ -60,12 +76,11 @@ var codexStartDialogs = []startDialog{
 	{Name: "codex_skip_update", Keys: codexSkipUpdateKeys},
 }
 
-// matchStartDialog is the first dialog of table on screen and the keys that answer it, nil when none is. A row only
-// for starts that asked for bypass is passed over unless acceptBypass.
-func matchStartDialog(table []startDialog, screen string, acceptBypass bool) (*startDialog, []string) {
+// matchStartDialog returns the first dialog the startup policy can answer and the keys to send.
+func matchStartDialog(table []startDialog, screen string, policy startDialogPolicy) (*startDialog, []string) {
 	for i := range table {
 		d := &table[i]
-		if d.OnlyAcceptBypass && !acceptBypass {
+		if !policy.permits(d) {
 			continue
 		}
 		if keys := d.Keys(screen); keys != nil {
@@ -75,33 +90,38 @@ func matchStartDialog(table []startDialog, screen string, acceptBypass bool) (*s
 	return nil, nil
 }
 
-// knownStartDialog: the screen shows one of table's dialogs, answerable now or not.
-func knownStartDialog(table []startDialog, screen string) bool {
+// knownStartDialog reports a dialog the startup policy handles, including while its options are still drawing.
+func knownStartDialog(table []startDialog, screen string, policy startDialogPolicy) bool {
 	for i := range table {
 		d := &table[i]
+		if !policy.permits(d) {
+			continue
+		}
 		if d.Shows != nil && d.Shows(screen) || d.Keys(screen) != nil {
 			return true
 		}
 	}
-	return strings.Contains(screen, bypassConfirmQuestion) // refused at once by firstRunScreen when not answered
+	return false
 }
 
 // unknownDialogLooks is how many looks in a row (500 ms apart: about 3 seconds) a start sees a dialog it does not know
 // before it gives up on it and reports the screen, instead of waiting out claudeReadyWait.
 const unknownDialogLooks = 6
 
-// unknownStartDialog is the dialog on a starting Claude's screen that none of claudeStartDialogs is, nil when there is
-// none: a list of choices the screen parser reads, with claude's input box not drawn. Claude's own screens on the way
-// to its input box (loading, the input box with a banner above it) have no choices; a known dialog is answered before.
-func unknownStartDialog(s string) *screen.Dialog {
-	if inputBoxVisible(s) || knownStartDialog(claudeStartDialogs, s) {
+// unknownStartDialog reports a startup dialog the policy leaves for the user. firstRunScreen has its own refusal
+// for the Bypass Permissions confirmation.
+func unknownStartDialog(s string, policy startDialogPolicy) *screen.Dialog {
+	if inputBoxVisible(s) || knownStartDialog(claudeStartDialogs, s, policy) || strings.Contains(s, bypassConfirmQuestion) {
 		return nil
 	}
-	d := screen.ParseDialog(s)
-	if d == nil || len(d.Options) < 2 {
-		return nil
+	if d := screen.ParseDialog(s); d != nil && len(d.Options) >= 2 {
+		return d
 	}
-	return d
+	if externalImportsShown(s) {
+		// A narrow or framed pane can show the question without readable options.
+		return &screen.Dialog{Question: "Allow external CLAUDE.md file imports?"}
+	}
+	return nil
 }
 
 // unknownDialogError is why a start ended on dialog d: what it asks and offers. It is a claudeStalled, so the start
@@ -132,7 +152,7 @@ func autoModeDefaultShown(s string) bool {
 var keepSettingRE = lazyre.New(`(?i)^(?:no\b|nope\b|not now\b|keep\b|don['’]?t\b|do not\b|skip\b|maybe later\b|later\b|ask me later\b|not yet\b)`)
 
 // autoModeDefaultKeys answer the offer to make auto mode the default permission mode by declining it: the node does
-// not change a user's settings on its own (the user's rule: 不改用户设置), and this start's mode is the one Persona
+// not change a user's settings on its own, and this start's mode is the one Persona
 // passes on its command line either way. The choice is found by what it says, not by where it is, since the dialog's
 // wording and order were not captured: the cursor is walked to it and Enter pressed. With no such choice on screen (or
 // one the parser does not read), Esc dismisses the offer, which leaves the setting as it is too.
@@ -140,6 +160,31 @@ func autoModeDefaultKeys(s string) []string {
 	if !autoModeDefaultShown(s) {
 		return nil
 	}
+	return declineStartDialog(s, false)
+}
+
+func autoCompactOfferKeys(s string) []string {
+	low := strings.ToLower(unframed(s))
+	if !strings.Contains(low, "autocompact now defaults to") || !strings.Contains(low, "/autocompact") || inputBoxVisible(s) {
+		return nil
+	}
+	// Enter can select Apply if the cursor position is guessed. Esc keeps the current threshold.
+	return declineStartDialog(s, true)
+}
+
+func externalImportsShown(s string) bool {
+	low := strings.ToLower(unframed(s))
+	return strings.Contains(low, "allow external") && strings.Contains(low, "claude.md") && strings.Contains(low, "import")
+}
+
+func externalImportsKeys(s string) []string {
+	if !externalImportsShown(s) {
+		return nil
+	}
+	return declineStartDialog(s, false)
+}
+
+func declineStartDialog(s string, requireCursor bool) []string {
 	d := screen.ParseDialog(s)
 	if d == nil || len(d.Options) == 0 {
 		if inputBoxVisible(s) {
@@ -149,7 +194,10 @@ func autoModeDefaultKeys(s string) []string {
 	}
 	for i, o := range d.Options {
 		if keepSettingRE.MatchString(optionText(o.Label)) {
-			return dialogKeysTo(d, i)
+			if keys := dialogKeysTo(d, i, requireCursor); keys != nil {
+				return keys
+			}
+			break
 		}
 	}
 	return []string{"esc"}
@@ -174,21 +222,21 @@ func arrowsOnly(keys []string) bool {
 	return true
 }
 
-// dialogKeysTo are the arrow moves from d's cursor (its first option when none is drawn) to its option target, then
-// Enter. Arrows rather than an option's number: a number alone picks at once in some lists and only moves in others.
-func dialogKeysTo(d *screen.Dialog, target int) []string {
+// dialogKeysTo moves to the target with arrows and then presses Enter. If the cursor is missing it assumes the first
+// row only when requireCursor is false.
+func dialogKeysTo(d *screen.Dialog, target int, requireCursor bool) []string {
 	if d.Cursor == "" {
 		// An unnumbered list names no cursor: its options' own keys are already the moves from it (screen.unnumbered).
 		if k := d.Options[target].Keys; len(k) > 0 && k[len(k)-1] == "enter" && arrowsOnly(k[:len(k)-1]) {
 			return slices.Clone(k)
 		}
 	}
-	cur := 0
-	for i, o := range d.Options {
-		if o.Key == d.Cursor {
-			cur = i
-			break
+	cur := slices.IndexFunc(d.Options, func(o screen.Option) bool { return o.Key == d.Cursor })
+	if cur < 0 {
+		if requireCursor {
+			return nil
 		}
+		cur = 0
 	}
 	var keys []string
 	for i := cur; i < target; i++ {

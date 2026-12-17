@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -24,12 +25,15 @@ func (s *Service) openButton(ctx context.Context, machine, session string) botca
 // a link to it says; "" when the hub has no http(s) address for it.
 func (s *Service) openLink(ctx context.Context, machine, session string) (label, web string) {
 	st, _ := s.larkModule().StatusKept(ctx)
-	web = strings.TrimRight(st.PublicURL, "/")
+	web = strings.TrimRight(strings.TrimSpace(st.PublicURL), "/")
 	if session != "" {
 		web = sessionLink(web, machine, session, s.isAssistantConversation(ctx, machine, session))
 	}
+	if web == "" || strings.ContainsAny(web, " \t\r\n") {
+		return "", ""
+	}
 	u, err := url.Parse(web)
-	if web == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", ""
 	}
 	return s.linkNamer(ctx)(u), web
@@ -39,40 +43,48 @@ func (s *Service) openLink(ctx context.Context, machine, session string) (label,
 // it opens and opened in Feishu's sidebar on the desktop; nil for an empty or non-http(s) one, so a card never
 // carries a dead empty link (#4073).
 func (s *Service) openLinkButton(ctx context.Context, web string) botcard.Button {
+	if web == "" || strings.ContainsAny(web, " \t\r\n") {
+		return nil
+	}
 	u, err := url.Parse(web)
-	if web == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil
 	}
 	return botcard.PageBtn(s.linkNamer(ctx)(u), web)
 }
 
-// safeLinkButton is a labeled open_url button for web, nil when web is empty or not http(s) with a host: card links
-// are documented for http(s) only, so a dirty address (no scheme, empty host) never becomes a dead button.
+// safeLinkButton is a labeled open_url button for web, nil when web is empty, contains whitespace, or is not http(s)
+// with a non-empty hostname: card links are documented for http(s) only, so a dirty address never becomes a dead button.
 func safeLinkButton(label, web string) botcard.Button {
-	if u, err := url.Parse(web); web == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if web == "" || strings.ContainsAny(web, " \t\r\n") {
+		return nil
+	}
+	if u, err := url.Parse(web); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil
 	}
 	return botcard.LinkBtn(label, web)
+}
+
+// todoPageButton builds a labeled open_url button for task id's page in the hub's web app (/todos/<id>, opening in
+// Feishu's sidebar on desktop and directly on mobile) along with its canonical URL. Returns (nil, "") when id is empty
+// or the hub has no valid http(s) public_url.
+func (s *Service) todoPageButton(ctx context.Context, id string) (botcard.Button, string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, ""
+	}
+	u := todoLink(s.webBase(ctx), id)
+	if safeLinkButton("x", u) == nil {
+		return nil, ""
+	}
+	return botcard.PageBtn(i18n.T(s.botLang(ctx), "assistant-feishu_cards.link_todo"), u), u
 }
 
 // linkNamer names a link's button by what it opens (botcard.RenderAnswerWith): a page of the hub's web app by the
 // page, a Feishu document as one, any other site by its name.
 func (s *Service) linkNamer(ctx context.Context) func(*url.URL) string {
 	st, _ := s.larkModule().StatusKept(ctx)
-	return linkNamer(s.botLang(ctx), st.PublicURL)
-}
-
-// feishuDocLink: a Feishu (Lark) document, sheet, base or wiki page.
-func feishuDocLink(host, path string) bool {
-	if !strings.HasSuffix(host, ".feishu.cn") && !strings.HasSuffix(host, ".larksuite.com") && !strings.HasSuffix(host, ".larkoffice.com") {
-		return false
-	}
-	for _, p := range []string{"/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/mindnotes/", "/slides/"} {
-		if strings.HasPrefix(path, p) {
-			return true
-		}
-	}
-	return false
+	return outboundtext.LinkNamer(s.botLang(ctx), st.PublicURL)
 }
 
 // webBase is the hub's web app (hub.json's public_url) without the trailing slash, "" when the hub does not say.
@@ -83,7 +95,7 @@ func (s *Service) webBase(ctx context.Context) string {
 	if err := s.appCall(ctx, AppFeishu, FeishuStatusGet, map[string]any{}, &st); err != nil {
 		return ""
 	}
-	return strings.TrimRight(st.PublicURL, "/")
+	return strings.TrimRight(strings.TrimSpace(st.PublicURL), "/")
 }
 
 // sessionLink is a conversation's page in the web app at web; "" when web is.
@@ -106,29 +118,5 @@ func todoLink(web, id string) string {
 }
 
 func linkNamer(l i18n.Lang, web string) func(*url.URL) string {
-	host := ""
-	if w, err := url.Parse(strings.TrimSpace(web)); err == nil {
-		host = strings.ToLower(w.Host)
-	}
-	return func(u *url.URL) string {
-		if host != "" && strings.ToLower(u.Host) == host {
-			p := u.Path
-			switch {
-			case strings.HasPrefix(p, "/persona/") || strings.HasPrefix(p, "/s/"):
-				return i18n.T(l, "assistant-feishu_cards.link_conversation")
-			case strings.HasPrefix(p, "/todos/"):
-				return i18n.T(l, "assistant-feishu_cards.link_todo")
-			case p == "/inbox" || strings.HasPrefix(p, "/inbox/"):
-				return i18n.T(l, "assistant-feishu_cards.link_inbox")
-			case p == "/kb" || strings.HasPrefix(p, "/kb/"):
-				return i18n.T(l, "assistant-feishu_cards.link_knowledge")
-			}
-			return i18n.T(l, "assistant-feishu_cards.open_web")
-		}
-		site := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
-		if feishuDocLink(site, u.Path) {
-			return i18n.T(l, "assistant-feishu_cards.link_feishu_doc")
-		}
-		return i18n.T(l, "assistant-feishu_cards.link_site", i18n.Args{"site": site})
-	}
+	return outboundtext.LinkNamer(l, web)
 }

@@ -135,8 +135,8 @@ struct ShellSwitch<ChatMenu: View, WorkMenu: View>: View {
                 // the chosen Agents' name.
                 if !tabBar { WaitingBadge() }
             }
-            if LarkHomePreference.shared.shows {
-                button(String(localized: "Messages [Quote Views 4da199]"), .feishu, id: "shell-feishu")
+            if MessagesPreference.shared.shows {
+                button(String(localized: "Messages [Quote Views 4da199]"), .messages, id: "shell-feishu")
             }
         }
         .background(alignment: .leading) {
@@ -198,7 +198,7 @@ struct ShellSwitch<ChatMenu: View, WorkMenu: View>: View {
 
     /// The page's symbol on the rail, matching its shared tab.
     private static func symbol(_ value: AppTab) -> String {
-        if value == .feishu { return Theme.Icon.feishuChats }
+        if value == .messages { return Theme.Icon.messages }
         return value == .chats ? Theme.Icon.agents : Theme.Icon.ai
     }
 
@@ -353,11 +353,12 @@ private struct SegmentPress: ViewModifier {
 /// the finger lands, fading on the state spring as it lifts.
 private struct SegmentPressFill: View {
     @Environment(\.shellSegmentPressed) private var pressed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Capsule().fill(Theme.Fill.pressed)
             .opacity(pressed ? 1 : 0)
-            .animation(pressed ? nil : Theme.Motion.state, value: pressed)
+            .animation(pressed ? nil : (reduceMotion ? Theme.Motion.tabFade : Theme.Motion.state), value: pressed)
             .allowsHitTesting(false)
     }
 }
@@ -376,12 +377,13 @@ private struct PagerPill: View {
     let shell: ShellState
     var follows: Bool
     @Environment(\.buiTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { g in
             let count = shell.pager.pageCount
             let n = CGFloat(count)
-            let at = follows ? min(n - 1, max(0, shell.pager.position)) : CGFloat(shell.page)
+            let at = follows && !reduceMotion ? min(n - 1, max(0, shell.pager.position)) : CGFloat(shell.page)
             let size = CGSize(width: g.size.width / n, height: g.size.height)
             let offset = CGSize(width: at * size.width, height: 0)
             ForEach(0..<count, id: \.self) { i in
@@ -409,18 +411,17 @@ private struct PagerPill: View {
 private struct WaitingBadge: View {
     @Environment(AppModel.self) private var model
     private var offset: CGSize {
-        if LarkHomePreference.shared.shows { return CGSize(width: -Theme.Space.s, height: -Theme.Space.l) }
+        if MessagesPreference.shared.shows { return CGSize(width: -Theme.Space.s, height: -Theme.Space.l) }
         return CGSize(width: Theme.Space.s, height: -Theme.Space.sm)
     }
 
     var body: some View {
-        let waiting = model.agentsWaiting
-        if AppStyle.current.usesBeautifulUI, let text = CountBadge.text(waiting) {
+        if AppStyle.current.usesBeautifulUI, let waiting = model.agentsWaiting, let text = CountBadge.text(waiting) {
             BUIPill(text, tone: .custom(ink: StatusPalette.needsYou.text, fill: StatusPalette.needsYou.tint))
                 .offset(offset)
                 .allowsHitTesting(false)
                 .accessibilityLabel(StateName.count(.needsYou, waiting))
-        } else if waiting > 0 {
+        } else if let waiting = model.agentsWaiting, waiting > 0 {
             CountBadge(count: waiting, look: .needs, label: StateName.count(.needsYou, waiting))
                 .offset(offset)
                 .allowsHitTesting(false)
@@ -577,7 +578,7 @@ private struct TabBarLens: View {
 }
 
 /// The persona's face on the chosen Assistant item of iPhone Duo's tab bar (#9837): still, a `Size.well` circle.
-private struct TabBarPersonaFace: View {
+struct TabBarPersonaFace: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -595,22 +596,22 @@ private struct TabBarPersonaFace: View {
     }
 }
 
-/// A page's count on iPhone Duo's tab bar (#4231): white on red on the rim of its symbol's well, at the top trailing
+/// A page's count on a tab bar (#4231, and the phone's `ShellTabBar`, #24480): white on red on the rim of its symbol's well, at the top trailing
 /// corner, as the system's tab bar badges its items (the iPad's too). The tabs' numbers: what waits on the user among the
 /// Agents (`agentsWaiting`) and in Persona's own conversations (`TabBadges.assistant`); Messages has none, as its tab had
 /// none. Its own view, as `WaitingBadge`: only it is drawn again when the count changes. `shell-agents-count`,
 /// `shell-assistant-count` for the UI tests.
-private struct TabBarBadge: View {
+struct TabBarBadge: View {
     @Environment(AppModel.self) private var model
     let tab: AppTab
 
     var body: some View {
-        let waiting = switch tab {
+        let waiting: Int? = switch tab {
         case .chats: model.agentsWaiting
         case .assistant: model.badges.assistant
-        default: 0
+        default: nil
         }
-        if waiting > 0 {
+        if let waiting, waiting > 0 {
             TabBarCount(count: waiting, label: StateName.count(.needsYou, waiting))
                 .tabBarBadgeSpot()
                 .allowsHitTesting(false)
@@ -682,7 +683,7 @@ private struct SwitchMotion: ViewModifier {
                 .allowsHitTesting(!up)
                 .accessibilityHidden(up)
         } else {
-            content.animation(Theme.Motion.state, value: chosen)
+            content.animation(reduceMotion ? nil : Theme.Motion.state, value: chosen)
         }
     }
 }
@@ -726,6 +727,24 @@ private struct ButtonSegmentAccess: ViewModifier {
 
 /// A round glass button of the shell's top bar (New Chat, New Session): the same size as the system toolbar's, so the Assistant
 /// page's floating bar and the Agents page's navigation bar line up.
+/// The round glass of `ShellCircleButton` around a symbol, for a control that is not a button: the Agents page's ⋯,
+/// which is a menu (#24480). The caller gives it the menu's accessible name.
+struct ShellCircleLabel: View {
+    var symbol: String
+    @Environment(\.buiTheme) private var theme
+
+    var body: some View {
+        ThemedIcon(symbol)
+            .font(Theme.Font.heading)
+            .fontWeight(.medium)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
+            .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+            .contentShape(.circle)
+            .modifier(CircleSurface())
+    }
+}
+
 struct ShellCircleButton: View {
     var symbol: String
     var label: String
@@ -756,7 +775,7 @@ struct ShellCircleButton: View {
 /// The top bar's left button on both pages (2026-11-01 user request, in place of ☰): the persona's face in Persona's
 /// state, shared with the platform bar's centered `PersonaDot` (docs/apple/persona.md「States」), opening the drawer
 /// (Chat History, Inbox…). The state is that of Persona's conversation on Assistant (`assistantCurrent`), on Agents too, so the
-/// face stays the same while the strip slides. While the inbox has something for the user a small soft red dot sits
+/// face stays the same while the strip slides. While the Inbox has unread items that need the user a small red dot sits
 /// on the face's lower right (2026-11-04 user request, in place of a red tray beside it: smaller, paler, overlapping
 /// the face so it takes no room and does not draw the eye), inside the round face so nothing reaches past it (it once
 /// hung below the frame over Agents' search field), away from the corner the packages draw in (the thought bubble and
@@ -776,10 +795,14 @@ struct ShellPersonaButton: View {
         return along - (r - d) // from bottomTrailing, where the dot's center is r - d right of the face's; negative
     }
 
+    static func showsInboxDot(_ inbox: InboxStore) -> Bool {
+        inbox.unreadCount > 0
+    }
+
     var body: some View {
         let key = model.assistantCurrent
         let state = model.personaState(key, machineID: model.assistantMachineID(key))
-        let inbox = InboxStore.shared.actionCount > 0
+        let inbox = Self.showsInboxDot(InboxStore.shared)
         // As big as the bar's round buttons (ShellCircleButton's frame): the tap target, growing with the text size.
         let k = Theme.sizeScale(typeSize)
         let dot = Theme.Size.dotXL * k

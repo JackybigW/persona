@@ -1,16 +1,19 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 const workspaceDirectoryCacheTTL = 30 * time.Second
@@ -54,6 +57,19 @@ func (n *Node) sessionWorkspaceCwd(cwd string) string {
 	return real
 }
 
+// cachedSessionWorkspaceCwd is sessionWorkspaceCwd's last answer for cwd, however old, without reading the
+// filesystem: "" when nothing was cached (#29180, personal_folders.go).
+func (n *Node) cachedSessionWorkspaceCwd(cwd string) string {
+	path := n.resolvePath(cwd, "")
+	if path == "" || inICloud(path) {
+		return ""
+	}
+	c := &n.workspaceDirs
+	c.Lock()
+	defer c.Unlock()
+	return c.entries[path].cwd
+}
+
 // fillSpaceDirectories uses actual pane directories only when they agree. A
 // workspace may contain panes opened in unrelated folders, so no root is guessed.
 func fillSpaceDirectories(spaces []host.Space, panes []host.Agent) {
@@ -92,6 +108,7 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 		failures = append(failures, fmt.Errorf("%s workspaces: %s", failure.Source, failure.Error))
 	}
 	succeeded := desktopSources
+	untimed := map[int]bool{} // the rows a host pinned with no pin time (Orca's), by place in out.Workspaces
 	for _, h := range hs {
 		var spaces []host.Space
 		var err error
@@ -130,7 +147,17 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 			if s.ID == "" || seen[s.ID] {
 				continue
 			}
+			if homeSpaceCandidate(h, s) {
+				// The home space (or another workspace labelled as it is, which could take over from it) keeps the
+				// user's own shells, not a folder an Agent works in: no row, so the Agents workspace tree, the board and
+				// the task pickers neither show nor offer it, as the automatic placements leave it out (panes_home.go).
+				// herdr's own "~" workspace is an ordinary one and keeps its row.
+				continue
+			}
 			seen[s.ID] = true
+			if s.Pinned {
+				untimed[len(out.Workspaces)] = true
+			}
 			out.Workspaces = append(out.Workspaces, proto.Workspace{ID: s.ID, Source: h.Kind(), SourceID: s.ID,
 				Title: firstOf(s.DisplayName, s.Label), Cwd: n.catalogDir(s.Cwd), Branch: s.Branch, Online: true, Available: true,
 				ParentSourceID: s.ParentID, Index: s.Number,
@@ -146,8 +173,62 @@ func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, er
 		// Every source that runs here failed: an error, not an empty catalog.
 		return proto.WorkspacesResponse{}, errors.Join(failures...)
 	}
+	rankNativePins(out.Workspaces, untimed, n.defaultKind())
 	return out, nil
 }
+
+// rankNativePins numbers the catalog's natively pinned workspaces 1, 2, … (PinOrder) in the order the Agents workspace
+// tree shows them, so that every client reads one order instead of working it out (docs/protocol/protocol.md
+// "Workspace catalog lineage (#1399)"): the pins of the computer's default engine (first) come first, then each other
+// source's, in the order the catalog lists the sources; within a source, a pin with a time (Paseo's pinned_at) newest
+// first, then the pins with none (Orca's: untimed, by place in rows) in the order the host lists them (worktree.ps).
+// Pins are only read here: nothing changes either app's.
+func rankNativePins(rows []proto.Workspace, untimed map[int]bool, first string) {
+	type pin struct {
+		row, source int
+		at          time.Time
+		timed       bool
+	}
+	sources := map[string]int{}
+	var pins []pin
+	for i := range rows {
+		rows[i].PinOrder = 0
+		at, err := time.Parse(time.RFC3339Nano, rows[i].PinnedAt)
+		timed := err == nil && !at.IsZero()
+		if !timed && !untimed[i] {
+			continue
+		}
+		place, ok := sources[rows[i].Source]
+		if !ok {
+			place = len(sources) + 1
+			sources[rows[i].Source] = place
+		}
+		if rows[i].Source == first {
+			place = 0
+		}
+		pins = append(pins, pin{row: i, source: place, at: at, timed: timed})
+	}
+	slices.SortStableFunc(pins, func(a, b pin) int {
+		switch {
+		case a.source != b.source:
+			return cmp.Compare(a.source, b.source)
+		case a.timed != b.timed:
+			if a.timed {
+				return -1
+			}
+			return 1
+		case a.timed:
+			return b.at.Compare(a.at)
+		}
+		return 0 // the host's own order: the catalog's
+	})
+	for i, p := range pins {
+		rows[p.row].PinOrder = i + 1
+	}
+}
+
+// workspaceDirectoryFromHandle lets tests exercise the fallback without a Windows junction.
+var workspaceDirectoryFromHandle = openWorkspaceDirectory
 
 // resolveWorkspace validates a directory binding on the machine that owns it.
 // It performs no host, terminal, agent, or Git operations. The id is the physical path; so is the cwd, unless terminal
@@ -167,7 +248,10 @@ func (n *Node) resolveWorkspace(asked string, terminal bool) (proto.Workspace, e
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return proto.Workspace{}, fmt.Errorf("resolve workspace directory: %w", err)
+		real = workspaceDirectoryFromHandle(path)
+		if real == "" {
+			return proto.Workspace{}, fmt.Errorf("resolve workspace directory: %w", err)
+		}
 	}
 	if inICloud(real) {
 		return proto.Workspace{}, fmt.Errorf("iCloud Drive files are not readable remotely")
@@ -182,8 +266,8 @@ func (n *Node) resolveWorkspace(asked string, terminal bool) (proto.Workspace, e
 	cwd := real
 	if terminal {
 		cwd = n.visiblePath(real)
-		if top := worktreeTop(real); top != "" {
-			n.portableWorktreeLinks(top)
+		if top := localws.WorktreeTop(real); top != "" {
+			n.localWorkspace().PortableWorktreeLinks(top)
 		}
 	}
 	return proto.Workspace{ID: real, Source: "directory", SourceID: real, Title: filepath.Base(real),

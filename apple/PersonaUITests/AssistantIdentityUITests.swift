@@ -10,8 +10,14 @@ final class AssistantIdentityUITests: XCTestCase {
         super.tearDown()
     }
 
+    /// Each roster size's scripts/mock/mock_hub.py, isolated: several assistants by default, MOCK_MANAGERS=1 the hub's own
+    /// only (one assistant), MOCK_MANAGERS=0 a hub from before the roster. The reason a missing hub skips with, and what a
+    /// run that starts the mocks itself (the nightly UI run) reads.
+    private static let hubFlags = ["PERSONA_IDENTITY_MULTIPLE_HUB": "", "PERSONA_IDENTITY_SINGLE_HUB": "MOCK_MANAGERS=1",
+                                   "PERSONA_IDENTITY_LEGACY_HUB": "MOCK_MANAGERS=0"]
+
     @MainActor private func launch(_ hubKey: String, extra: [String] = []) throws -> XCUIApplication {
-        let hub = try XCTUnwrap(env[hubKey], "Provide an isolated mock hub for this roster size")
+        let hub = try UITestHub.url(hubKey, flags: Self.hubFlags[hubKey] ?? "")
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         let app = XCUIApplication()
         app.launchArguments = ["-openWelcome", "YES", "-demo.on", "NO", "-openChatsFresh", "YES", "-pairURL", pair, "-tab", "assistant", "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000002", "-dev.openChat", "", "-openAssistantSidebar", "NO"] + extra
@@ -31,7 +37,16 @@ final class AssistantIdentityUITests: XCTestCase {
                                          "assistant-switcher", "assistant-sidebar", "助手")).firstMatch
     }
 
-    @MainActor func testSingleAssistantKeepsNameAvatarAndNavigation() throws {
+    /// The sidebar's static header with one assistant (`AssistantStaticHeader`): its title, the assistant's name. On a
+    /// phone the drawer's identifier covers the header's own, as it does the switcher's above:
+    /// docs/lessons/ios.md "Presenting from a popover's row, and identifiers that cover".
+    @MainActor private func staticHeader(_ app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ OR (identifier == %@ AND elementType == %d AND label == %@)",
+                                                             "assistant-title", "assistant-sidebar",
+                                                             XCUIElement.ElementType.staticText.rawValue, "助手")).firstMatch
+    }
+
+    @MainActor func testSingleAssistantKeepsAStaticHeaderAndNavigation() throws {
         let app = try launch("PERSONA_IDENTITY_SINGLE_HUB")
         let sidebar = app.buttons["assistant-sidebar-button"]
         XCTAssertTrue((sidebar.value as? String ?? "").contains("Persona"), "the sidebar button draws and names the persona")
@@ -39,27 +54,11 @@ final class AssistantIdentityUITests: XCTestCase {
         sidebar.tap()
         XCTAssertTrue(app.drawerSettingsButton.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.drawerNewChatButton.exists)
-        let header = switcherHeader(app)
+        let header = staticHeader(app)
         XCTAssertTrue(header.waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertFalse(identityHeading(app).exists, "the switcher replaces the old plain-text heading")
+        XCTAssertFalse(switcherHeader(app).exists, "one assistant has nothing to switch to")
+        XCTAssertFalse(identityHeading(app).exists, "the assistant's name replaces the old plain-text heading")
         XCTAssertTrue(app.buttons["sidebar-main"].label.hasPrefix("主对话"), "the main row names the conversation; the head names Persona (#9973)")
-
-        header.tap()
-        let row = app.descendants(matching: .any).matching(identifier: "assistant-switcher-row-assistant").firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
-        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "assistant-switcher-row-"))
-        XCTAssertEqual(rows.count, 1, app.debugDescription)
-        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "assistant-switcher-row-m-3fa21c").firstMatch.exists)
-        XCTAssertFalse(row.label.contains("默认"), "one assistant needs no Default mark: \(row.label)")
-        let create = app.descendants(matching: .any).matching(identifier: "assistant-switcher-new").firstMatch
-        let manage = app.descendants(matching: .any).matching(identifier: "assistant-switcher-manage").firstMatch
-        XCTAssertTrue(create.exists && manage.exists, app.debugDescription)
-        create.tap()
-        let alert = app.alerts.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 10), "no name alert after the list closed:\n\(app.debugDescription)")
-        alert.buttons["取消"].tap()
-        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: alert)
-        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 10), .completed, "Cancel left the name alert open")
     }
 
     @MainActor private func shot(_ app: XCUIApplication, name: String) throws {
@@ -99,7 +98,8 @@ final class AssistantIdentityUITests: XCTestCase {
                 try shot(chat, name: "iphone-\(count)-chat-\(look)")
                 chat.buttons["assistant-sidebar-button"].tap()
                 XCTAssertTrue(chat.drawerSettingsButton.waitForExistence(timeout: 10), chat.debugDescription)
-                XCTAssertTrue(switcherHeader(chat).waitForExistence(timeout: 20), chat.debugDescription)
+                XCTAssertTrue((count == "single" ? staticHeader(chat) : switcherHeader(chat)).waitForExistence(timeout: 20), chat.debugDescription)
+                XCTAssertFalse(count == "single" && switcherHeader(chat).exists, "one assistant has no switcher")
                 XCTAssertFalse(identityHeading(chat).exists)
                 try shot(chat, name: "iphone-\(count)-sidebar-\(look)")
                 chat.terminate()
@@ -122,9 +122,6 @@ final class AssistantIdentityUITests: XCTestCase {
     }
 
     @MainActor func testLegacyHubKeepsOldHeaderWithoutSwitcher() throws {
-        guard env["PERSONA_IDENTITY_LEGACY_HUB"] != nil else {
-            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_MANAGERS=0 (PERSONA_IDENTITY_LEGACY_HUB)")
-        }
         let app = try launch("PERSONA_IDENTITY_LEGACY_HUB")
         app.buttons["assistant-sidebar-button"].tap()
         XCTAssertTrue(app.drawerSettingsButton.waitForExistence(timeout: 10), app.debugDescription)

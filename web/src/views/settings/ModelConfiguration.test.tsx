@@ -10,7 +10,9 @@ vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: 
 vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n, t } from "../../i18n";
+import { toast } from "../../ui/atoms";
 import type { ModelBinding, ModelProvider, ModelPurpose } from "../../lib/model-config";
+import { modelPurposeID } from "../../lib/model-inheritance-wire";
 import { getState, reset } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { ModelConfiguration } from "./ModelConfiguration";
@@ -35,7 +37,7 @@ const providers: ModelProvider[] = [
   { id: "launcher.responses", name: "Responses provider", kind: "api", api: "responses" },
 ];
 const main: ModelPurpose = {
-  ...agents, id: "assistant", name: "主对话", launch: "headless", runtimes: ["cli", "agentsdk"],
+  ...agents, id: "assistant", category_id: "assistant", name: "主对话", launch: "headless", runtimes: ["cli", "agentsdk"],
   provider_ids: providers.map((p) => p.id),
 };
 // The uses of Agents the hub lets the user set apart; each runs the same editor tests.
@@ -43,9 +45,10 @@ const LARK = { id: "lark.agent", name: "Lark /agent" };
 const TWIN = { id: "inbox.agent", name: "AI twin runs" };
 let use = LARK;
 const child = (override: ModelBinding = {}, revision = 7): ModelPurpose => ({
-  id: use.id, name: use.name, group: "Agents", kind: "launcher", launch: "headless", parent: "agent.new", category_id: "agent.new",
-  override, effective: { ...agents.effective, ...override }, revision,
-  inherited_from: Object.keys(override).length ? undefined : "agent.new",
+  id: use.id, name: use.name, group: "Agents", kind: "launcher", launch: "headless",
+  parent: use.id === LARK.id ? "assistant" : "agent.new", category_id: use.id === LARK.id ? "assistant" : "agent.new",
+  override, effective: { ...(use.id === LARK.id ? main.effective : agents.effective), ...override }, revision,
+  inherited_from: Object.keys(override).length ? undefined : use.id === LARK.id ? "assistant" : "agent.new",
   fields: ["provider", "model", "effort"], provider_ids: providers.filter((p) => p.id !== "launcher.responses").map((p) => p.id),
 });
 const triage = (override: ModelBinding = {}, revision = 7): ModelPurpose => ({
@@ -126,13 +129,19 @@ async function open() {
   await act(async () => row().click());
   await flush();
 }
-async function render() {
+/** The fine-grained uses are a fold (Advanced overrides) whose rows mount when it opens: render() opens it. */
+async function openOverrides() {
+  const header = document.querySelector<HTMLButtonElement>('[data-testid="model-config-advanced-overrides"] > button[aria-expanded="false"]');
+  if (header) await act(async () => header.click());
+}
+async function render(overrides = true) {
   function Harness() {
     const [open, onOpen] = useState<string | null>(null);
     return <ModelConfiguration open={open} onOpen={onOpen} onProviders={() => {}} />;
   }
   await act(async () => root.render(<Harness />));
   await flush();
+  if (overrides) await openOverrides();
 }
 beforeEach(async () => {
   await initI18n("zh-Hans");
@@ -165,26 +174,31 @@ describe.each([
     readonly = { ...child(), ...other, fields: [] };
   });
 
-  it("shows four execution groups, backend chips and inheritance without nested controls", async () => {
-    await render();
-    const headings = [...host.querySelectorAll("section h2")].map((h) => h.textContent);
-    expect(headings).toEqual(["Persona 对话 · 后台进程", "Agents · 交互式", "后台处理 · 直接 API", "扩展"]);
-    expect(host.textContent).toContain("后台进程 · claude -p");
+  it("keeps three everyday roles on the main screen and folds the other execution groups", async () => {
+    await render(false);
+    const primary = [...host.querySelectorAll<HTMLElement>("[data-primary-purpose]")];
+    expect(primary.map((el) => el.dataset.primaryPurpose)).toEqual(["assistant", "agent.new", "kb"]);
+    expect(primary.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("主对话"),
+      expect.stringContaining("编程"),
+      expect.stringContaining("轻量后台任务"),
+    ]);
+    const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced-overrides"]')!;
+    expect(advanced.querySelector(":scope > button")!.getAttribute("aria-expanded")).toBe("false");
+    await openOverrides();
+    expect(advanced.textContent).toContain("后台进程 · claude -p");
     expect(row().textContent).toContain("后台进程 · claude -p");
     expect(row().querySelector(".rounded-full")?.classList.contains("whitespace-normal")).toBe(true);
-    expect(row().textContent).toContain("继承自 Agents 的模型 · 以后台进程运行");
-    const background = host.querySelector('[data-model-purpose="assistant"]')!.closest("section")!;
-    expect(background.querySelector(`[data-model-purpose="${use.id}"]`)).not.toBeNull();
-    expect(background.querySelector('[data-model-purpose="agent.new"]')).toBeNull();
-    expect(host.querySelector('[data-model-purpose="agent.new"]')?.textContent).toContain("新建 Agent");
-    expect(host.textContent).toContain("直接 API · Messages");
+    expect(row().textContent).toContain(use.id === LARK.id ? t("settings-modelconfiguration.follows_conversation_defaults") : t("settings-modelconfiguration.lark_headless_inheritance"));
+    expect(advanced.querySelector(`[data-model-purpose="${use.id}"]`)).not.toBeNull();
+    expect(advanced.querySelectorAll("[data-model-purpose]")).toHaveLength(6); // the complete catalog stays reachable here
     expect(host.textContent).toContain("直接 API · Responses");
     expect(host.querySelector("button button")).toBeNull();
   });
 
   it("opens help on hover and click, dismisses with Escape or outside click, without opening the editor", async () => {
     await render();
-    const help = host.querySelector<HTMLButtonElement>(`button[aria-label="${use.name}的执行形态说明"]`)!;
+    const help = host.querySelector<HTMLButtonElement>(`button[aria-label="${use.name} 的执行形态说明"]`)!;
     const details = () => document.getElementById(help.getAttribute("aria-controls")!);
     await act(async () => help.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     expect(help.getAttribute("aria-expanded")).toBe("true");
@@ -220,13 +234,14 @@ describe.each([
     ["en", "Follow Agents", "Separately configured"],
     ["zh-Hans", "跟随 Agents", "单独设置"],
     ["ja", "Agentsに従う", "個別設定"],
-  ])("localizes following and independent states in %s", async (lang, follow, separate) => {
+  ])("localizes following and independent states in %s", async (lang, agentsFollow, separate) => {
     await initI18n(lang);
+    const follow = use.id === LARK.id ? t("settings-modelconfiguration.follow_conversation_defaults") : agentsFollow;
     await render();
-    expect(row().textContent).toContain(t("settings-modelconfiguration.lark_headless_inheritance"));
+    expect(row().textContent).toContain(use.id === LARK.id ? t("settings-modelconfiguration.follows_conversation_defaults") : t("settings-modelconfiguration.lark_headless_inheritance"));
     expect(row().querySelector("span")?.className).not.toContain("hidden");
     await open();
-    expect(dialog().textContent).toContain(t("settings-modelconfiguration.inherited_from", { name: "Agents" }));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.inherited_from", { name: use.id === LARK.id ? main.name : "Agents" }));
     expect(button(follow, dialog())).toBeDefined();
     await act(async () => button(t("common.cancel"), dialog()).click());
     // A model-only override is independent even when its effective value matches Agents.
@@ -235,16 +250,30 @@ describe.each([
     await flush();
     expect(row().textContent).toContain(separate);
     await open();
-    expect(dialog().textContent).toContain(separate);
+    expect(dialog().textContent).toContain(use.id === LARK.id
+      ? t("settings-modelconfiguration.picker_hint_inherit")
+      : separate);
   });
 
   it("edits the child record's launcher, model and effort without redirecting to its category", async () => {
     await render();
     await open();
+    const trigger = () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(trigger().textContent).toContain(t("settings-modelconfiguration.follow_inherited_default"));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.picker_hint_inherit"));
     await choose("launcher.custom");
-    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(trigger().textContent).toContain(t("settings-modelconfiguration.follow_launcher_default"));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.picker_hint_provider"));
+    await act(async () => trigger().click());
     await flush();
-    await act(async () => [...dialog().querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.includes("Custom model"))!.click());
+    const options = [...dialog().querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    expect(options[0].textContent).toContain(t("settings-modelconfiguration.follow_launcher_default"));
+    expect(options[0].querySelector("[data-current-default-badge]")).toBeNull();
+    const defaultConcrete = options.find((b) => b.textContent?.includes("Default model"))!;
+    expect(defaultConcrete.querySelector("[data-current-default-badge]")?.textContent).toBe(t("ui-modelpicker.current_default"));
+    const customOption = options.find((b) => b.textContent?.includes("Custom model"))!;
+    expect(customOption.querySelector("[data-current-default-badge]")).toBeNull();
+    await act(async () => customOption.click());
     changeEffort("high");
     await act(async () => button(t("common.save"), dialog()).click());
     await flush();
@@ -255,14 +284,21 @@ describe.each([
     expect(agents.revision).toBe(99);
   });
 
-  it("allows an agent-capable Messages provider with a model and effort", async () => {
+  it("saves a discovered model and effort for an agent-capable Messages provider", async () => {
     await render();
     await open();
     await choose("launcher.messages");
-    type(dialog().querySelector<HTMLInputElement>(`input[aria-label="${t("settings-modelconfiguration.specific_model")}"]`)!, "api-model");
+    const models = [...dialog().querySelectorAll("select")].find((node) =>
+      node.labels?.[0].textContent?.includes(t("settings-modelconfiguration.api_models")))!;
+    expect([...models.options].map((option) => option.value)).toEqual(["", "api-model"]);
+    await act(async () => {
+      models.value = "api-model";
+      models.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     changeEffort("low");
     await act(async () => button(t("common.save"), dialog()).click());
-    expect(writes[0].body).toEqual({ revision: 7, provider: "launcher.messages", model: "api-model", effort: "low" });
+    expect(writes).toEqual([{ path: `/api/v1/model-config/purposes/${use.id}`, method: "PATCH",
+      body: { revision: 7, provider: "launcher.messages", model: "api-model", effort: "low" } }]);
   });
 
   it("allows setting effort on a Messages direct-API purpose", async () => {
@@ -285,13 +321,13 @@ describe.each([
     current = child({ provider: "launcher.custom", model: "custom-model", effort: "high" }, 12);
     await render();
     await open();
-    await act(async () => button(t("settings-modelconfiguration.follow_agents"), dialog()).click());
+    await act(async () => button(use.id === LARK.id ? t("settings-modelconfiguration.follow_conversation_defaults") : t("settings-modelconfiguration.follow_agents"), dialog()).click());
     await flush();
     expect(writes[0].body).toEqual({ revision: 12, provider: null, model: null, effort: null });
     expect(current.override).toEqual({});
-    expect(row().textContent).toContain(t("settings-modelconfiguration.lark_headless_inheritance"));
+    expect(row().textContent).toContain(use.id === LARK.id ? t("settings-modelconfiguration.follows_conversation_defaults") : t("settings-modelconfiguration.lark_headless_inheritance"));
     await open();
-    expect(dialog().textContent).toContain(t("settings-modelconfiguration.inherited_from", { name: "Agents" }));
+    expect(dialog().textContent).toContain(t("settings-modelconfiguration.inherited_from", { name: use.id === LARK.id ? main.name : "Agents" }));
     expect(dialog().querySelector("select")!.value).toBe("");
     expect(effort().value).toBe("");
   });
@@ -303,7 +339,9 @@ describe.each([
     const lists = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input).split("?")[0]).filter((p) => p.endsWith("/models"));
     expect(lists()).toEqual(["/api/v1/model-config/providers/launcher.custom/models"]);
     await choose("");
-    expect(lists().at(-1)).toBe("/api/v1/model-config/providers/launcher.default/models");
+    expect(lists().at(-1)).toBe(use.id === LARK.id
+      ? "/api/v1/model-config/providers/launcher.default/models"
+      : "/api/v1/model-config/providers/launcher.default/models");
     // and its Default is Agents' model
     expect(dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.textContent).toContain("default-model");
   });
@@ -320,7 +358,7 @@ describe.each([
     expect(model().value).toBe("draft-model");
     expect(effort().value).toBe("high");
     expect(button(t("common.save"), dialog()).disabled).toBe(true);
-    expect(button(t("settings-modelconfiguration.follow_agents"), dialog()).disabled).toBe(true);
+    expect(button(use.id === LARK.id ? t("settings-modelconfiguration.follow_conversation_defaults") : t("settings-modelconfiguration.follow_agents"), dialog()).disabled).toBe(true);
     expect(dialog().textContent).toContain(t("settings-modelconfiguration.conflict"));
     current = child({ model: "elsewhere" }, 8);
     conflict = false;
@@ -338,7 +376,8 @@ describe.each([
     expect(dialog().querySelector("select")).toBeNull();
     expect(dialog().querySelector("input")).toBeNull();
     expect(button(t("common.save"), dialog()).disabled).toBe(true);
-    expect(button(t("settings-modelconfiguration.restore"), dialog()).disabled).toBe(true);
+    expect([t("settings-modelconfiguration.restore"), t("settings-modelconfiguration.follow_conversation_defaults"), t("settings-modelconfiguration.follow_agents")]
+      .some((label) => button(label, dialog())?.disabled === true)).toBe(true);
     expect(writes).toEqual([]);
   });
 });
@@ -361,7 +400,7 @@ describe("the Main chat editor's agent-kind mismatch", () => {
       assistant: { machine_id: "hub", main: "main", launcher: "launcher.default", conversations: [running] },
     });
     await render();
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-model-purpose="assistant"] button')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-primary-purpose="assistant"]')!.click());
     await flush();
     const note = () => document.querySelector<HTMLElement>("[data-main-chat-agent-setting]");
     expect(note()).not.toBeNull();
@@ -392,6 +431,115 @@ describe("a provider this use can't pick", () => {
     await render();
     await open();
     expect(picked()).toBe(t("settings-modelconfiguration.provider_unavailable", { id: "launcher.gone" }));
+  });
+
+  it.each([LARK, TWIN])("surfaces incompatible inherited status and blocks save on $name until a compatible launcher is chosen", async (target) => {
+    use = target;
+    readonly = { ...child(), ...(target === LARK ? TWIN : LARK), fields: [] };
+    const statusText = `${target.name}: Antigravity incompatible — pick another launcher.`;
+    current = {
+      ...child(),
+      effective: { provider: "launcher.agy" },
+      provider_ids: ["launcher.default", "launcher.codex"],
+      fields: ["provider", "model", "effort", "permission_mode"],
+      status: statusText,
+      provider_incompatible: true,
+    };
+    await render();
+    expect(row().textContent).toContain(statusText);
+    expect(row().querySelector(".text-red")?.textContent).toBe(statusText);
+
+    await open();
+    const banner = dialog().querySelector<HTMLElement>("[data-incompatible-provider-status]");
+    expect(banner?.getAttribute("role")).toBe("alert");
+    expect(banner?.textContent).toBe(statusText);
+    expect(dialog().querySelector(".break-all")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+    expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
+    expect(effort()).toBeUndefined();
+    const modelFetches = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input).split("?")[0]).filter((p) => p.endsWith("/models"));
+    expect(modelFetches()).toEqual([]);
+
+    await choose("launcher.default");
+    expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+    expect(dialog().querySelector("[data-permission-mode-select]")).toBeNull();
+  });
+
+  it("blocks save for an explicit incompatible override on Lark /agent until switched or cleared", async () => {
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    const statusText = "Custom launcher can't run Lark /agent.";
+    current = {
+      ...child({ provider: "launcher.custom" }),
+      provider_ids: ["launcher.default"],
+      status: statusText,
+      provider_incompatible: true,
+    };
+    await render();
+    await open();
+    expect(dialog().querySelector("select")!.selectedOptions[0].disabled).toBe(true);
+    expect(dialog().querySelector("[data-incompatible-provider-status]")?.textContent).toBe(statusText);
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+
+    // Switching back to the compatible parent clears the preview warning and enables Save.
+    current = { ...current, status: undefined, provider_incompatible: false };
+    await choose("");
+    expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+  });
+
+  it("does not misclassify an offline or outdated compatible runtime on Lark /agent as incompatible", async () => {
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    for (const statusText of ["Machine offline", "Persona on that computer needs an update"]) {
+      current = {
+        ...child(),
+        effective: { provider: "launcher.grok" },
+        provider_ids: ["launcher.default", "launcher.codex"],
+        status: statusText,
+      };
+      await render();
+      expect(row().textContent).toContain(statusText);
+      expect(row().querySelector(".text-red")).toBeNull();
+      await open();
+      expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+      expect(button(t("common.save"), dialog()).disabled).toBe(false);
+      await act(async () => button(t("common.cancel"), dialog()).click());
+    }
+  });
+
+  it("allows clearing an override back to Follow Agents with an alert when Agents uses an incompatible provider", async () => {
+    use = TWIN;
+    readonly = { ...child(), ...LARK, fields: [] };
+    const prevAgents = agents.effective;
+    agents.effective = { provider: "launcher.agy" };
+    try {
+      current = {
+        ...child({ provider: "launcher.default", model: "default-model" }, 12),
+        provider_ids: ["launcher.default", "launcher.codex"],
+      };
+      await render();
+      await open();
+      expect(dialog().querySelector("[data-incompatible-provider-status]")).toBeNull();
+
+      await choose("");
+      const banner = dialog().querySelector<HTMLElement>("[data-incompatible-provider-status]");
+      expect(banner?.getAttribute("role")).toBe("alert");
+      expect(banner?.textContent).toBe(t("settings-modelconfiguration.inherited_provider_incompatible", { provider: "Antigravity" }));
+      expect(effort()).toBeUndefined();
+      expect(button(t("common.save"), dialog()).disabled).toBe(false);
+
+      await act(async () => button(t("common.save"), dialog()).click());
+      await flush();
+      expect(writes).toEqual([{
+        path: `/api/v1/model-config/purposes/${TWIN.id}`,
+        method: "PATCH",
+        body: { revision: 12, provider: null, model: null, effort: null },
+      }]);
+    } finally {
+      agents.effective = prevAgents;
+    }
   });
 });
 
@@ -455,5 +603,356 @@ describe("API-kind purpose CLI backend badges (#12027)", () => {
     await choose("launcher.agy");
     expect(effortValues()).not.toContain("minimal");
     expect(effortValues()).not.toContain("ultra");
+  });
+});
+
+describe("Server-resolved defaults, origins, warnings, and jump links (#18754)", () => {
+  it("renders resolved model/effort/origin, local config warning, resolved effort inherit label, and jump buttons", async () => {
+    await initI18n("en");
+    reset();
+    writes = [];
+    conflict = false;
+    listFails = false;
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    current = {
+      ...child({ provider: "launcher.codex" }),
+      override: { provider: "launcher.codex" },
+      effective: { provider: "launcher.codex" },
+      effective_resolved: {
+        provider: "launcher.codex",
+        provider_name: "Codex",
+        model: "gpt-6.2-sol",
+        model_name: "GPT-6.2 Sol",
+        effort: "high",
+        origin_kind: "local_cli",
+        origin_label: "Codex local config (~/.codex/config.toml)",
+        origin_file: "~/.codex/config.toml",
+        jump_target: "agent:codex",
+        warning: `Saved model "GPT-6.2 Sol" in config.toml is invalid`,
+        warning_target: "agent:codex",
+        ignored_model: "GPT-6.2 Sol",
+        suggested_model: "gpt-6.2-sol",
+        model_efforts: ["low", "medium", "high"],
+      },
+    };
+    const jumped: string[] = [];
+    vi.stubGlobal("fetch", hub);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<ModelConfiguration open={LARK.id} onOpen={() => {}} onProviders={() => {}} onJump={(target) => jumped.push(target)} />);
+      });
+      await flush();
+
+      const resolvedModel = dialog().querySelector('[data-testid="effective-resolved-model"]')?.textContent ?? "";
+      expect(resolvedModel).toContain("GPT-6.2 Sol (gpt-6.2-sol)");
+      expect(dialog().querySelector('[data-testid="effective-resolved-effort"]')?.textContent).toBe("High");
+      expect(dialog().querySelector('[data-testid="effective-resolved-origin"]')?.textContent).toContain("~/.codex/config.toml");
+      expect(dialog().querySelector('[data-testid="purpose-local-warning"]')?.textContent).toContain(`Saved model "GPT-6.2 Sol"`);
+      const effortOptions = [...dialog().querySelectorAll("select")].map((s) => s.options[0]?.textContent ?? "");
+      expect(effortOptions.some((text) => text.includes("High"))).toBe(true);
+
+      await act(async () => dialog().querySelector<HTMLButtonElement>('[data-testid="purpose-origin-jump"]')!.click());
+      expect(jumped).toEqual(["agent:codex"]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows 5-slot effective overview, collapsed advanced section, and resets pinned child overrides while keeping runtime", async () => {
+    await initI18n("en");
+    current = {
+      ...child({ model: "custom-model" }),
+      runtimes: ["cli", "agentsdk"],
+      override: { model: "custom-model", runtime: "agentsdk" },
+      effective: { provider: "launcher.default", model: "custom-model", runtime: "agentsdk" },
+    };
+    const allPurposes = () => [
+      main,
+      agents,
+      current,
+      readonly,
+      { ...agents, id: "kb", name: "Background", kind: "api", effective: { provider: "launcher.messages", model: "api-default" } },
+      { ...agents, id: "extension.example", name: "Example extension", kind: "api", effective: { provider: "launcher.responses" } },
+    ];
+    const patches: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        current = {
+          ...child({}),
+          override: { runtime: "agentsdk" },
+          effective: { provider: "launcher.default", model: "default-model", effort: "medium", runtime: "agentsdk" },
+          revision: current.revision + 1,
+        };
+        return json({ purpose: current, providers });
+      }
+      if (path.endsWith("/model-config")) return json({ purposes: allPurposes(), providers });
+      if (path.endsWith("/purposes/assistant.supervise")) return json({ error: "not found" }, 404);
+      return json({ error: "unexpected" }, 404);
+    }));
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<ModelConfiguration open={null} onOpen={() => {}} onProviders={() => {}} />);
+      });
+      await flush();
+
+      const overview = host.querySelector('[data-testid="model-effective-overview"]');
+      const profilesGroup = host.querySelector('[data-testid="model-profiles-section"], [data-settings-group="model-profiles"]');
+      expect(overview).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-main_chat"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-scheduled"]')).toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant_default"]')).toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-background"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-presets"]')).toBeNull();
+      if (profilesGroup && overview) {
+        expect(Boolean(overview.compareDocumentPosition(profilesGroup) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      }
+
+      const advanced = host.querySelector<HTMLElement>('[data-testid="model-config-advanced"]');
+      expect(advanced).not.toBeNull();
+      const advancedHeader = advanced!.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
+      expect(advancedHeader.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => advancedHeader.click());
+      expect(advanced?.textContent).toContain(t("settings-modelconfiguration.manage_providers"));
+      await openOverrides();
+
+      const childRow = host.querySelector(`[data-model-purpose="${current.id}"]`)!;
+      expect(childRow.querySelector('[data-testid="purpose-pinned-badge"]')?.textContent).toBe(t("settings-modelconfiguration.pinned_badge"));
+      expect(childRow.querySelector<HTMLButtonElement>(`[data-testid="purpose-reset-pinned-${current.id}"]`)?.textContent).toContain(t(use.id === LARK.id ? "settings-modelconfiguration.overview_assistant_default" : "settings-modelconfiguration.overview_coding"));
+
+      await act(async () => childRow.querySelector<HTMLButtonElement>(`[data-testid="purpose-reset-pinned-${current.id}"]`)!.click());
+      await flush();
+
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toMatchObject({ provider: null, model: null, effort: null });
+      expect(patches[0].runtime).toBe("agentsdk");
+      expect(host.querySelector(`[data-model-purpose="${current.id}"] [data-testid="purpose-pinned-badge"]`)).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("blocks Save when an Orchestrator role is invalid even with loaded agy catalog (#18756)", async () => {
+    await initI18n("en");
+    use = LARK;
+    readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
+    current = child({
+      provider: "launcher.agy",
+      model: "gemini-pro-orchestrator-neon",
+      orchestrator: { planner: "gemini-pro-orchestrator-neon" },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/purposes/agent.new")) {
+        return json({ purpose: agents, providers });
+      }
+      if (path.endsWith("/models")) {
+        return json({
+          agent: "agy",
+          models: [
+            {
+              id: "gemini-pro-orchestrator-neon",
+              name: "Orchestrator (Neon)",
+              orchestrator: { default_planner: "gemini-4-neon-high", default_executor: "claude-4" },
+            },
+            { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { id: "claude-4", name: "Claude 4" },
+          ],
+        });
+      }
+      return hub(input, init);
+    }));
+    await render();
+    await open();
+    await flush();
+
+    const plannerSelect = dialog().querySelector<HTMLSelectElement>('[data-testid="orchestrator-planner-model"]')!;
+    expect(plannerSelect).not.toBeNull();
+    expect(button(t("common.save"), dialog()).disabled).toBe(true);
+
+    await act(async () => {
+      plannerSelect.value = "gemini-4-neon";
+      plannerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+
+    expect(button(t("common.save"), dialog()).disabled).toBe(false);
+  });
+
+  it("shows compact Main chat shortcut under Persona chat default and supports signed-receipt undo on reset", async () => {
+    await initI18n("en");
+    let mainChat: ModelPurpose = {
+      id: "assistant.main",
+      name: "Main chat",
+      group: "Default",
+      kind: "launcher",
+      parent: "assistant",
+      category_id: "assistant",
+      override: { provider: "launcher.claude", model: "claude-opus" },
+      effective: { provider: "launcher.claude", model: "claude-opus" },
+      revision: 1,
+      fields: ["provider", "model", "effort"],
+      provider_ids: ["launcher.default", "launcher.claude"],
+      inheritance: {
+        kind: "child",
+        root_id: "assistant",
+        parent_id: modelPurposeID("assistant"),
+        model_state: "overridden",
+        overridden_fields: ["provider", "model"],
+        reset: {
+          target_kind: "purpose",
+          target_id: modelPurposeID("assistant"),
+          effective_resolved: { provider: "launcher.default", provider_name: "Default launcher", model: "default-model" },
+          compatible: true,
+        },
+      },
+    };
+    const assistantDefault: ModelPurpose = {
+      id: "assistant",
+      name: "Conversation defaults",
+      group: "Default",
+      kind: "launcher",
+      category_id: "assistant",
+      override: { provider: "launcher.default" },
+      effective: { provider: "launcher.default", model: "default-model" },
+      revision: 2,
+      fields: ["provider", "model", "effort"],
+      provider_ids: ["launcher.default", "launcher.claude"],
+      inheritance: {
+        kind: "root",
+        root_id: "assistant",
+        model_state: "overridden",
+        overridden_fields: ["provider"],
+      },
+    };
+    const commands: { path: string; body: Record<string, unknown> }[] = [];
+    let overridesRevision = "rev-1";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/overrides/reset") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        commands.push({ path, body });
+        overridesRevision = "rev-2";
+        mainChat = {
+          ...mainChat,
+          override: {},
+          effective: { ...assistantDefault.effective },
+          revision: 2,
+          inheritance: {
+            kind: "child",
+            root_id: "assistant",
+            parent_id: modelPurposeID("assistant"),
+            model_state: "inherited",
+            overridden_fields: [],
+          },
+        };
+        return json({
+          revision: overridesRevision,
+          planned: [{ id: "assistant.main", target_id: "assistant", effective_resolved: { provider: "launcher.default", model: "default-model" } }],
+          applied: [{ id: "assistant.main", after_revision: 2 }],
+          skipped: [],
+          unchanged: [],
+          counts: { total: 0, by_root: { assistant: 0, "agent.new": 0, kb: 0 }, plugins: 0 },
+          undo_receipt: "signed-receipt-1",
+        });
+      }
+      if (path.endsWith("/overrides/restore") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        commands.push({ path, body });
+        overridesRevision = "rev-3";
+        mainChat = {
+          ...mainChat,
+          override: { provider: "launcher.claude", model: "claude-opus" },
+          effective: { provider: "launcher.claude", model: "claude-opus" },
+          revision: 3,
+          inheritance: {
+            kind: "child",
+            root_id: "assistant",
+            parent_id: modelPurposeID("assistant"),
+            model_state: "overridden",
+            overridden_fields: ["provider", "model"],
+            reset: {
+              target_kind: "purpose",
+              target_id: modelPurposeID("assistant"),
+              effective_resolved: { provider: "launcher.default", provider_name: "Default launcher", model: "default-model" },
+              compatible: true,
+            },
+          },
+        };
+        return json({
+          revision: overridesRevision,
+          restored: [{ id: "assistant.main", after_revision: 3 }],
+          counts: { total: 1, by_root: { assistant: 1, "agent.new": 0, kb: 0 }, plugins: 0 },
+        });
+      }
+      if (path.endsWith("/model-config")) {
+        const count = mainChat.inheritance?.overridden_fields.length ? 1 : 0;
+        return json({
+          layout_version: 1,
+          overrides_revision: overridesRevision,
+          override_writes: true,
+          counts: { total: count, by_root: { assistant: count, "agent.new": 0, kb: 0 }, plugins: 0 },
+          purposes: [
+            assistantDefault,
+            mainChat,
+            { ...agents, inheritance: { kind: "root", root_id: "agent.new", model_state: "overridden", overridden_fields: ["provider"] } },
+          ],
+          providers,
+        });
+      }
+      return json({ error: "unexpected" }, 404);
+    }));
+    vi.mocked(toast).mockClear();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<ModelConfiguration open={null} onOpen={() => {}} onProviders={() => {}} />));
+      await flush();
+
+      const overview = host.querySelector('[data-testid="model-effective-overview"]');
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-main-chat-shortcut"]')).not.toBeNull();
+      expect(overview?.querySelector('[data-testid="overview-slot-assistant"]')?.textContent).toContain(t("settings-modelconfiguration.root_assistant_name"));
+
+      const resetBtn = overview?.querySelector<HTMLButtonElement>('[data-testid="reset-pinned-assistant.main"]')!;
+      expect(resetBtn).not.toBeNull();
+      expect(resetBtn.textContent).toContain(t("settings-modelconfiguration.root_assistant_name"));
+
+      await act(async () => resetBtn.click());
+      await flush();
+      expect(commands).toEqual([{
+        path: "/api/v1/model-config/overrides/reset",
+        body: { scope: { kind: "purpose", id: "assistant.main" }, expected_revision: "rev-1", dry_run: false },
+      }]);
+
+      const undoAction = vi.mocked(toast).mock.calls[0]?.[2];
+      expect(undoAction?.label).toBe(t("settings-modelconfiguration.undo"));
+      await act(async () => undoAction!.run());
+      await flush();
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toEqual({
+        path: "/api/v1/model-config/overrides/restore",
+        body: { undo_receipt: "signed-receipt-1" },
+      });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
   });
 });

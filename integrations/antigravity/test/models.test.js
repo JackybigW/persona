@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 import { mapModels } from '../lib/models.js'
+import { toAgyId } from '../lib/map.js'
 
 const entries = ['medium', 'high', 'low', 'xhigh', 'max'].map((level) => ({ modelId: `gemini-future-${level}`, name: `Gemini Future (${level})` }))
 const AUTO_REFUSAL_NOTICE = 'agy 拒绝了 Auto 模式，已改由 Persona 自动批准权限请求'
@@ -33,7 +34,7 @@ async function fixture(t, options = {}) {
     writeFileSync(`${file}.next`, JSON.stringify(value))
     renameSync(`${file}.next`, file)
   }
-  catalog({ models: entries })
+  catalog(options.initialCatalog ?? { models: entries })
   const agyDir = join(home, 'settings')
   mkdirSync(agyDir)
   const settings = (value) => writeFileSync(join(agyDir, 'settings.json'), JSON.stringify(value))
@@ -45,7 +46,8 @@ async function fixture(t, options = {}) {
   if (options.modelsTimeoutMs) execFileSync(bin, ['--warm'])
   const n = await startFakeNode(t)
   const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: () => {},
-    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs })
+    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs,
+    catalogIdleMs: options.catalogIdleMs })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
   await n.ready
@@ -59,7 +61,7 @@ async function fixture(t, options = {}) {
       return []
     }
   }
-  if (options.noStart) return { n, home, catalog, calls, settings, modelsCalls }
+  if (options.noStart) return { n, home, catalog, calls, settings, modelsCalls, runtime }
   const { session } = await n.peer.call('session.start', { cwd: home })
   const sessionId = session.session_id
   const row = () => n.last('runtime.sessions')?.sessions.find((entry) => entry.session_id === sessionId)
@@ -78,19 +80,54 @@ async function modePermissionFixture(t, controls = {}, startParams = {}) {
   return { ...f, session, sessionId, row, answers, items }
 }
 
+async function pendingPermission(fixture) {
+  let answer
+  fixture.n.resolve = (interaction) => {
+    assert.equal(interaction.kind, 'permission')
+    return new Promise((resolve) => { answer = resolve })
+  }
+  const modes = fixture.n.peer.call('session.modes', { session_id: resumedSession, model: entries[2].modelId })
+  await until('the resume permission is pending', () => fixture.n.asked.length === 1 && fixture.calls().some((call) => call.method === 'fake/permission'))
+  return {
+    modes,
+    answered() {
+      assert.ok(answer, 'the permission resolver was installed')
+      answer({ allow: true })
+    },
+  }
+}
+
 const selected = (optionId) => ({ outcome: { outcome: 'selected', optionId } })
 
 test('catalog discovery and refresh use native CLI data and current settings', async (t) => {
   const { n, catalog, settings } = await fixture(t)
   let result = await n.peer.call('launchers.models', {})
   assert.equal(result.models.find((model) => model.default)?.id, entries[1].modelId)
-  catalog({ models: [...entries, { modelId: 'new-native-model', name: 'New Native Model' }] })
+  catalog({ models: [...entries, { modelId: 'new-native-model', name: 'New Native Model', contextColumn: 'context_window=256k' }] })
   settings({ model: 'new-native-model' })
   result = await n.peer.call('launchers.models', { refresh: true })
   assert.equal(result.models.at(-1).default, true)
-  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'New Native Model')
+  assert.equal(result.models.at(-1).context_window, 256_000)
+  assert.equal(result.models[0].context_window, undefined)
+  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'new-native-model')
   catalog({ error: 'Please sign in' })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /Please sign in/)
+})
+
+test('launcher publication uses model ID rather than display name from settings.json', async (t) => {
+  const { n, catalog, settings } = await fixture(t, { noStart: true })
+  const models = [
+    { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  ]
+  settings({ model: 'Gemini 4 Neon (XHigh)', agentMode: 'default' })
+  catalog({ models })
+  const result = await n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.find((model) => model.default)?.id, 'gemini-4-neon-xhigh')
+  await until('launcher publishes model id', () => n.last('runtime.launchers')?.launchers[0].model === 'gemini-4-neon-xhigh')
+  for (const event of n.all('runtime.launchers')) {
+    assert.notEqual(event.launchers[0]?.model, 'Gemini 4 Neon (XHigh)')
+  }
 })
 
 test('session controls confirm native state and preserve acknowledged fields on failure', async (t) => {
@@ -266,7 +303,8 @@ test('changing permissions alone does not apply the configured model', async (t)
 const resumedSession = 'agy-11111111-2222-3333-4444-555555555555'
 
 test('history stays passive and the first resumed prompt applies the native default', async (t) => {
-  const { n, calls } = await fixture(t, { noStart: true })
+  const { n, home, calls } = await fixture(t, { noStart: true })
+  mkdirSync(join(home, 'settings', 'brain', resumedSession.slice(4)), { recursive: true })
   await n.peer.call('session.items', { session_id: resumedSession })
   assert.deepEqual(calls(), [])
 
@@ -402,10 +440,14 @@ test('accepted native auto remains auto and is not broadened to bypass', async (
 })
 
 test('a newer explicit asking mode wins over an in-flight auto fallback', async (t) => {
-  const f = await modePermissionFixture(t, { refuseAuto: false }, { permission_mode: 'auto' })
+  // Start already refused so the initial auto fallback settles deterministically. A repeated identical
+  // session.modes(auto) is otherwise deduplicated by the applied-mode cache, and the cache is only cleared by
+  // the fake's trailing config echo whose ordering races the set_mode completion.
+  const f = await modePermissionFixture(t, { refuseAuto: true }, { permission_mode: 'auto' })
+  const fallbackCallsBefore = f.calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length
   f.catalog({ models: entries, refuseAuto: true, holdFallback: true })
   const autoChange = f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'auto' })
-  await until('the refused-auto fallback starts', () => f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits'))
+  await until('the refused-auto fallback starts', () => f.calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length > fallbackCallsBefore)
   const planChange = f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'plan' })
   const deadline = Date.now() + 250
   await until('the explicit plan is sent or the fallback can finish', () => f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'plan') || Date.now() > deadline, 500)
@@ -480,8 +522,12 @@ test('auto-mode refusal notice shifts projected seq without misaligning item usa
       model: 'claude-opus-5-5-high', content: 'Done.',
       input_tokens: 500, cache_read_tokens: 51000, output_tokens: 70,
     },
+    { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at, content: 'Later running' },
   ]
+  await f.n.peer.call('session.watch', { session_id: f.sessionId })
   writeFileSync(join(logs, 'transcript_full.jsonl'), rawSteps.map((s) => JSON.stringify(s)).join('\n') + '\n')
+  f.runtime.pollAppend(rawId)
+  await until('initial native transcript pushed', () => f.n.last('session.items')?.to_seq === 6)
 
   const page = await f.items()
   assert.equal(page.items[0].kind, 'notice')
@@ -511,12 +557,22 @@ test('auto-mode refusal notice shifts projected seq without misaligning item usa
   const secondary = await f.n.peer.call('session.item', { session_id: f.sessionId, item_id: step1Items[1].id })
   assert.equal(secondary.usage, undefined)
   assert.equal(secondary.model, 'claude-opus-5-5-high')
+
+  const batchCount = f.n.all('session.items').length
+  appendFileSync(join(logs, 'transcript_full.jsonl'), JSON.stringify({ ...rawSteps[4], status: 'DONE', content: 'Updated output' }) + '\n')
+  const batch = await until('mode-notice-shifted result update', () => f.n.all('session.items').slice(batchCount)
+    .find((candidate) => candidate.items?.some((item) => item.text === 'Updated output')))
+  const updated = batch.items.find((item) => item.text === 'Updated output')
+  assert.equal(updated.kind, 'tool_result')
+  assert.equal(updated.seq, 6, 'raw GENERIC seq 5 becomes projected seq 6 after the mode notice')
+  assert.equal(batch.history, page.history)
+  assert.equal(batch.update, true)
 })
 
 // #11106: an expired sign-in makes agy models hang rather than fail. The timeout says what to do about it.
 test('a discovery that times out reports an expired sign-in', async (t) => {
-  const { n, catalog } = await fixture(t, { noStart: true, modelsTimeoutMs: 300 })
-  catalog({ hang: true })
+  // Startup and the explicit lookup may share a flight. Both need the stalled catalog.
+  const { n, catalog } = await fixture(t, { noStart: true, modelsTimeoutMs: 300, initialCatalog: { hang: true } })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /sign-in may have expired\. Run agy once/)
   catalog({ models: entries })
   const result = await n.peer.call('launchers.models', { refresh: true })
@@ -525,11 +581,12 @@ test('a discovery that times out reports an expired sign-in', async (t) => {
 
 // #11106: discoveries that keep timing out back off, doubling the wait; one that answers brings the usual pace back.
 test('periodic discovery backs off while it keeps timing out', { timeout: 30_000 }, async (t) => {
-  const { catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 100, catalogEveryMs: 250, catalogMaxMs: 10_000 })
+  const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogEveryMs: 1000, catalogMaxMs: 10_000 })
+  await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
   catalog({ hang: true })
   await until('four periodic discoveries', () => modelsCalls().length >= 5, 20_000)
   const at = modelsCalls()
-  // at[0] is the start's own discovery; each periodic one that times out doubles the next wait (250, 500, 1000, 2000 ms).
+  // at[0] is the start's own discovery; each periodic one that times out doubles the next wait (1s, 2s, 4s, 8s).
   const gaps = [at[2] - at[1], at[3] - at[2], at[4] - at[3]]
   assert.ok(gaps[1] > gaps[0] * 1.4 && gaps[2] > gaps[1] * 1.4, `gaps grow: ${gaps.join(', ')}`)
   catalog({ models: entries })
@@ -537,7 +594,7 @@ test('periodic discovery backs off while it keeps timing out', { timeout: 30_000
   await until('a discovery answers', () => modelsCalls().length > before, 20_000)
   await until('the usual pace again', () => modelsCalls().length >= before + 2, 20_000)
   const after = modelsCalls()
-  assert.ok(after.at(-1) - after.at(-2) < 1000, `back to every 250 ms: ${after.at(-1) - after.at(-2)} ms`)
+  assert.ok(after.at(-1) - after.at(-2) < 1500, `back to every 1000 ms: ${after.at(-1) - after.at(-2)} ms`)
 })
 
 test('default runtime discovers models once at startup and refreshes on demand without periodic background polling', async (t) => {
@@ -551,6 +608,54 @@ test('default runtime discovers models once at startup and refreshes on demand w
   assert.equal(modelsCalls().length, 2, 'expired TTL refreshes on demand')
 })
 
+test('the companion entry leaves catalog discovery on demand (#18722)', () => {
+  const source = readFileSync(new URL('../companion.mjs', import.meta.url), 'utf8')
+  const call = /\bcreateAgyRuntime\s*\(\s*\{/.exec(source)
+  assert.ok(call, 'The companion must call createAgyRuntime with an options object')
+
+  const start = source.indexOf('(', call.index) + 1
+  let end = start
+  let depth = 1
+  for (; end < source.length && depth > 0; end++) {
+    if (source[end] === '(') depth++
+    else if (source[end] === ')') depth--
+  }
+  assert.equal(depth, 0, 'The createAgyRuntime call must have a matching closing parenthesis')
+
+  const args = source.slice(start, end - 1)
+  for (const [, interval] of args.matchAll(/[,{]\s*(?:catalogEveryMs|'catalogEveryMs'|"catalogEveryMs")\s*:\s*([^,}]*)/g)) {
+    assert.equal(interval.trim(), '0', 'Periodic catalog refresh must stay disabled in the production companion. ' +
+      'Each refresh cold-starts agy and signs in again. Picker refreshes and on-demand lookups after TTL expiry are sufficient.')
+  }
+})
+
+test('timed catalog refresh waits for a pending permission before discovery', { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t, { noStart: true, catalogEveryMs: 1000, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(f.modelsCalls().length, before, 'timed refresh must not start agy models while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
+})
+
+test('on-demand catalog refresh waits for a pending permission before discovery', async (t) => {
+  const f = await fixture(t, { noStart: true, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  const result = await f.n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.length, entries.length)
+  assert.equal(f.modelsCalls().length, before, 'on-demand refresh must answer from cache while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one coalesced refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
+})
+
 test('periodic discovery publishes a changed catalog while idle, before the cached list expires', async (t) => {
   const { n, catalog, settings } = await fixture(t, { noStart: true, catalogEveryMs: 300, catalogTtlMs: 60_000 })
   const published = () => n.last('runtime.launchers')?.launchers[0].models
@@ -562,16 +667,17 @@ test('periodic discovery publishes a changed catalog while idle, before the cach
   assert.deepEqual(models.map((model) => [model.id, model.default]), [['new-native-model', true]])
 })
 
-test('on-demand discovery backs off unforced lookups after a sign-in timeout while explicit refresh retries immediately', async (t) => {
+test('on-demand discovery serves cached models after a sign-in timeout while explicit refresh retries immediately', async (t) => {
   const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogTtlMs: 500, catalogMaxMs: 10_000 })
   await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  const saved = await n.peer.call('launchers.models', {})
   catalog({ hang: true })
   await new Promise((resolve) => setTimeout(resolve, 550))
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2)
 
   catalog({ models: entries })
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2, 'unforced lookup during backoff window does not spawn agy models')
 
   const refreshed = await n.peer.call('launchers.models', { refresh: true })
@@ -813,4 +919,535 @@ test('loadSession configOptions without modes during session.modes model switch 
   assert.equal(row()?.model, entries[0].modelId)
   assert.equal(row()?.effort, 'medium')
   assert.equal(calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length, 2)
+})
+
+const NO_AUTO_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions']
+
+test('agy 1.5.18 omitting auto from availableModes and rejecting session/set_mode(auto) degrades cleanly to bypassPermissions (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({
+    models: entries,
+    availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }],
+    rejectAuto: true,
+  })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    assistant: true,
+    permission_mode: 'auto',
+    prompt: 'ask-read-permissions',
+  })
+  const row = () => f.n.last('runtime.sessions')?.sessions.find((entry) => entry.session_id === session.session_id)
+  const answers = () => f.calls().filter((call) => typeof call.id === 'string' && call.id.startsWith('read-permission-') && call.result)
+  await until('all three read permissions are answered', () => answers().length === 3)
+  await until('the task turn ends', () => row()?.status === 'done')
+  assert.equal(session.permission_mode, 'bypassPermissions')
+  assert.deepEqual(session.capabilities?.permission_modes, NO_AUTO_MODES)
+  assert.equal(row()?.permission_mode, 'bypassPermissions')
+  assert.deepEqual(row()?.capabilities?.permission_modes, NO_AUTO_MODES)
+  assert.deepEqual(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes, NO_AUTO_MODES)
+  assert.equal(f.n.asked.length, 0)
+  // Skipping the doomed session/set_mode("auto") when availableModes omits it prevents spurious -32602 errors.
+  assert.equal(f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'auto'), false)
+  const page = await f.n.peer.call('session.items', { session_id: session.session_id })
+  const notices = page.items.filter((item) => item.kind === 'notice').map((item) => item.text)
+  assert.deepEqual(notices, [AUTO_REFUSAL_NOTICE])
+})
+
+test('JSON-RPC -32602 auto mode refusal without availableModes degrades cleanly on session.start and session.modes (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: entries, rejectAuto: true })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    assistant: true,
+    permission_mode: 'auto',
+  })
+  assert.equal(session.permission_mode, 'bypassPermissions')
+  assert.deepEqual(session.capabilities?.permission_modes, NO_AUTO_MODES)
+  await until('launcher advertises restricted permission_modes', () =>
+    JSON.stringify(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes) === JSON.stringify(NO_AUTO_MODES))
+  const switched = await f.n.peer.call('session.modes', {
+    session_id: session.session_id,
+    permission_mode: 'auto',
+    assistant: true,
+  })
+  assert.equal(switched?.permission_mode, 'bypassPermissions')
+  const page = await f.n.peer.call('session.items', { session_id: session.session_id })
+  const notices = page.items.filter((item) => item.kind === 'notice').map((item) => item.text)
+  assert.deepEqual(notices, [AUTO_REFUSAL_NOTICE])
+})
+
+test('launchers.check observing availableModes without auto advertises restricted permission_modes (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({
+    models: entries,
+    availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }],
+  })
+  const checked = await f.n.peer.call('launchers.check', { cwd: f.home, prompt: 'Reply with OK' })
+  assert.equal(checked.ok, true)
+  await until('launcher advertises restricted permission_modes after check', () =>
+    JSON.stringify(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes) === JSON.stringify(NO_AUTO_MODES))
+})
+
+test('older agy without session/set_mode (-32601) still rejects auto instead of swallowing modeUnsupported (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: entries, noSetMode: true })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  await assert.rejects(
+    f.n.peer.call('session.start', { cwd: f.home, permission_mode: 'auto' }),
+    /too old to switch to the "auto" mode.*Please update agy/,
+  )
+})
+
+const orchEntries = [
+  { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+  { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+  { modelId: 'gemini-4-argon-xhigh', name: 'Gemini 4 Argon (XHigh)' },
+  { modelId: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
+  { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+  { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+  { modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+]
+
+test('mapModels marks Orchestrator models with empty efforts and family default planner/executor (#18756)', () => {
+  const mapped = mapModels(orchEntries)
+  const neon = mapped.find((m) => m.id === 'gemini-pro-orchestrator-neon')
+  const carbon = mapped.find((m) => m.id === 'gemini-pro-orchestrator')
+  const argon = mapped.find((m) => m.id === 'gemini-pro-orchestrator-argon')
+  assert.deepEqual(neon?.efforts, [])
+  assert.equal(neon?.default_effort, undefined)
+  assert.deepEqual(neon?.orchestrator, {
+    default_planner: 'gemini-4-neon-high',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+  assert.deepEqual(carbon?.orchestrator, {
+    default_planner: 'gemini-4-carbon-high',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+  assert.deepEqual(argon?.orchestrator, {
+    default_planner: 'gemini-4-argon-xhigh',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+})
+
+test('session.start accepts Orchestrator model without orchestrator override and skips thought_level (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({ model: 'Gemini 4 Neon (High)', agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    effort: 'high',
+  })
+  assert.equal(session.model, 'gemini-pro-orchestrator-neon')
+  assert.equal(session.effort, undefined)
+  assert.equal(
+    f.calls().some((c) => c.method === 'session/set_config_option' && c.params?.configId === 'thought_level'),
+    false,
+  )
+})
+
+test('session.start succeeds when orchestrator matches settings.json by ID or display name (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: {
+      planner: 'Gemini 4 Neon (XHigh)',
+      executor: 'Gemini 4 Hydrogen (Medium)',
+    },
+  })
+  const first = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    orchestrator: { planner: 'gemini-4-neon-xhigh', executor: 'gemini-4-hydrogen-medium' },
+  })
+  assert.equal(first.session.model, 'gemini-pro-orchestrator-neon')
+
+  const second = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    orchestrator: { planner: 'Gemini 4 Neon (XHigh)', executor: 'Gemini 4 Hydrogen (Medium)' },
+  })
+  assert.equal(second.session.model, 'gemini-pro-orchestrator-neon')
+})
+
+test('session.start fails closed on mismatched ACP orchestrator override and closes aborted session (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-neon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported' && /ACP does not support per-session Orchestrator/.test(err.message),
+  )
+  assert.equal(f.calls().some((c) => c.method === 'session/close'), true)
+  assert.equal(f.n.last('runtime.sessions')?.sessions?.length ?? 0, 0)
+})
+
+test('session.modes rolls back model and persisted .persona-model when ACP orchestrator override is unsupported (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  const rawId = '11111111-2222-3333-4444-555555555555'
+  mkdirSync(join(f.home, 'settings', 'brain', rawId), { recursive: true })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-neon-medium',
+  })
+  const modelFile = join(f.home, 'settings', 'brain', session.session_id.replace(/^agy-/, ''), '.persona-model')
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-4-neon-medium')
+
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'rolled back model published in runtime.sessions',
+    () => f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)?.model === 'gemini-4-neon-medium',
+  )
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-4-neon-medium')
+  const setModels = f.calls().filter((c) => c.method === 'session/set_model').map((c) => c.params?.modelId)
+  assert.equal(setModels.at(-1), 'gemini-4-neon-medium')
+})
+
+test('recursive orchestrator planner or executor model fails closed with invalid_orchestrator_model (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({ model: 'Gemini 4 Neon (High)', agentMode: 'default' })
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-pro-orchestrator-neon' },
+    }),
+    (err) => err?.code === 'invalid_orchestrator_model' && /cannot be an Orchestrator model/.test(err.message),
+  )
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { executor: 'Orchestrator (Carbon)' },
+    }),
+    (err) => err?.code === 'invalid_orchestrator_model' && /cannot be an Orchestrator model/.test(err.message),
+  )
+})
+
+test('session.modes rolls back permission_mode on ACP and disk when orchestrator override fails (#27068)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  const rawId = '11111111-2222-3333-4444-555555555555'
+  const brainDir = join(f.home, 'settings', 'brain', rawId)
+  mkdirSync(brainDir, { recursive: true })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-neon-medium',
+  })
+  const modeFile = join(brainDir, '.persona-permission-mode')
+
+  // Combined model + permission_mode + mismatched orchestrator: both model and mode must roll back on ACP and disk.
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      permission_mode: 'plan',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'rolled back model and mode published in runtime.sessions',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)
+      return row?.model === 'gemini-4-neon-medium' && (row?.permission_mode ?? 'default') === 'default'
+    },
+  )
+  const setModesAfterCombined = f.calls().filter((c) => c.method === 'session/set_mode').map((c) => c.params?.modeId)
+  assert.equal(setModesAfterCombined.at(-1), 'default', 'ACP mode must be rolled back to default')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), '', 'unpersisted prior mode must clear .persona-permission-mode on rollback')
+
+  // Mode-only change + mismatched orchestrator (no model change): mode must still roll back on ACP and disk.
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      permission_mode: 'plan',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'mode-only rollback published in runtime.sessions',
+    () => (f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)?.permission_mode ?? 'default') === 'default',
+  )
+  const setModesAfterModeOnly = f.calls().filter((c) => c.method === 'session/set_mode').map((c) => c.params?.modeId)
+  assert.equal(setModesAfterModeOnly.at(-1), 'default', 'ACP mode must roll back even without a model change')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), '', 'mode-only rollback must clear .persona-permission-mode')
+
+  // Explicit persisted prior mode (acceptEdits) must be restored both on ACP and in .persona-permission-mode.
+  await f.n.peer.call('session.modes', { session_id: session.session_id, permission_mode: 'acceptEdits' })
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), 'acceptEdits')
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      permission_mode: 'plan',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'explicit acceptEdits restored in runtime.sessions',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)
+      return row?.model === 'gemini-4-neon-medium' && row?.permission_mode === 'acceptEdits'
+    },
+  )
+  const setModesAfterExplicit = f.calls().filter((c) => c.method === 'session/set_mode').map((c) => c.params?.modeId)
+  assert.equal(setModesAfterExplicit.at(-1), 'accept-edits', 'ACP mode must roll back to accept-edits')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), 'acceptEdits', 'explicit prior mode must be restored in .persona-permission-mode')
+})
+
+test('session.modes re-applies prior non-default effort on ACP when orchestrator rollback restores an unsuffixed model (#27068)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  const unsuffixedEntries = [
+    ...orchEntries,
+    { modelId: 'gemini-4-unsuffixed', name: 'Gemini 4 Unsuffixed' },
+  ]
+  f.catalog({
+    models: unsuffixedEntries,
+    effortFallback: { low: 'gemini-4-unsuffixed', high: 'gemini-4-unsuffixed' },
+  })
+  f.settings({
+    model: 'Gemini 4 Unsuffixed',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  const rawId = '11111111-2222-3333-4444-555555555555'
+  mkdirSync(join(f.home, 'settings', 'brain', rawId), { recursive: true })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-unsuffixed',
+    effort: 'low',
+  })
+  const effortCallsBefore = f.calls().filter((c) => c.method === 'session/set_config_option' && c.params?.configId === 'thought_level').length
+  assert.equal(effortCallsBefore, 1)
+
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  const effortCallsAfter = f.calls().filter((c) => c.method === 'session/set_config_option' && c.params?.configId === 'thought_level')
+  assert.equal(effortCallsAfter.length, 2, 'rollback must re-apply prior thought_level on ACP')
+  assert.equal(effortCallsAfter.at(-1)?.params?.value, 'low')
+  await until(
+    'rolled back model and effort published',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)
+      return row?.model === 'gemini-4-unsuffixed' && row?.effort === 'low'
+    },
+  )
+})
+
+test('session.modes keeps live ACP model persisted when orchestrator rollback set_model fails (#27068)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  const rawId = '11111111-2222-3333-4444-555555555555'
+  const brainDir = join(f.home, 'settings', 'brain', rawId)
+  mkdirSync(brainDir, { recursive: true })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-neon-medium',
+  })
+  const modelFile = join(brainDir, '.persona-model')
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-4-neon-medium')
+
+  // Drop the prior model from the fake ACP so rolling back session/set_model fails.
+  f.catalog({ models: orchEntries.filter((entry) => entry.modelId !== 'gemini-4-neon-medium') })
+
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  // Because ACP stayed on gemini-pro-orchestrator-neon, .persona-model must remain consistent with ACP.
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-pro-orchestrator-neon')
+  await until(
+    'live ACP model remains published when rollback fails',
+    () => f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)?.model === 'gemini-pro-orchestrator-neon',
+  )
+})
+
+test('session.modes clears stale effort on orchestrator rollback when prior model had no effort (#27538)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  const entries = [
+    ...orchEntries,
+    { modelId: 'gemini-4-unsuffixed', name: 'Gemini 4 Unsuffixed' },
+    { modelId: 'gemini-4-plain', name: 'Gemini 4 Plain' },
+  ]
+  f.catalog({
+    models: entries,
+    effortFallback: { low: 'gemini-4-unsuffixed', high: 'gemini-4-unsuffixed' },
+  })
+  f.settings({
+    model: 'Gemini Pro Orchestrator (Neon)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+
+  // 1. Orchestrator prior model (no effort): switching to model+effort with rejected orchestrator must clear effort on rollback.
+  const { session: orchSession } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+  })
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: orchSession.session_id,
+      model: 'gemini-4-unsuffixed',
+      effort: 'low',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'orchestrator model restored without stale effort',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === orchSession.session_id)
+      return row?.model === 'gemini-pro-orchestrator-neon'
+    },
+  )
+  const orchRow = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === orchSession.session_id)
+  assert.equal(orchRow?.effort, undefined, 'rollback to orchestrator model must clear stale effort')
+
+  // 2. Plain prior model (no default_effort, no prior effort): switching to a suffixed model with rejected orchestrator must clear effort introduced by the failed call.
+  const { session: plainSession } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-plain',
+  })
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: plainSession.session_id,
+      model: 'gemini-4-neon-high',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'plain model restored after orchestrator rollback',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === plainSession.session_id)
+      return row?.model === 'gemini-4-plain'
+    },
+  )
+  const plainRow = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === plainSession.session_id)
+  assert.equal(plainRow?.effort, undefined, 'rollback to plain model with no prior effort must clear stale effort')
+
+  // 3. Effort-only change on a model with no prior effort + rejected orchestrator must also clear stale effort.
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: plainSession.session_id,
+      effort: 'low',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'effort-only rollback clears stale effort on plain model',
+    () => {
+      const row = f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === plainSession.session_id)
+      return row?.model === 'gemini-4-plain' && row?.effort === undefined
+    },
+  )
+})
+
+test('same-value current_mode_update during set_mode confirms the request instead of downgrading bypassPermissions', async (t) => {
+  const f = await modePermissionFixture(t, {}, { permission_mode: 'acceptEdits' })
+  const rawId = toAgyId(f.sessionId)
+  const brain = join(f.home, 'settings', 'brain', rawId)
+  const modeFile = join(brain, '.persona-permission-mode')
+  const sessionFile = join(brain, '.persona-session.json')
+
+  // The first explicit request is stored in mode_info; the brain directory now exists for mode-file writes.
+  assert.equal(JSON.parse(readFileSync(sessionFile, 'utf8')).mode_info.requestedMode, 'acceptEdits')
+  f.catalog({ models: entries, modeUpdateBeforeResponse: { mode: 'same', times: 1 } })
+  await f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'bypassPermissions' })
+  await until('bypassPermissions row after the same-value echo', () => f.row()?.permission_mode === 'bypassPermissions')
+  await until('observed bypassPermissions mode after the same-value echo', () => f.row()?.observed_mode === 'bypassPermissions')
+
+  const info = JSON.parse(readFileSync(sessionFile, 'utf8')).mode_info
+  assert.equal(info.mode, 'bypassPermissions')
+  assert.equal(info.requestedMode, 'bypassPermissions')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
+
+  await f.n.peer.call('session.send', { session_id: f.sessionId, text: 'ask-mixed-permissions' })
+  await until('all mixed permissions are auto-approved after the echo', () => f.answers().length === 3)
+  await until('the mixed-permission turn ends', () => f.row()?.status === 'done')
+  assert.equal(f.n.asked.length, 0, 'a confirmed bypassPermissions session must not raise permission cards')
+})
+
+test('different-value current_mode_update during set_mode keeps the native state and the requested bypass for the next pass', async (t) => {
+  const f = await modePermissionFixture(t, {}, { permission_mode: 'acceptEdits' })
+  const rawId = toAgyId(f.sessionId)
+  const brain = join(f.home, 'settings', 'brain', rawId)
+  const modeFile = join(brain, '.persona-permission-mode')
+  const sessionFile = join(brain, '.persona-session.json')
+
+  f.catalog({ models: entries, modeUpdateBeforeResponse: { mode: 'default', times: 1 } })
+  await f.n.peer.call('session.modes', { session_id: f.sessionId, permission_mode: 'bypassPermissions' })
+  const info = JSON.parse(readFileSync(sessionFile, 'utf8')).mode_info
+  assert.equal(info.nativeMode, 'default', 'the differing native update must remain visible')
+  assert.equal(info.mode, 'default', 'set_mode completion must not erase the native drift')
+  assert.equal(info.requestedMode, 'bypassPermissions', 'the new explicit request must survive the drift')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
+  await until('the observed native drift is visible on the runtime row', () => f.row()?.observed_mode === 'default')
+  assert.equal(f.row()?.permission_mode, 'bypassPermissions', 'the requested mode stays separate from the observed mode')
+
+  await f.n.peer.call('session.send', { session_id: f.sessionId, text: 'ask-mixed-permissions' })
+  await until('the next options pass reapplies accept-edits before the prompt', () => {
+    const calls = f.calls()
+    const promptAt = calls.findIndex((call) => call.method === 'session/prompt')
+    return promptAt >= 0 && calls.slice(0, promptAt).filter((call) =>
+      call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length >= 3
+  })
+  await until('all mixed permissions are auto-approved after the retry', () => f.answers().length === 3)
+  await until('the retry turn ends', () => f.row()?.status === 'done')
+  assert.equal(f.row()?.permission_mode, 'bypassPermissions')
+  assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
+  assert.equal(f.n.asked.length, 0)
 })

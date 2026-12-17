@@ -78,16 +78,13 @@ final class SentAsYouTests: XCTestCase {
 
     // MARK: the entry
 
-    /// Only Connectors is top-level; its bottom entry opens the existing ledger and Back returns to Connectors.
+    /// On an older hub, Integrations opens Connectors, whose bottom entry opens the ledger.
     @MainActor func testTheEntryComesAfterConnectors() throws {
         let app = launch(try freshMock(), ["-tab", "settings", "-dev.openChat", ""])
-        let list = any(app, "settings-list")
+        let list = app.settingsHome
         XCTAssertTrue(list.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["settings.sent"].exists)
-        let connectors = app.buttons["settings.connectors"]
-        for _ in 0..<12 where !connectors.isHittable { list.swipeUp() }
-        XCTAssertTrue(connectors.isHittable, "no Connectors entry:\n\(app.debugDescription)")
-        connectors.tap()
+        try app.settingsLegacyIntegrationRow("connectors").tap()
         let entry = app.buttons["connectors.sent"]
         reveal(app, entry, swipes: 12)
         XCTAssertTrue(entry.isHittable, "no nested ledger entry:\n\(app.debugDescription)")
@@ -129,13 +126,12 @@ final class SentAsYouTests: XCTestCase {
         settings.tap()
         let leave = app.buttons["settings.leaveDemo"]
         XCTAssertTrue(leave.waitForExistence(timeout: 10), "Settings is not the demo's:\n\(app.debugDescription)")
-        let connectors = app.buttons["settings.connectors"]
-        reveal(app, connectors, swipes: 12)
-        XCTAssertTrue(connectors.isHittable)
-        connectors.tap()
+        try app.settingsLegacyIntegrationRow("connectors").tap()
         XCTAssertTrue(any(app, "connectors-list").waitForExistence(timeout: 10))
         for _ in 0..<8 { app.swipeUp() }
         XCTAssertFalse(app.buttons["connectors.sent"].exists, "Demo Mode has a ledger entry")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(any(app, "integrations-list").waitForExistence(timeout: 10))
         app.navigationBars.buttons.element(boundBy: 0).tap()
         // Demo Mode is remembered: leave it, so the tests after this one start from the pairing page
         for _ in 0..<12 where !(leave.exists && leave.isHittable) { app.swipeDown() } // it is at the top of the list
@@ -260,9 +256,10 @@ final class SentAsYouTests: XCTestCase {
         XCTAssertTrue(recall.exists, "no 撤回… in the details:\n\(app.debugDescription)")
         shot(app, "sent-qa-recall")
         recall.tap()
-        let alert = app.alerts["撤回这条消息？"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
-        alert.buttons["撤回"].tap()
+        let question = app.staticTexts["撤回这条消息？"].firstMatch
+        let confirm = app.buttons["撤回"].firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
+        confirm.tap()
         XCTAssertTrue(any(app, "sent.detail.recalledAt").waitForExistence(timeout: 15), "the sheet does not say when it was recalled")
         XCTAssertFalse(recall.exists, "撤回… stays after the recall")
         app.buttons["sent.detail.close"].tap()
@@ -272,7 +269,8 @@ final class SentAsYouTests: XCTestCase {
         refused.tap()
         for _ in 0..<8 where !(recall.exists && recall.isHittable) { app.swipeUp() }
         recall.tap()
-        app.alerts["撤回这条消息？"].buttons["撤回"].tap()
+        XCTAssertTrue(question.waitForExistence(timeout: 5), "no confirmation:\n\(app.debugDescription)")
+        confirm.tap()
         let error = any(app, "sent.detail.recall.error")
         XCTAssertTrue(error.waitForExistence(timeout: 15), "no refusal under the button:\n\(app.debugDescription)")
         XCTAssertTrue(error.label.contains("消息没有撤回"), error.label)

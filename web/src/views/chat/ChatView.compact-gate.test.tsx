@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { credentialOwner } from "../../lib/api";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
 import type { Session } from "../../lib/types";
@@ -75,8 +76,6 @@ vi.mock("../assistant/Tasks", () => ({
   QuickResultCard: () => null,
   RouteChip: () => null,
   AssistantActionBar: () => null,
-  TaskDock: () => null,
-  TaskQuestions: () => null,
 }));
 vi.mock("../assistant/Readiness", () => ({
   ChatOnlyNote: () => null,
@@ -89,6 +88,9 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  // A page reads its credential before it has any feed state; the first read counts as a credential change and
+  // empties the feed (#32670), so read it before the test fills the feed.
+  credentialOwner();
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   (globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   if (typeof globalThis.ResizeObserver === "undefined") {

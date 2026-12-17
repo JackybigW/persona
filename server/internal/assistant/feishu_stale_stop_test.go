@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -17,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A refused final edit leaves the progress card's original Stop button visible.
@@ -220,10 +223,33 @@ func TestFeishuStaleStopConcurrentCurrentPresses(t *testing.T) {
 	}
 }
 
+func TestFeishuStopHoldsProgressLockDuringInterrupt(t *testing.T) {
+	needsLarkLayer(t)
+	s, f := stopCardHub(t, FeishuFeatures{Main: true})
+	a := currentStopCard(s, botTarget{Kind: targetPersona, MachineID: "server", SessionID: "conv0001"})
+	_, prog := s.channelRunByID("fb_stop")
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
+		if prog.mu.TryLock() {
+			prog.mu.Unlock()
+			t.Error("progress lock was released before interrupt delivery")
+		}
+		if s.chans.mu.TryLock() {
+			s.chans.mu.Unlock()
+		} else {
+			t.Error("channel state lock was held during interrupt delivery")
+		}
+		return nil, nil
+	})
+	out := s.larkModule().Action(t.Context(), a, "")
+	if out.Toast == nil || out.Toast.Type != "success" || len(f.interrupted()) != 1 {
+		t.Fatalf("current card did not interrupt once: %+v / %v", out.Toast, f.interrupted())
+	}
+}
+
 // stopWatcherHub gates only the first device list after this test's message send returned. Other device lists before
 // that send belong to routing, not the run watcher.
 type stopWatcherHub struct {
-	*fakeHub
+	Hub      Hub
 	sent     atomic.Bool
 	watching chan struct{}
 	release  chan struct{}
@@ -231,7 +257,7 @@ type stopWatcherHub struct {
 	hold     bool
 }
 
-func (h *stopWatcherHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *stopWatcherHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList && h.sent.Load() {
 		h.once.Do(func() { close(h.watching) })
 		if h.hold {
@@ -243,7 +269,7 @@ func (h *stopWatcherHub) DeviceCall(ctx context.Context, p DeviceCall) (json.Raw
 			return nil, ctx.Err()
 		}
 	}
-	raw, err := h.fakeHub.DeviceCall(ctx, p)
+	raw, err := h.Hub.DeviceCall(ctx, p)
 	if p.Method == DeviceSessionSendOnce && err == nil {
 		h.sent.Store(true)
 	}
@@ -264,8 +290,8 @@ func TestFeishuStopBeforeTheRunWatcher(t *testing.T) {
 // before calling the real e.deliver, so only cleanup can release it.
 func testFeishuStopBeforeTheRunWatcher(t *testing.T, delivered chan struct{}, holdDelivery chan struct{}) {
 	f := newFakeHub().withMachine()
-	h := &stopWatcherHub{fakeHub: f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
-	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	h := &stopWatcherHub{Hub: f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: h.deviceCall}, Logf: testLogf(t)}))
 	e := withFeishuThread(&todoEnv{t: t, s: s, f: f})
 	e.topicTodo("发版")
 	go func() {
@@ -334,6 +360,7 @@ func testFeishuStopBeforeTheRunWatcher(t *testing.T, delivered chan struct{}, ho
 // only after releasing and joining the real delivery; the old cleanup order never
 // runs, so a matching timeout without that marker fails this regression.
 func TestFeishuStopWatcherTimeoutReleasesDelivery(t *testing.T) {
+	testkit.Slow(t, "re-runs the test binary, whose child waits out a 5 s watcher timeout")
 	needsLarkLayer(t) // the chat is the lark module's
 	const childEnv = "PERSONA_TEST_STOP_WATCHER_TIMEOUT"
 	if os.Getenv(childEnv) == "1" {

@@ -6,26 +6,107 @@ import { tRich } from "../../i18n/rich";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { extensionSignatureLabel } from "../../lib/extension-market";
 import { previewBlocked } from "../../lib/extension-model";
-import { bytes } from "../../lib/format";
+import { bytes, safeWebURL } from "../../lib/format";
 import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
 import { Switch } from "../../views/settings/SettingsParts";
 import { AdminError, errorText, getExtensions, getMetricsOverview, installExtension, previewExtension, rollbackExtension, setExtensionEnabled, uninstallExtension, upgradeExtension, uploadExtension } from "../api";
 import { AdminIcon, type AdminIconName } from "../icons";
-import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, sourceProblem, uploadProblem } from "../logic";
-import { devDialog } from "../router";
+import { canRollBack, canUpgrade, extensionRunNote, extensionSourceLabel, extensionStatus, pointLabel, rollbackTargetVersion, sourceProblem, uploadProblem } from "../logic";
+import { devDialog, setAdminAssistant, useAdminAssistant } from "../router";
+import { AssistantScopeBar, AssistantScopeRecovery, assistantScopeProblem, useAdminManagers, type AssistantScopeProblem } from "../AssistantScopeBar";
 import { ExtensionMarkets } from "./ExtensionMarket";
 import { Permissions, PreviewBody } from "./ExtensionPreview";
 import { ExtensionRunning, RunColumns } from "./ExtensionRunning";
+import { AdminExtensionAssistant, useAdminExtensionAssistant } from "../extension-scope";
 import { linkedExtension, NetworkBlock } from "./ExtensionNetwork";
-import type { AdminExtension, ExtensionOverview, ExtensionPreview } from "../types";
+import type { AdminExtension, AdminManagersView, ExtensionOverview, ExtensionPreview } from "../types";
 import { Card, Dot, EmptyState, ErrorBox, Field, Loader, Notice, PageHeader, Segmented, Tag, useLoad, useVisiblePoll } from "../parts";
 
 export function Extensions() {
-  const { data, error, loading, reload, set } = useLoad(getExtensions);
+  const assistantId = useAdminAssistant();
+  const scopeKey = JSON.stringify(assistantId ?? null);
+  const { roster, reload: reloadManagers } = useAdminManagers();
+  const [installable, setInstallable] = useState<{ key: string; allowed: boolean }>({ key: scopeKey, allowed: false });
+  const [problem, setProblem] = useState<{ key: string; kind: AssistantScopeProblem | null }>({ key: scopeKey, kind: null });
+  const openInstallRef = useRef<(() => void) | null>(null);
+  const showInstall = installable.key === scopeKey && installable.allowed;
+  const activeProblem = problem.key === scopeKey ? problem.kind : null;
+  const handleSelect = useCallback((id?: string) => setAdminAssistant(id), []);
+  const handleCanInstall = useCallback((allowed: boolean) => setInstallable({ key: scopeKey, allowed }), [scopeKey]);
+  const handleProblem = useCallback((kind: AssistantScopeProblem | null) => setProblem({ key: scopeKey, kind }), [scopeKey]);
+
+  return (
+    <AdminExtensionAssistant.Provider value={assistantId}>
+      <PageHeader
+        title={t("admin-nav.extensions")}
+        subtitle={t("admin-pages-extensions.subtitle")}
+        right={
+          showInstall && (
+            <Button tone="primary" onClick={() => openInstallRef.current?.()}>
+              <AdminIcon name="plus" size={13} />
+              {t("admin-pages-extensions.install_extension")}
+            </Button>
+          )
+        }
+      />
+      <AssistantScopeBar
+        roster={roster}
+        selectedId={assistantId}
+        onSelect={handleSelect}
+        scopeNote={t("admin-pages-extensions.non_default_scope_note")}
+        suppressNotice={activeProblem !== null}
+      />
+      <ExtensionList
+        key={scopeKey}
+        roster={roster}
+        onSelectAssistant={handleSelect}
+        onReloadManagers={reloadManagers}
+        onCanInstallChange={handleCanInstall}
+        onProblemChange={handleProblem}
+        openInstallRef={openInstallRef}
+      />
+    </AdminExtensionAssistant.Provider>
+  );
+}
+
+function ExtensionList({
+  roster,
+  onSelectAssistant,
+  onReloadManagers,
+  onCanInstallChange,
+  onProblemChange,
+  openInstallRef,
+}: {
+  roster: AdminManagersView | null | undefined;
+  onSelectAssistant: (id?: string) => void;
+  onReloadManagers: () => void;
+  onCanInstallChange: (allowed: boolean) => void;
+  onProblemChange: (kind: AssistantScopeProblem | null) => void;
+  openInstallRef: React.MutableRefObject<(() => void) | null>;
+}) {
+  const assistantId = useAdminExtensionAssistant();
+  const { data, error, loading, reload, set } = useLoad(() => getExtensions(assistantId), [assistantId]);
   const [installing, setInstalling] = useState(() => ["install", "upload", "preview"].includes(devDialog()));
   const [upgrading, setUpgrading] = useState<AdminExtension | null>(null);
   const [removing, setRemoving] = useState<AdminExtension | null>(null);
   const [rolling, setRolling] = useState<AdminExtension | null>(null);
+
+  useEffect(() => {
+    openInstallRef.current = () => setInstalling(true);
+    return () => {
+      openInstallRef.current = null;
+    };
+  }, [openInstallRef]);
+
+  const scopeProblem = !data && !loading ? assistantScopeProblem(error, assistantId) : null;
+
+  useEffect(() => {
+    onCanInstallChange(Boolean(data?.can_install));
+  }, [data?.can_install, onCanInstallChange]);
+
+  useEffect(() => {
+    onProblemChange(scopeProblem);
+  }, [scopeProblem, onProblemChange]);
 
   // Dev only (screenshots): ?dialog=upgrade / uninstall opens it on the first extension it fits.
   const [devOpened, setDevOpened] = useState(false);
@@ -45,11 +126,11 @@ export function Extensions() {
   const [running, setRunning] = useState<Record<string, ExtensionOverview> | null>(null);
   const live = useRef(true);
   const loadRunning = useCallback(() => {
-    void getMetricsOverview("24h").then(
+    void getMetricsOverview("24h", assistantId).then(
       (o) => live.current && setRunning(Object.fromEntries(o.extensions.map((x) => [x.id, x]))),
       () => live.current && setRunning(null),
     );
-  }, []);
+  }, [assistantId]);
   useEffect(() => {
     live.current = true;
     loadRunning();
@@ -57,25 +138,17 @@ export function Extensions() {
       live.current = false;
     };
   }, [loadRunning]);
-  useVisiblePoll(loadRunning, 60_000);
+  useVisiblePoll(loadRunning, 60_000, Boolean(data));
 
   const replace = (p: AdminExtension) => set((cur) => cur && { ...cur, extensions: cur.extensions.map((x) => (x.id === p.id ? p : x)) });
-  const missing = error instanceof AdminError && (error.status === 404 || error.code === "no_plugins");
+  const missing = assistantId === undefined && error instanceof AdminError && (error.status === 404 || error.code === "no_plugins");
+  const retryAll = () => {
+    onReloadManagers();
+    reload();
+  };
 
   return (
     <>
-      <PageHeader
-        title={t("admin-nav.extensions")}
-        subtitle={t("admin-pages-extensions.subtitle")}
-        right={
-          data?.can_install && (
-            <Button tone="primary" onClick={() => setInstalling(true)}>
-              <AdminIcon name="plus" size={13} />
-              {t("admin-pages-extensions.install_extension")}
-            </Button>
-          )
-        }
-      />
       {missing ? (
         <Card>
           <EmptyState icon="puzzle" title={t("admin-pages-extensions.unsupported_title")}>
@@ -83,7 +156,19 @@ export function Extensions() {
           </EmptyState>
         </Card>
       ) : !data ? (
-        loading ? <Loader /> : <ErrorBox error={error} onRetry={reload} />
+        loading ? (
+          <Loader />
+        ) : scopeProblem ? (
+          <AssistantScopeRecovery
+            problem={scopeProblem}
+            roster={roster}
+            selectedId={assistantId}
+            onSelect={onSelectAssistant}
+            onRetry={retryAll}
+          />
+        ) : (
+          <ErrorBox error={error} onRetry={retryAll} />
+        )
       ) : (
         <>
           {/* A failed poll keeps the last list on screen; say so, or its states look live. */}
@@ -139,6 +224,7 @@ function ExtensionRow({
 }) {
   // Dev only (screenshots): ?dialog=details opens the rows that can roll back. ?extension=<id> (the settings page's link
   // to its network block, #5696) opens that one.
+  const assistantId = useAdminExtensionAssistant();
   const linked = linkedExtension() === p.id;
   const [open, setOpen] = useState(() => linked || (devDialog() === "details" && canRollBack(p)));
   const [busy, setBusy] = useState(false);
@@ -146,7 +232,7 @@ function ExtensionRow({
   const toggle = async (on: boolean) => {
     setBusy(true);
     try {
-      onChanged(await setExtensionEnabled(p.id, on));
+      onChanged(await setExtensionEnabled(p.id, on, assistantId));
       toast(on ? t("admin-pages-extensions.enabled", { name: p.name }) : t("admin-pages-extensions.disabled", { name: p.name }), "ok");
     } catch (e) {
       toast(errorText(e), "error");
@@ -166,7 +252,7 @@ function ExtensionRow({
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <span className="truncate text-[13.5px] font-medium text-ink">{p.name}</span>
-              {p.version && <span className="font-mono text-[11.5px] text-ink-3">{p.version}</span>}
+              {p.version && <span className="font-mono text-submeta text-ink-3">{p.version}</span>}
               {p.attached?.version && <Tag tone="red">{t("admin-logic.ext_program_version", { version: p.attached.version })}</Tag>}
               <Tag tone={p.source === "installed" ? "accent" : "gray"}>{extensionSourceLabel(p.source)}</Tag>
               {sig && (
@@ -175,7 +261,7 @@ function ExtensionRow({
                 </Tag>
               )}
             </span>
-            <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-3">
+            <span className="mt-1 flex min-w-0 items-center gap-1.5 text-submeta text-ink-3">
               <Dot tone={st.tone} pulse={p.status === "starting"} />
               <span className="whitespace-nowrap">{st.label}</span>
               {p.description && (
@@ -226,31 +312,34 @@ function ExtensionRow({
           </button>
         </div>
       </div>
-      {p.error && <p className="mt-2 ml-12 text-[12px] leading-relaxed text-red">{p.error}</p>}
+      {p.error && <p className="mt-2 ml-12 text-label leading-relaxed text-red">{p.error}</p>}
       {p.needs_setup && p.needs_setup.length > 0 && (
-        <p className="mt-2 ml-12 text-[12px] leading-relaxed text-orange">{t("admin-pages-extensions.needs_setup", { items: p.needs_setup.join(t("admin-pages-extensions.list_sep")) })}</p>
+        <p className="mt-2 ml-12 text-label leading-relaxed text-orange">{t("admin-pages-extensions.needs_setup", { items: p.needs_setup.join(t("admin-pages-extensions.list_sep")) })}</p>
       )}
       <Collapse open={open} lazy>
         <div className="mt-3 ml-12 grid min-w-0 gap-3 pr-px pb-px">
           {p.permissions.length > 0 && <Permissions lines={p.permissions} title={t("admin-pages-extensions.can")} />}
           <NetworkBlock p={p} onChanged={onChanged} linked={linked} />
-          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[12px]">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-label">
             {extensionRunNote(p) && <Meta label={t("admin-pages-extensions.now")}>{extensionRunNote(p)}</Meta>}
             {contributes.length > 0 && <Meta label={t("admin-pages-extensions.provides")}>{contributes.map(([point, ids]) => t("admin-pages-extensions.provides_item", { point: pointLabel(point), ids: ids.join(t("admin-pages-extensions.list_sep")) })).join(t("admin-pages-extensions.group_sep"))}</Meta>}
-            {p.previous_version && <Meta label={t("admin-pages-extensions.previous_version")} mono>{p.previous_version}</Meta>}
+            {rollbackTargetVersion(p) && <Meta label={t("admin-pages-extensions.previous_version")} mono>{rollbackTargetVersion(p)}</Meta>}
             {p.origin && <Meta label={t("admin-pages-extensions.installed_from")} mono>{p.origin}</Meta>}
             {p.publisher && <Meta label={t("admin-pages-extensions.publisher")}>{p.publisher}</Meta>}
-            {p.homepage && (
-              <Meta label={t("admin-pages-extensions.homepage")}>
-                <a href={p.homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
-                  {p.homepage}
-                </a>
-              </Meta>
-            )}
+            {(() => {
+              const homepage = safeWebURL(p.homepage, true);
+              return homepage ? (
+                <Meta label={t("admin-pages-extensions.homepage")}>
+                  <a href={homepage} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">
+                    {homepage}
+                  </a>
+                </Meta>
+              ) : null;
+            })()}
             {p.read_only && <Meta label={t("admin-pages-extensions.changes")}>{t("admin-pages-extensions.changes_hub_json")}</Meta>}
           </dl>
           {p.warnings?.map((w) => (
-            <p key={w} className="flex items-start gap-1.5 text-[12px] leading-relaxed text-orange">
+            <p key={w} className="flex items-start gap-1.5 text-label leading-relaxed text-orange">
               <AdminIcon name="alert" size={13} className="mt-0.5 shrink-0" />
               {w}
             </p>
@@ -266,7 +355,7 @@ function Meta({ label, children, mono }: { label: string; children: React.ReactN
   return (
     <>
       <dt className="whitespace-nowrap text-ink-3">{label}</dt>
-      <dd className={cx("min-w-0 break-all text-ink-2", mono && "font-mono text-[11.5px]")}>{children}</dd>
+      <dd className={cx("min-w-0 break-all text-ink-2", mono && "font-mono text-submeta")}>{children}</dd>
     </>
   );
 }
@@ -313,6 +402,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const assistantId = useAdminExtensionAssistant();
 
   useEffect(() => {
     if (!open) return;
@@ -322,8 +412,8 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setPreview(null);
     setError("");
     // Dev only (screenshots): ?dialog=preview shows a preview straight away.
-    if (devDialog() === "preview" || devDialog() === "upgrade") void previewExtension("dir:/opt/persona-extensions/example-notes", upgrade?.id).then(setPreview, () => {});
-  }, [open, upgrade?.id]);
+    if (devDialog() === "preview" || devDialog() === "upgrade") void previewExtension("dir:/opt/persona-extensions/example-notes", upgrade?.id, assistantId).then(setPreview, () => {});
+  }, [assistantId, open, upgrade?.id]);
 
   const typed = way === "upload" ? "" : sourceProblem(sourceOf(way, value));
   const fileProblem = way === "upload" && file ? uploadProblem(file, uploadMost) : "";
@@ -333,7 +423,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setBusy(true);
     setError("");
     try {
-      setPreview(way === "upload" && file ? await uploadExtension(file, upgrade?.id) : await previewExtension(sourceOf(way, value), upgrade?.id));
+      setPreview(way === "upload" && file ? await uploadExtension(file, upgrade?.id, assistantId) : await previewExtension(sourceOf(way, value), upgrade?.id, assistantId));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -345,7 +435,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
     setBusy(true);
     setError("");
     try {
-      const p = upgrade ? await upgradeExtension(upgrade.id, preview) : await installExtension(preview);
+      const p = upgrade ? await upgradeExtension(upgrade.id, preview, assistantId) : await installExtension(preview, assistantId);
       toast(upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
       onClose();
@@ -391,46 +481,50 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
       ) : (
         <div className="grid gap-3">
           {upgrade && (
-            <p className="text-[12.5px] leading-relaxed text-ink-2">
+            <p className="text-tree-row leading-relaxed text-ink-2">
               {tRich("admin-pages-extensions.upgrade_intro", { version: <span className="font-mono text-ink">{upgrade.version}</span> })}
             </p>
           )}
           <Segmented value={way} options={WAYS} onChange={(w) => (setWay(w), setError(""))} label={t("admin-pages-extensions.where_from")} />
           {way === "upload" ? (
             <div>
-              <span className="mb-1 block text-[12px] font-medium text-ink-2">{t("admin-pages-extensions.package")}</span>
+              <span className="mb-1 block text-label font-medium text-ink-2">{t("admin-pages-extensions.package")}</span>
               <div className="flex flex-wrap items-center gap-2 rounded-control bg-inset px-3 py-2.5 shadow-hairline">
                 <Button onClick={() => input.current?.click()}>
                   <AdminIcon name="upload" size={13} />
                   {t("admin-pages-extensions.choose_file")}
                 </Button>
-                <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", file ? "text-ink" : "text-ink-3")}>{file ? `${file.name} · ${bytes(file.size)}` : t("admin-pages-extensions.no_file")}</span>
+                <span className={cx("min-w-0 flex-1 truncate text-tree-row", file ? "text-ink" : "text-ink-3")}>{file ? `${file.name} · ${bytes(file.size)}` : t("admin-pages-extensions.no_file")}</span>
                 <input ref={input} type="file" accept=".tar.gz,.tgz,.zip,application/gzip,application/zip" hidden onChange={(e) => (setFile(e.target.files?.[0] ?? null), (e.target.value = ""))} />
               </div>
-              <span className={cx("mt-1 block text-[11.5px] leading-relaxed", fileProblem ? "text-red" : "text-ink-3")}>
+              <span className={cx("mt-1 block text-submeta leading-relaxed", fileProblem ? "text-red" : "text-ink-3")}>
                 {fileProblem || t("admin-pages-extensions.upload_hint", { mb: Math.floor(uploadMost / (1 << 20)) || 200 })}
               </span>
             </div>
           ) : (
             <Field key={way} label={WAY_FIELD[way].label} value={value} onChange={setValue} placeholder={WAY_FIELD[way].placeholder} mono autoFocus error={value.trim() ? typed : ""} hint={WAY_FIELD[way].hint} />
           )}
-          {error && <p className="text-[12.5px] leading-relaxed text-red">{error}</p>}
+          {error && <p className="text-tree-row leading-relaxed text-red">{error}</p>}
         </div>
       )}
-      {preview && error && <p className="mt-3 text-[12.5px] leading-relaxed text-red">{error}</p>}
+      {preview && error && <p className="mt-3 text-tree-row leading-relaxed text-red">{error}</p>}
     </Dialog>
   );
 }
 
 function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtension | null; onClose: () => void; onDone: (p: AdminExtension) => void }) {
+  const assistantId = useAdminExtensionAssistant();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => setError(""), [extension]);
+  // The destination comes from the server affordance (the previous package version or the yielded
+  // built-in), with the previous_version proxy for older hubs (#21926).
+  const target = extension ? rollbackTargetVersion(extension) : "";
   const go = async () => {
     if (!extension) return;
     setBusy(true);
     try {
-      const p = await rollbackExtension(extension.id);
+      const p = await rollbackExtension(extension.id, assistantId);
       toast(t("admin-pages-extensions.rolled_back", { name: p.name, version: p.version ?? "" }), "ok");
       onDone(p);
     } catch (e) {
@@ -450,30 +544,31 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
             {t("admin-parts.cancel")}
           </Button>
           <Button tone="primary" busy={busy} onClick={() => void go()}>
-            {t("admin-pages-extensions.back_to", { version: extension?.previous_version ?? "" })}
+            {t("admin-pages-extensions.back_to", { version: target })}
           </Button>
         </>
       }
     >
-      <p className="text-[12.5px] leading-relaxed text-ink-2">
-        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{extension?.previous_version}</span> })}
+      <p className="text-tree-row leading-relaxed text-ink-2">
+        {tRich("admin-pages-extensions.roll_back_detail", { from: <span className="font-mono text-ink">{extension?.version}</span>, to: <span className="font-mono text-ink">{target}</span> })}
       </p>
-      {error && <p className="mt-2 text-[12.5px] text-red">{error}</p>}
+      {error && <p className="mt-2 text-tree-row text-red">{error}</p>}
     </Dialog>
   );
 }
 
 function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExtension | null; onClose: () => void; onDone: () => void }) {
-  const [keep, setKeep] = useState(false);
+  const assistantId = useAdminExtensionAssistant();
+  const [keep, setKeep] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [warnings, setWarnings] = useState<string[] | null>(null);
-  useEffect(() => (setKeep(false), setError(""), setWarnings(null)), [extension]);
+  useEffect(() => (setKeep(true), setError(""), setWarnings(null)), [extension]);
   const go = async () => {
     if (!extension || busy || warnings) return;
     setBusy(true);
     try {
-      const result = await uninstallExtension(extension.id, keep);
+      const result = await uninstallExtension(extension.id, keep, assistantId);
       if (result.warnings?.length) setWarnings(result.warnings);
       else {
         toast(t("admin-pages-extensions.uninstalled", { name: extension.name }), "ok");
@@ -502,24 +597,24 @@ function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExten
       }
     >
       {warnings ? <div role="status">
-        <p className="text-[12.5px] leading-relaxed text-ink-2">{t("settings-extensionmarket.uninstalled_warnings")}</p>
+        <p className="text-tree-row leading-relaxed text-ink-2">{t("settings-extensionmarket.uninstalled_warnings")}</p>
         <ul className="mt-3 space-y-2">
-          {warnings.map((warning, index) => <li key={index} className="rounded-control bg-orange-tint px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-all text-orange">{warning}</li>)}
+          {warnings.map((warning, index) => <li key={index} className="rounded-control bg-orange-tint px-3 py-2 text-tree-row leading-relaxed whitespace-pre-wrap break-all text-orange">{warning}</li>)}
         </ul>
       </div> : <>
-      <p className="text-[12.5px] leading-relaxed text-ink-2">
+      <p className="text-tree-row leading-relaxed text-ink-2">
         {t("admin-pages-extensions.uninstall_detail")}
       </p>
       <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-control bg-inset px-3 py-2.5 shadow-hairline">
         <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent)]" />
         <span className="min-w-0">
-          <span className="block text-[12.5px] font-medium text-ink">{t("admin-pages-extensions.keep_data")}</span>
-          <span className="mt-0.5 block text-[11.5px] leading-relaxed break-all text-ink-3">
-            {tRich("admin-pages-extensions.keep_data_detail", { path: <span className="font-mono">~/.persona/extensions/data/{extension?.id}/</span> })}
+          <span className="block text-tree-row font-medium text-ink">{t("admin-pages-extensions.keep_data")}</span>
+          <span className="mt-0.5 block text-submeta leading-relaxed text-ink-3">
+            {tRich("admin-pages-extensions.keep_data_detail", { path: <span className="font-mono break-all">~/.persona/extensions/data/{extension?.id}/</span> })}
           </span>
         </span>
       </label>
-      {error && <p className="mt-2 text-[12.5px] text-red">{error}</p>}
+      {error && <p className="mt-2 text-tree-row text-red">{error}</p>}
       </>}
     </Dialog>
   );

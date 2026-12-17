@@ -1,12 +1,68 @@
 package assistantwire
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/buswire"
+)
+
+const (
+	RouteGetMemoryQualitySettings   = "GET /api/v1/assistant/memory/settings"
+	RoutePutMemoryQualitySettings   = "PUT /api/v1/assistant/memory/settings"
+	RouteGetMemoryQualityReport     = "GET /api/v1/assistant/memory/quality-report"
+	RouteGetMemoryDreams            = "GET /api/v1/assistant/memory/dreams"
+	RouteUndoMemoryDream            = "POST /api/v1/assistant/memory/dreams/{id}/undo"
+	RouteGetMemoryDreamProposals    = "GET /api/v1/assistant/memory/dreams/proposals"
+	RouteApproveMemoryDreamProposal = "POST /api/v1/assistant/memory/dreams/proposals/{id}/approve"
+	RouteRejectMemoryDreamProposal  = "POST /api/v1/assistant/memory/dreams/proposals/{id}/reject"
+)
+
+func init() {
+	Routes = append(Routes,
+		"PATCH /api/v1/assistant/memory/{name}",
+		RouteGetMemoryQualitySettings,
+		RoutePutMemoryQualitySettings,
+		RouteGetMemoryQualityReport,
+		RouteGetMemoryDreams,
+		RouteUndoMemoryDream,
+		RouteGetMemoryDreamProposals,
+		RouteApproveMemoryDreamProposal,
+		RouteRejectMemoryDreamProposal,
+	)
+}
+
+// MemoryCard is the app's structured view of one memory on the assistant's computer.
+// Revision is absent when that particular note cannot be edited.
+type MemoryCard struct {
+	Title        string `json:"title"`
+	Category     string `json:"category,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Body         string `json:"body"`
+	Revision     string `json:"revision,omitempty"`
+	EditMetadata bool   `json:"edit_metadata,omitempty"`
+}
+
+// MemoryEdit updates only fields the user touched and uses the revision the editor opened with.
+type MemoryEdit struct {
+	Revision string  `json:"revision"`
+	Title    *string `json:"title,omitempty"`
+	Category *string `json:"category,omitempty"`
+	Body     *string `json:"body,omitempty"`
+}
+
+const (
+	MemoryEditInvalid         = "memory_edit_invalid"
+	MemoryEditConflict        = "memory_edit_conflict"
+	MemoryMetadataUnavailable = "memory_metadata_unavailable"
+)
 
 // MethodAssistantMemory lists the assistant's memory entries for an extension granted assistant.memory.read
 // (docs/extensions/extensions.md "Assistant memory"): the hub checks the grant and forwards it as it is; the manager,
 // which reaches the assistant's computer, answers it. Read-only, and only the assistant's own space: the health
 // space's memory is never listed.
 const MethodAssistantMemory = "assistant.memory"
+
+var AssistantMemoryMethod = buswire.Method[AssistantMemoryParams, AssistantMemoryResult]{Name: MethodAssistantMemory}
 
 // Bounds of assistant.memory: each entry's content is cut at AssistantMemoryEntryMax bytes, and contents stop being
 // included once a page holds AssistantMemoryTotalMax bytes of them (the entries after it come without content, with

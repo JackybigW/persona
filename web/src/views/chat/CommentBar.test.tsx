@@ -2,16 +2,20 @@
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { onJumpToComment } from "../../lib/comment-marks";
+import { onJumpToComment, rangeFor } from "../../lib/comment-marks";
 import { textQuote, parseCommentBlock } from "../../lib/comments";
 import { addQuote, getQuotes, removeQuote, setQuotes, withQuoteBlock } from "../../lib/drafts";
-import { t } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
+import { Toasts } from "../../ui/atoms";
 import { GutterNumber, LineBox, useLinePick } from "../session/files/LineComment";
 import { ChatActionsContext } from "./chat-actions";
-import { CommentBar, placeCommentBar } from "./CommentBar";
+import { CommentBar, placeCommentBar, placePaneDockedBar, type CommentBarBounds } from "./CommentBar";
 import { preloadCommentBar } from "./CommentBarOverlay";
+import * as sideChat from "../../lib/side-chat";
+import { SidePanel, SidesPanel } from "../side-panel-chunks";
 import { CommentMarks } from "./CommentMarks";
-import { QuoteBars } from "./Quote";
+import { preloadCommentsPopover } from "./CommentCard";
+import { QuoteBars } from "./ComposerQuoteBars";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -31,7 +35,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
   let root: Root;
   const draftKey = "m1/s1";
 
-  beforeAll(async () => { await preloadCommentBar(); });
+  beforeAll(async () => { await Promise.all([preloadCommentBar(), preloadCommentsPopover()]); });
 
   beforeEach(() => {
     host = document.createElement("div");
@@ -57,6 +61,154 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     document.getSelection()?.removeAllRanges();
     setQuotes(draftKey, []);
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const barButton = (label: string) => document.querySelector<HTMLButtonElement>(`[data-comment-bar] button[aria-label="${label}"]`);
+  const translationPreview = () => document.querySelector<HTMLElement>("[data-comment-translation]");
+
+  it.each([false, true])("warms both panels and tabs only for a visible side action (saveData=%s)", (saveData) => {
+    vi.stubGlobal("navigator", { connection: { saveData } });
+    const shell = vi.spyOn(SidePanel, "preload").mockResolvedValue(undefined);
+    const panel = vi.spyOn(SidesPanel, "preload").mockResolvedValue(undefined);
+    const tabs = vi.spyOn(sideChat, "loadSideQuestionTabs");
+    const props = { selectionText: "An excerpt", onSave: vi.fn(), onCancel: vi.fn() };
+    act(() => root.render(<CommentBar {...props} />));
+    for (const load of [shell, panel, tabs]) expect(load).not.toHaveBeenCalled();
+    act(() => root.render(<CommentBar {...props} onSideQuestion={vi.fn()} />));
+    for (const load of [shell, panel, tabs]) expect(load).toHaveBeenCalledTimes(saveData ? 0 : 1);
+  });
+
+  it.each([
+    ["en", "Press C to focus comment"],
+    ["zh-Hans", "按 C 键聚焦评论"],
+    ["ja", "C キーでコメント欄にフォーカス"],
+  ] as const)("names the comment input's C shortcut in %s", async (lang, expected) => {
+    const previous = currentLanguage();
+    try {
+      await initI18n(lang);
+      await act(async () => root.render(<CommentBar anchor={{ x: 200, top: 100, bottom: 120 }} shortcutHint="C" onSave={() => {}} onCancel={() => {}} />));
+      const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      const shortcut = document.querySelector<HTMLElement>("[data-comment-shortcut]")!;
+      expect(shortcut.title).toBe(expected);
+      expect(shortcut.parentElement).toBe(input.parentElement);
+      expect(input.getAttribute("aria-keyshortcuts")).toBe("C");
+      act(() => input.focus());
+      expect(document.querySelector("[data-comment-shortcut]")).toBeNull();
+    } finally {
+      await initI18n(previous);
+    }
+  });
+
+  it.each([
+    ["en", "Linux", "Side question", "Ctrl+E"],
+    ["zh-Hans", "Linux", "侧问", "Ctrl+E"],
+    ["ja", "MacIntel", "サイド質問", "⌘E"],
+  ] as const)("labels Side question and shows its desktop shortcut in %s", async (lang, platform, label, shortcut) => {
+    const previous = currentLanguage();
+    vi.stubGlobal("personaDesktop", {});
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    try {
+      await initI18n(lang);
+      await act(async () => root.render(<CommentBar selectionText="An excerpt" onSideQuestion={vi.fn()} onSave={vi.fn()} onCancel={vi.fn()} />));
+      expect(barButton(label)?.title).toBe(`${label} (${shortcut})`);
+    } finally {
+      await initI18n(previous);
+    }
+  });
+
+  it("copies the original selection with feedback and hides quick actions while editing a note", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const source = "  selected words\n";
+    const translate = vi.fn();
+    const onSave = vi.fn();
+    act(() => root.render(<><CommentBar selectionText={source} onTranslateSelection={translate} onSave={onSave} onCancel={() => {}} /><Toasts /></>));
+    const copy = barButton(t("chat-comments.copy_selection"))!;
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(source);
+    expect(document.body.textContent).toContain(t("ui-atoms.copied"));
+    expect(document.activeElement).not.toBe(input);
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => input.focus());
+    expect(barButton(t("chat-comments.copy_selection"))).toBeNull();
+    expect(barButton(t("chat-comments.translate_selection"))).toBeNull();
+    act(() => { setInputValue(input, " "); input.blur(); });
+    expect(barButton(t("chat-comments.copy_selection"))).toBeNull();
+    expect(barButton(t("chat-comments.translate_selection"))).toBeNull();
+  });
+
+  it("renders Share as image only when onShareImage is provided on a text selection and hides it while typing (#26108)", () => {
+    const onShareImage = vi.fn();
+    const onSave = vi.fn();
+    act(() => root.render(<CommentBar selectionText="Excerpt to share" onShareImage={onShareImage} onSave={onSave} onCancel={() => {}} />));
+    const shareBtn = barButton(t("chat-comments.share_image"));
+    expect(shareBtn).not.toBeNull();
+    act(() => shareBtn!.click());
+    expect(onShareImage).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Hides when user focuses the comment input
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    act(() => input.focus());
+    expect(barButton(t("chat-comments.share_image"))).toBeNull();
+
+    // Omitted when onShareImage is not passed (e.g. code line comments or pin edits)
+    act(() => root.render(<CommentBar selectionText="Excerpt" onSave={onSave} onCancel={() => {}} />));
+    expect(barButton(t("chat-comments.share_image"))).toBeNull();
+  });
+
+  it("loads, retries and copies an inline translation and repositions the taller bar", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    let fail!: (error: Error) => void;
+    const translate = vi.fn<NonNullable<React.ComponentProps<typeof CommentBar>["onTranslateSelection"]>>()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+      .mockResolvedValueOnce("A translated excerpt.");
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.querySelector("[data-comment-translation]") ? this.textContent?.includes("A translated excerpt.") ? 185 : 96 : 44;
+    });
+    const onSave = vi.fn();
+    act(() => root.render(<CommentBar anchor={{ x: 400, top: 390, bottom: 410 }} bounds={{ left: 80, right: 760, top: 80, bottom: 540 }} selectionText="Source" onTranslateSelection={translate} onSave={onSave} onCancel={() => {}} />));
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    expect(bar.style.top).toBe("418px");
+    act(() => barButton(t("chat-comments.translate_selection"))!.click());
+    expect(translationPreview()?.querySelector('[role="status"]')?.textContent).toBe(t("chat-messageactions.translating"));
+    await act(async () => fail(new Error("Temporary failure")));
+    expect(translationPreview()?.querySelector('[role="alert"]')?.textContent).toBe(t("chat-messageactions.translation_failed"));
+    const retry = translationPreview()?.querySelectorAll("button");
+    await act(async () => Array.from(retry ?? []).find((button) => button.textContent === t("chat-chatview.retry"))!.click());
+    expect(translate).toHaveBeenCalledTimes(2);
+    expect(translationPreview()?.textContent).toContain("A translated excerpt.");
+    expect(bar.style.top).toBe("197px");
+    expect(bar.style.maxHeight).toBe("444px");
+    await act(async () => barButton(t("chat-comments.copy_translation"))!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("A translated excerpt.");
+    act(() => barButton(t("common.close"))!.click());
+    expect(translationPreview()).toBeNull();
+    expect(bar.style.top).toBe("418px");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("closes an in-flight translation when the comment input takes focus", async () => {
+    let finish!: (text: string) => void;
+    let active!: () => boolean;
+    const translate = (current: () => boolean) => {
+      active = current;
+      return new Promise<string>((resolve) => { finish = resolve; });
+    };
+    act(() => root.render(<CommentBar selectionText="Source" onTranslateSelection={translate} onSave={() => {}} onCancel={() => {}} />));
+    act(() => barButton(t("chat-comments.translate_selection"))!.click());
+    expect(active()).toBe(true);
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    act(() => input.focus());
+    expect(active()).toBe(false);
+    expect(translationPreview()).toBeNull();
+    await act(async () => finish("Late translation"));
+    act(() => input.blur());
+    expect(barButton(t("chat-comments.translate_selection"))).not.toBeNull();
+    expect(translationPreview()).toBeNull();
   });
 
   it("clamps floating bar position inside the viewport and flips above when near the bottom", () => {
@@ -133,10 +285,41 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(ctx.textContent).toContain("Retry with exponential backoff");
   });
 
-  it("keeps the composer to a single compact chip row even with 3+ comments, and popover supports jump and remove", () => {
+  it("shows one row for a live phone selection and restores its context when the note is focused", () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    const excerpt = "Retry with exponential backoff";
+    const onSideQuestion = vi.fn();
+    act(() => root.render(
+      <CommentBar
+        anchor={{ x: 300, top: 200, bottom: 220 }}
+        number={2}
+        context={excerpt}
+        selectionText={excerpt}
+        onSideQuestion={onSideQuestion}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    ));
+
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    const note = bar.querySelector("textarea")!;
+    const sideQuestion = barButton(t("side-question.action"))!;
+    expect(bar.dataset.dockMode).toBe("mobile");
+    expect(bar.children).toHaveLength(1);
+    expect(bar.firstElementChild?.contains(sideQuestion)).toBe(true);
+    expect(sideQuestion.title).toBe(t("side-question.action"));
+
+    act(() => note.focus());
+    expect(barButton(t("side-question.action"))).toBeNull();
+    expect(bar.querySelector("[data-comment-bar-context]")?.textContent).toContain(excerpt);
+    expect(barButton(t("chat-comments.cancel"))).not.toBeNull();
+  });
+
+  it("previews the first three draft comments and can jump or remove from the preview and the full list", () => {
     const id1 = addQuote(draftKey, { ...textQuote("first passage", undefined), comment: { body: "note one" } }, false);
     const id2 = addQuote(draftKey, { ...textQuote("second passage", undefined), comment: { body: "" } }, false);
     const id3 = addQuote(draftKey, { ...textQuote("third passage", undefined), comment: { body: "note three" } }, false);
+    const id4 = addQuote(draftKey, { ...textQuote("fourth passage", undefined), comment: { body: "note four" } }, false);
     const jumped: string[] = [];
     const offJump = onJumpToComment((id) => {
       jumped.push(id);
@@ -161,33 +344,36 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
 
     try {
       renderBars();
-      // Only a single compact chip row — no stacked full comment cards
       expect(host.querySelectorAll("[data-comment-chip-row]")).toHaveLength(1);
-      expect(host.querySelectorAll("[data-comment-card]")).toHaveLength(0);
+      expect([...host.querySelectorAll("[data-comment-preview-excerpt]")].map((el) => el.textContent)).toEqual(["first passage", "second passage", "third passage"]);
+      expect([...host.querySelectorAll("[data-comment-preview-note]")].map((el) => el.textContent)).toEqual(["note one", "note three"]);
       const chip = host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
-      expect(chip.textContent).toContain(t("chat-comments.count", { count: 3 }));
+      expect(chip.textContent).toContain(t("chat-comments.more", { count: 1 }));
+      act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-excerpt]")!.click());
+      expect(jumped).toEqual([id1]);
 
       // Open popover
       act(() => chip.click());
       const popover = document.querySelector<HTMLElement>("[data-comment-popover]")!;
       expect(popover).toBeTruthy();
       const items = popover.querySelectorAll("[data-comment-item]");
-      expect(items).toHaveLength(3);
+      expect(items).toHaveLength(4);
       expect(items[0].textContent).toContain("1");
       expect(items[0].textContent).toContain("first passage");
       expect(items[0].textContent).toContain("note one");
 
       // Jump to comment 2
       act(() => popover.querySelector<HTMLButtonElement>('[data-comment-jump="2"]')!.click());
-      expect(jumped).toEqual([id2]);
+      expect(jumped).toEqual([id1, id2]);
       expect(document.querySelector("[data-comment-popover]")).toBeNull();
 
       // Reopen popover and remove comment 1
       act(() => chip.click());
       act(() => document.querySelector<HTMLButtonElement>('[data-comment-remove="1"]')!.click());
-      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id2, id3]);
-      expect(host.querySelector<HTMLButtonElement>("[data-comment-chip]")!.textContent).toContain(t("chat-comments.count", { count: 2 }));
-      expect(id1).toBeTruthy();
+      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id2, id3, id4]);
+      expect(chip.textContent).toContain(t("chat-comments.list_label"));
+      act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-remove]")!.click());
+      expect(getQuotes(draftKey).list.map((q) => q.id)).toEqual([id3, id4]);
     } finally {
       offJump();
     }
@@ -571,12 +757,15 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(bar().dataset.docked).toBeUndefined();
     expect(bar().style.top).toBe("168px");
 
-    // Scroll container so line 2 leaves container bounds (above top=100) -> bar docks
+    // Scroll container so line 2 leaves container bounds (above top=100) -> bar pane-docks inside container bounds
     act(() => {
       currentTop = 40;
       container.dispatchEvent(new Event("scroll", { bubbles: false }));
     });
     expect(bar().dataset.docked).toBe("true");
+    expect(bar().dataset.dockMode).toBe("pane");
+    expect(bar().className).not.toContain("inset-x-2");
+    expect(bar().className).not.toContain("100vw");
   });
 
   it("preserves multiline notes through open and save (Enter submits, Shift+Enter does not)", () => {
@@ -609,7 +798,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(onSave).toHaveBeenCalledWith("line one\nline two");
   });
 
-  it("persists a dirty popover edit when clicking the comments chip", () => {
+  it("persists a dirty inline edit when opening the comments list", () => {
     const restored = parseCommentBlock(["Comment 1", "Selected text:", "> passage", "", "initial note"].join("\n"))!;
     const id = addQuote(draftKey, restored, false);
 
@@ -621,8 +810,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
 
     renderBars();
     const chip = host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
-    act(() => chip.click());
-    act(() => document.querySelector<HTMLButtonElement>('[data-comment-edit="1"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>("[data-comment-preview-edit]")!.click());
 
     const field = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
     act(() => setInputValue(field, "dirty note before chip click"));
@@ -1142,7 +1330,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     expect(onCancel).not.toHaveBeenCalled();
   });
 
-  it("preserves untrimmed selection text and recomputes live range in saveDraft", () => {
+  it.each([false, true])("preserves untrimmed selected text when the reply switches version: %s", (switchVersion) => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -1194,7 +1382,10 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
         document.dispatchEvent(new Event("selectionchange"));
       });
 
-      // Simulate streaming prepend before saving -> anchor offsets shift, saveDraft re-resolves live offsets
+      // The saved offsets describe the selected version before streaming or translation moved its words.
+      if (switchVersion) {
+        host.querySelector<HTMLElement>('[data-items="msg-1"]')!.dataset.replyTranslation = "zh-Hans";
+      }
       textNode.data = "PRE " + textNode.data;
 
       act(() => {
@@ -1202,8 +1393,7 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
       });
       const saved = getQuotes(draftKey).list[0];
       expect(saved.text).toBe(" beta ");
-      expect(saved.comment?.anchor?.start).toBe(9);
-      expect(saved.comment?.anchor?.end).toBe(15);
+      expect(saved.comment?.anchor).toMatchObject({ version: "original", start: 5, end: 11 });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1485,5 +1675,366 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
         "Please review",
       ].join("\n"),
     );
+  });
+
+  it("clamps placeCommentBar strictly inside owning pane bounds on all four edges", () => {
+    const chatPane: CommentBarBounds = { left: 260, top: 48, right: 1280, bottom: 660 };
+    // Near left sidebar edge: never crosses bounds.left (260 + 8 = 268)
+    expect(placeCommentBar({ x: 270, top: 120, bottom: 140 }, 340, 44, 1280, 800, chatPane)).toEqual({ left: 268, top: 148 });
+    // Near right edge of a split pane: never crosses bounds.right
+    const splitLeft: CommentBarBounds = { left: 260, top: 48, right: 760, bottom: 660 };
+    expect(placeCommentBar({ x: 750, top: 120, bottom: 140 }, 340, 44, 1280, 800, splitLeft)).toEqual({ left: 412, top: 148 });
+    // Near bottom edge above composer: flips above anchor instead of covering composer below 660
+    expect(placeCommentBar({ x: 500, top: 620, bottom: 640 }, 340, 44, 1280, 800, chatPane)).toEqual({ left: 330, top: 568 });
+    // Anchor clipped above header: clamps top to bounds.top + 8 = 56
+    expect(placeCommentBar({ x: 500, top: 20, bottom: 44 }, 340, 44, 1280, 800, chatPane)).toEqual({ left: 330, top: 56 });
+    // Narrow split pane (240px wide): clamps width to boxWidth - 16 = 224 and keeps bar strictly inside
+    const narrowSplit: CommentBarBounds = { left: 960, top: 48, right: 1200, bottom: 760 };
+    expect(placeCommentBar({ x: 1080, top: 200, bottom: 220 }, 340, 44, 1280, 800, narrowSplit)).toEqual({ left: 968, top: 228 });
+  });
+
+  it("computes pane-scoped desktop dock coordinates inside the owning pane and safe fallback without bounds", () => {
+    // Wide chat pane with 260px sidebar and 120px composer below y=680
+    const chatPane: CommentBarBounds = { left: 260, top: 48, right: 1280, bottom: 680 };
+    const wide = placePaneDockedBar(1280, 800, chatPane);
+    expect(wide.width).toBe(680);
+    expect(wide.left).toBe(430);
+    expect(wide.left).toBeGreaterThanOrEqual(chatPane.left + 16);
+    expect(wide.left + wide.width).toBeLessThanOrEqual(chatPane.right - 16);
+    expect(wide.bottom).toBe(128); // 800 - 680 + 8 -> sits 8px above composer
+
+    // Narrow right-hand SidePanel (420px wide)
+    const sidePane: CommentBarBounds = { left: 860, top: 48, right: 1280, bottom: 760 };
+    const side = placePaneDockedBar(1280, 800, sidePane);
+    expect(side.width).toBe(396);
+    expect(side.left).toBe(872);
+    expect(side.left + side.width).toBe(1268);
+    expect(side.bottom).toBe(48);
+
+    // Fallback when bounds is absent on desktop: centered compact width, never 100vw
+    const fallback = placePaneDockedBar(1440, 900, null);
+    expect(fallback.width).toBe(520);
+    expect(fallback.left).toBe(460);
+    expect(fallback.bottom).toBe(8);
+  });
+
+  it("docks inside the owning pane on desktop when anchor is null, never uses 100vw, and wires jump-to-source", () => {
+    const onJump = vi.fn();
+    const chatPane: CommentBarBounds = { left: 260, top: 48, right: 1280, bottom: 660 };
+
+    act(() => {
+      root.render(
+        <CommentBar
+          anchor={null}
+          bounds={chatPane}
+          number={2}
+          context="Important paragraph scrolled out of view"
+          autoFocus
+          onJumpToSource={onJump}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />,
+      );
+    });
+
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    expect(bar.dataset.docked).toBe("true");
+    expect(bar.dataset.dockMode).toBe("pane");
+    expect(bar.className).not.toContain("inset-x-2");
+    expect(bar.className).not.toContain("100vw");
+    expect(parseInt(bar.style.left, 10)).toBeGreaterThanOrEqual(chatPane.left);
+    expect(parseInt(bar.style.left, 10) + parseInt(bar.style.width, 10)).toBeLessThanOrEqual(chatPane.right);
+    expect(bar.style.bottom).toBe("148px"); // 800 - 660 + 8
+
+    const ctx = bar.querySelector("[data-comment-bar-context]")!;
+    expect(ctx.textContent).toContain("2");
+    expect(ctx.textContent).toContain("Important paragraph scrolled out of view");
+
+    const input = bar.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(document.activeElement).toBe(input);
+
+    const jumpBtn = bar.querySelector<HTMLButtonElement>("[data-comment-jump]")!;
+    expect(jumpBtn).toBeTruthy();
+    expect(jumpBtn.getAttribute("aria-label")).toBe(t("chat-comments.jump_to_source"));
+    act(() => jumpBtn.click());
+    expect(onJump).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("preserves mobile visual-viewport keyboard docking on narrow viewports and renders jump-to-source when provided", () => {
+    const onJump = vi.fn();
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("639px"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+
+    act(() => {
+      root.render(
+        <CommentBar
+          anchor={null}
+          bounds={{ left: 0, top: 48, right: 390, bottom: 700 }}
+          number={1}
+          context="Mobile scrolled quote"
+          onJumpToSource={onJump}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />,
+      );
+    });
+
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    expect(bar.dataset.docked).toBe("true");
+    expect(bar.dataset.dockMode).toBe("mobile");
+    expect(bar.className).toContain("inset-x-2");
+    expect(bar.style.bottom).toContain("--kb-top");
+    const jumpBtn = bar.querySelector<HTMLButtonElement>("[data-comment-jump]")!;
+    expect(jumpBtn).toBeTruthy();
+    act(() => jumpBtn.click());
+    expect(onJump).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses unfocused empty drafts on scroll-away, while active drafts and pin edits pane-dock and jump back to source", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    let rangeRect = new DOMRect(320, 140, 90, 18);
+    const origCreateRange = document.createRange.bind(document);
+    vi.spyOn(document, "createRange").mockImplementation(() => {
+      const r = origCreateRange();
+      r.getClientRects = () => [rangeRect] as unknown as DOMRectList;
+      r.getBoundingClientRect = () => rangeRect;
+      return r;
+    });
+
+    const jumpSpy = vi.fn();
+
+    function ScrollChatHarness() {
+      const scroller = useRef<HTMLDivElement>(null);
+      return (
+        <ChatActionsContext.Provider value={{ draftKey, title: "Test", canCompose: true, speaker: "Persona", images: () => [] }}>
+          <div ref={scroller} data-chat-scroll style={{ position: "relative", height: 612 }}>
+            <div>
+              <div data-items="msg-1">
+                <p>alpha beta gamma delta</p>
+              </div>
+            </div>
+            <CommentMarks scroller={scroller} jump={jumpSpy} visitMessage={(anchor, flash) => {
+              if (!anchor) return;
+              const el = scroller.current!;
+              const words = rangeFor(el, anchor);
+              if (words) jumpSpy(words, -el.clientHeight / 3);
+              flash();
+            }} />
+          </div>
+        </ChatActionsContext.Provider>
+      );
+    }
+
+    try {
+      act(() => root.render(<ScrollChatHarness />));
+      const scroller = host.querySelector<HTMLDivElement>("[data-chat-scroll]")!;
+      // Simulate expanded 260px left sidebar and 140px composer below y=660
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      const textNode = host.querySelector("p")!.firstChild as Text;
+
+      // 1. Unfocused empty selection -> scrolling out of bounds dismisses immediately (never docks an empty bar)
+      const dormantRange = origCreateRange();
+      dormantRange.setStart(textNode, 6);
+      dormantRange.setEnd(textNode, 16);
+      dormantRange.getClientRects = () => [rangeRect] as unknown as DOMRectList;
+      dormantRange.getBoundingClientRect = () => rangeRect;
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(dormantRange);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+      expect(document.querySelector("[data-comment-bar]")).toBeTruthy();
+
+      act(() => {
+        rangeRect = new DOMRect(320, -40, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector("[data-comment-bar]")).toBeNull();
+
+      // 2. Active focused selection -> scrolling out of bounds transitions to pane-docked inside [260, 1280] above 660
+      rangeRect = new DOMRect(320, 140, 90, 18);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+      const draftField = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      act(() => {
+        draftField.focus();
+        setInputValue(draftField, "Keep this draft while scrolling");
+      });
+      act(() => {
+        rangeRect = new DOMRect(320, -80, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+
+      const dockedDraft = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(dockedDraft.dataset.docked).toBe("true");
+      expect(dockedDraft.dataset.dockMode).toBe("pane");
+      expect(parseInt(dockedDraft.style.left, 10)).toBeGreaterThanOrEqual(260);
+      expect(parseInt(dockedDraft.style.left, 10) + parseInt(dockedDraft.style.width, 10)).toBeLessThanOrEqual(1280);
+      expect(dockedDraft.style.bottom).toBe("148px");
+
+      // Clicking "Back to quote" scrolls the selection back into view and re-anchors floating mode
+      jumpSpy.mockImplementation(() => {
+        rangeRect = new DOMRect(320, 200, 90, 18);
+      });
+      act(() => dockedDraft.querySelector<HTMLButtonElement>("[data-comment-jump]")!.click());
+      expect(jumpSpy).toHaveBeenCalledTimes(1);
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBeUndefined();
+
+      // Save the draft so it becomes pin #1
+      act(() => {
+        draftField.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(getQuotes(draftKey).list).toHaveLength(1);
+
+      // 3. Active pin edit -> scrolling pin out of view pane-docks inside [260, 1280] above 660, never 100vw
+      const pin = host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!;
+      let pinTop = 200;
+      pin.getBoundingClientRect = () => new DOMRect(410, pinTop, 16, 16);
+      act(() => pin.click());
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBeUndefined();
+
+      act(() => {
+        pinTop = -50;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      const dockedPin = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(dockedPin.dataset.docked).toBe("true");
+      expect(dockedPin.dataset.dockMode).toBe("pane");
+      expect(parseInt(dockedPin.style.left, 10)).toBeGreaterThanOrEqual(260);
+      expect(dockedPin.style.bottom).toBe("148px");
+
+      // Clicking "Back to quote" triggers jumpToComment -> jumpSpy and re-anchors once pin returns inside bounds
+      jumpSpy.mockClear();
+      jumpSpy.mockImplementation(() => {
+        pinTop = 210;
+      });
+      act(() => dockedPin.querySelector<HTMLButtonElement>("[data-comment-jump]")!.click());
+      expect(jumpSpy).toHaveBeenCalledTimes(1);
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("scopes CommentsChip editor to the enclosing chat pane bounds and supports jumping to an anchored comment", () => {
+    const q = textQuote("quoted words", { item: "msg-1", start: 0, end: 12, exact: "quoted words", before: "" });
+    q.comment!.body = "chip note";
+    const id = addQuote(draftKey, q, false);
+    const jumped: string[] = [];
+    const offJump = onJumpToComment((targetId) => {
+      jumped.push(targetId);
+      return true;
+    });
+
+    try {
+      act(() => {
+        root.render(
+          <div data-chat-pane>
+            <div data-chat-scroll />
+            <div data-chat-dock>
+              <QuoteBars draftKey={draftKey} quotes={getQuotes(draftKey).list} onRemove={(qid) => removeQuote(draftKey, qid)} />
+            </div>
+          </div>,
+        );
+      });
+
+      const scrollEl = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
+      scrollEl.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      const chip = host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
+      // Chip sits near left edge of the chat column below the scroller
+      chip.getBoundingClientRect = () => new DOMRect(280, 676, 96, 28);
+
+      act(() => chip.click());
+      act(() => document.querySelector<HTMLButtonElement>('[data-comment-edit="1"]')!.click());
+
+      const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+      expect(bar).toBeTruthy();
+      // Left edge stays inside chat pane (>= 260 + 8 = 268), never crosses into left sidebar
+      expect(parseInt(bar.style.left, 10)).toBeGreaterThanOrEqual(268);
+      // Top stays above composer (<= 660 - 44 - 8 = 608)
+      expect(parseInt(bar.style.top, 10)).toBeLessThanOrEqual(608);
+
+      // Jump-to-source button navigates to the comment pin
+      const jumpBtn = bar.querySelector<HTMLButtonElement>("[data-comment-jump]")!;
+      expect(jumpBtn).toBeTruthy();
+      act(() => jumpBtn.click());
+      expect(jumped).toEqual([id]);
+    } finally {
+      offJump();
+    }
+  });
+
+  it("clamps and pane-docks LineBox strictly inside a right-hand SidePanel container", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    function SidePanelLineHarness() {
+      const pick = useLinePick(true);
+      return (
+        <div data-testid="file-code">
+          {[1, 2, 3].map((n) => (
+            <GutterNumber key={n} n={n} pick={pick} enabled />
+          ))}
+          {pick.range && (
+            <LineBox
+              where={`src/app.ts:${pick.range.from}-${pick.range.to}`}
+              anchor={pick.anchor}
+              bounds={pick.bounds}
+              onAdd={() => pick.clear()}
+              onCancel={pick.clear}
+            />
+          )}
+        </div>
+      );
+    }
+
+    act(() => root.render(<SidePanelLineHarness />));
+
+    const container = host.querySelector<HTMLDivElement>('[data-testid="file-code"]')!;
+    container.getBoundingClientRect = () => new DOMRect(780, 48, 500, 712);
+    const line2 = host.querySelector<HTMLButtonElement>('[data-gutter="2"]')!;
+    let currentTop = 200;
+    line2.getBoundingClientRect = () => new DOMRect(790, currentTop, 32, 20);
+
+    // Pick line 2 near left edge of SidePanel -> floating bar clamps inside [788, 1272]
+    act(() => {
+      line2.dispatchEvent(new MouseEvent("pointerdown", { button: 0, bubbles: true }));
+      window.dispatchEvent(new Event("pointerup"));
+    });
+    const bar = () => document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    expect(bar().dataset.docked).toBeUndefined();
+    expect(parseInt(bar().style.left, 10)).toBeGreaterThanOrEqual(788);
+    expect(parseInt(bar().style.left, 10)).toBeLessThanOrEqual(1272);
+
+    // Scroll line 2 out of view -> pane-docks strictly inside SidePanel [780, 1280] above bottom=760
+    act(() => {
+      currentTop = -30;
+      container.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(bar().dataset.docked).toBe("true");
+    expect(bar().dataset.dockMode).toBe("pane");
+    expect(parseInt(bar().style.left, 10)).toBeGreaterThanOrEqual(780);
+    expect(parseInt(bar().style.left, 10) + parseInt(bar().style.width, 10)).toBeLessThanOrEqual(1280);
+    expect(bar().style.bottom).toBe("48px"); // 800 - 760 + 8
   });
 });

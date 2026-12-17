@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -72,8 +71,8 @@ type AgentTransferResult struct {
 	Elapsed      time.Duration
 }
 
-// AgentTransferError is a transfer that did not happen, with a code (proto.Code*, or offline, unknown_machine, busy,
-// work) and what to tell the caller.
+// AgentTransferError is a transfer that did not happen, with a code (proto.Code*, or offline, unknown_machine, busy)
+// and what to tell the caller.
 type AgentTransferError struct {
 	Code    string
 	Message string
@@ -109,10 +108,7 @@ func (d *Devices) AgentTransfer(ctx context.Context, t AgentTransfer) (res Agent
 		d.auditAgentTransfer(t, from, to, res, err)
 	}()
 	for _, m := range []*Machine{from, to} {
-		switch {
-		case m.cfg.Trust == "work":
-			return res, transferRefused("work", "%s is a work computer: files are not moved to or from it", m.cfg.Name)
-		case !m.isOnline():
+		if !m.isOnline() {
 			return res, transferRefused("offline", "%s is offline (not connected to Persona now); nothing was sent", m.cfg.Name)
 		}
 	}
@@ -143,8 +139,15 @@ func (d *Devices) AgentTransfer(ctx context.Context, t AgentTransfer) (res Agent
 		pack.Size < 0 || pack.Revision == "" || pack.Path == "" || err != nil || len(sum) != sha256.Size {
 		return res, transferRefused("invalid", "%s answered what it would send in a form this manager does not know", from.cfg.Name)
 	}
-	if pack.Kind == proto.FilePackFile && (identity.TransferSecretName(pack.Name) || identity.TransferSecretName(path.Base(pathSlash(pack.Path)))) {
-		return res, transferRefused(proto.CodeTransferSecret, "%s looks like a credential (by its name) and is not sent between computers", pack.Source)
+	if identity.TransferSecretPath(pathSlash(t.Path)) ||
+		identity.TransferSecretPath(pathSlash(pack.Source)) ||
+		identity.TransferSecretPath(pathSlash(pack.Name)) ||
+		identity.TransferSecretPath(pathSlash(pack.Path)) {
+		shown := pack.Source
+		if shown == "" {
+			shown = t.Path
+		}
+		return res, transferRefused(proto.CodeTransferSecret, "%s looks like a credential (by its name) and is not sent between computers", shown)
 	}
 	if pack.Size > proto.MaxAgentTransferBytes {
 		return res, transferRefused(proto.CodeTooLarge, "%s is %d MB, over the %d MB a transfer takes", pack.Source, pack.Size>>20, proto.MaxAgentTransferBytes>>20)
@@ -253,10 +256,14 @@ func streamRefusal(err error) error {
 func (d *Devices) auditAgentTransfer(t AgentTransfer, from, to *Machine, res AgentTransferResult, err error) {
 	row := db.FileTransferAudit{ID: res.ID, At: time.Now(), CallerMachine: t.CallerMachine, CallerSession: t.CallerSession,
 		CallerKind: "agent", Direction: t.Direction, FromMachine: from.cfg.ID, FromPath: t.Path, ToMachine: to.cfg.ID,
-		ToPath: strings.TrimSpace(t.Dest), ResultPath: res.ResultPath, Kind: res.Kind, Bytes: res.Size, Files: res.Files,
+		ToPath: strings.TrimSpace(t.Dest), ResultPath: res.ResultPath, Bytes: res.Size, Files: res.Files,
 		Skipped: res.Skipped, SHA256: res.SHA256, State: proto.TransferDone, ElapsedMS: res.Elapsed.Milliseconds()}
 	if t.Assistant {
 		row.CallerKind = "assistant"
+	}
+	// A refused pack can report an unrecognized kind. Keep its audit with an empty kind.
+	if res.Kind == proto.FilePackFile || res.Kind == proto.FilePackDir {
+		row.Kind = res.Kind
 	}
 	if err != nil {
 		row.State, row.Error = proto.TransferFailed, err.Error()

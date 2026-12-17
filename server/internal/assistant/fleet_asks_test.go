@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -7,6 +9,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,13 +72,15 @@ func TestDecoratedListsAnswerAsAfresh(t *testing.T) {
 	} {
 		d.setSessions("box", slices.Clone(c.list))
 		reads = 0
-		got := s.decoratedUnarchived("box")
+		got, _ := s.decoratedUnarchived("box", true)
 		if reads != c.reads {
 			t.Errorf("%s: AskOf ran %d times, want %d", c.name, reads, c.reads)
 		}
 		kept := swapAsks(s, nil) // afresh
-		want := s.decoratedUnarchived("box")
+		want, _ := s.decoratedUnarchived("box", true)
 		swapAsks(s, kept)
+		clearReadStateTimes(got)
+		clearReadStateTimes(want)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: decorated with the memo\n%+v\nafresh\n%+v", c.name, got, want)
 		}
@@ -84,7 +90,7 @@ func TestDecoratedListsAnswerAsAfresh(t *testing.T) {
 
 		before := len(lists())
 		list := s.publishList("box")
-		wantTold, _ := json.Marshal(assistantwire.FleetSessions{MachineID: "box", Sessions: list, Muted: s.mutedSessions("box", list)})
+		wantTold, _ := json.Marshal(s.toldList("box", list, new(spaceorderadapt.Orders)))
 		told := lists()
 		if n := len(told); bytes.Equal(wantTold, last) && n != before || !bytes.Equal(wantTold, last) &&
 			(n != before+1 || !bytes.Equal(told[n-1], wantTold)) {
@@ -97,11 +103,10 @@ func TestDecoratedListsAnswerAsAfresh(t *testing.T) {
 	}
 }
 
-// swapAsks puts machines in s's memo of what sessions ask, and returns the ones it had.
-func swapAsks(s *Service, machines map[string]*askBook) map[string]*askBook {
+// swapAsks puts asks in s's place for its memo of what sessions ask, and returns the one it had.
+func swapAsks(s *Service, asks *fleetstate.Asks) *fleetstate.Asks {
 	s.fleet.asks.mu.Lock()
 	defer s.fleet.asks.mu.Unlock()
-	kept := s.fleet.asks.machines
-	s.fleet.asks.machines = machines
-	return kept
+	s.fleet.asks.m, asks = asks, s.fleet.asks.m
+	return asks
 }

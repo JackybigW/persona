@@ -1,6 +1,8 @@
 package extmgr
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -8,27 +10,54 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func installUninstallFixture(t *testing.T, h *Manager, id string, pack bool) *extension.Extension {
+func installUninstallFixture(t *testing.T, h *Manager, id string, pack bool) {
 	t.Helper()
 	contributes := fmt.Sprintf(`"contributes":{"providers":[{"id":%q,"name":"Example","base_url":"https://example.com"}]}`, id+"-p")
 	if pack {
 		contributes = `"extension_pack":[{"id":"a"},{"id":"b"}]`
 	}
 	dir := declarativePackage(t, fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":%q,"version":"1.0.0",%s}`, id, id, contributes))
-	pv, err := h.extensions.reg.Preview(t.Context(), "dir:"+dir, "")
+	marketID := bundleMarketFixture(t, h, h.cfg.Token, map[string]string{id: dir})
+	record, entry, err := h.marketEntry(marketID, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := h.extensions.reg.Install(t.Context(), pv.ID, pv.Digest, "test")
+	market, err := h.market(record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fixtures use market origins so a full-rights remote device may remove them.
-	p.Record.Origin = "market:demo/" + id
-	return p
+	pv, err := h.extensions.reg.PreviewMarket(t.Context(), market, marketID, entry, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.extensions.reg.Install(t.Context(), pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtensionTrustForgetRunsOnlyOnUninstall(t *testing.T) {
+	h, phone, _ := marketDevices(t)
+	installUninstallFixture(t, h, "example", false)
+	var forgotten []string
+	h.opts.Assistant = func(_ context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		if method == assistantwire.MethodExtensionTrustForget {
+			forgotten = append(forgotten, string(params))
+			return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method}
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	if err := h.extensions.reg.SetEnabled(t.Context(), "example", false, "test"); err != nil || len(forgotten) != 0 {
+		t.Fatalf("switching off: forgot %v, error %v", forgotten, err)
+	}
+	code, out := call(t, h.routes(), "DELETE", "/api/v1/extensions/example/-/?keep_data=1", phone, "")
+	if code != 200 || len(forgotten) != 1 || forgotten[0] != `{"extension":"example"}` {
+		t.Fatalf("uninstall with an older assistant: HTTP %d %v, forgot %v", code, out, forgotten)
+	}
 }
 
 func TestPackUninstallPartialFailure(t *testing.T) {
@@ -102,10 +131,9 @@ func TestPackUninstallPartialFailure(t *testing.T) {
 
 func TestPackCannotRemoveLocalMemberAsDevice(t *testing.T) {
 	h, phone, _ := marketDevices(t)
-	for _, id := range []string{"a", "b", "both"} {
-		installUninstallFixture(t, h, id, id == "both")
-	}
-	h.extensions.reg.Get("a").Record.Origin = "dir:/example/local-package"
+	installForTest(t, h, bundleGraphPackage(t, "a", "1.0.0"))
+	installUninstallFixture(t, h, "b", false)
+	installUninstallFixture(t, h, "both", true)
 	code, out := call(t, h.routes(), "DELETE", "/api/v1/extensions/both/-/?members=1&cascade=1", phone, "")
 	if code != 403 || out["code"] != "this_machine_only" {
 		t.Fatalf("%d %v", code, out)
@@ -144,7 +172,7 @@ func TestUninstallOperationWarnings(t *testing.T) {
 		}
 	})
 
-	id := opCall(t, h.routes(), "DELETE", "/api/v1/extensions/solo/-/?async=1", phone, "")
+	id := opCall(t, h.routes(), "DELETE", "/api/v1/extensions/solo/-/?async=1&keep_data=0", phone, "")
 	v := waitOp(t, h, id, opSucceeded, opFailed)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() && d.Name() == "locked" {

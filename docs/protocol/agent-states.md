@@ -9,20 +9,31 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | --- | --- | --- | --- | --- |
 | `needs_you` Needs you | Stuck somewhere a person must step in | `blocked` (a question / confirm box in the TUI) | A pending question, plan, permission or terminal interaction (herdr still shows working while a hook holds it) | Blue, breathing |
 | `working` Working | Running | `working` | Claude: herdr reports `done` / `idle` / `unknown`, but the session has hooks (Persona's, or the global report-only ones) and the hook turn count says the turn isn't over (see "Hook turn signals" below); for sessions without hooks, the terminal title shows Claude Code's working spinner glyph (◐◓◑◒; older versions used braille dots), or the transcript shows this turn has started and not ended (no `turn_duration`, not interrupted) and was written within 45 seconds (#2069; if the transcript shows the turn ended, herdr's state is used). "Written" is its newest timestamped line, not the file's mtime: Claude Code rewrites its trailing metadata in place while idle (#5967); or the turn has stopped but its background commands / sub-Agents / Monitor / workflow are still running (#2228, #2935: when they finish they hand it the result and it carries on; assistant chats excluded). Codex: herdr reports `done` / `idle` / `unknown`, but its app-server runs a turn in its thread or its title shows Codex's spinner ("Codex" below, #4865) | Amber, breathing |
-| Waiting in the background (a kind of `working`) | The turn is over and all the agent still runs only waits: background commands that sleep, loop on a check (`until … sleep`), `gh … --watch`, `tail -f` (#6045, `Session.background_waiting`) | — | The node looks at the processes under the session's `claude`: every background command is a shell Claude Code starts there (it sources its shell snapshot). One `ps` at most every 20 s, and only while an agent with background commands has ended its turn; CPU is what they used between two looks (Linux `ps` counts whole seconds). Waiting: only waiters, shells and filters in their pipes, near-zero CPU, a loop's short probes (younger than 10 s) left out. Working: a compiler, build tool, test runner or download runs, or CPU is used, or a process nothing here knows runs while their output grew in the last 2 minutes. No look to compare with yet, or no shell found: Working, as before. Subagents and workflows are work. `state` stays `working` (older apps show Working); new clients leave it out of the Working count. Stalled background commands carry `background_stalled_since` (#13744, #16418): a known worker that used no CPU at any look and wrote no output for 10 minutes (a test hung on a lock, an esbuild service nobody talks to); after 3 minutes, a process nothing here knows or a command Claude Code's timeout moved to the background (`moved_from_foreground`) with no waiter under it (a `cmp` reading a stdin nobody writes to); after 2 minutes of looks in a row, background commands alone whose shells are gone from under the live `claude` with no output (one that ended without a notification). A waiter the agent started is never stalled, and CPU or output clears it. Beside a subagent, a workflow or a Monitor the Agent stays Working and clients add a muted "background commands quiet for 3 hr" line. Stalled background commands that are all that is left no longer make a finished turn Working (#16418): `state` is the turn's own (Unread, Idle), `background_working` is false, and `background` and `background_stalled_since` stay on the row, so the task's turn settles and its supervisor hears of it as usual. A task's lone Agent that reported the task done (`report_to_supervisor`) in the round under way settles at once with background commands left that only wait, were moved from the foreground or stalled. iOS and Android do not show the stall yet; the web shows it on Working rows only | Amber, faded, still |
+| Waiting in the background (a kind of `working`) | The turn is over and all the agent still runs only waits: background commands that sleep, loop on a check (`until … sleep`), `gh … --watch`, `tail -f` (#6045, `Session.background_waiting`) | — | The node looks at the processes under the session's `claude`: every background command is a shell Claude Code starts there (it sources its shell snapshot). One `ps` at most every 20 s, and only while an agent with background commands has ended its turn; CPU is what they used between two looks (Linux `ps` counts whole seconds). Waiting: only waiters, shells and filters in their pipes, near-zero CPU, a loop's short probes (younger than 10 s) left out. Working: a compiler, build tool, test runner or download runs, or CPU is used, or a process nothing here knows runs while their output grew in the last 2 minutes. No look to compare with yet, or no shell found: Working, as before. Subagents and workflows are work. `state` stays `working` (older apps show Working); new clients leave it out of the Working count. Stalled background commands carry `background_stalled_since` (#13744, #16418): a known worker that used no CPU at any look and wrote no output for 10 minutes (a test hung on a lock, an esbuild service nobody talks to); after 3 minutes, a process nothing here knows or a command Claude Code's timeout moved to the background (`moved_from_foreground`) with no waiter under it (a `cmp` reading a stdin nobody writes to); A waiter the agent started is never stalled, and CPU or output clears it. Beside a subagent, a workflow or a Monitor the Agent stays Working and clients add a muted "background commands quiet for 3 hr" line. Stalled background commands that are all that is left no longer make a finished turn Working (#16418): `state` is the turn's own (Unread, Idle), `background_working` is false, and `background` and `background_stalled_since` stay on the row, so the task's turn settles and its supervisor hears of it as usual. A task's lone Agent that reported the task done (`report_to_supervisor`) in the round under way settles at once with background commands left that only wait, were moved from the foreground or stalled. Web and iOS show the muted hint only on Working rows with `background_working` and without `background_waiting`. On iPhone and iPad (#24345), the composer and Session Overview show the amber quiet duration even if the turn has settled, and the command rows in the overview stop showing live elapsed time until the hub clears the stall. Android does not show the stall yet. Gone background commands (#24262) are judged one at a time and leave `background` for `background_ended` with `status: "ended"` (`ended_at` their last sign of life), so the bar above the composer leads with what still runs and times only that: a background command or Monitor started before the session's `claude` process was (it took that work along when it ended; any time, a running turn too), and, after a turn, a background command whose own shell has been missing from under the live `claude` for 2 minutes with no output. The node tells which task a shell runs by its stdout, the task's own output file (`docs/lessons/agents.md` "Which background command a Claude Code shell runs (#24262)"). Once gone it stays so across later turns, until it writes output again. While one task shell cannot be told (a Monitor's or an older Claude Code's pipes), no command is judged by its shell. With no live `claude` for the session, or two, none is judged at all | Amber, faded, still |
 | `unread` Unread | A turn finished and the result hasn't been seen | `done` (never focused in herdr) | And not viewed in the App since it finished | Green |
 | `idle` Seen | Finished and seen, waiting for input | `idle` (seen in herdr) | Or herdr still says `done` but it was viewed in the App | Gray |
 | Just finished (a kind of `idle`) | The triage found the turn done before anybody looked, less than three hours ago ("Just finished" below, #9751, `work.just_finished`) | — | Session Triage on, and the turn Unread before the triage took it out | Green, a plain dot |
 | `offline` Not running | Not in the host, only a transcript. An Agent of a terminal engine is read-only (#4754): a message is refused (`agent_stopped`), and Resume on its terminal page brings it back (`--resume`) | — | — | Light gray |
-| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, the start time is earlier than this node's start, and there's no live agent now | Light gray, with "Continue" |
+| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, the start time is earlier than this node's start, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
+
+A session or summary row may also carry `unseen_result: true` while a card is pending.
+The manager sets it when this session's host finished a reply the owner has not opened,
+using the same two-second allowance as Unread. A running or blocked turn never sets it.
+For the main conversation, its revision must also have a known visible reply.
+Reading the reply clears the cue. The card keeps its own count, rank and answer action.
+Clients treat an absent field as false.
 
 A dispatched session with an unknown host status reads as `state unknown` in `dispatch_read`. Its last reply may be partial. A session marked `offline` on a connected computer is interrupted. When the computer itself is offline, the manager reports `computer offline` and leaves the transcript unread. A stopped session with `turn_error_code: "upstream_unavailable"` (#13372) keeps its wire `state` (`unread` or `idle`) and client badge counts unchanged, while server-side `agents_list` and the Assistant live snapshot group it under `Needs you` so stalled external `/loop` and coding Agent sessions remain visible.
 
-The Web Agents list uses `Session.view.rank` ("Five phases" below). Clients using the older list order (iOS / Mac `AgentListOrder.rank`, Android `agentRank`) show Needs you → Unread → Awaiting reply → Working → Just finished → Seen → Unknown → Not running.
+The Web, iOS / Mac and Android Agents lists use `Session.view.rank` ("Five phases" below; iOS / Mac through `AgentListOrder.rank`, P5b; Android's By Status, Needs you filter, tab badge and switcher badges read `view` through `core:contracts` `agentView`, P5c). Before them every client sorted Needs you → Unread → Awaiting reply → Working → Just finished → Seen → Unknown → Not running.
 
 Sort priority of a folded row or tab (which agent it speaks for and which pane it opens on; web `lib/herdr-tree.ts`, Android `tabUrgency`): Needs you → Working → Unread → Seen → Unknown → Not running, with Awaiting reply and then Just finished right after Unread on Android.
 iOS / Mac tab rows (`TabPanes.swift`) go by `AgentState.priority` instead: Needs you → Unread → Working → Seen → Unknown → Not running.
+
+### Quiet Agent-introduced Unread (#19545)
+
+Sessions started by another agent or Persona Manager carry `Session.agent_introduced: true` (distinct from sessions opened directly by the user). The hub-synced preference `hide_agent_introduced_unread` (`GET`/`PUT /api/v1/agents/display-settings`) defaults to `false`, leaving fresh and upgraded installs unchanged while clients surface a dismissible discovery tip when agent-introduced sessions appear in Unread. When opted in (`true`), normal finished-turn push notifications and Live Activity Unread counts skip agent-introduced sessions and Unread views hide them by default with an inline Show/Hide filter toggle; `Needs you` approvals, unanswered questions (`awaits_reply`), and turn errors are never suppressed.
 
 ### Needs you that is not counted
 
@@ -35,8 +46,8 @@ marks.
   `delegating` one: the assistant is still deciding whether it may answer it, or it waits with its task's supervisor,
   until it is first handed to the owner. A card its task's supervisor holds (a permission, a plan, or a parsed terminal
   question routed to it, kind `screen`) is not even listed, and the clients offer no way to answer it; a session whose
-  pending cards are all so held is no row, the terminal dialog behind a held screen card included (the owner confirmed
-  this case of D11 on 2026-11-23).
+  pending cards are all so held is no row, the terminal dialog behind a held screen card included.
+
 - **The state does not change**: a session whose only cards are held stays `needs_you` (`agentState` in
   `server/internal/assistant/fleet.go` marks a session with any pending card so). The counts leave it out; the state
   does not.
@@ -55,15 +66,26 @@ forgotten. So a stopped session carries `awaits_reply` (`state` is unchanged; ol
   first 200 runes, and the question is usually at the end) with `closeout.AskOf` (the words through `transcript.AskOf`), rules only, no model: one of the last three
   sentences ending in a question mark, or carrying a phrase that hands a decision over (要不要 / 要我 / 是否需要 / 请确认 / 选哪个 /
   告诉我 / 跟我说一声 / 选定后…, "Should I / Do you want / Let me know…", ますか / でしょうか…). Code blocks don't count, nor a
-  phrase when the close says there is nothing to decide (没有需要你拍板的问题; a real question mark before it still counts), nor a reply a newer message came after (the user already
+  phrase when the close says there is nothing to decide (没有需要你拍板的问题; a real question mark before it still counts), nor
+  要不要 / 是否… without a question mark in a sentence that names a decider other than the user (#22188: "要不要返工，由负责人决定。",
+  "是否回滚取决于监控数据。"; 由 / 等 … 决定, 交给 / 交由 / 留给 …, 取决于 …, `askDecider`): these words also make an indirect question
+  inside a statement; a 你 / 您 / 主人 / 用户 among the deciders still asks, as does a decider right after the whether-word,
+  which is what it asks ("要不要等明天再决定", "要不要由负责人来定"), nor a reply a newer message came after (the user already
   answered; a host's answer such as botmux's counts the same way when the host gives its time). Marks inside inline code and links end no sentence (`user?.name`,
   `…?w=1` ask nothing; the question keeps their words), an ASCII `?` only ends a sentence before a space or the line's end, and a Chinese sentence ending in
-  吗 asks even without its question mark (not 么 / 呢: "…为什么。" is a statement). A reply whose closeout
+  吗 asks even without its question mark (not 么 / 呢: "…为什么。" is a statement). Quoted lines (`> …`), Markdown
+  headings, table rows, `~~~` blocks and a code block left open to the reply's end are not the Agent's own question
+  either, and a courtesy closer that offers more but names no step or choice ("Let me know if you have any questions.",
+  "Anything else?", "有问题随时告诉我。", "还有什么需要帮忙的吗？", "他に何かあれば教えてください。", "Would you like me to explain
+  further?") asks nothing (#4110, `askCourtesy`, matched on the whole sentence): "Let me know if you want me to merge it.",
+  "Would you like me to deploy it?" and a question before the courtesy line still ask. A reply whose closeout
   (`../assistant/agent-work.md` "Closeout") says `status="done"` with no `missing` and no `waiting` line asks nothing,
   wherever its question stands (#4110, `closeout.WaitsOnNobody`): it is the Agent's own word that the turn waits on
   nobody, so a closing question is conversation or an offer, as triage reads the same closeout. `not_done`, `blocked`,
   `done` with something missing or waited for, and no closeout at all leave the words to decide, as before. The node marks the session `asks_read`; only without it (an older node, a
-  host that does not say) the manager reads `last_text` itself, and only when it was not cut.
+  host that does not say) the manager reads `last_text` itself, and only when it was not cut. A session that asks nothing
+  whatever its words is marked `asks_read` with no `asks`: one archived in its runtime, and a T3 Code thread settled in T3 Code,
+  by its owner or by T3 Code itself, until its next turn (`docs/integrations/engines.md`, "T3 Code").
 - **Still waiting** (`awaits_reply`, the manager's): Unread or Seen, no pending interaction (that is Needs You), no model
   error, no background work or `/loop`, and either triage found an answerable user wait (not put off on its card:
   `work.deferred`), or triage has no word on the turn (off, not yet, unsure) and the turn has `asks`. A model's
@@ -142,12 +164,20 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
+- **Cursor CLI** (`server/internal/node/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+  Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
+  idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
+  or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
+  transcript written in the last 20 seconds that has not ended its turn reads `working`. A real approval box becomes a
+  permission card (`cursorask.go`).
 - **Unrecognized agents** (`gemini`, `amp`…): used to be dropped entirely; now listed as a terminal-only row (`docs/integrations/opencode.md` ("Terminal rows for other agents")). The state is herdr's, so when it's stuck in a confirm box the phone shows "Needs you",
   but there's no card to answer (the hub doesn't parse screens of TUIs it doesn't know); answer it on the terminal page.
 
 ### Claude in a Tern or Rex block
 
-Tern and Rex report no agent state: every agent they list is `unknown` (`node/hosttern.go`, `node/hostrex.go`). For a Claude, node takes the status Claude Code keeps in its own
+Tern and Rex panes without a usable OSC 7501 report list their foreground agent as `unknown`. Rex accepts an OSC 7501
+report owned by the foreground Agent and projects its state through the same host status field as herdr-core. A
+blocked report can supply the attention reason. For a Claude whose host status is `unknown`, node takes the status Claude Code keeps in its own
 `sessions/<pid>.json` instead (the file of the block's `claude` process, the one that names its session; `ternClaudeStatus` in `server/internal/node/agent_status.go`),
 before the hook and transcript rules below:
 
@@ -170,7 +200,7 @@ A Claude Code session of Claude's desktop app takes its status from its own `ses
 ### Hook turn signals
 
 herdr's state is often wrong (`done` while still working, #2069), and the title glyph and the transcript's latest write are only inference. Claude sessions Persona starts carry Persona's hooks; sessions the user starts themselves, once `claude_global_hooks` is on, get global report-only hooks (`../integrations/claude-integration.md` ("Global report-only hooks"))
-that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/node/hookturn.go`, called by `claudeStatus`).
+that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/hooks/hookturn.go`, called by `claudeStatus`).
 Borrowing moshi-hook's approach, node keeps per session in memory:
 
 | Field | Source | Purpose |
@@ -186,8 +216,9 @@ Global events carry `report_only`, and the hub doesn't take them as meaning the 
 Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` follow herdr):
 
 - **A dialog is open in the terminal** (#2553, `node/dialogstatus.go`): for a Claude still `done` / `idle` / `unknown` after the checks above (excluding botmux, those in Claude's agents list, and ones where Persona itself is operating a picker)
-  in a herdr, Tern or Rex pane, node reads its screen in the background every 5 seconds (the list doesn't wait for the read). If the bottom is a dialog (`screen.Choosing`) it's recorded as `blocked`, `attention_reason` is the dialog's first line, and the "last said" in the App list and the assistant's `agents_list` shows that line.
+  in a herdr, Tern, Rex or Orca pane, node reads its screen in the background every 5 seconds (the list doesn't wait for the read). If the bottom is a dialog (`screen.Choosing`) it's recorded as `blocked`, `attention_reason` is the dialog's first line, and the "last said" in the App list and the assistant's `agents_list` shows that line.
   Why: Claude Code 2.1.309's auto mode billing notice blocked 3 Agents for several minutes; herdr reported done and Persona showed Unread.
+  Orca reports permission dialogs and the ones it recognizes (`blocked`, "dialog open") itself; any other dialog it calls the turn being over, so its panes are read too, the plain text being enough (#17042).
 - **An allow Claude did not take** (#3752, `node/allowwatch.go`): whatever herdr says, `working` included. Once node hands a PermissionRequest
   hook an allow (a terminal Agent's, not the assistant's), it reads the pane 1.5 s later; a dialog still at the bottom (`screen.DialogHead`) lists
   the session as `blocked` with the dialog's first line as `attention_reason`, so the manager makes its screen card. The pane is read again every
@@ -206,6 +237,10 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
 
 **Interrupting (Esc) doesn't fire `Stop`**, so `prompts > completed` never balances. The turn ends in this order:
 
+0. Claude Code took the turn back (Esc before any reply, #24231): the transcript's newest message has nothing but its
+   attachments under it, and the terminal shows Claude at rest with exactly those words back in its input box. The
+   node judges this on the spot from both (`node/withdrawn.go`, docs/protocol/protocol.md "Withdrawn messages"); the
+   turn is over at once, with or without hooks, and the message's items are marked withdrawn.
 1. The end of the transcript has an end marker written **after** this prompt (`[Request interrupted by user]` or `turn_duration`): ended.
 2. The title has no spinner glyph, the transcript has been quiet for 8 seconds since the prompt or the last write, and the title shows Claude's waiting mark ✳: ended (✳ is Claude's own "waiting for input" mark, strong enough evidence).
 3. Same but the title isn't recognizable (old version, user-changed title): ends only after 90 seconds of quiet (`2 × claudeFresh`), because long tool calls can go a long time without writing the transcript.
@@ -213,9 +248,9 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
 
 A `UserPromptSubmit` without a `Stop` (whether local commands do this hasn't been tested) takes the same path.
 
-**Dedup of done pushes**: the hub sends the push on working → done, and state flapping (working → done → working → done) could push twice for one turn. node puts the `Stop` reply signature into `hook.event` (`stop_sig`),
-and before sending a "done" push the hub compares: same session, same signature, no new `UserPromptSubmit` in between, then no second push (`Machine.stopDuplicate`).
-Global report-only `Stop`s carry the signature too and are deduped the same way. Without a signature (no hooks, `Stop` without a reply) nothing is blocked; a new prompt clears the record, so two turns that happen to reply the same ("OK") both push. After a hub restart the record is lost; worst case one extra push.
+**Dedup of done pushes**: the assistant manager sends the push on working → done, and state flapping (working → done → working → done) could push twice for one turn. node puts the `Stop` reply signature into `hook.event` (`stop_sig`),
+and before sending a "done" push the assistant manager compares: same session, same signature, no new `UserPromptSubmit` in between, then no second push (`Service.stopDuplicate` in `server/internal/assistant/fleet_completion.go`).
+Global report-only `Stop`s carry the signature too and are deduped the same way. Without a signature (no hooks, `Stop` without a reply) nothing is blocked; a new prompt clears the record, so two turns that happen to reply the same ("OK") both push. After a manager restart the record is lost; worst case one extra push.
 
 **The same pid-reuse defense is used for "open elsewhere"** (`openelsewhere.go`): the `sessions/<pid>.json` Claude Code writes carries `procStart` (on Linux it's field 22 of `/proc/<pid>/stat`; verified to match).
 When a leftover old file's pid is taken by another program, it used to be treated as "this session is open elsewhere" and resuming from the phone was refused; now a start time mismatch means that claude has exited.
@@ -229,8 +264,8 @@ and adds a work state `work` to the session: working / blocked on a named precon
 State computation takes it into account: **done**, or **blocked on something the hub waits on for it** (the hub retries automatically, wakes it at the set time), is no longer `unread` but `idle` (a done one nobody had seen is Just finished for three hours, "Just finished" above);
 for a decision you need to make, the hub opens a question card, so it's `needs_you`. Anything not triaged (just stopped, model failure, can't tell) stays `unread`.
 There is only one set of colors: `apple/Shared/StatusPalette.swift`, shared by the App, the watch and Live Activities (`docs/apple/ios.md` ("Design language")).
-The Agents list also has "Waiting": the state is Seen, but a `/loop` hasn't fired yet (`Session.isWaiting`), so a new message will come. Sessions whose background commands / sub-Agents are still running are counted as Working directly by the hub (#2228, `backgroundState`) and no longer go into Waiting; the assistant chat's background tasks and Monitor are always running and don't count.
-A long-running process started in the background (such as a dev server) keeps the Agent Working until it exits (node stops listing background tasks older than 24 hours). Stop on such a session, once its turn is over, interrupts nothing: the node presses the Escape as always and answers `turn_over_background`, so the app says the turn had ended and the background work still runs instead of "Interrupted" (#10828); ending the background work itself is done in the terminal. Turn-end decisions such as the "done" push and hub self-update look at the host state and aren't affected by this.
+The Agents list also has "Waiting": the state is Seen, but a `/loop` hasn't fired yet (`Session.isWaiting`), so a new message will come. Sessions whose background commands / sub-Agents are still running are counted as Working directly by the hub (#2228, `fleetstate.BackgroundState`) and no longer go into Waiting; the assistant chat's background tasks and Monitor are always running and don't count.
+A long-running process started in the background (such as a dev server) keeps the Agent Working until it exits (node stops listing background tasks older than 24 hours). Stop on such a session, once its turn is positively over, presses no Escape into the idle box (#10827) and answers `turn_over_background`, so the app says the turn had ended and the background work still runs instead of "Interrupted" (#10828); ending the background work itself is done in the terminal. Turn-end decisions such as the "done" push and hub self-update look at the host state and aren't affected by this.
 
 ### Background workflows and Monitor (#2935)
 
@@ -263,6 +298,10 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
 
 - Seen in herdr = the tab was focused on the computer (reads via the CLI don't count). Persona **does not** focus the tab to mark it seen (that would steal focus on the computer), so after you look on the phone,
   the green dot in herdr's sidebar on the computer is still there.
+- Seen in T3 Code = one of T3 Code's clients had the thread on screen (on the computer, in a visible window that has the focus) at or
+  after the end of its latest run: T3 Code's read watermark, which the bridge reads from its state database. The bridge lists such a
+  thread `idle`, not `done` (`docs/integrations/engines.md`, "T3 Code"). The other way, seeing it in Persona moves T3 Code's
+  watermark, so the thread is not Done there either (`caps.seen`, below).
 - Seen in the App: opening the chat page, watching it finish on the chat page, swiping left in the list to **Mark as Seen**, **Mark All as Seen**, opening the session on the watch. The App sends WS `{"type":"seen"}`
   (when the connection is stuck, or the hub hasn't recorded it 5 seconds after the WS send, it sends `POST /api/v1/sessions/{mid}/{sid}/seen` instead), and the hub stores it in Postgres `session_views`.
   WS messages have no acknowledgment and are silently dropped on a half-open connection (#1588), so the App keeps reads the hub hasn't recorded yet in `SeenOutbox`: it counts as recorded only when a list from the hub has this session's
@@ -271,22 +310,39 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
   Once a list shows it recorded, the mark settles for 15 seconds on the web and Apple clients. It holds only rows that still carry the pre-open `seen_at`, is not sent again (including when the chat returns to the front), and ends at once on a new turn, work or a question. Thus an independently paged list cannot turn its older row Unread again while that list catches up.
   When `sessions_page_counts` brings counts with rows, a held agent leaves Unread / Just finished only against the rows from that same answer; Unread moves to `idle`, Just finished leaves the Seen calculation (`state.idle` less `just_finished`), and `total` is unchanged. A separately read count stays the hub's unadjusted value, even when its rows are held Seen locally. Cursor continuations keep the first answer's counts and send `with_counts` only on first / initial `since` reads.
   Android's shipping Agents screen instead uses a complete per-hub collection, applies its seen override before deriving rows and counts together, and has no independently paged row/count split (`android/feature/agents`, #12770). It needs no settling window there.
+- Seen in the App reaches a runtime that keeps an unread mark of its own (`caps.seen`, #6299): while the runtime lists the session
+  `done`, the manager tells the node (`session.seen`) and the runtime clears its mark, so the session is not unread in the runtime's own
+  app either. Paseo clears `requiresAttention`; T3 Code's thread is visited, which moves its read watermark
+  (`docs/integrations/engines.md`, "T3 Code"). Best effort, in the background.
 - A parent and the side sessions folded into it (`docs/protocol/protocol.md` "Session hierarchy") are seen separately: the parent's row shows Unread while one of its sides is
   (`children.sides_unread`), and viewing the parent records only the parent. The web (`docs/web/web.md`
   "Side sessions live in their parent's chat", #13496), Android (`docs/android/android.md` "Aligning the Agents list and the Machines page (#3038)", #13524), and Apple clients (`docs/apple/ios.md` "Side sessions (#7944)", #13524) name that side on the parent's row and open it in one tap/click; a seen mark on the parent leaves the row Unread while a side is.
 - Rule: herdr `done` and `seen_at` earlier than the session's last conversational activity → `unread`, otherwise `idle`.
   Claude Code's trailing metadata (#5967) and a Codex command result recorded after its turn closed do not count as a new turn.
   So if it does another turn after you looked, it becomes Unread again.
+- **Archived sessions are at least read (#23113)**: a session archived in Persona or in its downstream harness never reads as `unread` (`agentState` resolves `done` to `idle`, clears `unseen_result`, `awaits_reply`, and `work.just_finished`, and suppresses finished-turn pushes). Archiving an Agent session, confirming native archive completion (`native: "done"`), or archiving an Assistant conversation records a durable `seen_at` receipt without changing Highlights engagement. On the node and runtimes, downstream-archived sessions (Codex `archived_sessions` / `state_*.sqlite` `archived != 0` / app-server `thread/archived`, TRAE `archived != 0`, Claude Desktop `isArchived: true`, Antigravity Desktop `annotations.archived`, OpenCode `time_archived`, or runtime rows marked `archived: true`) never leak back as `done` (`unread`).
 - Where a seen row is listed (#12514 on iPhone and iPad; #12585 on the web): the state is Seen at once, but the Agents list keeps every row it
   showed as Unread or Just finished during the visit in that place once seen, whether it was opened or marked there or
   seen elsewhere (another device, herdr, the Codex app), drawn as Seen and left out of the section's count, until the
   list is refreshed: pull to refresh (reload on the web), the section's **Clear Seen**, a quick filter chosen, another computer, hub or
   assistant, a new launch. **Mark All as Seen** lets its rows go at once. This is the device's own display; the hub, the counts, the
-  badge and the Live Activity only know the state. Settings › Appearance & Display › Agents List Layout › Seen Agents
-  (on the web, Settings › General › Agent preferences › Seen Agents)
+  badge and the Live Activity only know the state. Settings › Appearance & Navigation › Agents List Layout › Seen Agents
+  (on the web, Settings › Agents › List Display › Keep read Agents in Unread)
   has the behavior before it, **Leave When the Chat Closes**: only the open row keeps its place (`AppModel.heldInList`,
   #2213), and leaving its chat moves it to Seen. Android (#12584) and HarmonyOS (#12583) keep that
   behavior until then (`docs/design/DESIGN_SYSTEM.md` 3.4, "Rows read during a visit").
+- **Manual mark as read** (#7356, off by default; web Settings › Hub › Unread, iOS Settings › Agent, Android Settings › Agents): for people who keep Unread as a to-do mark.
+  On, looking is not reading: opening a conversation or an Agent, watching its turn end, the page coming back to the front and the watch send no seen
+  (or one the hub ignores), and only the user's **Mark as read** (the chat's header / More menu, a row's menu, Mark All as Seen, the swipe) clears Unread.
+  Those carry `manual: true` (WS `seen`, or `POST …/seen` with `{"manual":true}`); the hub forwards any other seen to the session owner only while the switch is off, so an
+  older app, Android's scroll-based seen and the watch cannot clear Unread behind the user's back. The switch is one value per hub (`GET/PUT /api/v1/read-settings`,
+  WS `read_settings`); the apps keep the last value of each paired hub (iOS by hub group, the web by path prefix) so a chat reopened before
+  its hub answers is not marked, and turning it on lets go of the marks made by looking that the hub had not recorded yet (their rows show the hub's
+  state again; a look it already recorded stays read). A read started while a write of the switch is out is not taken: the switch is read again once
+  the write settles. The rule above is unchanged, so a new turn after Mark as read is Unread again.
+  The same preference applies to sessions on every manager connected to the hub (#7703).
+  Android (Settings › Agents) keeps the user's own marks (`HubPreferences.markSeen`) apart from looks (`markLooked`: the
+  capsule's shown reply), which it drops while the switch is on, and a look the hub answers `recorded: false` is not kept as read.
 
 ### Ordering
 
@@ -328,7 +384,7 @@ Needs you; **D-B** `unknown` (and a state this hub does not know) is `idle`, rea
   running; anything else is `host_unknown`.
 - **Per computer.** Each machine's list is told on its own, so a row is decided with its own computer's rows and every
   pending card: a child folded under a parent on another computer is decided as a row of its own (`counted` on the
-  child, not on the parent). The Web Agents list keeps that counted child visible. Clients using the older hierarchy
+  child, not on the parent). The Web and Android Agents lists keep that counted child visible. Clients using the older hierarchy
   can fold it under the parent. Cross-computer folds are rare (A2A subagents). Deciding the whole fleet at once is a follow-up.
 
 ### Rank
@@ -339,35 +395,114 @@ last in its phase. Equal ranks go by the shared tie-break: newest first by `stat
 
 | Rank | Phase | Reason |
 | --- | --- | --- |
-| 0 | `needs_you` | counted |
-| 1 | `needs_you` | not counted (muted, quiet, held, no row of its own) |
-| 10 | `error` | `model`, `start_refused`, `restart_interrupted`, `usage_limit` that does not resume by itself |
-| 11 | `error` | `usage_limit` whose CLI goes on by itself once it resets |
-| 19 | `error` | muted |
-| 20 | `working` | `turn` |
-| 21 | `working` | `background` |
-| 22 | `working` | `background`, only waiting |
-| 29 | `working` | muted |
-| 30 | `done` | `unseen`, and `asks` the owner has not seen |
-| 31 | `done` | `asks`, seen |
-| 32 | `done` | `just_finished` |
-| 39 | `done` | muted |
+| 0 | `error` | `model`, `start_refused`, `restart_interrupted`, `usage_limit` that does not resume by itself |
+| 1 | `error` | `usage_limit` whose CLI goes on by itself once it resets |
+| 9 | `error` | muted |
+| 10 | `needs_you` | counted |
+| 11 | `needs_you` | not counted (muted, quiet, held, no row of its own) |
+| 20 | `done` | `unseen`, and `asks` the owner has not seen |
+| 21 | `done` | `asks`, seen |
+| 22 | `done` | `just_finished` |
+| 29 | `done` | muted |
+| 30 | `working` | `turn` |
+| 31 | `working` | `background` |
+| 32 | `working` | `background`, only waiting |
+| 39 | `working` | muted |
 | 40 | `idle` | `seen` (muted or not) |
 | 41 | `idle` | `host_unknown` |
 | 42 | `idle` | `not_running` |
 
-Why this order: the phases go by how soon the owner has to act. A counted Needs you row waits for them now; an error
-stopped the work until they fix it or say Continue; working is moving on its own; done has a result to read but asks
-nothing more (D-A); idle has nothing. Within a phase the reasons keep the order the three clients' lists have today
-(Unread → Awaiting reply → Just finished; Working → Waiting in the background; Seen → Unknown → Not running), and
-muted rows go last in their phase, as each client's Muted section does today. Each phase starts at a multiple of ten,
-so a reason added later takes a place without renumbering the others. Two changes against today's lists, which each
-client takes with its own change and screenshots (P5a–d): errors move up out of Unread and Seen, and Working now sorts
-ahead of Unread and Awaiting reply, since done asks nothing of the owner that Needs you does not already show.
+Why this order (decided by the owner on 2026-12-01, #19617): first what stopped and what has something for the owner,
+then what goes on alone. An error stopped the work until they fix it or say Continue, and is what most often needs a
+decision; a counted Needs you row waits for their answer; done has a result to read (D-A); working is moving on its
+own; idle has nothing. Within a phase the reasons keep the order the clients' lists had before (Unread → Awaiting reply →
+Just finished; Working → Waiting in the background; Seen → Unknown → Not running), and muted rows go last in their
+phase, as each client's Muted section did. Each phase starts at a multiple of ten, so a reason added later takes a place
+without renumbering the others, and a client finds a rank's phase by its tens. Until #19617 the order was Needs you,
+Error, Working, Done, Idle (#15397), which put Working ahead of a result nobody had read; #19617 moved only each
+phase's tens, so the ones (the reasons) and the muted rule did not change.
 
 Older hubs send no `view` (no `agent_view` in the features) and a hub's older manager may send rows without one. The
 fallback, inferring a view from `state`, `status` and the fields above, is written once, in the Rust core
-(`native/app-core`, `state.rs`) with its TypeScript output for the web, never per client (the plan's 2.4).
+(`native/app-core`, `state.rs`: `legacy_views` for one manager's snapshot, `infer_view` for a session read alone) with
+its TypeScript output for the web, never per client (the plan's 2.4); every `spec/fixtures/agent-view` case replays
+through it. HarmonyOS (P5d) reaches it through the NAPI `coreProjectAgentViews`, and its Agents list asks the core's sort
+for the five-phase mode (`settings.agent_view`): By Status groups Error, Needs you, Done, Working and Idle, every list
+orders by `rank`, and Needs you, the Agents badge and the Projects search count `counted`. The sort's nine legacy
+sections stay for the native iOS and Android replays of `spec/fixtures/sort` until they move to `view`.
+
+The Apple core library (`persona-core-ffi`) does not export it yet, so the Apple clients (P5b) keep theirs in one
+place, `apple/Shared/AgentViewFallback.swift`, the same rules, whose rows come
+from the app's Needs you (`AgentsNeedsYou.fallbackRows`) and which `PersonaTests/AgentViewFallbackFixtureTests` replays
+against `spec/fixtures/agent-view`; it goes once that library exports the core's.
+
+**The Apple clients (P5b).** Every Apple screen reads `Session.agentView` (the hub's `view`, else the fallback): the
+Agents list's By Status has the five phases as its sections (muted rows last in their phase, Idle folded at first),
+each row says its reason under the phase (`AgentView.reasonText`: Unread, Awaiting Reply, Just finished, Model error,
+Usage limit reached, Couldn't start, Interrupted, Seen, Not Running, Status unknown…), rows sort by `rank`, and an
+error has its own red (`StatusPalette.error`). The Agents tab's Needs you counts a row exactly when its session's view
+is `counted` (a sessionless card, and a hub without views, keep `TabBadges.place`). Marking a row seen sends it and
+holds the row's place; the row keeps the hub's state until the hub's next list (no optimistic state). The legacy
+six-state `AgentState` is read off the view (`AgentView.legacyState`) by the screens not yet moved.
+
+### Space order
+
+The Agents list's spaces (a computer's space: its rows' group attribute, `space_id`, else `workspace_id`; the
+computer's Agents in no space make a group of their own) have one order, decided once by the manager and sent by the
+hub with a page (`space_order` with `with_space_order=1`, feature `sessions_space_order`; `docs/protocol/protocol.md`
+"Space order"). Before it each client ordered spaces itself, and the same hub showed different orders: the web by its
+spaces' most urgent `view.rank`, the iPhone by the rule below. A paged client never holds every row of a space, so
+the order has to come from the server, which reads all of them.
+
+The rule is the iPhone's (`SpaceGroup.build` in `apple/Persona/Views/Chats/ChatsView.swift`), read off each row's
+view (`server/internal/assistant/spaceorder`, its adapter `spaceorderadapt`):
+
+- **Which rows.** The Agents list's rows of their own whose `state` is not `offline` (the iPhone's
+  `AgentState.isLive`, read off the frozen `state`: a stopped session whose view is an error or a card is still left
+  out). Not: assistant conversations, rows their directory hides, archived and deleted rows, and a row folded under a
+  running row of its computer other than as its tab's worker (a subtask, a side session: the row it is folded under
+  speaks for it, as the iPhone hangs subtasks under a parent it draws and folds sides into their parent's chat).
+- **Urgency.** A space goes by the most urgent of those rows (`Session.countedState` by `AgentState.priority`,
+  `apple/Shared/Models.swift`; `AgentView.legacyState`, `apple/Shared/AgentViewText.swift`):
+
+  | Urgency | Rows |
+  | --- | --- |
+  | 0 | `needs_you`, counted or not |
+  | 1 | `done` the owner has not seen: `unseen`, and `asks` not seen yet |
+  | 2 | `working`, but for only waiting in the background with no row folded under it at work or waiting for the owner (`children.working` and `children.needs_you` are 0) |
+  | 3 | the others: `done` seen (`asks` seen, `just_finished`), `error`, `idle` `seen`, and waiting in the background |
+  | 4 | `idle` `host_unknown`, and a phase this manager does not know |
+  | 5 | `idle` `not_running` |
+- **Then the most recent.** Among spaces as urgent, the one with the latest time first: the latest of its rows' times,
+  the less urgent rows' included, a `working` row's `state_since` (so a space does not move with every step), else
+  its `updated_at`; a space with no time goes last.
+- **Then its id.** `"<machine_id>/<group>"` as text, `-` standing for no group: one order on every render.
+- **A pinned Agent counts for no space.** The iPhone builds its spaces from the unpinned rows
+  (`AgentListProjection.swift`: `result.unpinned`, `:458`, which `SpaceGroup.build` takes at `:482`) and draws the
+  pinned Agents apart, so a session the hub's pins name (`"<machine_id>/<session_id>"`, `GET /api/v1/pins`, which the
+  manager gets with `fleet.pins`) neither lifts nor dates its space, and a space whose every running row is pinned is
+  in no order. The manager tells every list again when the pinned sessions change, and the hub hints the apps
+  (`sessions_list` with `space_order`, as no row changed), so a pin or an unpin moves spaces at once. A pinned space
+  is not left out: it keeps its place in the order, and the client draws the pinned spaces that are not muted first,
+  in that order (`:490`, `:495`).
+- **Muting changes nothing**: a muted row's view keeps its phase and reason, and `countedState` and `priority` do not
+  read mutes. The client draws muted busy spaces after the others (`:495`).
+- **The computer scope only.** The order covers the computers a read covers (`machine_id`, `manager`, an extension
+  token's own computers), whatever its other filters. Quick filters do not reorder it: the iPhone orders a filtered list
+  latest first on its own (`:493`).
+- **A manager that is away** leaves its computers the order of its last list, as their rows keep their `view`, until it
+  tells their lists again.
+
+Why it is not `rank`: `rank` orders rows, an error first ("Rank" above). The space order is which space to open next:
+a space with a result nobody has seen waits for the owner, while one at work goes on alone, so unseen comes ahead of
+working, and an error counts with the others, as the iPhone draws its spaces. Changing `rank` (#19617) did not change it.
+
+The manager tells each computer's spaces in order with its list (`fleet.sessions`' `spaces`, each with a key), and
+the hub orders the spaces of all the computers a page covers by those keys, compared byte by byte
+(`server/internal/hub/sessions_space_order.go`): it merges the managers' order and decides nothing of it.
+
+The iPhone and iPad draw By Project's spaces in it (#19276, `docs/apple/ios.md` "Information architecture"); with an older hub
+they keep the rule above, worked out on the rows they hold.
 
 ## Spaces / slots (multi-tab collaboration)
 
@@ -380,6 +515,7 @@ fallback, inferring a view from `state`, `status` and the fields above, is writt
 | `slot_id` / `slot_name` / `slot_index` | tab id / label / number | Role, window, channel |
 | `pane_index` (optional, #2320) | The pane's positional index within the tab (from 0, top-left is 0) | Which position within the slot |
 | `parent_space_id` (optional, #2073) | Not set | Which space this space sits under (same machine, same `space_kind`): an Orca child workspace sets the parent workspace's `worktreeId` (`worktree.ps`'s `parentWorktreeId`) |
+| `space_role` (optional, #24420) | `home` when the workspace is the computer's home space (My terminals), the one `panes.list` marks `role: "home"` ([terminal.md](../integrations/terminal.md) "Home space"); left out for every other workspace, herdr's own `~` included. A sub-Agent listed in its root's space has the root's role | Not set |
 
 DSH (`docs/integrations/dsh.md`): `space_kind` is `dsh`, the space is the session's directory (`space_id` = directory, `space_name` = directory name; the folder's space, "One folder, one space" below), no slots;
 state comes from the plugin: running → working, a permission / question waiting → blocked, otherwise done (the hub splits it into Unread / Seen by whether it's been seen, as usual).
@@ -420,7 +556,8 @@ desktop apps' projects (`codex-project:<root>`) and the space a runtime that kee
 (agy, DSH, opencode outside herdr: `space_id` is the directory). Once the list is built, the node
 (`server/internal/node/folderspace.go`) puts every session in such a space in the folder's space on its computer:
 
-- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree): its
+- **The terminal workspace rooted in the folder** (a herdr workspace, a Herdr App space, an Orca worktree, never the
+  computer's home space, whose shells may sit anywhere): its
   `space_id`, `space_name`, `space_index` and `parent_space_id`, as the host's own sessions there have them. A host's own
   workspace goes before a directory group (`dir:<folder>`, herdr-core's terminals outside the app's spaces, botmux's
   topics). Of several, the one named after the folder (the one New Agent reuses for it), the default engine's first;
@@ -464,6 +601,9 @@ How it looks in the App:
 
 - **The dev list is grouped by space**: each active space (with Needs you / Working / Unread) gets a card whose header shows the space name, machine and per-state counts,
   listing each agent in tab order (tab name, title, state, latest line). Spaces that are all Seen are folded into **Idle Spaces**, one row each, expandable;
+  a long press on one, or on a space's header, opens the space's ⋯ menu (#19119). By Project puts an Agent outside any terminal (no space) into
+  the space on its computer whose main directory is its own, otherwise into a group named after its directory (the shared core's rule,
+  `spec/fixtures/sort/README.md`);
   sessions that aren't running are under "Recent (not running)". On Android (since 2026-11-02) it's a computer → space → session tree, with no **Idle Spaces** group or heading:
   idle spaces stay under their computer, after the active spaces, collapsed by default and styled more subtly, showing how many sessions they contain when collapsed (`docs/android/android-design.md` section 2.4).
 - **The peer menu in the chat page's top bar**: when a space has several agents, the leftmost button on the top bar's second line lists them (tab name + state; the button has a red dot when another agent needs you); tap one to switch straight to it without going back to the list.

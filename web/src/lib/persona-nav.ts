@@ -1,7 +1,8 @@
 // The sidebar's entries around Persona (#1239): which row a route lights up, the pages under Persona, and how a long list
 // keeps the open row. Pure, so the order and the selection are tested without a DOM.
 import { parse, type Route } from "./router";
-import { moduleNavKey } from "../core/module-host";
+import { moduleExtensionAt, moduleNavKey } from "../core/module-host";
+import { isPersonalTodosAddress, PERSONAL_TODOS_PAGE } from "./personal-todos-address";
 
 /** The route whose row the sidebar lights (#12055). An Agent's page opened from inside another page (a to-do, a
  *  knowledge project, a meeting, a Persona conversation's card) is a drill-down: the sidebar keeps the row of the page it
@@ -29,15 +30,25 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
     case "track":
       return spaceNavKey(r.slug);
     case "history":
-      return r.origin ? `auto:${r.origin}` : "history";
+      // /history/archived is the All chats page's own Archived view (#21060), not an automatic-origin group.
+      return !r.origin || r.origin === "archived" ? "history" : `auto:${r.origin}`;
     case "machine":
       return "machines";
     case "agents":
       return r.id ? `a:${r.id}` : "agents";
     case "terminal":
       return r.mid && r.id ? `term:${r.mid}/${r.id}` : "terminal";
+    // the Terminal page: its row (lit on any of its addresses, views/Sidebar.tsx), and a shell's own row where the opt-in
+    // shell listing draws My terminals
+    case "shell":
+      return r.mid && r.id ? `term:${r.mid}/${r.id}` : "shell";
     case "extension":
       return extensionNavKey(r.extension, r.ui);
+    // Personal To-dos' address while its module is not up (lib/todos-split.ts): its row, as its page lights it
+    case "not-found":
+      return isPersonalTodosAddress(r) ? PERSONAL_TODOS_PAGE : r.name;
+    case "ext-terminal":
+      return `ext-term:${r.extension}/${r.target}`;
     default:
       return r.name;
   }
@@ -56,10 +67,10 @@ export function firstAndCurrent<T>(list: readonly T[], n: number, isCurrent: (x:
   return current ? [...first, current] : first;
 }
 
-/** The page entries under Persona, in the sidebar's order (the app's "Assistant" first, then the rest of its drawer). "Messages" is the lark
- * module's (src/modules/lark), right after Inbox. The extensions' pages (nav_page) go right before "Settings".
- * The enabled feature modules' pages (core/module-host.ts navItems) go right after the page each names (`after`). */
-export const NAV_PAGES = ["home", "inbox", "starred", "workspace-board", "todos", "routines", "kb", "machines", "terminal", "settings"] as const;
+/** The page entries under Persona, in the sidebar's order (the app's "Assistant" first, then Overview, Inbox, Messages
+ *  when enabled in Settings › Messages, and the rest of its drawer). The extensions' pages (nav_page) go right before
+ *  "Settings". The enabled feature modules' pages (core/module-host.ts navItems) go right after the page each names (`after`). */
+export const NAV_PAGES = ["home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published", "terminal", "settings"] as const;
 
 /**
  * Where the page goes when another assistant becomes the current one (the sidebar's switcher): a page about one thing
@@ -78,6 +89,9 @@ export function routeAfterSwitch(route: Route): Route | null {
       return { name: "persona" };
     case "machine":
       return { name: "machines" };
+    // a computer's shell: the Terminal page opens the last one this browser used among the new assistant's computers
+    case "shell":
+      return route.mid ? { name: "shell" } : null;
     case "inbox":
       return route.id ? { name: "inbox" } : null;
     case "kb":
@@ -87,8 +101,12 @@ export function routeAfterSwitch(route: Route): Route | null {
       const { id: _id, ...list } = route;
       return list;
     }
+    case "tasks":
+      return route.id ? { name: "tasks" } : null;
     case "agents":
       return route.id ? { name: "agents" } : null;
+    case "extension":
+      return route.state && !moduleExtensionAt(route.extension) ? { name: "extension", extension: route.extension, ui: route.ui } : null;
     default:
       return null;
   }
@@ -98,11 +116,12 @@ export function routeAfterSwitch(route: Route): Route | null {
  * Whether the page at route opens again when another assistant becomes current, or a kept pick that left the roster
  * goes back to the default: a page that stays (routeAfterSwitch null) and reads the assistant's things itself, once,
  * through the routes that name the pick (lib/manager-choice.ts managerHeaderFor): All chats, the assistant's profile,
- * Scheduled tasks and the knowledge base. Opened again, it reads the new one's and nothing it shows or sends is the
- * last one's. The other pages that stay follow the pick by themselves: the assistant page and the lists filtered from
- * the store (the Overview, Agents, computers, the Inbox, To-dos and their projects), and Settings' editors, which pick
- * their own target; the rest are no assistant's (the health space, Messages, the terminals, an extension's page).
+ * Scheduled tasks, the knowledge base, and non-module extension pages. Opened again, it reads the new one's and nothing
+ * it shows or sends is the last one's. The other pages that stay follow the pick by themselves: the assistant page and
+ * the lists filtered from the store (the Overview, Agents, computers, the Inbox, To-dos and their projects), and
+ * Settings' editors, which pick their own target; the rest are no assistant's (the health space, Messages, the terminals).
  */
 export function reopensOnSwitch(route: Route): boolean {
-  return route.name === "history" || route.name === "profile" || route.name === "routines" || route.name === "kb";
+  return route.name === "history" || route.name === "profile" || route.name === "routines" || route.name === "kb"
+    || (route.name === "extension" && !moduleExtensionAt(route.extension));
 }

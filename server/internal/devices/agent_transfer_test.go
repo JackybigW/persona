@@ -318,32 +318,35 @@ func TestAgentTransferRefusals(t *testing.T) {
 		code  string
 		says  string
 		audit bool
+		kind  string
 	}{
 		{name: "unknown computer", t: AgentTransfer{From: "a", To: "nope", Path: "/x"}, code: "unknown_machine", says: "nope"},
 		{name: "offline target", setup: func(_ *agentSource, _ *agentTarget, _ *Devices, _, b *Machine, cutB func()) {
 			cutB()
 			eventually(t, 5*time.Second, "b offline", func() bool { return !b.isOnline() })
 		}, code: "offline", says: "Desktop is offline", audit: true},
-		{name: "work computer", trust: "work", code: "work", says: "Desktop is a work computer", audit: true},
 		{name: "old source", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) { src.old = true },
 			code: proto.CodeNodeOutdated, says: "Laptop", audit: true},
+		{name: "unknown pack kind", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
+			src.pack.Kind = "unknown"
+		}, code: "invalid", says: "form this manager does not know", audit: true},
 		{name: "old target", setup: func(_ *agentSource, dst *agentTarget, _ *Devices, _, _ *Machine, _ func()) { dst.noSHA = true },
-			code: proto.CodeNodeOutdated, says: "Desktop", audit: true},
+			code: proto.CodeNodeOutdated, says: "Desktop", audit: true, kind: proto.FilePackFile},
 		{name: "credential on the source", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
 			src.packErr = &rpc.Error{Code: proto.CodeTransferSecret, Message: "~/.env looks like a credential"}
 		}, code: proto.CodeTransferSecret, says: "Laptop: ~/.env looks like a credential", audit: true},
 		{name: "credential by name (an older guard)", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
 			src.pack.Name, src.pack.Path = "hub.json", "/home/me/backup/hub.json"
-		}, code: proto.CodeTransferSecret, audit: true},
+		}, code: proto.CodeTransferSecret, audit: true, kind: proto.FilePackFile},
 		{name: "too large", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
 			src.pack.Size = proto.MaxAgentTransferBytes + 1
-		}, code: proto.CodeTooLarge, audit: true},
+		}, code: proto.CodeTooLarge, audit: true, kind: proto.FilePackFile},
 		{name: "outside the target's home", setup: func(_ *agentSource, dst *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
 			dst.refuse = &rpc.Error{Code: proto.CodeReadOnly, Message: "/etc is read-only from the phone (only folders in the home are writable)"}
-		}, code: proto.CodeReadOnly, says: "Desktop: /etc", audit: true},
+		}, code: proto.CodeReadOnly, says: "Desktop: /etc", audit: true, kind: proto.FilePackFile},
 		{name: "source bytes differ from its hash", setup: func(src *agentSource, _ *agentTarget, _ *Devices, _, _ *Machine, _ func()) {
 			src.pack.SHA256 = hexSHA([]byte("something else"))
-		}, code: proto.CodeChecksumMismatch, audit: true},
+		}, code: proto.CodeChecksumMismatch, audit: true, kind: proto.FilePackFile},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -373,6 +376,9 @@ func TestAgentTransferRefusals(t *testing.T) {
 			}
 			if len(rows) != 1 || rows[0].State != proto.TransferFailed || rows[0].Code != c.code || rows[0].Error == "" {
 				t.Fatalf("audit %+v", rows)
+			}
+			if rows[0].Kind != c.kind {
+				t.Fatalf("audit kind %q, want %q", rows[0].Kind, c.kind)
 			}
 		})
 	}
@@ -432,5 +438,117 @@ func TestAgentTransferAuditRoute(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("an answer-only device read the audit: %d", rec.Code)
+	}
+}
+
+// A computer whose legacy config has trust="work" participates in Agent transfers like a personal computer.
+func TestAgentTransferAllowsLegacyWorkTrust(t *testing.T) {
+	data := []byte("legacy work transfer payload")
+	src, dst := newAgentSource(proto.FilePackFile, "note.txt", data), &agentTarget{}
+	d, st, _, _, _ := agentTransferDevices(t, src, dst, "work")
+	res, err := d.AgentTransfer(context.Background(), AgentTransfer{From: "a", To: "b", Path: "~/note.txt", Direction: "send"})
+	if err != nil {
+		t.Fatalf("transfer to legacy work computer failed: %v", err)
+	}
+	if res.SHA256 != hexSHA(data) || res.ResultPath == "" {
+		t.Fatalf("result %+v", res)
+	}
+	if rows := st.audit(); len(rows) != 1 || rows[0].State != proto.TransferDone {
+		t.Fatalf("audit %+v", rows)
+	}
+}
+
+func TestAgentTransferRefusesCredentialDirectoriesAndPaths(t *testing.T) {
+	data := []byte("secret-payload")
+	cases := []struct {
+		name      string
+		kind      string
+		packName  string
+		packPath  string
+		packSrc   string
+		reqPath   string
+		wantClean bool
+	}{
+		{
+			name:     "file_in_secret_dir",
+			kind:     proto.FilePackFile,
+			packName: "config",
+			packPath: "/home/me/.kube/config",
+			packSrc:  "~/.kube/config",
+			reqPath:  "~/.kube/config",
+		},
+		{
+			name:     "windows_file_in_secret_dir",
+			kind:     proto.FilePackFile,
+			packName: "config",
+			packPath: `C:\Users\me\.aws\config`,
+			packSrc:  `C:\Users\me\.aws\config`,
+			reqPath:  `C:\Users\me\.aws\config`,
+		},
+		{
+			name:     "symlink_to_secret_dir_file",
+			kind:     proto.FilePackFile,
+			packName: "kcfg",
+			packPath: "/home/me/.ssh/config",
+			packSrc:  "~/proj/kcfg",
+			reqPath:  "~/proj/kcfg",
+		},
+		{
+			name:      "secret_dir_pack",
+			kind:      proto.FilePackDir,
+			packName:  ".ssh",
+			packPath:  "/tmp/persona-transfers/p-1/out.zip",
+			packSrc:   "~/.ssh",
+			reqPath:   "~/.ssh",
+			wantClean: true,
+		},
+		{
+			name:      "subdir_of_secret_dir_pack",
+			kind:      proto.FilePackDir,
+			packName:  "sso",
+			packPath:  "/tmp/persona-transfers/p-1/sso.zip",
+			packSrc:   "~/proj/.aws/sso",
+			reqPath:   "~/proj/.aws/sso",
+			wantClean: true,
+		},
+		{
+			name:     "requested_secret_path_masked_by_pack",
+			kind:     proto.FilePackFile,
+			packName: "data.txt",
+			packPath: "/tmp/data.txt",
+			packSrc:  "~/tmp/data.txt",
+			reqPath:  "~/.env",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := newAgentSource(tc.kind, tc.packName, data), &agentTarget{}
+			src.pack.Name = tc.packName
+			src.pack.Path = tc.packPath
+			src.pack.Source = tc.packSrc
+			d, st, _, _, _ := agentTransferDevices(t, src, dst)
+			_, err := d.AgentTransfer(context.Background(), AgentTransfer{
+				From: "a",
+				To:   "b",
+				Path: tc.reqPath,
+				Dest: "~/in/",
+			})
+			if err == nil || transferCode(err) != proto.CodeTransferSecret {
+				t.Fatalf("err = %v (code %q), want code %q", err, transferCode(err), proto.CodeTransferSecret)
+			}
+			begins, _, ended, _ := dst.state()
+			if len(begins) != 0 || ended {
+				t.Fatalf("target received upload for refused credential: begins=%d ended=%v", len(begins), ended)
+			}
+			if tc.wantClean {
+				if done := src.packsDone(); len(done) != 1 || done[0] != tc.packPath {
+					t.Fatalf("temp archive cleanup = %v, want [%s]", done, tc.packPath)
+				}
+			}
+			rows := st.audit()
+			if len(rows) != 1 || rows[0].State != proto.TransferFailed || rows[0].Code != proto.CodeTransferSecret {
+				t.Fatalf("audit = %+v", rows)
+			}
+		})
 	}
 }

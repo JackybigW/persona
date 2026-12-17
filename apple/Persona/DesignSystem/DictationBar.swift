@@ -10,6 +10,9 @@ import SwiftUI
     func start(hints: [String], update: @escaping (String) -> Void, failed: @escaping (String) -> Void)
     func finish(settling: Bool) async -> String
     func stop(settling: Bool)
+    /// The words of this run are still on their way from the hub (`Dictation.finishesOnHub`): a hold let go waits for
+    /// them (`finish`) instead of keeping `heard` at once.
+    var finishesOnHub: Bool { get }
 }
 
 extension Dictation: DictationStarting {}
@@ -17,6 +20,8 @@ extension Dictation: DictationStarting {}
 extension DictationStarting {
     /// A stand-in (tests' fakes) asks the gate itself; `Dictation` has its own, which tests can replace.
     var callRefusal: String? { LiveCallGate.dictationRefusal }
+    /// A stand-in never transcribes on the hub.
+    var finishesOnHub: Bool { false }
 }
 
 /// The composer's mic tapped (not held): the composer's capsule turns into ChatGPT's dictation bar, [✕] the wave and
@@ -243,9 +248,10 @@ private struct BarPart: ViewModifier {
 /// thread every frame; measured 2026-11-13.) The meter is read on the ticks, so a louder voice never invalidates a view
 /// (`DictationMeter`). Paused (transcribing) it holds still, dimmed. Reduce Motion: no slide, the row breathing with the
 /// current level in place.
-private struct DictationWaveView: View {
+struct DictationWaveView: View {
     let meter: DictationMeter
     var listening: Bool
+    var id = "dictation-bar-wave"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.buiTheme) private var theme
     @State private var wave = WaveBox()
@@ -282,7 +288,7 @@ private struct DictationWaveView: View {
                 quiet.disablesAnimations = true
                 withTransaction(quiet) { start = .now }
             }
-            .accessibilityIdentifier("dictation-bar-wave")
+            .accessibilityIdentifier(id)
     }
 
     /// The strip as of `date`'s sample (nil: as it is), one pitch wider than the wave so the newest waits past its edge.

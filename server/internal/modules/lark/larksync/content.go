@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -48,16 +49,39 @@ func isReadableTextFile(title string) bool {
 type docCandidate struct {
 	objToken, objType string
 	title, url        string
-	alias             string // a wiki node token
-	edited            int64  // last edit, seconds
-	metaFailCode      int    // non-zero when drive/v1/metas/batch_query returned this token in failed_list
+	alias             string   // a wiki node token
+	edited            int64    // last edit, seconds
+	metaFailCode      int      // non-zero when drive/v1/metas/batch_query returned this token in failed_list
+	signals           []string // kbwire.Signal* from the discovery path
 }
 
-// consider reads a listed or linked document's content when the index says it is new or newer, and records the sighting
-// either way. The revision is the docx revision_id (one cheap call) or the last edit time; a body that cannot be read
-// for a reason that will not pass (no permission on that one document, export disabled, file too large) is kept as its
-// title, link and reason (Note) at revision 0, so a later readable revision replaces it.
+// consider reads a listed or linked document (considerDoc). A listing (Drive, wiki, search) refused one kind of
+// document for a missing scope (no sheets scope, say) passes that kind over for the rest of the run instead of
+// failing the listing: the refused documents wait in the pending-link queue as scope_missing (read again once the
+// authorization changes) and every other document still counts. The queue's own reads (readLinkedDocs) handle
+// their scope errors themselves.
 func (r *run) consider(ctx context.Context, resource, entry string, c docCandidate) error {
+	if resource == larksyncwire.PendingLinksCursor {
+		return r.considerDoc(ctx, resource, entry, c)
+	}
+	if err := r.scopeSkipped[c.objType]; err != nil {
+		r.deferForScope(entry, c, err)
+		return nil
+	}
+	err := r.considerDoc(ctx, resource, entry, c)
+	if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+		r.scopeSkipped[c.objType] = err
+		r.deferForScope(entry, c, err)
+		return nil
+	}
+	return err
+}
+
+// considerDoc reads a document's content when the index says it is new or newer, and records the sighting either
+// way. The revision is the docx revision_id (one cheap call) or the last edit time; a body that cannot be read for a
+// reason that will not pass (no permission on that one document, export disabled, file too large) is kept as its
+// title, link and reason (Note) at revision 0, so a later readable revision replaces it.
+func (r *run) considerDoc(ctx context.Context, resource, entry string, c docCandidate) error {
 	key := larksyncwire.KeyDoc + c.objToken
 	st := r.docs[key]
 	if st == nil {
@@ -66,6 +90,7 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		r.docOrder = append(r.docOrder, key)
 	}
 	st.merge(c)
+	sigs := kbwire.CanonicalSignals(c.signals)
 	rev := c.edited
 	var metaErr error
 	if c.objType == "docx" {
@@ -87,7 +112,7 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		rev = st.metaRev
 	}
 	if st.fetched && st.doc.Revision >= rev {
-		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: st.doc.Revision})
+		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: st.doc.Revision, signals: sigs})
 		return nil
 	}
 	if err := r.lookup(ctx, key); err != nil {
@@ -95,14 +120,16 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 	}
 	known := r.known[key]
 	retryingStub := known.ok && known.rec.Revision == 0 && known.rec.BodyHash == ""
-	if !retryingStub {
+	promoted := known.ok && signalPromoted(known.rec.Sources, entry, sigs)
+	if !retryingStub && !promoted {
 		switch larksyncwire.Decide(known.rec, known.ok, rev, "") {
 		case larksyncwire.DecideSame, larksyncwire.DecideStale:
-			st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: rev})
+			st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: rev, signals: sigs})
 			return nil
 		}
 	}
 	st.lastErr = nil
+	r.reads++
 	var body, note string
 	var err error
 	switch c.objType {
@@ -135,7 +162,7 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		st.doc.Title = cmpString(st.doc.URL, c.objToken)
 	}
 	st.setContent(rev, body, note, c.edited)
-	st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: rev})
+	st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: rev, signals: sigs})
 	r.findMinuteLeads(resource, entry, body)
 	return nil
 }
@@ -368,7 +395,14 @@ func (r *run) bitableBody(ctx context.Context, token string) (string, error) {
 			if tok != "" {
 				q["page_token"] = tok
 			}
-			if err := r.sess.getJSON(ctx, request{family: famBitable, op: "list records", path: base + "/" + pathEsc(t.TableID) + "/records", query: q}, &data); err != nil {
+			if err := r.sess.getJSON(ctx, request{
+				family: famBitable,
+				op:     "search records",
+				method: "POST",
+				path:   base + "/" + pathEsc(t.TableID) + "/records/search",
+				query:  q,
+				body:   map[string]any{},
+			}, &data); err != nil {
 				return "", err
 			}
 			for _, it := range data.Items {
@@ -435,11 +469,18 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		r.docs[key] = st
 		r.docOrder = append(r.docOrder, key)
 	}
-	if known := r.known[key]; known.ok {
-		// A minute does not change once made: the index's revision stands, only the source is new.
+	if st.fetched {
+		// Read already in this run (listed and linked, say): one more source.
+		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: st.doc.Revision})
+		return nil
+	}
+	if known := r.known[key]; known.ok && (known.rec.Revision > 0 || known.rec.BodyHash != "") {
+		// A minute does not change once made: the index's revision stands, only the source is new. One kept only as
+		// its reason (revision 0, no body) is tried again.
 		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: known.rec.Revision})
 		return nil
 	}
+	r.reads++
 	var data struct {
 		Minute struct {
 			Title      string `json:"title"`
@@ -452,7 +493,15 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		if passing(err) {
 			return err
 		}
-		return nil // not the owner's to read: skipped
+		// Not the owner's to read (no permission on this one, deleted): kept as its link and the reason at revision
+		// 0, never skipped silently, so the knowledge base and the hub's log say why; a readable read replaces it.
+		st.lastErr = err
+		if st.doc.Title == "" {
+			st.doc.Title = cmpString(l.url, l.token)
+		}
+		st.setContent(0, "", unreadableReason(err), 0)
+		st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: 0})
+		return nil
 	}
 	created := parseUnix(data.Minute.CreateTime)
 	rev := created / 1000
@@ -465,16 +514,17 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 		st.doc.At = time.Unix(rev, 0).UTC()
 	}
 	raw, _, err := r.sess.download(ctx, request{family: famMinutes, op: "minute transcript", path: "/open-apis/minutes/v1/minutes/" + pathEsc(l.token) + "/transcript", query: map[string]string{"need_speaker": "true", "file_format": "txt"}}, transcriptMost)
-	body := ""
+	body, note := "", ""
 	switch {
 	case err == nil:
 		body = strings.TrimSpace(string(raw))
 	case passing(err):
 		return err
 	default:
-		rev = 0 // the title only; a readable transcript replaces it later
+		st.lastErr = err
+		rev, note = 0, unreadableReason(err) // the title and why only; a readable transcript replaces it later
 	}
-	st.setContent(rev, body, "", 0)
+	st.setContent(rev, body, note, 0)
 	st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(l.entry), revision: rev})
 	return nil
 }
@@ -483,13 +533,14 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 type linkedCandidate struct {
 	docCandidate
 	resource string
-	entry    string
+	entries  []string
 }
 
 type driveDocMeta struct {
 	docType string
 	title   string
 	url     string
+	ownerID string
 	edited  int64
 }
 
@@ -519,6 +570,7 @@ func (r *run) batchDocMeta(ctx context.Context, direct []linkedCandidate, indice
 				Title            string `json:"title"`
 				LatestModifyTime string `json:"latest_modify_time"`
 				URL              string `json:"url"`
+				OwnerID          string `json:"owner_id"`
 			} `json:"metas"`
 			FailedList []struct {
 				Token string `json:"token"`
@@ -544,6 +596,7 @@ func (r *run) batchDocMeta(ctx context.Context, direct []linkedCandidate, indice
 				docType: strings.ToLower(strings.TrimSpace(m.DocType)),
 				title:   m.Title,
 				url:     m.URL,
+				ownerID: strings.TrimSpace(m.OwnerID),
 				edited:  parseUnix(m.LatestModifyTime),
 			}
 		}
@@ -558,7 +611,7 @@ func (r *run) batchDocMeta(ctx context.Context, direct []linkedCandidate, indice
 
 // recordUnreadableDoc records a revision-0 stub with an explanatory Note for a linked document or wiki node that could
 // not be read, so the reason is persisted without blocking the run and a later readable revision can replace it.
-func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, note string) {
+func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, note string, signals ...string) {
 	key := larksyncwire.KeyDoc + token
 	st := r.docs[key]
 	if st == nil {
@@ -580,7 +633,21 @@ func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, not
 	if !st.fetched {
 		st.setContent(0, "", note, 0)
 	}
-	st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: max(st.doc.Revision, 0)})
+	st.sightings = append(st.sightings, sighting{
+		resource: resource,
+		ref:      r.ref(entry),
+		revision: max(st.doc.Revision, 0),
+		signals:  kbwire.CanonicalSignals(signals),
+	})
+}
+
+func (r *run) recordUnreadableEntries(resource string, entries []string, token, objType, alias, u, note string, signals ...string) {
+	if len(entries) == 0 {
+		entries = []string{larksyncwire.EntryMessage}
+	}
+	for _, entry := range entries {
+		r.recordUnreadableDoc(resource, entry, token, objType, alias, u, note, signals...)
+	}
 }
 
 // findMessageLeads collects both cloud document / wiki links and minutes links found in a synced message.

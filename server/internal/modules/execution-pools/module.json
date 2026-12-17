@@ -1,0 +1,12 @@
+{
+  "$schema": "../../../../schema/module.schema.json",
+  "id": "execution-pools",
+  "api": 1,
+  "origin": "builtin",
+  "default": "off",
+  "title": "Execution pools",
+  "categories": ["models_engines"],
+  "tier": "advanced",
+  "hot_reload": false,
+  "feature": "module.execution-pools"
+}

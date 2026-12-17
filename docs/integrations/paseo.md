@@ -42,6 +42,12 @@ The bridge carries Paseo's `pinnedAt` as optional `pinned_at` (an RFC3339 timest
 omitting it means unpinned. The existing catalog snapshot preserves it while its computer is unreachable; a successful
 refresh replaces it, including removals. There is no new setting or model dependency.
 
+Orca's pinned worktrees follow the same rule (#19323, `docs/integrations/orca.md`, "Mapping"). Orca keeps no pin time, so
+the server decides one order for every client: each native pin's `pin_order` (`docs/protocol/protocol.md`, "Workspace
+catalog lineage (#1399)"). Paseo's pins keep their order among themselves, newest first. On a computer that runs both
+engines, the default engine's pins come first. A client that does not read `pin_order` yet still orders Paseo's pins by
+`pinned_at`.
+
 ## Which sessions appear
 
 - **Listed Agents**: all unarchived Paseo Agents, up to 300. Running Agents, those waiting for you, and Agents in natively pinned workspaces are always included.
@@ -67,9 +73,11 @@ refresh replaces it, including removals. There is no new setting or model depend
   80 archived in the last 7 days, and those the phone touched lately. They are read from Paseo's archive at connect, so a restarted bridge lists them again once it has read
   it (a read that fails, again every 2 minutes); while the bridge is away they stay, not running, as every row of Claude Code does ("Finding Paseo").
   Codex Agents started from Persona keep their ID in the same way: a valid `persona.session` label and a known Codex thread retain an offline row with
-  `codex_thread`, so node does not list that thread again as history. These rows share the same archive limits; distinct threads stay distinct, and a live
-  Agent naming a thread takes precedence over an archived row for that thread. Codex Agents started in Paseo itself keep their existing archive behavior.
-  Resuming a retained Codex Agent requires its original provider to remain enabled; it never imports that thread through a different provider.
+  `codex_thread`, so node does not list that thread again as history. Antigravity Agents started from Persona follow the same rule with `agy_conversation`,
+  retaining an offline row under their Persona ID so the local Antigravity companion does not list a second `agy-<conversation>` row for them (#31599).
+  These rows share the same archive limits; distinct threads and conversations stay distinct, and a live
+  Agent naming a thread or conversation takes precedence over an archived row for it. Codex and Antigravity Agents started in Paseo itself keep their existing archive behavior.
+  Resuming a retained Codex or Antigravity Agent requires its original provider to remain enabled; it never imports that conversation through a different provider.
   - A message to one goes to the Agent: Paseo takes it back from the archive first, keeping its labels, and it goes on under the same ID. `session.start` with `resume` set
     to that ID does the same through `import_agent` (see "Take over").
   - Past those limits node still keeps its record of an Agent Persona started (launcher, folder and `engine_runtime`, written when Paseo answers the start and kept by the hub, #10941): an
@@ -79,7 +87,7 @@ refresh replaces it, including removals. There is no new setting or model depend
     Its row offers none of them (#8133): `capabilities` says `rewind`, `rewind_code`, `modes` and `model` false whatever the record it was archived with
     could do, and it lists no `efforts`; node narrows the row's capabilities by them (`docs/integrations/runtimes.md`).
     A rename goes to Paseo's record, which tells no list of it: the row takes the name from the bridge, and from Paseo's archive when the bridge reads it again (every 2 minutes, below).
-  - Deleted in Paseo, it leaves the list as below. The bridge uses the existing `transcript` / `codex_thread` fields, without a new protocol feature.
+  - Deleted in Paseo, it leaves the list as below. The bridge uses the `transcript` / `codex_thread` / `agy_conversation` fields.
 - **Deleted Agents** (#4629): an Agent deleted in Paseo (its App, `paseo delete`) leaves Persona too, and an archived one's Claude session is named no more (or its row leaves). Paseo 0.15
   tells every client of a deletion, archived Agents included (the list's removal, which does not say why: #8129), so the bridge asks Paseo for the Agent
   (`fetch_agent_request`: a deleted one is `agent: null`) and a deleted Agent is gone at once. Should a removal be missed (Paseo 0.14 told a deletion only to the client that
@@ -166,6 +174,11 @@ refresh replaces it, including removals. There is no new setting or model depend
   listed once, as the Paseo Agent, not a second time as a read-only Codex history row, and the thread's own Codex sub-Agents hang off the Paseo Agent's row.
   When another program takes the thread up while the Paseo Agent is not running (the Codex App runs it, a shared app-server has it loaded), that program's row is listed too,
   with the thread's sub-Agents: a message from the phone goes where the thread is open.
+- **Agents running Antigravity** (#31599): the row names the local Antigravity CLI conversation UUID the Agent runs (`agy_conversation`), extracted from Paseo's
+  `persistence.metadata.pluginProviderPersistence.data.sessionId`, `plugin:{...}` session ID envelope, or a bare UUID. The built-in Antigravity companion discovers that same
+  conversation in `~/.gemini/antigravity-cli`; named, the chat is listed once, as the Paseo Agent (preserving Paseo's title, workspace, and wake-on-send when closed), and any
+  Antigravity sub-Agents hang off the Paseo Agent's row. If the Antigravity companion itself actively drives `agy-<conversation>` while the Paseo Agent is offline, both rows are
+  listed until the Paseo Agent runs again.
 - **State**:
 
   | In Paseo | In Persona |
@@ -374,7 +387,13 @@ launcher ran on another account, and a provider added in Persona never applied i
   in place of what was asked (`instead`), which the node passes on with the session. The hub turns it into the app's note,
   the manager into the task's; launcher health and a picked model's use are recorded under the launcher that ran.
 - **A computer with a terminal engine and Paseo**: the start's host decides. In the terminal the login shell's launchers run
-  as before; in Paseo, its providers alone, as above.
+  as before; in Paseo, its providers alone, as above. New Agent lists what the chosen host runs (#19313): picking the other
+  engine in Open in on the web, or a workspace of it on the web and Android, reads that host's launchers
+  (`GET /api/v1/machines/{mid}/launchers?host=`; the default's without `host`), once per computer and host while the form is
+  open. The choice stays shown, waiting, until they are in; a launcher picked that the new list has stays, one it lacks gives
+  way to that host's default and the form says so ("Codex can't run in Paseo, so its default is used"), and it comes back
+  on a host that has it until something else is picked. Model, effort and permission mode are checked against the
+  launcher that will run, as for any launcher change.
 
 ## How the bridge runs
 
@@ -537,7 +556,7 @@ launcher ran on another account, and a provider added in Persona never applied i
     directory lists under the session's ID if there is one, and asks again otherwise; within the 25 seconds the start answers as
     usual, later as above. Before, the phone was told the start failed while Paseo made the Agent, and a retry made a second one.
   - **Agent MCP tools** (#3655): the bridge reads the node's `mcp.json` (the one terminal Agents load) at each creation and puts its stdio servers (`personad mcp`) into the request's `config.mcpServers`.
-    The tool list is the hub's, as for terminal Agents: it decides per computer (personal machine: phone, connector and agent tools; work machine: agent tools only), and the bridge adds no filter.
+    The tool list is the hub's, as for terminal Agents: it decides per session (phone, connector and agent tools), and the bridge adds no filter.
     Each server's environment gets `PERSONA_SESSION_ID` set to that Agent's own `persona.session` label (the ID the hub named, else `paseo-<uuid>` from the first Paseo agent ID of that start), not the provider's session ID, so `report_to_supervisor` and the other
     tools resolve the same task link as for terminal Agents. Paseo keeps `mcpServers` when it reloads the Agent. If `mcp.json` is missing or has no stdio server, the Agent is created without the tools and the bridge logs why.
     Only new Agents are given them: taken-over sessions (`import_agent`) and Agents created in Paseo itself are left as they are.
@@ -567,7 +586,7 @@ launcher ran on another account, and a provider added in Persona never applied i
 
 - **Rich answers** (#8855): Paseo tells the agents it runs to draw tables, charts, stats, progress, checklists, steps
   and choices as ```` ```paseo-ui ```` blocks of one JSON object. The hub writes each complete, readable block as a
-  ```` ```persona-view ```` of the same parts on its way out (`server/internal/hub/card_paseo_ui.go`, beside the ring
+  ```` ```persona-view ```` of the same parts on its way out (`server/internal/hub/transcripttext/card_paseo_ui.go`, beside the ring
   downgrade in `cardCompatItems`), so every app draws it in any chat with no release; the transcript keeps the block.
   Past the apps' three cards a reply, or before one of the reply's own `persona-view` blocks, a block becomes its
   plain-text fallback; an unreadable or unclosed one stays code, as Paseo shows it. Buttons are drawn as the choices to
@@ -578,10 +597,10 @@ launcher ran on another account, and a provider added in Persona never applied i
 
 - No terminal: no keystrokes, screen reading, live terminal view, or phone takeover. The App hides these entry points based on session capabilities.
 - Persona's MCP tools (phone, connector and agent tools) reach only Agents created through Persona; taken-over sessions and Agents created in Paseo itself are not given them (what they already have stays; see "Create").
-- New Agent's list follows the computer's default engine (#8140): the apps ask for the launchers once per computer. On a computer with a
-  terminal engine and Paseo, picking the other one in "Start in" keeps the default's list; a launcher the chosen engine does not have then
-  goes by "A launcher Paseo does not have" (the same kind, said, or a refusal) in Paseo, and as before in the terminal. The hub's
-  `GET /api/v1/machines/{mid}/launchers?host=` already answers per host for an app that asks again when the host changes.
+- iOS's New Agent still lists the computer's default engine's launchers (#8140): on a computer with a terminal engine and Paseo, a
+  workspace of the other one keeps the default's list, and a launcher the chosen engine does not have goes by "A launcher Paseo does not
+  have" (the same kind, said, or a refusal) at start. The web and Android read the chosen engine's list (#19313, "A computer with a
+  terminal engine and Paseo" above); iOS follows with engine sets (#17056).
 - On a computer whose engine is Paseo, a name the login shell and Paseo both have is Paseo's provider in an Agent picker's models and Test.
   Assistant pickers send `purpose=assistant` for model discovery and Test, which use the shell launcher or the runtime that actually runs
   assistant conversations. Older clients without that parameter still receive the Agent engine's models and Test result.

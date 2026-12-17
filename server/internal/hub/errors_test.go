@@ -89,7 +89,7 @@ func TestCallErrorDelivery(t *testing.T) {
 		{"eof", io.EOF, 502, "node_unreachable", "", nil},
 		{"timeout", fmt.Errorf("send: %w", context.DeadlineExceeded), 502, "timeout", "", nil},
 		{"network timeout", &net.DNSError{IsTimeout: true}, 502, "timeout", "", nil},
-		{"cancelled", context.Canceled, 502, "internal", "", nil},
+		{"cancelled error with a live request stays 502", context.Canceled, 502, "internal", "", nil},
 		{"plain", errors.New("node failed"), 502, "internal", "", nil},
 		{"remote timeout", &rpc.Error{Message: context.DeadlineExceeded.Error()}, 502, "timeout", "", nil},
 		{"coded timeout", &rpc.Error{Code: "timeout", Message: "node deadline"}, 502, "timeout", "", nil},
@@ -103,7 +103,7 @@ func TestCallErrorDelivery(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			callErr(w, tt.err)
+			callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), tt.err)
 			body := errorResponse(t, w)
 			if delivered, _ := body["delivered"].(string); w.Code != tt.status || body["code"] != tt.code || delivered != tt.delivered || body["retryable"] != tt.retryable {
 				t.Fatalf("%d %v", w.Code, body)
@@ -132,7 +132,7 @@ func TestSessionItemsNotFoundReasonThroughItsManager(t *testing.T) {
 	const words = "transcript for session s1 not found"
 	connectGuardManagerWith(t, srv.URL, assistantwire.AssistantID, token, func(method string, raw json.RawMessage) (any, error) {
 		var c devicewire.NodeCall
-		if method != devicewire.MethodCall || json.Unmarshal(raw, &c) != nil || c.Method != "session.items" {
+		if (method != devicewire.MethodCall && method != devicewire.MethodReadCall) || json.Unmarshal(raw, &c) != nil || c.Method != "session.items" {
 			return map[string]any{}, nil
 		}
 		return nil, &rpc.Error{Code: proto.CodeNotFound, Message: words, Data: json.RawMessage(`{"reason":"no_transcript"}`)}
@@ -157,7 +157,7 @@ func TestCallErrorRefusalFields(t *testing.T) {
 	for _, code := range []string{"input_draft", "dialog_open", "prompt_changed", "attach_busy", "node_outdated"} {
 		t.Run(code, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			callErr(w, fmt.Errorf("send: %w", &rpc.Error{Code: code, Message: "请先处理当前输入", Data: json.RawMessage(`{"delivered":"none","draft":"示例草稿","clearable":"示例草稿","code":"ignored","error":"ignored"}`)}))
+			callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), fmt.Errorf("send: %w", &rpc.Error{Code: code, Message: "请先处理当前输入", Data: json.RawMessage(`{"delivered":"none","draft":"示例草稿","clearable":"示例草稿","code":"ignored","error":"ignored"}`)}))
 			body := errorResponse(t, w)
 			if w.Code != 409 || body["code"] != code || body["error"] != "请先处理当前输入" || body["draft"] != "示例草稿" || body["clearable"] != "示例草稿" || body["delivered"] != "none" {
 				t.Fatalf("%d %v", w.Code, body)
@@ -181,6 +181,16 @@ func TestRouteErrorsJSON(t *testing.T) {
 		{"GET", "/api/v1/machines/example/dirs", 404, "not_found", ""},
 	} {
 		t.Run(tt.method+tt.path, func(t *testing.T) {
+			for _, authorization := range []string{"", "Bearer invalid"} {
+				request := localRequest(tt.method, tt.path)
+				request.Header.Set("Authorization", authorization)
+				refusal := httptest.NewRecorder()
+				mux.ServeHTTP(refusal, request)
+				body := errorResponse(t, refusal)
+				if refusal.Code != http.StatusUnauthorized || body["code"] != "invalid_token" || body["scope"] != nil || refusal.Header().Get("Allow") != "" {
+					t.Fatalf("route disclosed before authentication: %d %v %v", refusal.Code, body, refusal.Header())
+				}
+			}
 			r := localRequest(tt.method, tt.path)
 			r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
 			w := httptest.NewRecorder()
@@ -215,7 +225,7 @@ func TestRouteErrorsJSON(t *testing.T) {
 func TestCallErrorKeepsWrappedLegacyMessage(t *testing.T) {
 	w := httptest.NewRecorder()
 	err := fmt.Errorf("send: %w", &rpc.Error{Message: "failed"})
-	callErr(w, err)
+	callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), err)
 	if body := errorResponse(t, w); body["error"] != err.Error() {
 		t.Fatalf("legacy error text changed: %v", body)
 	}

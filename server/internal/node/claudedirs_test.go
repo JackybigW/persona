@@ -21,12 +21,21 @@ func TestParsePSEnv(t *testing.T) {
 		"  104 /bin/zsh -c run CLAUDE_CONFIG_DIR=/p/c\n" + // a shell a claude started: not claude
 		"garbage\n")
 	want := map[int]procEnv{
-		101: {ConfigDir: "/p/a", Cmd: true, MCPConfig: "/h/.persona/mcp.json"},
+		101: {ConfigDir: "/p/a", Cmd: true, MCPConfig: "/h/.persona/mcp.json", Settings: "/p/a/settings.json"}, // its --settings (#22771)
 		102: {Cmd: true},
 		103: {ConfigDir: "/p/b", Cmd: true},
 	}
 	if len(out) != len(want) || out[101] != want[101] || out[102] != want[102] || out[103] != want[103] {
 		t.Fatalf("got %v", out)
+	}
+}
+
+func TestParsePSEnvChecked(t *testing.T) {
+	if _, complete := parsePSEnvChecked("  101 claude CLAUDE_CONFIG_DIR=/p/a\n"); !complete {
+		t.Fatal("a well-formed process line made the scan incomplete")
+	}
+	if _, complete := parsePSEnvChecked("  101 claude CLAUDE_CONFIG_DIR=/p/a\ngarbage\n"); complete {
+		t.Fatal("an unparsed non-empty line was treated as complete")
 	}
 }
 

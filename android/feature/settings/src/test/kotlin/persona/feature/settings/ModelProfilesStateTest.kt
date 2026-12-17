@@ -172,6 +172,56 @@ class ModelProfilesStateTest {
         assertTrue(showsEffort(triage, markedChat))
     }
 
+    @Test fun codexEffortDraftsUseTheLaunchersAgentAndPreserveCapturedValues() {
+        val providers = listOf(
+            ModelProvider(id = "launcher.custom", agent = "codex"),
+            ModelProvider(id = "launcher.codex", agent = "claude"),
+        )
+        val profile = ModelProfile(
+            id = "work",
+            name = "Work",
+            purposes = mapOf("assistant" to ModelBinding(provider = "launcher.custom", effort = "minimal")),
+            launchers = mapOf("custom" to ModelProfileLauncherModels(effort = "ultra")),
+            tiers = mapOf("dev" to ModelProfileTier(launcher = "custom", effort = "ultra")),
+        )
+        val draft = profileToDraft(profile)
+        assertTrue(profileDraftProblems(draft, providers).isEmpty())
+        assertTrue(profileDraftProblems(draft).isEmpty())
+        val input = draftToProfileInput(draft.copy(name = "Work profile"), revision = 1)
+        assertEquals("minimal", input.purposes?.get("assistant")?.effort)
+        assertEquals("ultra", input.launchers?.get("custom")?.effort)
+        assertEquals("ultra", input.tiers?.get("dev")?.effort)
+
+        val purpose = draft.purposes.getValue("assistant")
+        val tier = draft.tiers.single()
+        val claude = draft.copy(
+            purposes = mapOf("assistant" to purpose.copy(provider = "launcher.codex")),
+            tiers = listOf(tier.copy(launcher = "claude")),
+        )
+        assertEquals(2, profileDraftProblems(claude, providers).size)
+        assertEquals(1, profileDraftProblems(draft.copy(tiers = listOf(tier.copy(effort = "bogus"))), providers).size)
+    }
+
+    @Test fun effortChoicesUseCatalogAndKeepOnlyValidEfforts() {
+        val provider = ModelProvider(id = "launcher.custom", agent = "codex")
+        val codex = listOf("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+        assertEquals(codex, profilePickerEffortLevels(provider.id, listOf(provider), null, emptyList(), null, null))
+
+        val models = listOf(AgentModel(id = "gpt-test", efforts = listOf("minimal", "high", "ultra")))
+        assertEquals(
+            listOf("minimal", "high", "ultra"),
+            profilePickerEffortLevels(provider.id, listOf(provider), "gpt-test", models, null, "bogus"),
+        )
+        assertEquals(
+            ModelProfileRules.EFFORT_LEVELS + "ultra",
+            profilePickerEffortLevels(provider.id, emptyList(), null, emptyList(), null, "ultra"),
+        )
+        assertEquals(
+            ModelProfileRules.EFFORT_LEVELS,
+            profilePickerEffortLevels("launcher.claude", emptyList(), null, emptyList(), null, "ultra"),
+        )
+    }
+
     @Test fun draftToProfileInputOmitsDefaultStandardSpeedAndEmptyPermissionMode() {
         val compatProfile = ModelProfile(
             id = "compat",
@@ -266,6 +316,7 @@ class ModelProfilesStateTest {
         assertNotNull(captureModel.state.value.actionError)
         assertEquals(1, capturedInputs.size)
         assertTrue(capturedInputs[0].second.capture)
+        assertTrue(capturedInputs[0].second.pinResolved)
         assertNull(capturedInputs[0].second.purposes)
         assertNull(capturedInputs[0].second.launchers)
         assertNull(capturedInputs[0].second.tiers)
@@ -354,5 +405,188 @@ class ModelProfilesStateTest {
         assertEquals(4L, partialModel.state.value.view?.revision)
         assertTrue(partialModel.state.value.view?.profiles?.first { it.id == "performance" }?.changes.orEmpty().isEmpty())
         assertNotNull(partialModel.state.value.actionError)
+    }
+
+    @Test fun parsesOriginTargetsFiltersEffortsAndResolvesDefaultEffortSafely() {
+        assertEquals(OriginJumpTarget.Purpose("agent.new"), parseOriginJumpTarget("purpose:agent.new"))
+        assertEquals(OriginJumpTarget.Agent("codex"), parseOriginJumpTarget("agent:codex"))
+        assertEquals(OriginJumpTarget.Providers, parseOriginJumpTarget("providers"))
+        assertNull(parseOriginJumpTarget(""))
+        assertNull(parseOriginJumpTarget("purpose:"))
+        assertNull(parseOriginJumpTarget("unknown:x"))
+
+        val models = listOf(
+            AgentModel(
+                id = "gpt-6.2-sol",
+                name = "GPT-6.2 Sol",
+                resolved = "gpt-6.2-sol-2026",
+                aliases = listOf("sol"),
+                isDefault = true,
+                efforts = listOf("medium", "high"),
+                defaultEffort = "high",
+            ),
+            AgentModel(id = "o3", name = "o3", efforts = listOf("low", "medium", "high")),
+        )
+        // Filters by matched id, alias, or resolved id, and retains an existing custom effort.
+        assertEquals(listOf("medium", "high"), filteredEffortLevels("SOL", models))
+        assertEquals(listOf("medium", "high"), filteredEffortLevels("gpt-6.2-sol-2026", models))
+        assertEquals(listOf("medium", "high"), filteredEffortLevels("", models))
+        assertEquals(listOf("low", "medium", "high"), filteredEffortLevels("o3", models))
+        assertEquals(listOf("medium", "high", "xhigh"), filteredEffortLevels("gpt-6.2-sol", models, currentEffort = "xhigh"))
+        assertEquals(
+            listOf("low", "high"),
+            filteredEffortLevels("unknown-id", emptyList(), resolvedEfforts = listOf("low", "high")),
+        )
+
+        // Never echoes a purpose's own saved effort override back as the "Follow default" value.
+        val resolvedFromParent = ResolvedBinding(
+            provider = "launcher.codex",
+            providerName = "Codex",
+            model = "gpt-6.2-sol",
+            modelName = "GPT-6.2 Sol",
+            effort = "high",
+            originLabel = "Follows New agent",
+            modelEfforts = listOf("medium", "high"),
+        )
+        val inheritedPurpose = ModelPurpose(
+            id = "assistant",
+            name = "Main chat",
+            group = "Everyday",
+            kind = "launcher",
+            override = ModelBinding(),
+            effective = ModelBinding(provider = "launcher.codex", model = "gpt-6.2-sol", effort = "high"),
+            effectiveResolved = resolvedFromParent,
+        )
+        val listWithLocal = ProviderModels(
+            agent = "codex",
+            models = models,
+            localDefault = LocalCLIDefault(model = "gpt-6.2-sol", modelName = "GPT-6.2 Sol", effort = "medium"),
+        )
+        assertEquals("high", purposeDefaultEffort(inheritedPurpose, "", "", listWithLocal))
+
+        val overriddenPurpose = inheritedPurpose.copy(
+            override = ModelBinding(effort = "low"),
+            effectiveResolved = resolvedFromParent.copy(effort = "low"),
+        )
+        assertEquals(
+            "medium",
+            purposeDefaultEffort(overriddenPurpose, "", "", ProviderModels(agent = "codex", models = emptyList(), localDefault = LocalCLIDefault(effort = "medium"))),
+        )
+        assertEquals("high", purposeDefaultEffort(overriddenPurpose, "", "", listWithLocal))
+    }
+
+    @Test fun createDeactivateDeleteSaveAndApplyAndChildOverrideReset() = runBlocking {
+        assertEquals("work-fast", suggestProfileId("Work Fast", emptyList()))
+        assertEquals("work-fast-2", suggestProfileId("Work Fast", listOf("work-fast")))
+        assertEquals("profile-2", suggestProfileId("极速", listOf("profile-1")))
+        assertEquals("rollback-2", suggestProfileId("rollback", emptyList()))
+        assertFalse(validateNewProfile("Rollback", "rollback", "", emptyList()).ok)
+
+        val valid = validateNewProfile("Daily", "daily", "Everyday", listOf("economy"))
+        assertTrue(valid.ok)
+        assertFalse(validateNewProfile("Daily", "economy", "", listOf("economy")).ok)
+        assertFalse(validateNewProfile("Daily", "Bad ID", "", emptyList()).ok)
+
+        var revision = 3L
+        var view = sampleView
+        var conflictDelete = true
+        var failApply = true
+        val model = ModelProfilesModel(
+            object : ModelConfiguration {
+                override suspend fun catalog() = ModelCatalog()
+                override suspend fun purpose(id: String) = throw ModelPurposeNotFound(id)
+                override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft) = ModelPurposeSave.Conflict
+                override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?): ProviderModels? = null
+                override suspend fun profiles() = view
+                override suspend fun applyProfile(id: String): ModelProfilesView {
+                    if (failApply) throw HubFailure(HubError.Server, "apply failed", 500)
+                    revision++
+                    view = view.copy(revision = revision, active = id)
+                    return view
+                }
+                override suspend fun rollbackProfile() = view
+                override suspend fun saveProfile(id: String, input: ModelProfileSaveInput): ModelProfileSave {
+                    revision++
+                    val added = ModelProfile(id = id, name = input.name, description = input.description, active = id == view.active)
+                    val updated = view.profiles.filterNot { it.id == id } + added
+                    view = view.copy(revision = revision, profiles = updated)
+                    return ModelProfileSave.Saved(view)
+                }
+                override suspend fun deactivateProfile(): ModelProfilesView {
+                    revision++
+                    view = view.copy(revision = revision, active = null, profiles = view.profiles.map { it.copy(active = false) })
+                    return view
+                }
+                override suspend fun deleteProfile(id: String, revision: Long?): ModelProfileSave {
+                    if (conflictDelete) return ModelProfileSave.Conflict
+                    view = view.copy(revision = (revision ?: 0L) + 1L, profiles = view.profiles.filterNot { it.id == id })
+                    return ModelProfileSave.Saved(view)
+                }
+            },
+        )
+        assertNotNull(model.load())
+        assertTrue(model.create("custom-one", "Custom One", "Desc"))
+        assertTrue(model.state.value.view?.profiles?.any { it.id == "custom-one" } == true)
+
+        assertTrue(model.deactivate())
+        assertNull(model.state.value.view?.active)
+
+        assertFalse(model.delete("custom-one"))
+        assertTrue(model.state.value.conflict)
+        conflictDelete = false
+        assertTrue(model.delete("custom-one"))
+        assertFalse(model.state.value.view?.profiles?.any { it.id == "custom-one" } == true)
+
+        val failResult = model.saveAndApply("performance", ModelProfileSaveInput(revision = 5, name = "Performance v2"))
+        assertEquals(SaveAndApplyResult.ApplyFailedAfterSave, failResult)
+        assertNotNull(model.state.value.actionError)
+
+        failApply = false
+        val okResult = model.saveAndApply("performance", ModelProfileSaveInput(revision = 6, name = "Performance v2"))
+        assertEquals(SaveAndApplyResult.Applied, okResult)
+        assertNull(model.state.value.actionError)
+
+        // Child override detection excludes runtime-only/non-scheme fields, and resetOverride preserves runtime.
+        val runtimeOnly = ModelPurpose(
+            id = "assistant.main",
+            name = "Main chat",
+            group = "Everyday",
+            parent = "assistant",
+            override = ModelBinding(),
+            fields = listOf("provider", "model", "effort", "runtime"),
+        )
+        val pinnedChild = ModelPurpose(
+            id = "lark.agent",
+            name = "Lark /agent",
+            group = "Agents",
+            parent = "agent.new",
+            override = ModelBinding(model = "sonnet"),
+            effective = ModelBinding(provider = "launcher.claude", model = "sonnet"),
+            revision = 7,
+            fields = listOf("provider", "model", "effort", "runtime"),
+        )
+        assertFalse(hasChildOverride(runtimeOnly))
+        assertTrue(hasChildOverride(pinnedChild))
+
+        var savedDraft: ModelConfigurationDraft? = null
+        var clearedCatalog = ModelCatalog(listOf(runtimeOnly, pinnedChild.copy(override = ModelBinding(), revision = 8)))
+        val catalogModel = ModelCatalogModel(
+            object : ModelConfiguration {
+                override suspend fun catalog() = clearedCatalog
+                override suspend fun purpose(id: String) = throw ModelPurposeNotFound(id)
+                override suspend fun save(purpose: ModelPurpose, draft: ModelConfigurationDraft): ModelPurposeSave {
+                    savedDraft = draft
+                    val patch = draft.patch(purpose)
+                    assertFalse("resetOverride must preserve runtime", patch.containsKey("runtime"))
+                    clearedCatalog = ModelCatalog(listOf(runtimeOnly, pinnedChild.copy(override = ModelBinding(), revision = 8)))
+                    return ModelPurposeSave.Saved(ModelPurposeDetail(clearedCatalog.purposes.last()))
+                }
+                override suspend fun providerModels(provider: String, refresh: Boolean, machine: String?): ProviderModels? = null
+            },
+        )
+        catalogModel.load()
+        assertTrue(catalogModel.resetOverride(pinnedChild))
+        assertEquals(false, savedDraft?.clearsRuntime)
+        assertTrue(pinnedChildOverrides(catalogModel.state.value.catalog?.purposes.orEmpty()).isEmpty())
     }
 }

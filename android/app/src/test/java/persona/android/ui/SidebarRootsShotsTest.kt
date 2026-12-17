@@ -32,13 +32,14 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -218,7 +219,7 @@ class SidebarRootsShotsTest {
                 save(shot("window"), "$size-draft-before-$styleName-$tone")
 
                 reveal(overlay)
-                rule.onNode(hasText("Inbox") and hasClickAction()).performClick()
+                clickSidebarInbox()
                 settle(1_000)
                 rule.onAllNodesWithContentDescription("Back").assertCountEquals(0)
                 rule.onNodeWithText("Approve Friday launch").assertExists()
@@ -276,10 +277,10 @@ class SidebarRootsShotsTest {
                     settle(1_000)
                     rule.onNodeWithText("Ship the notes").assertExists()
                     reveal(overlay)
-                    rule.onNode(hasText("Inbox") and hasClickAction()).performClick()
+                    clickSidebarInbox()
                     settle(1_000)
                     rule.onNodeWithTag("page-item").assertExists()
-                    rule.onNode(hasText("Inbox") and hasClickAction()).performClick()
+                    clickSidebarInbox()
                     advance(80)
                     val popMid = shot("window")
                     save(popMid, "$size-inbox-pop-mid-$styleName-$tone")
@@ -294,11 +295,11 @@ class SidebarRootsShotsTest {
                     assertNoVisibleChevron(popEnd, "$size $styleName $tone re-pick", overlay)
                     val inboxShade = sample(popEnd, "Inbox", nextStyle)
                     val todosShade = sample(popEnd, "To-dos", nextStyle)
-                    val scheduleShade = sample(popEnd, "Scheduled tasks", nextStyle)
+                    val moreShade = sample(popEnd, "More", nextStyle)
                     assertTrue("$size $styleName $tone inbox row ($inboxShade) is shaded and To-dos ($todosShade) is not",
                         channelDelta(inboxShade, todosShade) > 8)
-                    assertTrue("$size $styleName $tone inbox row ($inboxShade) differs from Scheduled tasks ($scheduleShade)",
-                        channelDelta(inboxShade, scheduleShade) > 8)
+                    assertTrue("$size $styleName $tone inbox row ($inboxShade) differs from More ($moreShade)",
+                        channelDelta(inboxShade, moreShade) > 8)
                 }
 
                 reveal(overlay)
@@ -318,11 +319,11 @@ class SidebarRootsShotsTest {
                 else {
                     val inboxShade = sample(swapEnd, "Inbox", nextStyle)
                     val todosShade = sample(swapEnd, "To-dos", nextStyle)
-                    val scheduleShade = sample(swapEnd, "Scheduled tasks", nextStyle)
+                    val moreShade = sample(swapEnd, "More", nextStyle)
                     assertTrue("$size $styleName $tone only To-dos is shaded ($todosShade) not Inbox ($inboxShade)",
                         channelDelta(todosShade, inboxShade) > 8)
-                    assertTrue("$size $styleName $tone To-dos ($todosShade) differs from Scheduled tasks ($scheduleShade)",
-                        channelDelta(todosShade, scheduleShade) > 8)
+                    assertTrue("$size $styleName $tone To-dos ($todosShade) differs from More ($moreShade)",
+                        channelDelta(todosShade, moreShade) > 8)
                 }
                 val pageMid = if (overlay) mask(shot("page-todos"), 320, swapMid.height) else pageBesideColumn(swapMid)
                 val pageEnd = if (overlay) mask(shot("page-todos"), 320, swapEnd.height) else pageBesideColumn(swapEnd)
@@ -333,7 +334,7 @@ class SidebarRootsShotsTest {
                 }
 
                 reveal(overlay)
-                rule.onNode(hasText("Inbox") and hasClickAction()).performClick()
+                clickSidebarInbox()
                 settle(1_000)
                 rule.onNodeWithText("Approve Friday launch").assertExists()
                 rule.onNodeWithText("Review budget update").assertExists()
@@ -348,7 +349,7 @@ class SidebarRootsShotsTest {
                     rule.onNodeWithText("Weekly note").assertExists()
                     rule.onNode(hasText("To-dos") and hasClickAction()).performClick()
                     settle(1_000)
-                    rule.onNode(hasText("Inbox") and hasClickAction()).performClick()
+                    clickSidebarInbox()
                     settle(1_000)
                     rule.onNode(hasText("Needs you") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Selected)).assertIsSelected()
                     rule.onNodeWithText("Approve Friday launch").assertExists()
@@ -395,6 +396,13 @@ class SidebarRootsShotsTest {
 
     private fun placedSidebar() =
         rule.onNode(hasContentDescription("Sidebar") and placedNode(), useUnmergedTree = true)
+
+    private fun clickSidebarInbox() {
+        rule.onNode(
+            hasText("Inbox") and hasClickAction() and
+                SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button),
+        ).performClick()
+    }
 
     /**
      * A beside-page chevron sits in this glyph box (the item drill has about 30 contrasting pixels;
@@ -590,6 +598,7 @@ private fun SidebarRootsHarness(
                     onInbox = { pick(InboxRoute) }, onKnowledge = {}, onTodos = { pick(TodosRoute) },
                     todoCount = 1, showTodos = true, inboxCount = 2, settingsCount = 0, settingsDot = false,
                     settingsBadge = null, pages = emptyList(), onPage = { _ -> }, onRetired = { _ -> },
+                    fullWindowSearch = true,
                     shadedPlace = hosts.current.firstOrNull()?.let { sidebarShadeKey(it) })
             },
             width = if (overlay) persona.android.navigation.PaneSplits.DefaultLeft.dp else 320.dp,

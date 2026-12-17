@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 // supervisorRelayEscalateAfter bounds how long an actionable supervision relay waits for an assigned Assistant
@@ -59,19 +61,21 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	if len(stale) == 0 {
 		return
 	}
-	list, err := s.sessions(ctx, here.MachineID)
-	if err != nil {
-		// Unknown inventory is not proof that a supervisor disappeared. Keep the durable source queue for the next pass.
-		return
+	var ids []string
+	for _, item := range stale {
+		ids = append(ids, item.to)
 	}
-	listed := make(map[string]bool, len(list))
-	for _, c := range list {
-		listed[c.SessionID] = true
-	}
+	list, missing := supervisequeue.MissingSupervisors(ctx, here.MachineID, s.assistantMachines(ctx, here), ids, s.sessions, s.canonical, func(id string) (string, string) {
+		home := s.directionMachine(ctx, here, id)
+		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
+			return home, s.logicalExecutionMachine(ctx, home, id)
+		}
+		return home, home
+	})
 	changed := false
 	for _, candidate := range stale {
-		if listed[candidate.to] {
-			continue // idle, working, starting and background-work conversations all remain reachable
+		if !missing[candidate.to] {
+			continue
 		}
 		to := candidate.to
 		_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
@@ -83,13 +87,22 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 			}
 			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).",
 				short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
-			return superviseSignal{Todo: g.Todo, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to,
+			seat, _ := s.activeSupervisor(ctx, to)
+			if s.privateSupervisor(ctx, seat.Space) {
+				why = sigDecide
+			}
+			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to,
 				Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
 		})
 		changed = changed || !keep
 	}
 	if changed {
-		// A missing source has no list event of its own. Deliver to main (or a newly assigned recipient) from this list.
-		s.drainRelays(here.MachineID, list)
+		// A missing source has no list event of its own. Deliver to main (or a newly assigned recipient) from its list.
+		mainMachine := here.mainRouteMachine()
+		if s.sameMachine(mainMachine, here.MachineID) {
+			s.drainRelays(here.MachineID, list)
+		} else if mainList, err := s.sessions(ctx, mainMachine); err == nil {
+			s.drainRelays(mainMachine, mainList)
+		}
 	}
 }

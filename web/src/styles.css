@@ -4,6 +4,10 @@
    screen about 0.2 KB (#7418). The admin UI and the showcase import this file too, so their sources stay in. */
 @source not "../**/*.test.{ts,tsx}";
 @source not "../e2e";
+/* public/ is copied to the build as it is, never read by Tailwind: a vendored script there (agent-embed's
+   tailwindcss.min.js) names every utility Tailwind knows, and scanning it put about 290 unused rules into every
+   page's blocking CSS. */
+@source not "../public";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -11,6 +15,8 @@
 @media (width >= 64rem) {
   [data-app-shell] {
     --panel-gap: 6px;
+    /* a side panel floats in it while it opens or closes (ui/panel-motion.ts) */
+    position: relative;
     background: var(--canvas);
     padding-right: var(--panel-gap);
   }
@@ -36,6 +42,10 @@
   [data-app-shell] > main,
   [data-app-shell] > aside {
     background: var(--page);
+  }
+
+  .dark [data-app-shell]:not([data-sidebar-hidden]) > main {
+    border-left-color: var(--line-strong);
   }
 
   /* not the aside: its resize handle sits in the gutter outside it; its content div clips the corners below */
@@ -81,15 +91,27 @@
 [data-sidebar-scroller] {
   scroll-padding-top: calc(var(--sidebar-sticky-top, 0px) + var(--sidebar-controls-height, 0px) + var(--sidebar-row));
 }
+/* Fade overflowing sidebar row text before the overlay ⋯ button so "..." and "⋯" never read as six dots. */
+[data-sidebar-rows] .group\/row:has(> button[aria-haspopup="menu"]):hover > :is(a, div) .truncate,
+[data-sidebar-rows] .group\/row:has(> button[aria-haspopup="menu"]) > :is(a, div)[aria-current="page"] .truncate,
+[data-todo-row-layout]:has([data-testid="todo-row-menu-btn"]):is(:hover, :focus-within) [data-testid="todo-title"] {
+  text-overflow: clip;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+}
 
-/* Assistant trays (#4656): an open one lets the dock (ChatView's DOCK_MAX) take most of what is visible, the chat above
-   giving up the room, and fills only what it needs; expanded, it fills the chat column and the chat steps aside. Count
-   meters use the small line token. */
+/* Let the tray grow with its contents while reserving room for the composer. */
 [data-chat-dock]:has(.assistant-action-tray) { max-height: var(--assistant-dock-open-max); }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) { height: var(--kb-h); max-height: none; min-height: 0; }
-[data-chat-dock]:has(.assistant-action-tray[data-expanded]) > [data-chat-dock-above],
-[data-assistant-actionbar]:has(> .assistant-action-tray[data-expanded]),
-.assistant-action-tray[data-expanded] { flex-grow: 1; }
+[data-chat-dock-above]:has(.assistant-action-tray) { overflow: clip; }
+/* Let the footer stick across the criteria and the acceptance text in the same card. */
+.assistant-action-tray [data-tray-accept],
+.assistant-action-tray [data-tray-accept] > div { display: contents; }
+.assistant-action-tray :is([data-tray-accept-actions], [data-verify-pass-actions]) {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background: var(--field);
+}
 /* a plan card's Start row, stuck to the tray's bottom edge, keeps a hairline over what scrolls under it */
 .assistant-action-tray [data-plan-actions] { box-shadow: 0 -1px 0 var(--line); }
 .task-count-meter { height: var(--task-count-meter-height); }
@@ -102,7 +124,7 @@
    down (`data-kb`, lib/viewport.ts) or the focus is elsewhere: DOCK_MAX again. Taller than the room, it shrinks to it
    (min-height) and the card scrolls in its box, the composer kept on screen. */
 @media (max-width: 1023px) and (pointer: coarse) {
-  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: var(--kb-h); min-height: 0; }
+  :root[data-kb] [data-chat-dock]:has([data-chat-dock-above] [data-pending-card] :is(input, textarea):focus) { max-height: 80%; min-height: 0; }
 }
 
 /* Design tokens, keyframes and component grammar from Beautiful UI (https://www.beautifului.dev/, MIT,
@@ -112,7 +134,7 @@
  * (lib/terminal-appearance.ts). It goes before the page's selector, which the token readers (page-tokens.ts, the
  * contrast tests) find by a regular expression that ends at the opening brace. */
 [data-terminal-scheme="light"], :root {
-  --assistant-dock-open-max: calc(var(--kb-h) * 0.82);
+  --assistant-dock-open-max: min(calc(var(--kb-h) * var(--assistant-dock-ratio, 0.7)), 100%);
   --task-count-meter-height: 0.25rem;
   --page: #f7f7f9;
   --canvas: #f1f1f4;
@@ -128,10 +150,11 @@
   --field: #efeff3;
   /* A dropdown's arrow (#2314, the select rule below): ui/icons.tsx `chevron` stroked in --ink-3. A background image
      cannot read var(), so the color is written out here; ui/select-chevron.test.tsx keeps it equal to --ink-3. */
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235a5a63' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235a5a63' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
   --stripe: #49494913;
   --stripe-bg: #f5f5f5;
   --accent: #0285ff;
+  --user-bubble: #dceaff;
   --accent-ink: #0160c2;
   /* Semantic status tints stay pale; approvals and Needs you use explicit neutral surfaces.
      Selection and error fills remain neutral, including selected extension themes. */
@@ -143,6 +166,9 @@
   --red: #b42b33;
   --red-tint: #f5f5f7;
   --attention: #855500;
+  /* Needs-you mirrors StatusPalette.needsYou: a dot and a separate, readable text ink. */
+  --status-needs: #007aff;
+  --status-needs-ink: #0057a2;
   --danger-fill: #bd3038;
   /* The AI role (iOS Theme.ai): what the AI runs on its own, such as ultracode's workflow icon (#3428) and a
      workflow run (#3434). */
@@ -152,6 +178,17 @@
      (a Lark group's mark is Lark's own) */
   --source-terminal: #6340b8;
   --source-desktop: #0a6b7d;
+  --brand-trae: #00914c;
+  --engine-orca: #1d68f0;
+  --engine-herdr: #4338ca;
+  --engine-herdr-core: #3730a3;
+  --engine-paseo: #20744a;
+  --engine-t3code: #18181b;
+  --engine-cindy: #be185d;
+  --engine-tern: #0369a1;
+  --engine-rex: #b45309;
+  --engine-botmux: #0e7490;
+  --engine-custom: #52525b;
   --tooltip-bg: #25272b;
   --tooltip-fg: #f6f7f8;
   --tooltip-muted: #a5a8ad;
@@ -178,6 +215,9 @@
   --switch-on: #34c759;
   --switch-off: #78788033;
   --shadow-knob: 0 2px 4px #00000026, 0 1px 1px #0000000f;
+  /* A ring inside an entry that is new and waits for the owner's look (the task tray's Summary, #24076): the AI's purple,
+     which turns with the theme, so one value serves light and dark. */
+  --shadow-ring-new: inset 0 0 0 1.5px var(--hue-purple);
 }
 
 [data-terminal-scheme="dark"], .dark {
@@ -193,10 +233,11 @@
   --line: #202024;
   --line-strong: #2e2e33;
   --field: #1b1b1e;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2392929b' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2392929b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
   --stripe: #ffffff0e;
   --stripe-bg: #1b1c1e;
   --accent: #3d9aff;
+  --user-bubble: #1d3557;
   --accent-ink: #7ec0ff;
   --accent-tint: #252529;
   --green: #67d894;
@@ -206,11 +247,24 @@
   --red: #ff929a;
   --red-tint: #101012;
   --attention: #f2bb6b;
+  --status-needs: #0a84ff;
+  --status-needs-ink: #63adff;
   --danger-fill: #bd3038;
   --ai: #a39aff;
   --ai-tint: #9c94ff24;
   --source-terminal: #bea3ff;
   --source-desktop: #64cad9;
+  --brand-trae: #32f08c;
+  --engine-orca: #3898ff;
+  --engine-herdr: #818cf8;
+  --engine-herdr-core: #818cf8;
+  --engine-paseo: #34d399;
+  --engine-t3code: #f3f4f6;
+  --engine-cindy: #f472b6;
+  --engine-tern: #38bdf8;
+  --engine-rex: #fbbf24;
+  --engine-botmux: #22d3ee;
+  --engine-custom: #a1a1aa;
   --tooltip-bg: #111214;
   --tooltip-fg: #f2f3f4;
   --tooltip-muted: #a5a8ad;
@@ -233,8 +287,22 @@
     @apply flex min-w-0 flex-col items-start gap-1.5 rounded-card bg-inset p-3 text-ink-2;
   }
   .chat-source-label {
-    @apply max-w-full truncate font-medium text-accent-ink;
+    @apply max-w-full truncate font-medium text-ink-2;
     font-size: var(--chat-secondary);
+  }
+  /* #23779: the conversation title is also the button that opens the relay's source conversation; keep the label's
+     look and add the usual hover/focus affordance without a button chrome. */
+  .chat-source-label-button {
+    @apply cursor-pointer rounded-control border-0 bg-transparent p-0 text-left;
+    max-width: 100%;
+  }
+  .chat-source-label-button:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .chat-source-label-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .chat-source-body {
     @apply min-w-0 w-full;
@@ -247,14 +315,6 @@
   }
   .chat-source-body .prose-j > :first-child { margin-top: 0; }
   .chat-source-body .prose-j > :last-child { margin-bottom: 0; }
-  .chat-source-folded {
-    max-height: 3lh;
-    overflow: hidden;
-  }
-  .chat-source-toggle {
-    @apply rounded-control font-medium whitespace-nowrap text-ink-3 hover:text-ink-2;
-    font-size: var(--chat-secondary);
-  }
 }
 
 /* Expose the tokens as Tailwind utilities. */
@@ -289,6 +349,8 @@
   --color-red-tint: var(--red-tint);
   --color-danger-wash: var(--danger-wash);
   --color-attention: var(--attention);
+  --color-status-needs: var(--status-needs);
+  --color-status-needs-ink: var(--status-needs-ink);
   --color-danger-fill: var(--danger-fill);
   --color-ai: var(--ai);
   --color-ai-tint: var(--ai-tint);
@@ -305,11 +367,22 @@
   --shadow-overlay: var(--shadow-overlay);
   --shadow-nav-preview: var(--shadow-nav-preview);
   --shadow-inset-field: var(--shadow-inset-field);
+  --shadow-ring-new: var(--shadow-ring-new);
 
   --radius-chip: 6px;
   --radius-control: 8px;
   --radius-card: 14px;
   --radius-nav-preview: 16px;
+  /* A media stage (the voice call's avatar frame): a share of its own width, so its corners keep their look as it
+     resizes (about 24 px on the 304 px stage, 9 px on the 112 px compact one) and match the page's larger surfaces. */
+  --radius-stage: 8%;
+  /* A square icon tile: a quarter of its side, so its corners follow its size (7 px on a 28 px extension logo tile,
+     4/5/6 px on 16/20/24 px role icons). */
+  --radius-tile: 25%;
+  /* The sidebar's own two corners, for the sidebar only (docs/design/DESIGN_SYSTEM.md 2.4): a row and its highlight,
+     and the fill a group of rows sits on (the row's 7 px plus the fill's 4 px padding, concentric). */
+  --radius-row: 7px;
+  --radius-row-group: 11px;
 
   --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-spring: cubic-bezier(0.22, 1.16, 0.36, 1);
@@ -322,6 +395,9 @@
   --font-sans: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace;
 }
+
+.fold-open { transition-duration: var(--sidebar-fold-open); transition-timing-function: var(--sidebar-fold-open-ease); }
+.fold-close { transition-duration: var(--sidebar-fold-close); transition-timing-function: var(--sidebar-fold-close-ease); }
 
 /* @theme inline expands utility families to literals; resolve the runtime preference for these utilities too. */
 .font-sans { font-family: var(--font-sans); }
@@ -338,8 +414,8 @@ body {
 @keyframes fade-up{0%{opacity:0;transform:translateY(6px) scale(.992)}to{opacity:1;transform:none}}
 @keyframes fade-in{0%{opacity:0}to{opacity:1}}
 @keyframes eq-bounce{0%,to{transform:scaleY(.35)}50%{transform:scaleY(1)}}
-@keyframes stream-in{0%{opacity:0;filter:blur(4px)}to{opacity:1;filter:blur()}}
-@keyframes pop-in{0%{opacity:0;transform:translateY(-2px) scale(.96)}to{opacity:1;transform:none}}
+/* --pop-dy: the 2 px it comes in from, toward what opened it; a menu above its button comes up (ui/atoms.tsx MenuPanel) */
+@keyframes pop-in{0%{opacity:0;transform:translateY(var(--pop-dy,-2px)) scale(.96)}to{opacity:1;transform:none}}
 /* Spinners turn 100 times per cycle (lib/busy-motion.ts SPIN_TURNS): a looping CSS animation sends React's root listener an
    animationiteration event, and the page a style recalc, every cycle; at 100 turns that is once a minute or so, not every
    turn. --busy-cycles tells the reduced-motion rule below how many turns one cycle is. */
@@ -347,6 +423,16 @@ body {
 @property --busy-cycles { syntax: "<number>"; inherits: false; initial-value: 1; }
 @keyframes indeterminate{0%{transform:translateX(-100%)}to{transform:translateX(300%)}}
 @keyframes pixel-on{0%,to{opacity:.15}18%,42%{opacity:1}62%{opacity:.15}}
+@layer components {
+  .button-press {
+    /* Tailwind v4 sets scale independently of transform. */
+    transition: scale var(--press, 220ms var(--ease-spring)),
+      background-color 150ms var(--default-transition-timing-function), color 150ms var(--default-transition-timing-function),
+      opacity 150ms var(--default-transition-timing-function), filter 150ms var(--default-transition-timing-function),
+      transform 150ms var(--default-transition-timing-function);
+  }
+}
+.button-press:active { --press: 80ms var(--ease-out-strong); }
 .card-interactive { transition: box-shadow .15s, background-color .15s, transform .15s var(--ease-out-strong); }
 @media (hover: hover) {
   .card-interactive:hover:not(:focus-visible,:has(:focus-visible),:has(a:focus-visible)) { box-shadow: var(--shadow-btn); }
@@ -355,24 +441,515 @@ body {
 .card-interactive:active { transform: scale(.994); }
 
 /* ── Persona additions ──────────────────────────────────── */
-[data-terminal-scheme="light"], :root { --status-needs: var(--attention); --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-unread: var(--green); --status-idle: var(--ink-3); --user-bubble: #dceaff; --neutral-bubble: #e8e8ed; --term-magenta: #a347ba; --term-cyan: #0f8a9c; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
-[data-terminal-scheme="dark"], .dark { --user-bubble: #1d3557; --neutral-bubble: #222226; --term-magenta: #c678dd; --term-cyan: #4fb6c4; --term-bg: #141517; --term-fg: #e6e7e9; }
-::highlight(persona-comment) { background-color: color-mix(in srgb, var(--accent) 20%, transparent); }
-::highlight(persona-comment-flash) { background-color: color-mix(in srgb, var(--accent) 36%, transparent); }
+/* The Unread / Just finished dot is the documented state color (DESIGN_SYSTEM.md "Agent state colors", StatusPalette
+   .unread.dot, #27865): light --green is a text green, too dark to tell from the idle dot at mark size. Dark keeps
+   --green, which already reads clearly against --ink-3. */
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-arc: #bf600e; --status-unread: #218653; --status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas)); --neutral-bubble: #e8e8ed; --term-magenta: #8b31a3; --term-cyan: #0a6877; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="dark"], .dark { --status-arc: var(--status-working); --status-unread: var(--green); --status-idle: var(--ink-3); --neutral-bubble: #222226; --term-magenta: #d896ec; --term-cyan: #5ac3d1; --term-bg: #141517; --term-fg: #e6e7e9; }
+
+/* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
+   page; terminals with their own scheme keep the base palettes above. --tone-canvas / --tone-page are what frosted glass
+   mixes, and --glass-floor the least opacity glass keeps over a tinted tone so the backdrop never muddies it. */
+
+:root[data-light-theme]:not(.dark) { --extension-logo-backing: var(--inset); }
+
+:root[data-light-theme="graphite"]:not(.dark) {
+  --tone-canvas: #e8e8eb;
+  --tone-page: #f1f1f3;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #fbfbfc;
+  --inset: #eeeef0;
+  --hover: #e3e3e7;
+  --hover-2: #e0e0e4;
+  --field: #e8e8ec;
+  --line: #dcdce1;
+  --line-strong: #c8c8cf;
+  --ink: #18181b;
+  --ink-2: #4a4a52;
+  --ink-3: #56565e;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2356565e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #efeff1;
+  --accent-tint: #e0e0e4;
+  --red-tint: #eeeef0;
+  --neutral-bubble: #e2e2e6;
+}
+
+:root[data-light-theme="dimmed"]:not(.dark) {
+  --tone-canvas: #ebeff4;
+  --tone-page: #f5f7fa;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #ffffff;
+  --inset: #f2f5f8;
+  --hover: #e5eaf0;
+  --hover-2: #dce2ea;
+  --field: #ebeff4;
+  --line: #dde3ea;
+  --line-strong: #c9d1db;
+  --ink: #0f1720;
+  --ink-2: #46515f;
+  --ink-3: #525e6c;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23525e6c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f2f4f7;
+  --accent-tint: #dce2ea;
+  --red-tint: #f2f5f8;
+  --neutral-bubble: #e4e9ef;
+  --glass-floor: .45;
+}
+
+:root[data-light-theme="warm"]:not(.dark) {
+  --accent: #356da3;
+  --tone-canvas: #f0ede4;
+  --tone-page: #f9f8f4;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #fffefb;
+  --inset: #f6f4ee;
+  --hover: #ebe8df;
+  --hover-2: #e3dfd4;
+  --field: #efece4;
+  --line: #e3dfd4;
+  --line-strong: #d2cdc0;
+  --ink: #1f1e1b;
+  --ink-2: #55524b;
+  --ink-3: #5f5b53;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235f5b53' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f5f3ec;
+  --accent-tint: #e3dfd4;
+  --red-tint: #f6f4ee;
+  --neutral-bubble: #ebe7dd;
+  --glass-floor: .55;
+}
+
+:root[data-light-theme="midnight"]:not(.dark) {
+  --tone-canvas: #eceef8;
+  --tone-page: #f6f7fc;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #ffffff;
+  --inset: #f3f4fa;
+  --hover: #e6e8f4;
+  --hover-2: #dde0ef;
+  --field: #eceef7;
+  --line: #dfe2ef;
+  --line-strong: #cbcfe2;
+  --ink: #121528;
+  --ink-2: #4a4e66;
+  --ink-3: #555a72;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23555a72' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f2f3f9;
+  --accent-tint: #dde0ef;
+  --red-tint: #f3f4fa;
+  --neutral-bubble: #e5e7f3;
+  --glass-floor: .5;
+}
+
+:root[data-light-theme="oled"]:not(.dark) {
+  --tone-canvas: #ececec;
+  --tone-page: #f7f7f7;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #ffffff;
+  --inset: #f2f2f2;
+  --hover: #e7e7e7;
+  --hover-2: #e0e0e0;
+  --field: #ececec;
+  --line: #dedede;
+  --line-strong: #c4c4c4;
+  --ink: #0a0a0a;
+  --ink-2: #444444;
+  --ink-3: #545454;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23545454' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f1f1f1;
+  --accent-tint: #e0e0e0;
+  --red-tint: #f2f2f2;
+  --neutral-bubble: #e6e6e6;
+}
+
+:root[data-light-theme="forest"]:not(.dark) {
+  --accent: #356da3;
+  --tone-canvas: #e7efe9;
+  --tone-page: #f3f7f4;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #fcfefd;
+  --inset: #edf3ef;
+  --hover: #e1ebe4;
+  --hover-2: #d8e5dc;
+  --field: #e7efe9;
+  --line: #d5e2d9;
+  --line-strong: #bfd1c5;
+  --ink: #101e16;
+  --ink-2: #415448;
+  --ink-3: #4d6255;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234d6255' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #eef4f0;
+  --accent-tint: #d8e5dc;
+  --red-tint: #edf3ef;
+  --neutral-bubble: #e0eae3;
+  --glass-floor: .5;
+}
+
+:root[data-light-theme="lavender"]:not(.dark) {
+  --accent: #356da3;
+  --tone-canvas: #efeaf7;
+  --tone-page: #f7f5fc;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #fefdff;
+  --inset: #f3f0fa;
+  --hover: #ebe6f5;
+  --hover-2: #e3def2;
+  --field: #efeaf7;
+  --line: #e2dcf0;
+  --line-strong: #cec6e4;
+  --ink: #1b1629;
+  --ink-2: #4e4766;
+  --ink-3: #595273;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23595273' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f3f0f9;
+  --accent-tint: #e3def2;
+  --red-tint: #f3f0fa;
+  --neutral-bubble: #e9e4f4;
+  --glass-floor: .5;
+}
+
+:root[data-light-theme="paper"]:not(.dark) {
+  --accent: #356da3;
+  --tone-canvas: #efe8d8;
+  --tone-page: #f7f3e8;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #fefcf6;
+  --inset: #f3ede0;
+  --hover: #eee6d6;
+  --hover-2: #e9e0ce;
+  --field: #efe8d8;
+  --line: #e2d9c6;
+  --line-strong: #cfc3ab;
+  --tree-guide: var(--line-strong);
+  --ink: #1a1610;
+  --ink-2: #4f4638;
+  --ink-3: #5d5343;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235d5343' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #f3ece0;
+  --accent-tint: #e9e0ce;
+  --red-tint: #f3ede0;
+  --neutral-bubble: #ede5d4;
+  --glass-floor: .55;
+}
+
+:root.dark[data-dark-theme="graphite"] {
+  --tone-canvas: #171719;
+  --tone-page: #202023;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #27272b;
+  --inset: #1b1b1e;
+  --hover: #2c2c31;
+  --hover-2: #34343a;
+  --field: #2a2a2f;
+  --line: #323238;
+  --line-strong: #42424a;
+  --ink: #ececf0;
+  --ink-2: #a8a8b2;
+  --ink-3: #a0a0aa;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a0a0aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #242427;
+  --accent-tint: #34343a;
+  --red-tint: #1b1b1e;
+  --neutral-bubble: #2b2b30;
+  --tooltip-bg: #202023;
+  --tooltip-border: #42424a;
+}
+
+:root.dark[data-dark-theme="dimmed"] {
+  --tone-canvas: #1c2128;
+  --tone-page: #22272e;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #293038;
+  --inset: #1f242c;
+  --hover: #2d343e;
+  --hover-2: #363e49;
+  --field: #2d333b;
+  --line: #373e47;
+  --line-strong: #47505c;
+  --ink: #d6e0ea;
+  --ink-2: #b0bccb;
+  --ink-3: #a1aebd;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1aebd' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #262c34;
+  --accent-tint: #363e49;
+  --red-tint: #1f242c;
+  --ai: #b4aaff;
+  --neutral-bubble: #2c343e;
+  --tooltip-bg: #22272e;
+  --tooltip-border: #47505c;
+  --glass-floor: .45;
+}
+
+:root.dark[data-dark-theme="warm"] {
+  --tone-canvas: #1d1c1a;
+  --tone-page: #252422;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #2d2c29;
+  --inset: #21201e;
+  --hover: #32312d;
+  --hover-2: #3b3935;
+  --field: #302f2b;
+  --line: #3a3834;
+  --line-strong: #4a4742;
+  --ink: #edeae3;
+  --ink-2: #b4afa6;
+  --ink-3: #aca79e;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23aca79e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #292825;
+  --accent-tint: #3b3935;
+  --red-tint: #21201e;
+  --ai: #afa5ff;
+  --neutral-bubble: #312f2c;
+  --tooltip-bg: #252422;
+  --tooltip-border: #4a4742;
+  --glass-floor: .55;
+}
+
+:root.dark[data-dark-theme="midnight"] {
+  --tone-canvas: #0c0f1a;
+  --tone-page: #121626;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #1a1f33;
+  --inset: #141a2c;
+  --hover: #20263c;
+  --hover-2: #283049;
+  --field: #1d2338;
+  --line: #262c44;
+  --line-strong: #343b58;
+  --ink: #e6e9f5;
+  --ink-2: #a9b0c9;
+  --ink-3: #9aa2bf;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239aa2bf' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #161b2c;
+  --accent-tint: #283049;
+  --red-tint: #141a2c;
+  --ai: #b1a9ff;
+  --neutral-bubble: #222941;
+  --tooltip-bg: #121626;
+  --tooltip-border: #343b58;
+  --glass-floor: .5;
+}
+
+:root.dark[data-dark-theme="oled"] {
+  --tone-canvas: #000000;
+  --tone-page: #070708;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #111114;
+  --inset: #0b0b0d;
+  --hover: #18181c;
+  --hover-2: #212126;
+  --field: #151518;
+  --line: #1d1d22;
+  --line-strong: #2d2d34;
+  --ink: #f7f7f9;
+  --ink-2: #a8a8b0;
+  --ink-3: #96969f;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2396969f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #121215;
+  --accent-tint: #212126;
+  --red-tint: #0b0b0d;
+  --neutral-bubble: #1a1a1f;
+  --tooltip-bg: #0c0c0e;
+  --tooltip-border: #2d2d34;
+}
+
+:root.dark[data-dark-theme="forest"] {
+  --tone-canvas: #0d1612;
+  --tone-page: #131f19;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #1b2a22;
+  --inset: #101b16;
+  --hover: #213229;
+  --hover-2: #283b31;
+  --field: #1e2e26;
+  --line: #25382e;
+  --line-strong: #344c3f;
+  --ink: #e8f2ec;
+  --ink-2: #a8bfb1;
+  --ink-3: #99b1a3;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2399b1a3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #17251e;
+  --accent-tint: #283b31;
+  --red-tint: #101b16;
+  --ai: #b1a9ff;
+  --neutral-bubble: #22332a;
+  --tooltip-bg: #131f19;
+  --tooltip-border: #344c3f;
+  --glass-floor: .5;
+}
+
+:root.dark[data-dark-theme="lavender"] {
+  --tone-canvas: #13101d;
+  --tone-page: #1a1627;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #231e33;
+  --inset: #171322;
+  --hover: #29233b;
+  --hover-2: #322b47;
+  --field: #262138;
+  --line: #302945;
+  --line-strong: #41385c;
+  --ink: #eeeaf8;
+  --ink-2: #b4acc9;
+  --ink-3: #a49bbb;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a49bbb' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #1e1a2d;
+  --accent-tint: #322b47;
+  --red-tint: #171322;
+  --ai: #b4abff;
+  --neutral-bubble: #2b253f;
+  --tooltip-bg: #1a1627;
+  --tooltip-border: #41385c;
+  --glass-floor: .5;
+}
+
+:root.dark[data-dark-theme="paper"] {
+  --tone-canvas: #12100d;
+  --tone-page: #1a1713;
+  --canvas: var(--tone-canvas);
+  --page: var(--tone-page);
+  --surface: #231f1a;
+  --inset: #161310;
+  --hover: #29241e;
+  --hover-2: #322c25;
+  --field: #26211c;
+  --line: #302a23;
+  --line-strong: #423a30;
+  --ink: #f3ede2;
+  --ink-2: #bab0a0;
+  --ink-3: #aba08f;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23aba08f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9c0 0-4.4 6-6 6S6 9 6 9'/%3E%3C/svg%3E");
+  --stripe-bg: #1e1a16;
+  --accent-tint: #322c25;
+  --red-tint: #161310;
+  --ai: #b1a8ff;
+  --neutral-bubble: #2b2620;
+  --tooltip-bg: #1a1713;
+  --tooltip-border: #423a30;
+  --glass-floor: .55;
+}
+::highlight(persona-comment) {
+  background-color: color-mix(in srgb, var(--accent-ink) 20%, transparent);
+  color: var(--ink);
+  text-decoration: underline;
+}
+/* The words a comment is being written for look like the browser selection that picked them, because that selection
+   usually still lies on them: a selection that sets no text color shows the highlight's, and the flash's --page words
+   on the pale selection fill could not be read. Selecting words where they can be commented on (the transcript, a
+   pinned message) is that pending comment, so both share one fill and --ink, mixed from the accent over the page so
+   the words stand apart from it in every tone and theme color (#28581; --accent-tint, mixed over the white surface,
+   nearly matched the gray page). A quote keeps its own colors (below). The dark mix is at its edge: --ink on it is
+   4.79:1 at worst against the 4.5:1 floor, so a deeper fill needs a new text color designed with it. */
+:root { --comment-pending: color-mix(in srgb, var(--accent) 15%, var(--page)); }
+.dark { --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page)); }
+:is([data-chat-scroll], [data-pinned-message-body]) ::selection { background-color: var(--comment-pending); color: var(--ink); }
+::highlight(persona-comment-draft) { background-color: var(--comment-pending); color: var(--ink); }
+.prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
+::highlight(persona-comment-flash) { background-color: var(--accent-ink); color: var(--page); }
 /* The chat's trace (aligned with cindy's defaults, #1963): tool rows and their chevrons, the work group's rail, thought
    text, diff counts and the running status bar's accent. */
-:root { --tool-ink: #525252; --tool-rail: #ddd6cb; --thinking-ink: #a3a3a3; --diff-add-fg: #22863a; --diff-del-fg: #b31d28; --diff-add-bg: #e6ffec; --diff-del-bg: #ffebe9; --diff-add-word: #abf2bc; --diff-del-word: #ffcecb; --tool-hover: #ececec; }
-.dark { --tool-ink: #a3a3a3; --tool-rail: #404040; --thinking-ink: #737373; --diff-add-fg: #7ee787; --diff-del-fg: #ff7b72; --diff-add-bg: #2ea04326; --diff-del-bg: #f8514926; --diff-add-word: #2ea04366; --diff-del-word: #f8514966; --tool-hover: #333436; }
-@theme inline { --color-tool-ink: var(--tool-ink); --color-tool-rail: var(--tool-rail); --color-thinking-ink: var(--thinking-ink); --color-diff-add-fg: var(--diff-add-fg); --color-diff-del-fg: var(--diff-del-fg); --color-diff-add-bg: var(--diff-add-bg); --color-diff-del-bg: var(--diff-del-bg); --color-diff-add-word: var(--diff-add-word); --color-diff-del-word: var(--diff-del-word); --color-tool-hover: var(--tool-hover); }
+[data-terminal-scheme="light"], :root { --tool-ink: var(--ink-2); --tool-rail: #ddd6cb; --thinking-ink: var(--ink-3); --diff-add-fg: #146c2e; --diff-del-fg: #b31d28; --diff-add-bg: #e6ffec; --diff-del-bg: #ffebe9; --diff-add-word: #abf2bc; --diff-del-word: #ffcecb; --tool-hover: var(--hover); }
+[data-terminal-scheme="dark"], .dark { --tool-ink: var(--ink-2); --tool-rail: #404040; --thinking-ink: var(--ink-3); --diff-add-fg: #7ee787; --diff-del-fg: #ff8a82; --diff-add-bg: #2ea04326; --diff-del-bg: #f8514926; --diff-add-word: #2ea04366; --diff-del-word: #f8514966; --tool-hover: var(--hover); }
+:root, .dark { --work-step-ink: color-mix(in srgb, var(--ink) 74%, var(--ink-2)); }
+@theme inline { --color-tool-ink: var(--tool-ink); --color-work-step-ink: var(--work-step-ink); --color-tool-rail: var(--tool-rail); --color-thinking-ink: var(--thinking-ink); --color-diff-add-fg: var(--diff-add-fg); --color-diff-del-fg: var(--diff-del-fg); --color-diff-add-bg: var(--diff-add-bg); --color-diff-del-bg: var(--diff-del-bg); --color-diff-add-word: var(--diff-add-word); --color-diff-del-word: var(--diff-del-word); --color-tool-hover: var(--tool-hover); }
 /* The least a sidebar agent row's title keeps behind a tab's or an agent's name (Sidebar ROW_TITLE_MIN): about 4.5
    characters of its 13px text, at the page's text size. */
 :root { --row-title-min: calc(13px * 4.5 * var(--text-scale, 1)); }
 /* Sidebar rows (#1647): a minimum height and a fixed line, not the text's own height, so a row is as tall in every
    language and script. 32px is the desktop sidebar row (macOS medium 28 + the web's larger 13px text); fingers get 44
    (touch-hit / min-h-11). */
-:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --sidebar-indent: 12px; }
+:root { --sidebar-row: 32px; --sidebar-row-pad: 4px; --space-indent-unit: 4px; --sidebar-indent: calc(var(--space-indent-unit) * 3); --sidebar-branch-chevron: 9px; --sidebar-branch-gap: --spacing(1.5); }
+@utility sidebar-guide { border-color: var(--tree-guide, var(--line)); }
 @utility sidebar-indent { padding-inline-start: var(--sidebar-indent); }
+/* Align non-branch rows inside an expanded direction body with TreeBranch's icon (pl-2 + 9px chevron + gap-1.5 = 23px). */
+@utility sidebar-branch-start { padding-inline-start: calc(--spacing(2) + var(--sidebar-branch-chevron) + var(--sidebar-branch-gap)); }
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
+:root { --sidebar-inline-menu-size: --spacing(5); }
+@media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Keep the narrow drawer's text clear of the overflow icon. Its touch-hit extension still covers 44px. */
+@media (pointer: coarse) and (width < 64rem) {
+  [data-sidebar-root] { --sidebar-inline-menu-size: --spacing(7); }
+}
+/* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present.
+   Both unpinned/single headers (direct child) and drag-wrapped pinned headers (inside [data-direction-drag-handle])
+   share the header edge without matching nested rows inside <Collapse>. */
+.sidebar-direction:has(> [data-sidebar-trailing="plain"], > [data-direction-drag-handle] > [data-sidebar-trailing="plain"]) { --sidebar-direction-end: --spacing(3); }
+.sidebar-direction:has(> [data-sidebar-trailing="menu"], > [data-direction-drag-handle] > [data-sidebar-trailing="menu"]) { --sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size)); }
+@utility sidebar-direction-end { padding-inline-end: var(--sidebar-direction-end, --spacing(2)); }
+/* A reorderable pinned direction's grip: it floats in the indent gutter rather than taking a column, so the title,
+   disclosure chevron and ⋯ keep their exact places. The handle's negative margin and matching padding put its own box
+   under the grip, so pressing the decorative, click-through glyph still starts the header's drag. The header stays the
+   drag surface (grab cursor on it, grabbing while a drag is in flight). Precise pointers see the grip only while
+   hovering or focusing the row; touch screens (no hover) always show it so the gesture is findable. Keyboard reordering
+   is the row menu's labeled Move up / Move down, so the grip stays hidden from assistive tech. */
+[data-direction-drag-handle] {
+  position: relative;
+  margin-inline-start: calc(var(--sidebar-indent) * -1);
+  padding-inline-start: var(--sidebar-indent);
+  cursor: grab;
+}
+[data-direction-dragging] [data-direction-drag-handle] { cursor: grabbing; }
+.direction-drag-grip {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 50%;
+  width: var(--sidebar-indent);
+  height: var(--sidebar-indent);
+  transform: translateY(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-ink-3);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+[data-direction-drag-handle]:is(:hover, :focus-within) .direction-drag-grip { opacity: 1; }
+[data-direction-dragging] .direction-drag-grip { opacity: 1; }
+@media (hover: none) { .direction-drag-grip { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .direction-drag-grip { transition: none; } }
+:root { --sidebar-disclosure: 20px; --sidebar-persona-orbit: 22px; }
+.sidebar-conversation-disclosure { inline-size: var(--sidebar-disclosure); }
+.sidebar-conversation-children {
+  position: relative;
+  padding-inline-start: calc(var(--sidebar-disclosure) + var(--sidebar-indent));
+}
+.sidebar-conversation-children::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--spacing) * 1.5 + var(--sidebar-disclosure) / 2);
+  border-inline-start: 1px solid var(--tree-guide, var(--line));
+  opacity: .65;
+  pointer-events: none;
+}
+:root[data-light-theme="paper"]:not(.dark) .sidebar-conversation-children::before { opacity: 1; }
+@media (hover: hover) { .sidebar-conversation-children:hover::before { opacity: 1; } }
+[data-conv-indent] { --conv-heading-indent: calc(var(--space-indent-unit) * var(--conv-heading-u, 3)); --conv-row-indent: calc(var(--space-indent-unit) * var(--conv-row-u, 6)); }
+[data-conv-indent], [data-conv-indent="dot"] [data-conv-leading], [data-conv-indent="dot"] [data-conv-leading] > span > :is(a, div) { padding-inline-start: 0; }
+[data-conv-indent] [data-conv-heading] { margin-inline-start: var(--conv-heading-indent); }
+[data-conv-indent] [data-conv-rows] { padding-inline-start: var(--conv-row-indent); }
+[data-conv-indent="dot"] { --conv-row-indent: max(var(--sidebar-indent), calc(var(--space-indent-unit) * var(--conv-row-u, 6))); }
+[data-conv-indent="dot"] [data-conv-leading] { width: auto; margin-inline-start: calc(var(--sidebar-indent) * -1); }
+[data-conv-indent="dot"] [data-conv-leading] > :first-child { inline-size: var(--sidebar-disclosure); }
+[data-conv-indent="dot"] .sidebar-conversation-children { padding-inline-start: var(--sidebar-disclosure); }
+[data-conv-indent="dot"] .sidebar-conversation-children::before { inset-inline-start: calc(8px - var(--sidebar-disclosure) / 2); }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -399,7 +976,6 @@ body {
 @theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
-@keyframes slide-in-right{0%{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
 /* a chat row an in-conversation search went to (ChatView, Android ChatSearchHighlight): ringed, then gone */
@@ -416,6 +992,7 @@ body {
 [data-answer][data-search-hit]:not(:has(pre, table, .card-ui)) { width: fit-content; max-width: 100%; }
 /* Active working/thinking text shimmer (inspired by Orca tw-shimmer).
  * Keep currentColor available to paint the gradient when the glyph fill is transparent. */
+.attachment-progress-fill { width: 45%; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .chat-shimmer {
     background-image: linear-gradient(90deg, currentColor 0%, color-mix(in srgb, currentColor 42%, var(--ink)) 50%, currentColor 100%);
@@ -425,11 +1002,18 @@ body {
     -webkit-text-fill-color: transparent;
     animation: shimmer-text 2.2s linear infinite;
   }
-}
-/* Smooth bottom fade on folded long user prompts. */
-.user-bubble-fade {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.75rem), transparent);
+  .attachment-shimmer {
+    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
+    background-size: 220% 100%;
+    animation: shimmer-text 1.5s linear infinite;
+  }
+  .dark .attachment-shimmer {
+    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 78%);
+  }
+  .attachment-progress-fill {
+    width: 34%;
+    animation: indeterminate 1.4s ease-in-out infinite;
+  }
 }
 html, body, #root { height: 100%; }
 /* Pulling down at the top of a scroller must not reload the app. Vertical only: the drawer's sideways drags are unaffected. */
@@ -442,29 +1026,53 @@ html, body { overscroll-behavior-y: none; }
 #root { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 @media (display-mode: standalone) { #root { padding-bottom: env(safe-area-inset-bottom); } }
 body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
-::selection { background: var(--accent-tint); }
+/* Selection on inverted (always-dark) surfaces: toasts, tips, dark media labels and badges. The global fill below
+   is light in the light scheme, so the near-white text these surfaces carry on it loses contrast
+   (the error-toast report). The pair follows the scheme and accent like the blockquote selection: accent-ink fill
+   with page text. ui/selection-contrast.test.ts guards it per scheme, tone and preset. */
+:root {
+  --selection-inverted-bg: var(--accent-ink);
+  --selection-inverted-fg: var(--page);
+}
+/* The page-wide selection (#28659): light themes take the chat's fill (--comment-pending, the accent over the gray
+   page; --accent-tint, mixed over the white surface, nearly matched the page), dark ones keep --accent-tint. Selected
+   words are --ink: links and status colors only just reach 4.5:1 on the page and fall below it on the stronger fill. */
+:root { --selection-fill: var(--comment-pending); }
+.dark { --selection-fill: var(--accent-tint); }
+::selection { background-color: var(--selection-fill); color: var(--ink); }
+.role-activity::selection, .role-activity :where(*)::selection { background-color: var(--accent-tint); color: var(--ink); }
+/* Only explicit dark text surfaces opt in. `.bg-tooltip-bg` is the canonical always-dark token (every toast and
+   tip); `.selection-inverted` is added to the other dark surfaces (image labels/counters, +N and duration/count
+   badges, gradient labels, media backdrops). Translucent black scrims (`bg-black/20`, `bg-black/25`, `bg-black/55`
+   on a viewer) wrap light `bg-surface` panels and must keep the global selection, so there is deliberately no
+   substring wildcard over every bg-black class. Both the surface's own text and its descendants are matched. */
+.selection-inverted::selection,
+.selection-inverted :where(*)::selection,
+.bg-tooltip-bg::selection,
+.bg-tooltip-bg :where(*)::selection {
+  background-color: var(--selection-inverted-bg);
+  color: var(--selection-inverted-fg);
+}
 /* In the base layer: unlayered, it beat every utility, so `scrollbar-none` rows kept a thin, always-on bar (#1381). */
 @layer base { * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; } }
 /* A row that scrolls sideways without a bar (still by wheel, trackpad and touch); WebKit before 18.2 needs the pseudo. */
-/* Keep the native horizontal scrollbar. Fade the trailing chips only while more can scroll into view. */
-@supports (animation-timeline: scroll(self x)) {
-  .integrations-chip-scroll {
-    animation: integrations-chip-edge auto steps(1, end);
-    animation-timeline: scroll(self x);
-  }
-  @keyframes integrations-chip-edge {
-    from { mask-image: linear-gradient(to right, black calc(100% - 1rem), transparent); }
-    to { mask-image: none; }
-  }
-}
 @utility scrollbar-none { scrollbar-width: none; &::-webkit-scrollbar { display: none; } }
 /* Subtle thin scrollbar for sidebars and directory trees: transparent track, muted thumb. */
 @utility scrollbar-thin {
   scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
+  scrollbar-color: var(--tree-thumb, var(--line-strong)) transparent;
   &::-webkit-scrollbar { width: 6px; height: 6px; }
   &::-webkit-scrollbar-track { background: transparent; }
-  &::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 9999px; }
+  &::-webkit-scrollbar-thumb { background: var(--tree-thumb, var(--line-strong)); border-radius: 9999px; }
+}
+[data-sidebar-scroller] { @apply scrollbar-thin; }
+.dark :is([data-sidebar-scroller], .scrollbar-thin) {
+  --tree-thumb: color-mix(in srgb, var(--ink-3) 78%, var(--canvas));
+  /* Chromium ignores the 6px WebKit rules when standard scrollbar properties are non-auto. */
+  @supports selector(::-webkit-scrollbar) {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
 }
 /* Conversation chrome: retain the native hit strip and drag behavior, with no opaque track or layout shift.
    Only enhanced browsers fade the thumb; forced colors and unsupported browsers keep the native bar. */
@@ -492,11 +1100,18 @@ button:disabled { cursor: default; }
   .busy-motion, .busy-motion::before, .busy-motion::after { animation-duration: calc(2.4s * var(--busy-cycles, 1)) !important; animation-iteration-count: infinite !important; }
   /* the breathing dot pulses without shrinking */
   @keyframes breathe { 0%, to { opacity: 1; } 50% { opacity: .45; } }
+  .button-press { scale: none; transition-property: none; }
+  .seg-thumb { transition: none !important; }
+  .button-press:active:not(:disabled) { filter: brightness(.85); }
   .card-interactive:active { transform: none; }
 }
 
 /* Assistant prose (react-markdown): reading first, no bubble. */
-.prose-j { font-size: 14px; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
+.prose-j { min-width: 0; max-width: 100%; font-size: 14px; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
+[data-work-detail] [data-answer] .prose-j { color: var(--ink-3); }
+[data-work-detail] [data-answer] .prose-j code { color: var(--ink-2); }
+[data-work-detail] [data-answer] .prose-j :is(a, pre) code { color: inherit; }
+[data-work-detail] [data-work-group]:not(:first-child) { margin-top: 0.375rem; }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }
@@ -505,16 +1120,30 @@ button:disabled { cursor: default; }
 .prose-j ul, .prose-j ol { margin: .5em 0; padding-left: 1.35em; }
 .prose-j ul { list-style: disc; } .prose-j ol { list-style: decimal; }
 .prose-j li { margin: .2em 0; } .prose-j li::marker { color: var(--ink-3); }
-.prose-j a { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
-.prose-j a:hover { text-decoration-color: currentColor; }
-/* A path a message names that is there on the machine (ui/PathLinks.tsx): a link like the answer's, in a user's bubble too. */
-.path-link { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
-.path-link:hover { text-decoration-color: currentColor; }
+/* File links follow the text flow in prose, tables and user bubbles. */
+.prose-j a, .path-link { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; transition: text-decoration-color .15s; }
+a.path-link { text-decoration-color: transparent; }
+.prose-j a:hover, a.path-link:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
+.bg-user-bubble a.path-link { color: color-mix(in srgb, var(--accent-ink) 75%, var(--ink)); }
+.path-link-start { white-space: nowrap; }
+.path-link-glyph { display: inline-block; width: 1em; height: 1em; margin-inline-end: .18em; vertical-align: -.15em; opacity: .85; }
 .prose-j strong { font-weight: 600; }
-/* A quote as Telegram draws it (#2984, ui/ReplyBlocks.tsx ReplyQuote): the accent bar on a faint accent card, room on the right for its mark. */
-.prose-j blockquote { margin: .7em 0; padding: .45em 2em .45em .85em; border-left: 3px solid var(--accent); border-radius: 6px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--ink-2); }
+/* Keep the accent rule square and reserve the right gutter for the copy and fold controls. */
+.prose-j blockquote { margin: .7em 0; padding: .45em 2em .45em .85em; border-left: 3px solid var(--accent); color: var(--ink-2); }
+.prose-j :is(blockquote, blockquote *)::selection { background-color: var(--accent-ink); color: var(--page); }
+.prose-j [data-reply-quote] { padding-right: max(2em, --spacing(8)); }
 .prose-j blockquote > div > :first-child { margin-top: 0; }
 .prose-j blockquote > div > :last-child { margin-bottom: 0; }
+@media (pointer: coarse) {
+  .prose-j [data-reply-quote] { padding-right: max(2em, --spacing(11)); }
+}
+[data-export-sheet] .prose-j [data-reply-quote] { padding-right: 2em; }
+[data-export-sheet] .prose-j .md-table th:last-child,
+[data-export-sheet] .prose-j .md-table:has([data-table-share]) th:last-child { padding-right: 10px; }
+.share-ellipsis { color: var(--ink-3); user-select: none; }
+.share-list-shell { list-style: none; }
+.share-selection-body > :first-child { margin-top: 0; }
+.share-selection-body > :last-child { margin-bottom: 0; }
 .prose-j hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
 /* Inline code's face (#9477): the system's monospaced one, then the body's CJK faces before the generic one, which would
    draw Chinese in a serif (NSimSun on Windows; Linux falls back to Noto CJK on its own). The monospaced faces come first:
@@ -524,17 +1153,42 @@ button:disabled { cursor: default; }
 .prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
 .prose-j pre code { font-family: var(--font-mono); font-size: inherit; }
 /* A code block with its title bar (#2984, CodeBar): the box is the wrap's, the pre sits in it. */
-.prose-j .code-block { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); overflow: hidden; }
-.prose-j .code-block > pre { margin: 0; background: none; border-radius: 0; box-shadow: none; }
+.prose-j .code-block { margin: .7em 0; max-width: 100%; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); overflow: clip; }
+:where(.dark) .prose-j :is(pre, .code-block) {
+  border: 1px solid var(--line-strong);
+  box-shadow: none;
+}
+.prose-j .code-block > pre { margin: 0; border: 0; background: none; border-radius: 0; box-shadow: none; }
+/* Its head (the bar, and Put in terminal's notice under it) stays at the top of the area that scrolls while a long block
+   passes under it, and leaves with the block's bottom edge (#25133). The block clips rather than hides its overflow: a box
+   that hides it is a scroll box, the one a sticky child would stick to. The head is filled with the block's own color, so
+   no code shows through it and the bar's tint reads as before. A scroll area with a sticky header of its own sets
+   --sticky-top to that header's height, so the head stops under the header instead of going behind it. */
+.prose-j .code-block > [data-code-head] { position: sticky; top: var(--sticky-top, 0px); z-index: 1; background: inherit; }
+/* An exported image cuts a chat into pages with boxes that hide their overflow (views/chat/ExportImage.tsx), each a scroll
+   box: a block running on from the page before would draw its head again over the code at the top of the next page. */
+[data-export-sheet] .prose-j .code-block > [data-code-head] { position: static; }
+/* The hand-written code views that bypass the shared CodeBlock (#25169): the Mermaid source strip, the extension
+   CodeView title/tool head and the Inbox history Raw row pin their own bar with the same contract. The bar supplies
+   its own opaque background (the CodeBlock head inherits the block's), and --sticky-top offsets a scroll area's own
+   sticky header exactly as for [data-code-head]. */
+.code-sticky-head { position: sticky; top: var(--sticky-top, 0px); z-index: 2; }
 /* Inline code (#2984, #9477): no background, border or padding; 0.94 em, where the monospaced letters sit as large as the
-   words beside them. In a link (a path that opens, a written link) it is the link's color. A little room where it meets a
-   CJK letter, none beside a space or CJK punctuation (ReplyBlocks.tsx rehypeLinkedCode marks the sides). A click copies it:
-   a pale wash shows that while the pointer is on it. */
+   words beside them. Code in links normally inherits their color, with themed capsules in ui/markdown-links.css.
+   A little room where it meets a CJK letter, none beside a space or CJK punctuation (ReplyBlocks.tsx rehypeLinkedCode
+   marks the sides). A click copies unlinked code, with a pale wash while the pointer is on it. */
 .prose-j :is(a, pre) code { color: inherit; }
 .prose-j code[data-gap*=s] { margin-left: .12em; }
 .prose-j code[data-gap*=e] { margin-right: .12em; }
 .prose-j code[data-copy-code] { cursor: pointer; }
 .prose-j code[data-copy-code]:hover { background: var(--hover-2); }
+/* Keep inline code in narration at regular weight. The low specificity preserves the copy hover wash. */
+:where([data-work-detail] [data-answer]) .prose-j code:not(:where(pre code)) {
+  font-weight: 400;
+  background: var(--field);
+  padding: .08em .35em;
+  border-radius: var(--radius-chip);
+}
 .prose-j table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: separate; border-spacing: 0; margin: .8em 0; font-size: 13px; border-radius: 10px; box-shadow: var(--shadow-hairline); }
 /* The copy button's wrap is what the edge rule above sees, so pass that rule through to the table. The wrap
    adds no margin, padding or border; the table keeps its own box, scroll and margin collapse. */
@@ -553,6 +1207,10 @@ button:disabled { cursor: default; }
 .prose-j th { font-weight: 600; color: var(--ink-2); background: var(--inset); white-space: nowrap; }
 /* The copy button's room in the header row (Markdown.tsx TableBlock): its 24px, its inset and a gap. */
 .prose-j .md-table th:last-child { padding-right: 2.25rem; }
+.prose-j .md-table:has([data-table-share]) th:last-child { padding-right: 4.25rem; }
+:where(.dark) .prose-j table { border: 1px solid var(--line-strong); box-shadow: none; }
+:where(.dark) .prose-j th { background: var(--hover); color: var(--ink); border-bottom-color: var(--line-strong); }
+:where(.dark) .prose-j td { border-bottom-color: var(--line-strong); }
 .prose-j tr:last-child td { border-bottom: 0; }
 .prose-j input[type=checkbox] { margin-right: .4em; accent-color: var(--ink); }
 .prose-j img { max-width: 100%; border-radius: 8px; }
@@ -564,6 +1222,38 @@ button:disabled { cursor: default; }
 .prose-compact :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; line-height: inherit; letter-spacing: 0; color: inherit; }
 .prose-compact li { margin: 0; }
 .prose-compact hr { margin: .4em 0; }
+
+[data-question-body] { --question-body-limit: 220px; }
+/* Chat reading width (Settings › Appearance, ui/look.ts; ChatView's header): the transcript column, and the message box
+   either matching it (the default) or, with data-chat-composer="wide", overhanging it by 64 px. Focus 760, Comfort 880,
+   Wide 1160; the orthogonal composer rule follows whichever transcript width is chosen. */
+:root { --chat-stream-max: 880px; --chat-composer-max: var(--chat-stream-max); }
+:root[data-chat-width="focus"] { --chat-stream-max: 760px; }
+:root[data-chat-width="wide"] { --chat-stream-max: 1160px; }
+:root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }
+/* The transcript's aligned chrome (topics, a pinned message, a hand-back note, a closeout, the first message's row):
+   they read at the transcript's width rather than carry the long token class each time. */
+.reading { max-width: var(--chat-stream-max); }
+/* The dock and the rows above it (the first message's readiness cards, a live call's bar) follow the composer. */
+.composing { max-width: var(--chat-composer-max); }
+/* A module's stage over the whole conversation (a live call's avatar Full screen, ChatSlots `cover`): only the dock stays
+   over it, narrower, floating; what is under it is out of sight and out of reach. */
+[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty)) > :first-child > :not([data-chat-dock]) { visibility: hidden; }
+[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty)) [data-chat-dock] { position: relative; z-index: 21; max-width: 680px; }
+/* The dock shares its height with the composer, card controls and choices. Leave room for them first. */
+[data-chat-dock] [data-question-body] {
+  --question-body-limit: clamp(3lh, calc(var(--dock-max) - 22rem), 220px);
+}
+.question-body-preview { max-height: var(--question-body-limit); }
+.question-body-limit { position: absolute; bottom: 0; visibility: hidden; height: var(--question-body-limit); }
+.question-body-preview[data-folded] { mask-image: linear-gradient(to bottom, black 85%, transparent); }
+.question-body-preview .prose-j > :first-child { margin-top: 0; }
+.question-body-preview .prose-j > :last-child { margin-bottom: 0; }
+.question-body-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: clip; }
+@media (prefers-reduced-motion: no-preference) {
+  .question-body-preview { transition: max-height var(--sidebar-fold-close) var(--sidebar-fold-close-ease); }
+  .question-body-preview:not([data-folded]) { transition-duration: var(--sidebar-fold-open); transition-timing-function: var(--sidebar-fold-open-ease); }
+}
 /* An assistant's card in a reply (ui/AssistantCard.tsx) is drawn like an extension's page: the reply's prose rules stop at it and
    its components keep their own classes (revert-layer: back to the utilities), except inside a markdown item, prose again. */
 .prose-j .card-ui :is(p, h1, h2, h3, h4, h5, ul, ol, li, a, code, pre, table, thead, tbody, tr, th, td, img):not(.card-ui .prose-j *) { all: revert-layer; }
@@ -573,14 +1263,14 @@ button:disabled { cursor: default; }
    on the dark disc it keeps the dark icon's ink outline, a lighter gray body and a lighter shadow (#12090, as on iOS): a gray
    outline there sat halfway between the disc and the body, so the body's edge came in two small steps and looked blurred.
    The closed eyes and the cheek keep their gray; the paper disc's asleep face is as before. */
-:root {
+[data-terminal-scheme="light"], :root {
   --mochi-disc-top: #f4eadf; --mochi-disc-bottom: #e7d7c4; --mochi-body-top: #fff; --mochi-body-bottom: #e9e3de;
   --mochi-ink: #1d1816; --mochi-outline: #1d1816; --mochi-motion: #1d1816; --mochi-cheek: #f2703c; --mochi-shadow: rgb(0 0 0 / .14);
-  --mochi-sleep-top: #d9d4d0; --mochi-sleep-bottom: #bdb6b1; --mochi-sleep-ink: #6e6763; --mochi-sleep-cheek: #a59d98; --mochi-needs-you: var(--attention);
+  --mochi-sleep-top: #d9d4d0; --mochi-sleep-bottom: #bdb6b1; --mochi-sleep-ink: #6e6763; --mochi-sleep-cheek: #a59d98; --mochi-needs-you: var(--status-needs);
   --mochi-sleep-outline: #6e6763; --mochi-sleep-shadow: rgb(0 0 0 / .14);
 }
-.dark {
-  --mochi-disc-top: #332a26; --mochi-disc-bottom: #1d1816; --mochi-outline: #0e0b0a; --mochi-motion: #d6d1cd; --mochi-shadow: rgb(0 0 0 / .45); --mochi-needs-you: var(--attention);
+[data-terminal-scheme="dark"], .dark {
+  --mochi-disc-top: #332a26; --mochi-disc-bottom: #1d1816; --mochi-outline: #0e0b0a; --mochi-motion: #d6d1cd; --mochi-shadow: rgb(0 0 0 / .45); --mochi-needs-you: var(--status-needs);
   --mochi-sleep-top: #e2ddd9; --mochi-sleep-bottom: #c8c1bc; --mochi-sleep-outline: #0e0b0a; --mochi-sleep-shadow: rgb(0 0 0 / .3);
 }
 /* The faces' loops (.mochi-blink / -spin / -rock / -pulse) run as Web Animations (views/assistant/face-motion.ts): as CSS
@@ -593,6 +1283,10 @@ button:disabled { cursor: default; }
  * Checked as a set (adjacent pairs, light and dark) with the dataviz palette validator. */
 :root { --series-1: #0285ff; --series-2: #1baf7a; --series-3: #6250d6; --series-4: #e87ba4; }
 .dark { --series-1: #3987e5; --series-2: #199e70; --series-3: #9085e9; --series-4: #d55181; }
+/* By model's fifth color on the Resources page (lib/usage-projects.ts MODEL_COLORS; #23284): an amber after the series,
+ * checked with them as one set, light and dark, with the dataviz palette validator. */
+:root { --model-5: #b57a00; }
+.dark { --model-5: #d28e05; }
 /* Extensions' named colors (UI version 6, schema Color): on badges, icons, tiles, chart series and sparks, never on text.
  * Each reads on the surface in its theme (3:1 at least, as an icon); a tile that is on lays it at 14% under the ink. */
 :root { --hue-red: #e3474c; --hue-orange: #d25d04; --hue-amber: #b57a00; --hue-yellow: #9c8500; --hue-green: #189a4d; --hue-teal: #0f8a9c; --hue-blue: #0285ff; --hue-indigo: #5b5bd6; --hue-purple: #9a4fd0; --hue-pink: #d6407f; --hue-gray: #7c8087; }
@@ -687,6 +1381,34 @@ select:not([multiple], [size], .appearance-none) {
   background-size: 12px 12px;
 }
 
+/* Provider names and their distinguishing suffixes can wrap in the browser's native picker. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.model-provider-select:not([multiple], [size], .appearance-none),
+  .model-provider-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .model-provider-select { align-items: center; }
+  .model-provider-select::picker-icon { display: none; }
+
+  .model-provider-select::picker(select) {
+    @apply rounded-control border-0 bg-surface p-1 text-ink shadow-overlay;
+    max-inline-size: anchor-size(width);
+  }
+
+  .model-provider-select option {
+    @apply min-h-9 gap-2 rounded-chip px-2 py-1.5;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .model-provider-select option:is(:hover, :focus-visible) { background: var(--hover); }
+}
+
+@media (pointer: coarse) {
+  .model-provider-select, .model-provider-select option { min-block-size: --spacing(11); }
+}
+
 /* ══ #3559 status marks and the segmented thumb (follows Moshi; own block, kept apart from the reduced-motion work of #3475) ══ */
 /* One mark per agent state (ui/StatusMark.tsx). Shapes differ so state does not rest on color alone: working is an arc
    that turns, needs-you a glowing dot with a ring, done a glowing dot, idle a plain dot, offline a hollow ring. All
@@ -717,7 +1439,15 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; }
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
-.status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--mark-color); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
+.status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--status-arc); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] {
+  --mark-color: var(--orange);
+  --mark-spin-size: var(--sidebar-persona-orbit);
+  position: absolute;
+  inset: calc((18px - var(--sidebar-persona-orbit)) / 2);
+  margin: 0;
+  pointer-events: none;
+}
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */
 .state-tally { display: inline-flex; align-items: center; gap: 6px; }
@@ -725,7 +1455,6 @@ select:not([multiple], [size], .appearance-none) {
 /* The segmented control's thumb (ui/Segmented.tsx): one element that slides under the chosen segment. */
 .seg-thumb { position: absolute; top: 0; left: 0; z-index: 0; pointer-events: none; background: var(--surface); box-shadow: var(--shadow-btn); transition: transform var(--seg-dur) var(--ease-spring), width var(--seg-dur) var(--ease-spring), height var(--seg-dur) var(--ease-spring); }
 .seg-thumb[data-ready="false"] { transition: none; }
-@media (prefers-reduced-motion: reduce) { .seg-thumb { transition: none !important; } }
 
 /* ── Slider (ui/Slider.tsx) ─────────────────────────────── */
 /* A native range input in the design system: a 4px track the accent fills up to the thumb (--fill), a white thumb. */
@@ -735,20 +1464,20 @@ select:not([multiple], [size], .appearance-none) {
 .range::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--accent); }
 
 /* ── macOS unified titlebar + 44 px co-linear Apple G2 control bay (#16607) ────────────────────────────────── */
+/* Hub Admin's sidebar under the same titlebar takes the expanded sidebar's inset and drag strip (#16992). */
 @media (width >= 64rem) {
-  [data-app-shell][data-mac-chrome="windowed"] {
-    position: relative;
-  }
   [data-app-shell] [data-mac-bay-tools],
   [data-app-shell] [data-mac-bay-tools] * {
     -webkit-app-region: no-drag;
     app-region: no-drag;
   }
-  [data-app-shell][data-mac-bay="expanded"] [data-sidebar-root] {
+  [data-app-shell][data-mac-bay="expanded"] [data-sidebar-root],
+  [data-admin-shell][data-mac-chrome="windowed"] [data-admin-sidebar] {
     position: relative;
     padding-top: 38px;
   }
-  [data-app-shell][data-mac-bay="expanded"] [data-sidebar-root]::before {
+  [data-app-shell][data-mac-bay="expanded"] [data-sidebar-root]::before,
+  [data-admin-shell][data-mac-chrome="windowed"] [data-admin-sidebar]::before {
     content: "";
     position: absolute;
     inset-inline: 0;
@@ -766,91 +1495,178 @@ select:not([multiple], [size], .appearance-none) {
   [data-app-shell][data-mac-bay="rail"] [data-rail-top-controls] {
     display: none;
   }
-  [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"]) > main {
+  [data-app-shell][data-sidebar-animating="1"][data-mac-chrome="windowed"] [data-sidebar-root] {
+    position: relative;
+    padding-top: 38px;
+  }
+  [data-app-shell][data-sidebar-animating="1"][data-mac-chrome="windowed"] [data-sidebar-rail] {
+    padding-top: 50px;
+  }
+  [data-app-shell][data-sidebar-animating="1"][data-mac-chrome="windowed"] [data-rail-top-controls] {
+    display: none;
+  }
+  [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"]) > main,
+  [data-app-shell][data-sidebar-animating="1"][data-mac-chrome="windowed"] > main {
     border: 0;
     border-radius: 0;
   }
-  [data-app-shell][data-mac-chrome="windowed"] > main > .min-h-0 header.h-14,
-  [data-app-shell][data-mac-chrome="windowed"] > aside header.h-14 {
+  [data-app-shell][data-sidebar-animating="1"] [data-sidebar-column] {
+    display: block;
+    overflow: hidden;
+  }
+  [data-app-shell][data-mac-chrome="windowed"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]),
+  [data-app-shell][data-mac-chrome="windowed"] > aside :is(header.h-14, header[data-terminal-header]) {
     height: 45px;
     -webkit-app-region: drag;
   }
-  [data-app-shell][data-mac-chrome="windowed"] > main > .min-h-0 header.h-14 :is(button, a, input, select, [role="button"]),
-  [data-app-shell][data-mac-chrome="windowed"] > aside header.h-14 :is(button, a, input, select, [role="button"]) {
+  [data-app-shell][data-mac-chrome="windowed"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) :is(button, a, input, select, [role="button"], [data-chat-title]),
+  [data-app-shell][data-mac-chrome="windowed"] > aside :is(header.h-14, header[data-terminal-header]) :is(button, a, input, select, [role="button"], [data-chat-title]),
+  [data-app-shell][data-mac-chrome="windowed"] [role="separator"] {
     -webkit-app-region: no-drag;
+    app-region: no-drag;
   }
-  [data-app-shell][data-mac-bay="rail"] > main > .min-h-0 header.h-14 {
-    padding-left: 130px;
+  [data-app-shell][data-sidebar-animating="1"][data-mac-chrome="windowed"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
+    padding-left: var(--mac-header-inset, 1rem);
   }
-  [data-app-shell][data-mac-bay="hidden"] > main > .min-h-0 header.h-14 {
-    padding-left: 180px;
+  [data-app-shell][data-mac-bay="rail"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
+    padding-left: 146px;
   }
-  [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"]) > main > .min-h-0 > * > :not(:first-child) header.h-14 {
+  [data-app-shell][data-mac-bay="hidden"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
+    padding-left: 200px;
+  }
+  [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"]) > main > .min-h-0 > * > :not(:first-child) :is(header.h-14, header[data-terminal-header]) {
     padding-left: 1rem;
   }
 }
 
-/* ── Opt-in Liquid Glass surface style (Settings › Advanced › Appearance, #16607, #16776, #17012) ────────── */
+/* Sidebar navigation typography: position secondary labels (--ink-2) evenly between primary focus (--ink) and
+   metadata/headings (--ink-3) so inactive pages and session titles stand apart from quiet chrome. */
+[data-sidebar-column] {
+  --ink-2: #383840;
+}
+.dark [data-sidebar-column] {
+  border-right-color: var(--line-strong);
+  --ink-2: #c8c8d0;
+}
+
+/* ── Opt-in Frosted Glass surface style (Settings › Advanced › Appearance, #16607, #16776, #17012) ───────── */
 :root[data-surface-style="liquid-glass"] {
   --glass-t: 0.75;
-  --glass-blur: calc(6px + var(--glass-t) * 20px);
-  --glass-sat: calc(105% + var(--glass-t) * 35%);
-  --canvas: rgba(244, 246, 251, calc(1 - var(--glass-t)));
-  --page: rgba(251, 251, 254, calc(1 - var(--glass-t) * 0.06));
-  --surface: rgba(255, 255, 255, calc(1 - var(--glass-t) * 0.02));
-  --inset: rgba(240, 242, 247, calc(1 - var(--glass-t) * 0.10));
-  --field: rgba(235, 237, 243, calc(1 - var(--glass-t) * 0.12));
-  --accent-tint: rgba(15, 23, 42, 0.075);
-  --hover: rgba(15, 23, 42, 0.055);
-  --hover-2: rgba(255, 255, 255, 0.90);
-  --line: rgba(15, 23, 42, 0.09);
-  --line-strong: rgba(15, 23, 42, 0.16);
-  --mac-rim-top: rgba(255, 255, 255, 0.98);
-  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 0 1px rgba(15, 23, 42, 0.07), 0 2px 8px rgba(15, 23, 42, 0.04);
-  --shadow-btn: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 0 0 1px rgba(15, 23, 42, 0.09), 0 1px 3px rgba(15, 23, 42, 0.06);
-  --glass-main-sheen: linear-gradient(160deg, rgba(255, 255, 255, 0.55) 0%, transparent 32%);
-  --glass-main-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.98), 0 8px 26px rgba(15, 23, 42, 0.11), 0 1px 3px rgba(15, 23, 42, 0.06);
-  --glass-sidebar-shadow: 0 1px 1px rgba(255, 255, 255, calc(var(--glass-t) * 0.40));
+  --glass-main-border: rgba(15, 23, 42, 0.08);
+  --glass-main-shadow: 0 2px 12px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.03);
+  --glass-sidebar-shadow: 0 1px 1px rgba(255, 255, 255, calc(var(--glass-t) * 0.42));
+}
+/* Glass is the active tone made translucent: the same hue in every tone, light or dark, never a fixed tint of its own. */
+:root[data-surface-style="liquid-glass"]:not(.dark) {
+  --canvas: color-mix(in srgb, var(--tone-canvas, #f1f1f4) calc(max(var(--glass-floor, 0), 1 - var(--glass-t) * 0.62) * 100%), transparent);
+  --page: color-mix(in srgb, var(--tone-page, #f7f7f9) calc(100% - var(--glass-t) * 6%), transparent);
+  /* Light ambient glows: soft washes of the active light tone's page/canvas (#25991). */
+  --glass-glow-a: radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #f7f7f9) 55%, transparent), transparent 50%);
+  --glass-glow-b: radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #f1f1f4) 70%, transparent), transparent 52%);
 }
 :root.dark[data-surface-style="liquid-glass"] {
-  --canvas: rgba(14, 15, 19, calc(1 - var(--glass-t)));
-  --page: rgba(21, 22, 27, calc(1 - var(--glass-t) * 0.06));
-  --surface: rgba(38, 40, 48, calc(1 - var(--glass-t) * 0.04));
-  --inset: rgba(14, 15, 19, calc(1 - var(--glass-t) * 0.12));
-  --field: rgba(15, 16, 21, calc(1 - var(--glass-t) * 0.14));
-  --accent-tint: rgba(255, 255, 255, 0.11);
-  --hover: rgba(255, 255, 255, 0.08);
-  --hover-2: rgba(255, 255, 255, 0.14);
-  --line: rgba(255, 255, 255, 0.13);
-  --line-strong: rgba(255, 255, 255, 0.22);
-  --mac-rim-top: rgba(255, 255, 255, 0.24);
-  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 2px 8px rgba(0, 0, 0, 0.22);
-  --shadow-btn: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 0 0 1px rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.25);
-  --glass-main-sheen: linear-gradient(160deg, rgba(255, 255, 255, 0.035) 0%, transparent 32%);
-  --glass-main-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 10px 30px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.30);
-  --glass-sidebar-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--glass-t) * 0.34));
+  --canvas: color-mix(in srgb, var(--tone-canvas, #0b0b0c) calc(max(var(--glass-floor, 0), 1 - var(--glass-t) * 0.62) * 100%), transparent);
+  --page: color-mix(in srgb, var(--tone-page, #111113) calc(100% - var(--glass-t) * 6%), transparent);
+  /* Tone-derived dark base: a subtle diagonal lift/deepen of the active dark tone's canvas/page, never a fixed navy tint (#25991). */
+  --glass-backdrop-base: linear-gradient(135deg,
+    color-mix(in srgb, var(--tone-canvas, #0b0b0c) 88%, #ffffff) 0%,
+    var(--tone-page, #111113) 55%,
+    color-mix(in srgb, var(--tone-canvas, #0b0b0c) 92%, #000000) 100%);
+  --glass-main-border: rgba(255, 255, 255, 0.065);
+  --glass-main-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+  --glass-sidebar-shadow: 0 1px 2px rgba(0, 0, 0, calc(var(--glass-t) * 0.48));
+  /* Dark ambient glows use dark tone fallbacks so the default dark tone (no
+     data-dark-theme) never gets the light scheme's near-white washes (#25991
+     follow-up to the ARK blocking review on #25999). */
+  --glass-glow-a: radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #111113) 72%, transparent), transparent 50%);
+  --glass-glow-b: radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #0b0b0c) 80%, transparent), transparent 52%);
 }
-:root[data-surface-style="liquid-glass"][data-desktop-glass="1"],
-:root[data-surface-style="liquid-glass"][data-desktop-glass="1"] body {
+:root[data-surface-style="liquid-glass"][data-desktop-glass="1"] {
   background: transparent;
 }
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body {
-  background:
-    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.24), transparent 45%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 46%),
-    linear-gradient(135deg, #e5eaf4 0%, #edf1f8 55%, #e2e8f4 100%);
+:root[data-surface-style="liquid-glass"] body {
+  background: var(--glass-backdrop, transparent);
 }
-:root.dark[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) body {
-  background:
-    radial-gradient(circle at 16% 18%, rgba(56, 189, 248, 0.22), transparent 45%),
-    radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.20), transparent 46%),
-    linear-gradient(135deg, #0b1120 0%, #141c2f 55%, #0e1526 100%);
+/* Over native NSVisualEffectView, disable Chromium backdrop utilities (including portals) to prevent vibrancy
+   alpha-clearing ghosting and double-compositing focus flashes (electron#39529). */
+:root[data-surface-style="liquid-glass"][data-desktop-glass="1"] [class*="backdrop-"] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* Browser and PWA panes tint this softly graded, static backdrop via --canvas and --page. Full-pane filters would
+   resample it while the app animates (#24677). The ambient glows and base stops are derived from the active tone's
+   --tone-canvas / --tone-page so the glass keeps the tone's hue in every theme instead of a fixed cool blue (#25991). */
+:root[data-surface-style="liquid-glass"]:where(:not([data-desktop-glass="1"])) {
+  --glass-backdrop:
+    var(--glass-glow-a, radial-gradient(circle at 16% 18%, color-mix(in srgb, var(--tone-page, #f7f7f9) 55%, transparent), transparent 50%)),
+    var(--glass-glow-b, radial-gradient(circle at 86% 14%, color-mix(in srgb, var(--tone-canvas, #f1f1f4) 70%, transparent), transparent 52%)),
+    var(--glass-backdrop-base, linear-gradient(135deg,
+      color-mix(in srgb, var(--tone-canvas, #f1f1f4) 94%, #ffffff) 0%,
+      var(--tone-page, #f7f7f9) 55%,
+      color-mix(in srgb, var(--tone-canvas, #f1f1f4) 96%, #000000) 100%));
 }
 :root[data-surface-style="liquid-glass"] [data-app-shell] :is([data-sidebar-root], [data-sidebar-rail], [data-sidebar-sticky]) {
   background: transparent;
 }
 :root[data-surface-style="liquid-glass"] [data-sidebar-column] {
   text-shadow: var(--glass-sidebar-shadow);
+}
+/* Flat, pure alpha-modulated tonal washes for controls on the frosted sidebar & top-left macOS bay (no bevels or drop shadows). */
+@media (width >= 64rem) and (prefers-reduced-transparency: no-preference) {
+  :root[data-surface-style="liquid-glass"] :is([data-sidebar-column], [data-mac-bay-tools]) {
+    /* Pure black alpha inks adapt cleanly over frosted vibrancy instead of turning muddy like opaque mid-grays. */
+    --ink: rgba(0, 0, 0, 0.92);
+    --ink-2: rgba(0, 0, 0, 0.78);
+    --ink-3: rgba(0, 0, 0, 0.56);
+    --inset: rgba(0, 0, 0, 0.05);
+    --hover: rgba(0, 0, 0, 0.06);
+    --field: rgba(0, 0, 0, 0.075);
+    --hover-2: rgba(0, 0, 0, 0.095);
+    --accent-tint: rgba(0, 0, 0, 0.095);
+    --surface: rgba(255, 255, 255, 0.80);
+    --line: rgba(0, 0, 0, 0.08);
+    --line-strong: rgba(0, 0, 0, 0.14);
+    --shadow-hairline: 0 0 0 1px rgba(0, 0, 0, 0.065);
+    --shadow-btn: 0 0 0 1px rgba(0, 0, 0, 0.085);
+  }
+  :root.dark[data-surface-style="liquid-glass"] :is([data-sidebar-column], [data-mac-bay-tools]) {
+    /* Pure white alpha inks keep WCAG-grade contrast and zero chromatic muddiness over tinted macOS vibrancy. */
+    --ink: rgba(255, 255, 255, 0.98);
+    --ink-2: rgba(255, 255, 255, 0.86);
+    --ink-3: rgba(255, 255, 255, 0.64);
+    --inset: rgba(255, 255, 255, 0.06);
+    --hover: rgba(255, 255, 255, 0.075);
+    --field: rgba(255, 255, 255, 0.095);
+    --hover-2: rgba(255, 255, 255, 0.115);
+    --accent-tint: rgba(255, 255, 255, 0.115);
+    --surface: rgba(255, 255, 255, 0.145);
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.14);
+    --shadow-hairline: 0 0 0 1px rgba(255, 255, 255, 0.06);
+    --shadow-btn: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+  /* Keep monochrome navigation icons and top bay controls optically balanced beside L2 labels on translucent glass,
+     leaving Colored sidebar icons (inline style=--hue-*) and rail hover highlights untouched. */
+  :root[data-surface-style="liquid-glass"] [data-mac-bay-tools] {
+    --ink-3: rgba(0, 0, 0, 0.68);
+  }
+  :root.dark[data-surface-style="liquid-glass"] [data-mac-bay-tools] {
+    --ink-3: rgba(255, 255, 255, 0.78);
+  }
+  :root[data-surface-style="liquid-glass"] [data-sidebar-column] a[href]:not([aria-current="page"]) > .text-ink-3:first-child:not([style*="color"]),
+  :root[data-surface-style="liquid-glass"] [data-sidebar-rail] :is(a, button):not([aria-current="page"]):not(:hover):not(:focus-visible).text-ink-3:not([style*="color"]) {
+    color: rgba(0, 0, 0, 0.66);
+  }
+  :root.dark[data-surface-style="liquid-glass"] [data-sidebar-column] a[href]:not([aria-current="page"]) > .text-ink-3:first-child:not([style*="color"]),
+  :root.dark[data-surface-style="liquid-glass"] [data-sidebar-rail] :is(a, button):not([aria-current="page"]):not(:hover):not(:focus-visible).text-ink-3:not([style*="color"]) {
+    color: rgba(255, 255, 255, 0.74);
+  }
+  :root[data-surface-style="liquid-glass"] [data-sidebar-column] kbd {
+    color: rgba(0, 0, 0, 0.68);
+  }
+  :root.dark[data-surface-style="liquid-glass"] [data-sidebar-column] kbd {
+    color: rgba(255, 255, 255, 0.76);
+  }
 }
 @media (width < 64rem) {
   :root[data-surface-style="liquid-glass"] [data-sidebar-column] {
@@ -864,68 +1680,60 @@ select:not([multiple], [size], .appearance-none) {
 :root[data-surface-style="liquid-glass"] .sidebar-group-heading[data-edge]::after {
   display: none;
 }
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] {
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-}
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > main,
-:root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] > aside {
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+@media (prefers-reduced-transparency: no-preference) {
+  /* Keep the shell and pane stacking order for drawers and portals. The fixed image composer must escape it. */
+  :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"], [data-composer-stage="1"]) :is([data-app-shell], [data-app-shell] > :is(main, aside)) {
+    isolation: isolate;
+  }
+  @media (width < 64rem) {
+    /* Show the tint on the single-column chat. The drawer still has the denser page backing. */
+    :root[data-surface-style="liquid-glass"]:not([data-desktop-glass="1"]) [data-app-shell] {
+      background: color-mix(in srgb, var(--page) 65%, var(--canvas));
+    }
+  }
 }
 :root[data-surface-style="liquid-glass"] [data-app-shell] > main,
 :root[data-surface-style="liquid-glass"] [data-app-shell] > aside {
-  background-image: var(--glass-main-sheen);
+  border-color: var(--glass-main-border);
   box-shadow: var(--glass-main-shadow);
 }
-:root[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"]) > main {
+:root[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main {
   box-shadow: none;
   filter: drop-shadow(0 2px 10px rgba(17, 17, 19, 0.055));
 }
-:root.dark[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"]) > main {
+:root.dark[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main {
   filter: drop-shadow(0 6px 18px rgba(0, 0, 0, 0.34));
 }
+/* While ComposerImageStage elevates the live composer, clear shell filters/clip-path so position:fixed anchors to the viewport cleanly. */
+:root[data-composer-stage="1"] [data-app-shell],
+:root[data-composer-stage="1"] [data-app-shell] > :is(main, aside) {
+  filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  clip-path: none !important;
+  -webkit-clip-path: none !important;
+}
 @media (prefers-reduced-transparency: reduce) {
-  :root[data-surface-style="liquid-glass"] {
-    background: #f1f1f4;
-    --canvas: #f1f1f4;
-    --page: #f7f7f9;
-    --surface: #ffffff;
-    --inset: #f5f5f7;
-    --field: #efeff3;
-    --accent-tint: #e2e2e7;
-    --line: #e4e4e9;
-    --mac-rim-top: transparent;
-    --shadow-card: 0 0 0 1px #0000000a;
-    --shadow-btn: 0 0 0 1px #00000017;
-    --glass-main-sheen: none;
+  :root[data-surface-style="liquid-glass"] { --glass-backdrop: var(--page); }
+  :root[data-surface-style="liquid-glass"]:not(.dark) {
+    background: var(--tone-canvas, #f1f1f4);
+    --canvas: var(--tone-canvas, #f1f1f4);
+    --page: var(--tone-page, #f7f7f9);
+    --glass-main-border: var(--line);
     --glass-main-shadow: none;
     --glass-sidebar-shadow: none;
   }
   :root.dark[data-surface-style="liquid-glass"] {
-    background: #0b0b0c;
-    --canvas: #0b0b0c;
-    --page: #111113;
-    --surface: #161618;
-    --inset: #101012;
-    --field: #1b1b1e;
-    --accent-tint: #252529;
-    --line: #202024;
-    --mac-rim-top: transparent;
-    --shadow-card: 0 0 0 1px rgba(255,255,255,.04);
-    --shadow-btn: 0 0 0 1px rgba(255,255,255,.09);
-    --glass-main-sheen: none;
+    background: var(--tone-canvas, #0b0b0c);
+    --canvas: var(--tone-canvas, #0b0b0c);
+    --page: var(--tone-page, #111113);
+    --glass-main-border: var(--line);
     --glass-main-shadow: none;
     --glass-sidebar-shadow: none;
   }
-  :root[data-surface-style="liquid-glass"] body {
-    background: var(--page);
-  }
-  :root[data-surface-style="liquid-glass"] [data-app-shell],
-  :root[data-surface-style="liquid-glass"] [data-app-shell] > main,
-  :root[data-surface-style="liquid-glass"] [data-app-shell] > aside {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+  :root[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main,
+  :root.dark[data-surface-style="liquid-glass"] [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"][data-mac-chrome="windowed"]) > main {
+    filter: none;
   }
 }
 .range::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px; border-radius: 50%; background: #fff; box-shadow: var(--shadow-btn); transition: transform 150ms var(--ease-out-strong); }
@@ -938,3 +1746,36 @@ select:not([multiple], [size], .appearance-none) {
 
 /* The phone's tab bar (views/PhoneTabBar.tsx) gives its room to the composer while the keyboard is up (lib/viewport.ts). */
 :root[data-kb] [data-phone-tabs] { display: none; }
+/* The Terminal page's bar on a touch screen (views/terminal/ShellPage.tsx: computer, tabs, "+") does the same. On a
+   phone on its side (lib/viewport.ts SHORT) the page draws no bar: the three are in its header. */
+:root[data-kb] [data-shell-bar] { display: none; }
+
+/* The recording indicator respects the system motion preference. */
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-recording-dot { animation: dictation-dot 1.8s ease-in-out infinite; }
+}
+@keyframes dictation-dot { 50% { opacity: .5; } }
+
+/* ── PICO OS 6 WebSpatial Cloud Crystal materials & Z-depth (progressive; inactive in 2D browsers) ───────── */
+:is(html.is-spatial, html[data-spatial="true"]),
+:is(html.is-spatial, html[data-spatial="true"]) body {
+  background: transparent;
+}
+:is(html.is-spatial, html[data-spatial="true"]) [data-app-shell] {
+  --xr-background-material: translucent;
+  background: transparent;
+}
+:is(html.is-spatial, html[data-spatial="true"]) :is([data-sidebar-root], [data-sidebar-rail]) {
+  --xr-background-material: thin;
+  --xr-back: 12;
+  background: transparent;
+}
+:is(html.is-spatial, html[data-spatial="true"]) [data-assistant-actionbar] {
+  --xr-background-material: thin;
+  --xr-back: 36;
+}
+:is(html.is-spatial, html[data-spatial="true"]) [data-side-panel] {
+  --xr-background-material: thin;
+  --xr-back: 18;
+}

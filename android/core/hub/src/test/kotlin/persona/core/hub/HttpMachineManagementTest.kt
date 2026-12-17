@@ -38,6 +38,18 @@ class HttpMachineManagementTest {
         assertEquals("not_movable", refused.code)
     }
 
+    @Test fun gatewayQuotasKeepPartialFailuresAndIgnoreLauncherMetadata() = withHub { server, machines ->
+        server.enqueue(MockResponse().setBody("""{"gateways":[
+            {"launchers":[{"name":"one"},{"name":"two"}],"quota":{"gateway":"example","budget":[{"used_ratio":0.8}]}},
+            {"error":"offline"}]}"""))
+        val answers = machines.gatewayQuotas()
+        assertEquals("/api/v1/launchers/quotas", server.takeRequest().path)
+        assertEquals(0.8, answers.first().quota?.budget?.single()?.usedRatio)
+        assertEquals("offline", answers.last().error)
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertEquals(404, (runCatching { machines.gatewayQuotas() }.exceptionOrNull() as HubFailure).status)
+    }
+
     @Test fun herdrStatusUsesTheDedicatedGet() = withHub { server, machines ->
         server.enqueue(MockResponse().setBody("""{"autostart":true,"running":false,"known":true}"""))
         assertEquals(HerdrState(true, false, true), machines.herdr("desk"))
@@ -103,6 +115,33 @@ class HttpMachineManagementTest {
         // An answer without the name is not one.
         server.enqueue(MockResponse().setBody("""{"ok":true}"""))
         assertEquals(HubError.Protocol, (runCatching { machines.rename("desk", "x") }.exceptionOrNull() as HubFailure).kind)
+    }
+
+    @Test fun removeDeletesTheComputerAndDecodesRestartRequirement() = withHub { server, machines ->
+        server.enqueue(MockResponse().setBody("""{"ok":true,"restart":{"required":false}}"""))
+        assertEquals(MachineRemoveResult(restartRequired = false), machines.remove("desk/name"))
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            assertEquals("/api/v1/machines/desk%2Fname", it.path)
+        }
+        server.enqueue(MockResponse().setBody("""{"ok":true,"restart":{"required":true}}"""))
+        assertEquals(MachineRemoveResult(restartRequired = true), machines.remove("desk"))
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            assertEquals("/api/v1/machines/desk", it.path)
+        }
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"code":"forbidden","error":"Full device access required"}"""))
+        val forbidden = runCatching { machines.remove("desk") }.exceptionOrNull() as HubFailure
+        assertEquals(403 to "forbidden", forbidden.status to forbidden.code)
+        server.takeRequest()
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"code":"link_switch_in_progress","error":"Link switch running"}"""))
+        val busy = runCatching { machines.remove("desk") }.exceptionOrNull() as HubFailure
+        assertEquals(409 to "link_switch_in_progress", busy.status to busy.code)
+        server.takeRequest()
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"code":"not_found","error":"no such machine"}"""))
+        assertEquals(404, (runCatching { machines.remove("gone") }.exceptionOrNull() as HubFailure).status)
+        server.takeRequest()
+        assertEquals(5, server.requestCount)
     }
 
     @Test fun anOlderHubWithoutTheBotmuxRouteHasNoSwitch() = withHub { server, machines ->
@@ -244,6 +283,25 @@ class HttpMachineManagementTest {
         assertEquals("""{"engine":"herdr"}""", server.takeRequest().body.readUtf8())
     }
 
+    // #17052: a new default inside a set of several engines goes as the set itself, never as one engine that would replace it.
+    @Test fun aNewDefaultKeepsTheSet() = withHub { server, machines ->
+        server.enqueue(MockResponse().setBody("""{"id":"m1","engine":"herdr","engine_hosts":["herdr","orca","paseo"],"engine_default":"herdr"}"""))
+        val saved = machines.setEngineHosts("m1", listOf("herdr", "orca", "paseo"), "herdr")
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals("/api/v1/machines/m1/engine", put.path)
+        assertEquals("""{"hosts":["herdr","orca","paseo"],"default":"herdr"}""", put.body.readUtf8())
+        assertEquals(listOf("herdr", "orca", "paseo"), saved.engineHosts)
+        assertEquals("herdr", saved.engineDefault)
+        // Another machine's state is never taken for this one's.
+        server.enqueue(MockResponse().setBody("""{"id":"other","engine":"orca"}"""))
+        assertTrue(runCatching { machines.setEngineHosts("m1", listOf("herdr", "orca"), "orca") }.exceptionOrNull() is HubFailure)
+        server.takeRequest()
+        // A default outside the set is never sent.
+        assertTrue(runCatching { machines.setEngineHosts("m1", listOf("herdr", "orca"), "paseo") }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(2, server.requestCount)
+    }
+
     @Test fun putsTheEngineAndDecodesTheMachine() = withHub { server, machines ->
         server.enqueue(MockResponse().setBody("""{"id":"m1","engine":"orca","engines":[{"id":"orca","name":"Orca","available":true}]}"""))
         val saved = machines.setEngine("m1", "orca")
@@ -366,6 +424,33 @@ class HttpMachineManagementTest {
         assertEquals(emptyList<UsageAccount>(), machines.usageWindows())
     }
 
+    @Test fun usageWindowsDecodesOptionalAccountLabelsAndNormalizesBlanks() = withHub { server, machines ->
+        server.enqueue(MockResponse().setBody("""{"accounts":[
+            {"id":"agy-1","provider":"agy","name":"Google AI Ultra","plan":"Google AI Ultra",
+              "account_label":"  alex@example.com  ","reading_source":"rollout","future_opt":true,
+              "windows":[{"label":"5h","window_minutes":300,"used_percent":20.0,"resets_at":"2026-11-05T12:00:00Z"}],
+              "sampled_at":"2026-11-05T09:00:00Z"},
+            {"id":"codex-1","provider":"codex","name":"Codex Pro","plan":"pro",
+              "account_label":"Work\n Codex",
+              "windows":[{"label":"7d","window_minutes":10080,"used_percent":55.0,"resets_at":"2026-11-10T12:00:00Z"}],
+              "sampled_at":"2026-11-05T09:00:00Z"},
+            {"id":"codex-blank","provider":"codex","name":"Codex Pro","plan":"pro",
+              "account_label":"   \t  ",
+              "windows":[{"label":"5h","window_minutes":300,"used_percent":10.0}],
+              "sampled_at":"2026-11-05T09:00:00Z"},
+            {"id":"claude-legacy","provider":"claude","name":"Claude Max","plan":"max",
+              "windows":[{"label":"5h","window_minutes":300,"used_percent":35.0}],
+              "sampled_at":"2026-11-05T09:00:00Z"}
+        ]}"""))
+        val accounts = machines.usageWindows()
+        server.takeRequest().let { assertEquals("GET", it.method); assertEquals("/api/v1/usage/windows", it.path) }
+        assertEquals(listOf("agy-1", "codex-1", "codex-blank", "claude-legacy"), accounts.map { it.id })
+        assertEquals("alex@example.com", accounts[0].accountLabel)
+        assertEquals("Work Codex", accounts[1].accountLabel)
+        assertNull(accounts[2].accountLabel)
+        assertNull(accounts[3].accountLabel)
+    }
+
     @Test fun codexSettingsUseTheirOwnPathAndTheSameBody() = withHub { server, machines ->
         // The shape scripts/mock/mock_hub.py and server/internal/node/codexconfig.go answer with.
         val table = """{"settings":[{"key":"model_reasoning_effort","title":"思考强度","detail":"越高越慢、越仔细","type":"enum",
@@ -429,8 +514,10 @@ class HttpModelConfigurationTest {
 
     @Test fun loadsAndPatchesOnePurposeWithNullAndRevision() = withHub { server, models ->
         server.enqueue(MockResponse().setBody("""{"purposes":[],"providers":[]}"""))
+        server.enqueue(MockResponse().setBody("""{"purposes":[]}"""))
         assertTrue(models.catalog().purposes.isEmpty())
         assertEquals("/api/v1/model-config", (server.takeRequest().path).zhAny())
+        assertEquals("/api/v1/model-config?view=inheritance", (server.takeRequest().path).zhAny())
         server.enqueue(MockResponse().setBody(detail))
         val purpose = models.purpose("lark.agent").purpose
         assertEquals("/api/v1/model-config/purposes/lark.agent", (server.takeRequest().path).zhAny())
@@ -484,10 +571,12 @@ class HttpModelConfigurationTest {
     }
 
     @Test fun providerModelsAskTheHubAndOlderHubsHaveNone() = withHub { server, models ->
-        server.enqueue(MockResponse().setBody("""{"agent":"claude","machine":"desk","models":[{"id":"opus","name":"Opus","default":true}]}"""))
+        server.enqueue(MockResponse().setBody("""{"agent":"claude","machine":"desk","model_policy":"passthrough","models":[{"id":"opus","name":"Opus","default":true}]}"""))
         val list = models.providerModels("launcher.work", refresh = true)
         assertEquals("/api/v1/model-config/providers/launcher.work/models?refresh=1", (server.takeRequest().path).zhAny())
         assertEquals("desk", (list?.machine).zhAny())
+        assertEquals("passthrough", list?.modelPolicy)
+        assertEquals("passthrough", list?.toLauncherModels()?.modelPolicy)
         assertEquals(listOf("opus"), (list?.models?.map { it.id }).zhAny())
         assertTrue(list?.models?.single()?.isDefault == true)
         server.enqueue(MockResponse().setResponseCode(404).setBody("404 page not found"))
@@ -601,7 +690,7 @@ class HttpModelConfigurationTest {
         assertEquals(400, (runCatching { models.saveProfile("performance", input) }.exceptionOrNull() as HubFailure).status)
         server.takeRequest()
 
-        // Capture live configuration sends minimal { revision, name, description?, capture: true }.
+        // Capture live configuration sends minimal { revision, name, description?, capture: true, pin_resolved: true }.
         server.enqueue(MockResponse().setBody(profilesJson.replace("\"revision\": 4", "\"revision\": 6")))
         val captureInput = ModelProfileSaveInput.capture(revision = 5, name = "Performance", description = "Strong models")
         val captured = models.saveProfile("performance", captureInput)
@@ -611,11 +700,12 @@ class HttpModelConfigurationTest {
         assertEquals("PUT", captureReq.method)
         assertEquals("/api/v1/model-profiles/performance", captureReq.path)
         val captureBody = JsonCodec.parseToJsonElement(captureReq.body.readUtf8()).jsonObject
-        assertEquals(setOf("revision", "name", "description", "capture"), captureBody.keys)
+        assertEquals(setOf("revision", "name", "description", "capture", "pin_resolved"), captureBody.keys)
         assertEquals(5L, captureBody["revision"]?.jsonPrimitive?.long)
         assertEquals("Performance", captureBody["name"]?.jsonPrimitive?.content)
         assertEquals("Strong models", captureBody["description"]?.jsonPrimitive?.content)
         assertEquals(true, captureBody["capture"]?.jsonPrimitive?.boolean)
+        assertEquals(true, captureBody["pin_resolved"]?.jsonPrimitive?.boolean)
         Unit
     }
 }

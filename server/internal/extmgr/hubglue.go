@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -21,11 +22,11 @@ func (h *Manager) adminNow() time.Time {
 	return time.Now()
 }
 
-// The send_messages states (the hub's send.go): a send claimed, done, or cut off without knowing.
+// The sent_messages states used by inbox replies.
 const (
-	sendDelivered = "delivered"
-	sendUnknown   = "unknown"
-	sendSending   = "sending"
+	sendDelivered = db.SendStateDelivered
+	sendUnknown   = db.SendStateUnknown
+	sendSending   = db.SendStateSending
 )
 
 // screenPort is macOS's Screen Sharing (VNC).
@@ -55,15 +56,24 @@ func (h *Manager) mailTargets(ctx context.Context) []string {
 	return res.Targets
 }
 
-// pushLocalized sends every device a push in its language (build is called once per language).
+// pushLocalized sends every device a push in its language (build is called once per language), graded P1.
 func (h *Manager) pushLocalized(build func(i18n.Lang) map[string]any, collapseID string) {
+	h.pushLocalizedAt("", build, collapseID)
+}
+
+// pushLocalizedAt is pushLocalized graded level (assistantwire.LevelP0 / LevelP2; "" is P1). An older hub grades it P1.
+func (h *Manager) pushLocalizedAt(level string, build func(i18n.Lang) map[string]any, collapseID string) {
 	payloads := map[string]map[string]any{}
 	for _, l := range i18n.Langs {
 		payloads[string(l)] = build(l)
 	}
+	params := map[string]any{"payloads": payloads, "collapse_id": collapseID}
+	if level != "" {
+		params["level"] = level
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := h.callHub(ctx, extwire.HubPushLocalized, map[string]any{"payloads": payloads, "collapse_id": collapseID}, nil); err != nil {
+	if err := h.callHub(ctx, extwire.HubPushLocalized, params, nil); err != nil {
 		h.logf("push: %v", err)
 	}
 }
@@ -89,6 +99,14 @@ func (h *Manager) assistantAsker(sessionID, machine string) asker {
 		}
 	}
 	return asker{machine, ""}
+}
+
+// callerAsker preserves the calling conversation's actual machine when known, falling back to assistantAsker.
+func (h *Manager) callerAsker(callerMachine, sessionID, targetMachine string) asker {
+	if sessionID != "" && callerMachine != "" {
+		return asker{callerMachine, sessionID}
+	}
+	return h.assistantAsker(sessionID, targetMachine)
 }
 
 // assistantToolsNow are the assistant's tools as it last listed them (none before it connects): a connector's tool

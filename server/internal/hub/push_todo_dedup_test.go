@@ -8,8 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A to-do's pushes to the owner are keyed by the to-do and their reason (push_todo_dedup.go): one to-do rang four
-// times in an hour while its key carried the round.
+// A to-do's pushes to the owner are keyed by the to-do and their reason (push_todo_dedup.go): repeated rounds of
+// the same decision keep the same key.
 
 // todoDecision is the assistant's decision push of to-do id, round asked, keyed by the to-do and reason.
 func todoDecision(id string, asked time.Time, reason string) assistantwire.Notification {
@@ -179,8 +179,8 @@ func TestTodoNeedsUserPushCarriesTodoIDAndWithdraws(t *testing.T) {
 		h.push.withdrawals.mu.Lock()
 		q := h.push.withdrawals.queue["phone"]
 		h.push.withdrawals.mu.Unlock()
-		if q != nil && len(q.ids) > 0 {
-			t.Fatalf("older app queued withdrawal ids: %v", q.ids)
+		if q != nil && len(q.cards) > 0 {
+			t.Fatalf("older app queued withdrawal ids: %v", q.cards)
 		}
 		h.push.flushWithdraw("phone")
 		h.push.sends.Wait()
@@ -207,7 +207,7 @@ func TestTodoPushWithdrawTTLAndNewRoundCancelsQueued(t *testing.T) {
 		p.withdraw(todoCard)
 		p.withdrawals.mu.Lock()
 		defer p.withdrawals.mu.Unlock()
-		if q := p.withdrawals.queue["phone"]; q == nil || len(q.ids) != 1 || q.ids[0] != todoCard {
+		if q := p.withdrawals.queue["phone"]; q == nil || len(q.cards) != 1 || q.cards[0].ID != todoCard {
 			t.Fatalf("phone queue after 2h = %+v, want [%s]", q, todoCard)
 		}
 		for _, q := range p.withdrawals.queue {
@@ -237,7 +237,7 @@ func TestTodoPushWithdrawTTLAndNewRoundCancelsQueued(t *testing.T) {
 		// Supersede round 1: withdrawal is queued for phone.
 		reportResolved(t, h, todoCard, "")
 		h.push.withdrawals.mu.Lock()
-		queuedBefore := len(h.push.withdrawals.queue["phone"].ids)
+		queuedBefore := len(h.push.withdrawals.queue["phone"].cards)
 		h.push.withdrawals.mu.Unlock()
 		if queuedBefore != 1 {
 			t.Fatalf("expected 1 queued withdrawal before round 2, got %d", queuedBefore)
@@ -248,7 +248,7 @@ func TestTodoPushWithdrawTTLAndNewRoundCancelsQueued(t *testing.T) {
 		}
 		f.wait(t, 2)
 		h.push.withdrawals.mu.Lock()
-		queuedAfter := len(h.push.withdrawals.queue["phone"].ids)
+		queuedAfter := len(h.push.withdrawals.queue["phone"].cards)
 		if q := h.push.withdrawals.queue["phone"]; q != nil && q.timer != nil {
 			q.timer.Stop()
 		}
@@ -349,7 +349,7 @@ func TestConcernStateDedupAcrossP0(t *testing.T) {
 	outIx1, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
 		ID: "ntf_ix_c1", Kind: assistantwire.NotifyInput, Interaction: &ix1, Level: assistantwire.LevelP0, RelatedKey: "concern:c3:waiting",
 	})
-	if err != nil || outIx1 != nil || *attempts != 7 {
+	if err != nil || heldOf(outIx1) != "" || *attempts != 7 {
 		t.Fatalf("first concern NotifyInput: out=%+v err=%v attempts=%d", outIx1, err, *attempts)
 	}
 	outIx2, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
@@ -362,7 +362,7 @@ func TestConcernStateDedupAcrossP0(t *testing.T) {
 	outIx2After, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
 		ID: "ntf_ix_c2_after", Kind: assistantwire.NotifyInput, Interaction: &ix2, Level: assistantwire.LevelP0, RelatedKey: "concern:c3:waiting",
 	})
-	if err != nil || outIx2After != nil || *attempts != 8 {
+	if err != nil || heldOf(outIx2After) != "" || *attempts != 8 {
 		t.Fatalf("concern NotifyInput after card resolve: out=%+v err=%v attempts=%d", outIx2After, err, *attempts)
 	}
 
@@ -371,7 +371,7 @@ func TestConcernStateDedupAcrossP0(t *testing.T) {
 	todoKey := assistantwire.TodoPushKey("t9", assistantwire.TodoPushNeedsUser)
 	if out, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
 		ID: "ntf_ix_t1", Kind: assistantwire.NotifyInput, Interaction: &ixT1, Level: assistantwire.LevelP0, RelatedKey: todoKey,
-	}); err != nil || out != nil || *attempts != 9 {
+	}); err != nil || heldOf(out) != "" || *attempts != 9 {
 		t.Fatalf("first todo NotifyInput: out=%+v err=%v attempts=%d", out, err, *attempts)
 	}
 	if out, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
@@ -393,4 +393,105 @@ func TestConcernStateDedupAcrossP0(t *testing.T) {
 		}
 	}
 	f.calls(t, 10)
+}
+
+func TestHeldStructuredTodoAndConcernPushesReleaseDedupReservation(t *testing.T) {
+	t.Run("held P1 NotifyPush does not suppress later P0 escalation", func(t *testing.T) {
+		h, _ := gradingHub(t)
+		attempts := gradingAttempts(h)
+		key := assistantwire.TodoPushKey("todo_held", assistantwire.TodoPushNeedsUser)
+
+		heldOut, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP1, key, "held p1"))
+		if err != nil || heldOut == nil || heldOut.held != interceptReasonP1 || *attempts != 0 {
+			t.Fatalf("P1 NotifyPush: out=%+v err=%v attempts=%d, want held %s", heldOut, err, *attempts, interceptReasonP1)
+		}
+
+		p0Out, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, key, "escalated p0"))
+		if err != nil || p0Out == nil || p0Out.held != "" || *attempts != 1 {
+			t.Fatalf("P0 escalation after held P1: out=%+v err=%v attempts=%d, want delivered", p0Out, err, *attempts)
+		}
+
+		dupOut, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, key, "duplicate p0"))
+		if err != nil || dupOut == nil || dupOut.held != interceptReasonDedup || *attempts != 1 {
+			t.Fatalf("duplicate P0 after delivery: out=%+v err=%v attempts=%d, want held %s", dupOut, err, *attempts, interceptReasonDedup)
+		}
+	})
+
+	t.Run("held concern state transition neither locks new state nor evicts prior rung state", func(t *testing.T) {
+		h, _ := gradingHub(t)
+		attempts := gradingAttempts(h)
+
+		// First state rings normally.
+		out1, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, "concern:c10:blocked", "blocked"))
+		if err != nil || out1 == nil || out1.held != "" || *attempts != 1 {
+			t.Fatalf("initial concern blocked P0: out=%+v err=%v attempts=%d", out1, err, *attempts)
+		}
+
+		// New state is held as P1 by grading; it must neither lock concern:c10:ready nor evict concern:c10:blocked.
+		outHeld, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP1, "concern:c10:ready", "ready p1"))
+		if err != nil || outHeld == nil || outHeld.held != interceptReasonP1 || *attempts != 1 {
+			t.Fatalf("held concern ready P1: out=%+v err=%v attempts=%d", outHeld, err, *attempts)
+		}
+
+		// Duplicate of the previously rung state must STILL be deduplicated because ready never rang.
+		outDupBlocked, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, "concern:c10:blocked", "blocked dup"))
+		if err != nil || outDupBlocked == nil || outDupBlocked.held != interceptReasonDedup || *attempts != 1 {
+			t.Fatalf("duplicate blocked after held ready: out=%+v err=%v attempts=%d, want held %s", outDupBlocked, err, *attempts, interceptReasonDedup)
+		}
+
+		// Escalating ready to P0 must now ring (not falsely rejected as ln_dedup_12h) and evict blocked.
+		outReadyP0, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, "concern:c10:ready", "ready p0"))
+		if err != nil || outReadyP0 == nil || outReadyP0.held != "" || *attempts != 2 {
+			t.Fatalf("escalated concern ready P0: out=%+v err=%v attempts=%d, want delivered", outReadyP0, err, *attempts)
+		}
+
+		// Now that ready actually rang, transitioning back to blocked rings again.
+		outBackBlocked, err := h.deliverPushFrom(assistantwire.AssistantID, gradingNotification(assistantwire.LevelP0, "concern:c10:blocked", "blocked again"))
+		if err != nil || outBackBlocked == nil || outBackBlocked.held != "" || *attempts != 3 {
+			t.Fatalf("return to blocked after ready rang: out=%+v err=%v attempts=%d, want delivered", outBackBlocked, err, *attempts)
+		}
+	})
+
+	t.Run("held NotifyDecide and NotifyInput during immersive attention mode ring once attention clears", func(t *testing.T) {
+		h, _ := gradingHub(t)
+		attempts := gradingAttempts(h)
+		asked := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)
+
+		setAttention(h, assistantwire.AttentionImmersive, time.Hour, &assistantwire.AttentionFocus{Track: "other-track"})
+
+		// NotifyDecide held by immersive attention mode.
+		decHeld, err := h.deliverPushFrom(assistantwire.AssistantID, todoDecision("todo_imm", asked, assistantwire.TodoPushDecide))
+		if err != nil || decHeld == nil || decHeld.held == "" || decHeld.held == interceptReasonDedup || *attempts != 0 {
+			t.Fatalf("immersive NotifyDecide: out=%+v err=%v attempts=%d, want attention hold", decHeld, err, *attempts)
+		}
+
+		// NotifyInput with structured concern key held by immersive attention mode.
+		ix := proto.Interaction{ID: "ix_imm_1", MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, Summary: "approve", Manager: assistantwire.AssistantID}
+		h.reported.mu.Lock()
+		if h.reported.interactions == nil {
+			h.reported.interactions = map[string]proto.Interaction{}
+		}
+		h.reported.interactions[ix.ID] = ix
+		h.reported.mu.Unlock()
+		ixHeld, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
+			ID: "ntf_ix_imm_1", Kind: assistantwire.NotifyInput, Interaction: &ix, Level: assistantwire.LevelP0, RelatedKey: "concern:c_imm:waiting",
+		})
+		if err != nil || ixHeld == nil || ixHeld.held == "" || ixHeld.held == interceptReasonDedup || *attempts != 0 {
+			t.Fatalf("immersive NotifyInput: out=%+v err=%v attempts=%d, want attention hold", ixHeld, err, *attempts)
+		}
+
+		// Clear attention mode: both pushes must now ring rather than hitting ln_dedup_12h.
+		setAttention(h, assistantwire.AttentionNormal, 0, nil)
+
+		decOK, err := h.deliverPushFrom(assistantwire.AssistantID, todoDecision("todo_imm", asked.Add(time.Minute), assistantwire.TodoPushDecide))
+		if err != nil || (decOK != nil && decOK.held != "") || *attempts != 1 {
+			t.Fatalf("NotifyDecide after immersive cleared: out=%+v err=%v attempts=%d, want delivered", decOK, err, *attempts)
+		}
+		ixOK, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{
+			ID: "ntf_ix_imm_2", Kind: assistantwire.NotifyInput, Interaction: &ix, Level: assistantwire.LevelP0, RelatedKey: "concern:c_imm:waiting",
+		})
+		if err != nil || (ixOK != nil && ixOK.held != "") || *attempts != 2 {
+			t.Fatalf("NotifyInput after immersive cleared: out=%+v err=%v attempts=%d, want delivered", ixOK, err, *attempts)
+		}
+	})
 }

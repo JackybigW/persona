@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -13,42 +15,6 @@ import (
 )
 
 // The owner's "close an Agent's terminal when its session ends" (#10355, agent_terminal_close.go).
-
-func closeOnEnd(t *testing.T, s *Service, on bool) {
-	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.CloseEndedTerminals = &on })
-}
-
-// retireCalls are the node calls that stop or close an agent, each with what it asked.
-func retireCalls(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, c := range f.calls {
-		if c.Method != deviceSessionStop && c.Method != nodeproto.StopIfIdle && c.Method != deviceSessionRetire && c.Method != "session.close" {
-			continue
-		}
-		var a map[string]any
-		_ = json.Unmarshal(c.Params, &a)
-		out = append(out, c.Method+" "+closeArgs(a))
-	}
-	return out
-}
-
-func closeArgs(a map[string]any) string {
-	var parts []string
-	for _, k := range []string{"retire", "close_terminal", "after_exit", "stop_cause"} {
-		if v, ok := a[k]; ok {
-			parts = append(parts, k+"="+strings.Trim(strings.ReplaceAll(closeArgString(v), `"`, ""), " "))
-		}
-	}
-	return strings.Join(parts, ",")
-}
-
-func closeArgString(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
 
 func TestCloseEndedTerminalsIsOffByDefault(t *testing.T) {
 	s, _ := newTaskService(t)
@@ -321,20 +287,25 @@ func TestOpenTaskKeepsTerminalAfterUnexplainedStop(t *testing.T) {
 
 func TestTerminalResumeOptionTargetsOnlyItsBoundAgent(t *testing.T) {
 	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "00000001-example"}}}
+	asked := time.Now()
 	label := "Resume 00000001 on its terminal page"
-	if target := decisionTerminal(task, label); target == nil || target.MachineID != "box" {
+	if target := decisionTerminal(task, label, asked); target == nil || target.MachineID != "box" {
 		t.Fatal(target)
 	}
-	if decisionTerminal(task, "Resume 00000002 on its terminal page") != nil {
+	if decisionTerminal(task, "Resume 00000002 on its terminal page", asked) != nil {
 		t.Fatal("unrelated terminal")
 	}
-	if terminalResumeLabel("Start a replacement") {
+	if terminalResumeLabel("Start a replacement", nil) {
 		t.Fatal("ordinary decision classified as a terminal action")
 	}
 	now := time.Now()
 	task.Agents[0].ReleasedAt = &now
-	if decisionTerminal(task, label) != nil || soleDecisionAgent(task, now) != nil {
+	if decisionTerminal(task, label, asked) != nil {
 		t.Fatal("released Agent")
+	}
+	task.Agents = append(task.Agents, TodoAgent{MachineID: "box", SessionID: "00000001-other", LinkedAt: asked.Add(time.Minute)})
+	if decisionTerminal(task, label, asked) != nil {
+		t.Fatal("matching prefix from a later Agent binding")
 	}
 }
 

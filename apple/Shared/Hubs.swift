@@ -59,6 +59,7 @@ nonisolated struct HubHello: Hashable, Sendable {
     var build: Int64?
     var protocolVersion: Int?
     var minAppBuild: Int?
+    var minClientProtocol: Int? = nil
     /// The address the hub's own links use (hub.json `public_url`, #2696); nil when not set or from an older hub.
     var publicURL: URL?
     /// The send receipts this hello vouches for (`SendReceiptTrust`): none from hubs before them. Only how the hello
@@ -67,6 +68,9 @@ nonisolated struct HubHello: Hashable, Sendable {
     var sendReceipts = SendReceiptTrust.untrusted
     /// The pictures a message may carry (`image_limits`, #12973); nil from hubs before them, which take the standard ones.
     var imageLimits: ImageLimitsTable?
+    /// True when the authenticated socket credential is read-only (`wsHello.read_only`); defaults false on older hubs.
+    var readOnly: Bool = false
+    var uiPlacementsOwner: UIPlacementOwnerRef?
 }
 
 /// One hub this device paired with: its address, this device's credential there, and what the app learned about it.
@@ -98,9 +102,11 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// SHA-256 (hex) of the pairing token `deviceID`'s token was traded for: the same pairing link handled again (scanned
     /// twice, opened from the camera too) keeps the device's token instead of going back to one the hub drops (#2766).
     var tradedPairing: String?
-    /// Other addresses of the same hub the user added (Settings › hub › Addresses, docs/operations/network.md
+    /// Other addresses of the same hub from pairing or Settings › hub › Addresses (docs/operations/network.md
     /// "Client-added candidates"), in the order to try after the paired one. nil in pairings saved before them.
     var addresses: [HubAddress]?
+    /// Only pairing supplied the address order. Older records did not distinguish discovery from a user edit.
+    var automaticAddresses: Bool?
 
     init(id: String = PairedHub.newID(), config: ServerConfig, group: String = "", hubID: String? = nil, hubName: String? = nil,
          deviceID: String? = nil, watch: ServerConfig? = nil, mesh: [MeshHub]? = nil, addedAt: Date = .now) {
@@ -132,14 +138,36 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// Every address of the hub in the order to try: the paired one, then the added ones, each with this device's
     /// credential and only its own Cloudflare Access token.
     var configs: [ServerConfig] {
-        [config] + (addresses ?? []).map { ServerConfig(url: $0.url, token: config.token, access: $0.access) }
+        [config] + (addresses ?? []).map {
+            ServerConfig(url: $0.url, token: config.token, access: $0.access, spkiPin: $0.spkiPin)
+        }
+    }
+
+    /// Keep the saved order and access settings when a pairing link advertises an address already on the device.
+    mutating func mergePairingAddresses(_ direct: [ServerConfig]) {
+        let mayUseAutomaticOrder = addresses?.isEmpty != false || automaticAddresses == true
+        var seen = Set([HubAddressInput.key(config.url)])
+        var merged: [HubAddress] = []
+        for var address in addresses ?? [] where seen.insert(HubAddressInput.key(address.url)).inserted {
+            if let candidate = direct.first(where: { HubAddressInput.key($0.url) == HubAddressInput.key(address.url) }) {
+                address.access = address.access ?? candidate.access
+                address.spkiPin = candidate.spkiPin ?? address.spkiPin
+            }
+            merged.append(address)
+        }
+        for candidate in direct where seen.insert(HubAddressInput.key(candidate.url)).inserted {
+            merged.append(HubAddress(url: HubAddressInput.normalized(candidate.url), access: candidate.access, spkiPin: candidate.spkiPin))
+        }
+        addresses = merged.isEmpty ? nil : merged
+        automaticAddresses = !merged.isEmpty && mayUseAutomaticOrder ? true : nil
     }
 }
 
-/// An address the user added for a paired hub, with the Cloudflare Access service token for that address, if any.
+/// An additional address, with credentials or a TLS pin scoped to that address.
 nonisolated struct HubAddress: Codable, Hashable, Sendable {
     var url: URL
     var access: HubAccess?
+    var spkiPin: HubTLSPin? = nil
 }
 
 /// What Settings › hub › Addresses makes of the text typed (docs/operations/network.md "Client-added candidates"). Text
@@ -165,9 +193,31 @@ nonisolated enum HubAddressInput: Equatable, Sendable {
         if full.hasSuffix("/") { full.removeLast() }
         guard let parts = URLComponents(string: full), let scheme = parts.scheme?.lowercased() else { self = .invalid; return }
         guard scheme == "http" || scheme == "https" else { self = .unsupportedScheme; return }
-        guard parts.host?.isEmpty == false, parts.port.map({ (1...65535).contains($0) }) ?? true,
-              let url = URL(string: full), let key = Self.key(url) else { self = .invalid; return }
+        guard let url = Self.validURL(full),
+              HubAddressScope.allowsAddedAddress(url),
+              let key = Self.key(url) else { self = .invalid; return }
         self = existing.contains { Self.key($0) == key } ? .duplicate(url) : .ready(url)
+    }
+
+    static func validURL(_ text: String) -> URL? {
+        guard text.utf8.count <= 2048,
+              !text.contains(where: \.isWhitespace),
+              let parts = URLComponents(string: text),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              let host = parts.host, !host.isEmpty, !host.utf8.contains(where: { $0 <= 32 || $0 == 127 }),
+              parts.port.map({ (1...65535).contains($0) }) ?? true
+        else { return nil }
+        return parts.url
+    }
+
+    static func normalized(_ url: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        parts.scheme = parts.scheme?.lowercased()
+        parts.percentEncodedHost = parts.percentEncodedHost?.lowercased()
+        var path = parts.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        parts.percentEncodedPath = path
+        return parts.url ?? url
     }
 
     /// The same address however it is written: scheme and host in any case, the default port written or not, a
@@ -211,6 +261,7 @@ nonisolated struct HubRegistry: Codable, Hashable, Sendable {
             // The hub's Cloudflare Access token as it is now (set or cleared since the watch's token was issued), for the
             // same hub's address only.
             w.access = CloudflareAccess.sameOrigin(w.url, hub.config.url) ? hub.config.access : nil
+            if CloudflareAccess.sameOrigin(w.url, hub.config.url) { w.spkiPin = hub.config.spkiPin }
             configs[g] = w
         }
         return (configs, missing)
@@ -306,11 +357,140 @@ nonisolated enum HubGrouping {
     }
 }
 
+/// A parsed `persona://pair?…` link, keeping its target `hub` id and candidate addresses (`alt`, `via`) alongside
+/// `ServerConfig` (#19592).
+nonisolated struct PairingLink: Hashable, Sendable {
+    static let maxAltCandidates = 8
+    static let maxViaCandidates = 8
+
+    #if DEBUG
+    static let defaultAllowDebugLoopbackHTTP = true
+    #else
+    static let defaultAllowDebugLoopbackHTTP = false
+    #endif
+
+    var config: ServerConfig
+    /// The target hub's `hub_id` from the link's `hub=` query parameter, if present and non-empty.
+    var hubID: String?
+    /// Alternate addresses for the target hub (`alt=`), validated, deduplicated, and capped.
+    var alt: [URL] = []
+    /// Member hub relay addresses (`via=`), validated (`https` only; loopback `http` in DEBUG), deduplicated, and capped.
+    var via: [URL] = []
+    private var fingerprint: HubTLSPin?
+    private var tlsPort: Int?
+
+    /// True only when the link carries both a target `hub` id and at least one accepted `via` member address.
+    var usesViaPairing: Bool {
+        guard let hubID, !hubID.isEmpty else { return false }
+        return !via.isEmpty
+    }
+
+    var usesMultiAddressPairing: Bool { !alt.isEmpty || usesViaPairing }
+
+    init(config: ServerConfig, hubID: String? = nil, alt: [URL] = [], via: [URL] = []) {
+        let trimmed = hubID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.config = config
+        self.hubID = trimmed?.isEmpty == false ? trimmed : nil
+        self.alt = alt
+        self.via = via
+    }
+
+    init?(link: String, allowDebugLoopbackHTTP: Bool = defaultAllowDebugLoopbackHTTP) {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let config = ServerConfig(pairURL: trimmed),
+              let comps = URLComponents(string: trimmed)
+        else { return nil }
+        let items = comps.queryItems ?? []
+        let rawHub = items.first(where: { $0.name == "hub" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hubID = rawHub?.isEmpty == false ? rawHub : nil
+
+        var seen = Set<String>()
+        if let primaryKey = Self.dedupeKey(config.url) { seen.insert(primaryKey) }
+
+        var alt: [URL] = []
+        for item in items where item.name == "alt" {
+            if alt.count >= Self.maxAltCandidates { break }
+            guard let raw = item.value,
+                  let candidate = HubAddressInput.validURL(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  Self.allowsCandidate(candidate, allowLANHTTP: true, allowDebugLoopbackHTTP: allowDebugLoopbackHTTP),
+                  let key = Self.dedupeKey(candidate),
+                  seen.insert(key).inserted
+            else { continue }
+            alt.append(HubAddressInput.normalized(candidate))
+        }
+
+        var via: [URL] = []
+        for item in items where item.name == "via" {
+            if via.count >= Self.maxViaCandidates { break }
+            guard let raw = item.value,
+                  let candidate = HubAddressInput.validURL(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  Self.allowsCandidate(candidate, allowLANHTTP: false, allowDebugLoopbackHTTP: allowDebugLoopbackHTTP),
+                  let key = Self.dedupeKey(candidate),
+                  seen.insert(key).inserted
+            else { continue }
+            via.append(HubAddressInput.normalized(candidate))
+        }
+
+        self.config = config
+        self.hubID = hubID
+        self.alt = alt
+        self.via = via
+        fingerprint = items.first(where: { $0.name == "fp" })?.value.flatMap(HubTLSPin.init)
+        tlsPort = items.first(where: { $0.name == "tls" })?.value.flatMap(Int.init).flatMap { (1...65535).contains($0) ? $0 : nil }
+    }
+
+    private var pairingPrimary: ServerConfig {
+        var primary = config
+        primary.spkiPin = pin(for: primary.url) ?? primary.spkiPin
+        return primary
+    }
+
+    /// Direct addresses check `hub_id`. With a relay list the probe may also accept `center.hub_id` (#19592).
+    /// The primary is preferred, followed by other direct addresses and then the relays.
+    func pairingCandidates() -> [HubRoute.Candidate] {
+        var out: [HubRoute.Candidate] = [
+            HubRoute.Candidate(config: pairingPrimary, hub: nil, center: true, address: 0, hubID: hubID, allowCenter: usesViaPairing)
+        ]
+        for (i, u) in alt.enumerated() {
+            let access = CloudflareAccess.sameOrigin(u, config.url) ? config.access : nil
+            out.append(HubRoute.Candidate(config: ServerConfig(url: u, token: config.token, access: access, spkiPin: pin(for: u)),
+                                          hub: nil, center: true, address: i + 1, hubID: hubID, allowCenter: usesViaPairing))
+        }
+        for u in usesViaPairing ? via : [] {
+            let access = CloudflareAccess.sameOrigin(u, config.url) ? config.access : nil
+            out.append(HubRoute.Candidate(config: ServerConfig(url: u, token: config.token, access: access),
+                                          hub: nil, center: false, address: 0, hubID: hubID, allowCenter: true))
+        }
+        return out
+    }
+
+    private static func dedupeKey(_ url: URL) -> String? {
+        HubAddressInput.key(url) ?? HubRoute.key(url)
+    }
+
+    private static func allowsCandidate(_ url: URL, allowLANHTTP: Bool, allowDebugLoopbackHTTP: Bool) -> Bool {
+        let scheme = url.scheme?.lowercased()
+        if HubAddressScope.isLoopback(url) { return scheme == "http" && allowDebugLoopbackHTTP }
+        return (scheme == "https" || allowLANHTTP) && HubAddressScope.allowsAddedAddress(url)
+    }
+
+    /// The hub's own listener uses `fp`. Reverse proxies and members with their own TLS use system trust.
+    private func pin(for url: URL) -> HubTLSPin? {
+        guard url.scheme?.lowercased() == "https",
+              HubAddressScope.isIPLiteral(url) || (url.port ?? 443) == tlsPort else { return nil }
+        return fingerprint
+    }
+}
+
+/// Pairing health probe or hello identity verification failed before saving (#19592).
+nonisolated struct PairProbeError: Error, Equatable, Sendable {
+    var outcome: HubOutcome
+}
+
 /// Where a group's connection may go (docs/protocol/multi-hub.md「Connections and routing」): every paired hub of the group with its own
 /// credential, then the addresses the group's hellos list for hubs not paired here, with the group's first credential
-/// (credentials work on every hub of a group, docs/archive/operations/plan-hub-mesh.md 2.6). The group's center comes first
-/// (docs/archive/operations/plan-hub-center.md 5): a member passes everything on to it, one hop more. A paired hub's
-/// added addresses follow its paired one (#4670).
+/// (credentials work on every hub of a group). The center and paired address lead the default probe order until this
+/// client has measured the routes. A user-ordered address list keeps its configured priority.
 nonisolated enum HubRoute {
     struct Candidate: Hashable, Sendable {
         var config: ServerConfig
@@ -320,12 +500,24 @@ nonisolated enum HubRoute {
         var center = false
         /// Its place among its hub's addresses (`PairedHub.configs`): 0 the paired one, then the added ones in order.
         var address = 0
-        /// The `hub_id` an added address must answer as (the paired hub's); nil: not checked.
+        /// The expected health identity, if the client has one for this probe.
         var hubID: String?
+        /// Also accept a member hub whose `/api/v1/health` names `hubID` under `center.hub_id` (#19592).
+        /// Used for pairing relays and for a retained relay whose own ID is unknown.
+        var allowCenter = false
+        /// The group's configured order takes priority over RTT.
+        var manualOrder = false
 
         var url: URL { config.url }
         /// Lower is preferred: the center, then a hub's earlier addresses.
         var rank: (Int, Int) { (center ? 0 : 1, address) }
+    }
+
+    /// What `GET /api/v1/health` reported about the hub that answered (#19592).
+    struct HealthIdentity: Hashable, Sendable {
+        var hubID: String?
+        var hubName: String?
+        var centerHubID: String?
     }
 
     /// The group's center as its hellos say (nil: a hub before the single center, or no mesh).
@@ -344,8 +536,10 @@ nonisolated enum HubRoute {
             if seen.insert(key).inserted { out.append(c) }
         }
         for h in members {
+            let manual = h.addresses?.isEmpty == false && h.automaticAddresses != true
             for (i, config) in h.configs.enumerated() {
-                add(Candidate(config: config, hub: h.id, center: center != nil && h.hubID == center, address: i, hubID: i > 0 ? h.hubID : nil))
+                add(Candidate(config: config, hub: h.id, center: center != nil && h.hubID == center,
+                              address: i, hubID: i > 0 ? h.hubID : nil, manualOrder: manual))
             }
         }
         let paired = Set(members.compactMap(\.hubID))
@@ -353,8 +547,16 @@ nonisolated enum HubRoute {
             for m in h.mesh ?? [] where !paired.contains(m.hubID) && m.online != false {
                 for e in m.endpoints ?? [] {
                     guard let url = URL(string: e), url.scheme == "http" || url.scheme == "https" else { continue }
-                    add(Candidate(config: ServerConfig(url: url, token: primary.config.token), hub: nil, center: m.hubID == center))
+                    let via = m.hubID == "via-" + key(url)
+                    add(Candidate(config: ServerConfig(url: url, token: primary.config.token), hub: nil,
+                                  center: m.hubID == center, hubID: via ? center : m.hubID, allowCenter: via))
                 }
+            }
+        }
+        if out.count > 1, !usesManualOrder(out) {
+            let identities = Dictionary(members.map { ($0.id, $0.hubID) }, uniquingKeysWith: { first, _ in first })
+            for i in out.indices where out[i].address == 0 && out[i].hubID == nil {
+                if let id = out[i].hub { out[i].hubID = identities[id] ?? nil }
             }
         }
         // The center first (also the one taken when nobody answers); otherwise the order above.
@@ -364,6 +566,9 @@ nonisolated enum HubRoute {
     typealias Probe = @Sendable (Candidate) async -> Bool
     /// A probe that says what the try came to (#11390), not only whether the candidate passed.
     typealias Check = @Sendable (Candidate) async -> HubOutcome
+    /// A probe that also returns the hub identity parsed from `/api/v1/health` (#19592).
+    typealias Inspect = @Sendable (Candidate) async -> (outcome: HubOutcome, identity: HealthIdentity?)
+    typealias Selection = (winner: Candidate?, identity: HealthIdentity?, tried: [Tried])
 
     /// One candidate's part in an attempt: what its probe came to and when (`at`: when the attempt learned it, for a
     /// probe the picker cut short the moment it stopped waiting).
@@ -371,75 +576,236 @@ nonisolated enum HubRoute {
         var candidate: Candidate
         var outcome: HubOutcome
         var at: Date
+        var rtt: Duration?
     }
 
-    /// How long a candidate that answered first waits for a preferred one (the center, a hub's earlier address) to
-    /// answer too.
-    static let centerGrace: Duration = .milliseconds(1500)
-    /// How often a socket on a candidate behind a preferred one asks whether that one answers again (AppModel.watchCenter).
+    /// Preserve the priority wait for explicit ordering and pairing's direct-before-via policy.
+    static let priorityGrace: Duration = .milliseconds(1500)
+    static let stagger: Duration = .milliseconds(200)
+    /// How often a foreground socket checks the other routes.
     static let centerRecheck: Duration = .seconds(300)
 
-    /// Asks every candidate at once (GET /api/v1/health, a few seconds at most) and takes the best-ranked that answers
-    /// (`Candidate.rank`: the center, then a hub's earlier addresses), the quickest among equals: one that answers is
-    /// taken once every better-ranked probe failed, or once `grace` went by since the first answer. None answering: the
-    /// first (the center when there is one), for the socket's own retries. One candidate: no probe.
-    static func pick(_ candidates: [Candidate], grace: Duration = centerGrace, probe: @escaping Probe = healthProbe) async -> Candidate? {
+    static func usesManualOrder(_ candidates: [Candidate]) -> Bool { candidates.contains(where: \.manualOrder) }
+
+    /// Selects a healthy address, or the configured first address for the socket's own retries. One address needs no probe.
+    static func pick(_ candidates: [Candidate], grace: Duration = priorityGrace, probe: @escaping Probe = healthProbe) async -> Candidate? {
         guard candidates.count > 1 else { return candidates.first }
         return await answering(candidates, grace: grace, probe: probe) ?? candidates.first
     }
 
     /// `pick`, but nil when none answers, and a single candidate is asked too: whether the group can be reached
     /// directly at all (its SSH tunnel is the way when not, docs/operations/network.md「Connecting to hub through SSH」).
-    static func answering(_ candidates: [Candidate], grace: Duration = centerGrace, probe: @escaping Probe = healthProbe) async -> Candidate? {
-        await race(candidates, grace: grace, check: { await probe($0) ? .answers : .unreachable }).winner
+    static func answering(_ candidates: [Candidate], grace: Duration = priorityGrace, probe: @escaping Probe = healthProbe) async -> Candidate? {
+        await answeringTried(candidates, grace: grace, check: { await probe($0) ? .answers : .unreachable }).winner
     }
 
     /// `pick` with what each candidate's probe came to: the same choice, at the same moment.
-    static func pickTried(_ candidates: [Candidate], grace: Duration = centerGrace,
+    static func pickTried(_ candidates: [Candidate], grace: Duration = priorityGrace,
                           check: @escaping Check = healthCheck) async -> (picked: Candidate?, tried: [Tried]) {
         guard candidates.count > 1 else { return (candidates.first, []) }
-        let r = await race(candidates, grace: grace, check: check)
+        let r = await answeringTried(candidates, grace: grace, check: check)
         return (r.winner ?? candidates.first, r.tried)
     }
 
     /// `answering` with what each candidate's probe came to.
-    static func answeringTried(_ candidates: [Candidate], grace: Duration = centerGrace,
-                               check: @escaping Check = healthCheck) async -> (winner: Candidate?, tried: [Tried]) {
-        let r = await race(candidates, grace: grace, check: check)
-        return (r.winner, r.tried)
+    static func answeringTried<C: Clock>(_ candidates: [Candidate], grace: Duration = priorityGrace,
+                                         clock: C = ContinuousClock(), check: @escaping Check = healthCheck)
+        async -> (winner: Candidate?, tried: [Tried]) where C.Duration == Duration {
+        if usesManualOrder(candidates) {
+            let r = await priorityRace(candidates, grace: grace, clock: clock, inspect: { (await check($0), nil) })
+            return (r.winner, r.tried)
+        }
+        let r = await rttRace(candidates, clock: clock, inspect: { (await check($0), nil) })
+        return (Task.isCancelled ? nil : r.winner, settled(r.tried, among: candidates))
     }
 
-    /// The race `pick` and `answering` run: every candidate's probe at once, the best-ranked that answers taken as
-    /// `pick` says. Probes still running when it is decided are cancelled and count as unknown (#11390).
-    private static func race(_ candidates: [Candidate], grace: Duration, check: @escaping Check) async -> (winner: Candidate?, tried: [Tried]) {
-        guard !candidates.isEmpty else { return (nil, []) }
-        enum Answer: Sendable { case done(Int, HubOutcome), graceOver }
-        return await withTaskGroup(of: Answer.self) { group in
-            for (i, c) in candidates.enumerated() { group.addTask { .done(i, await check(c)) } }
+    private enum RaceEvent<I: InstantProtocol>: Sendable {
+        case checked(Int, Tried, HealthIdentity?, I)
+        case startNext(after: Int)
+        case comparisonEnded
+    }
+
+    private enum PriorityAnswer: Sendable {
+        case done(Int, HubOutcome, HealthIdentity?)
+        case graceOver
+    }
+
+    private enum PairingAnswer: Sendable {
+        case direct(Selection)
+        case relay(Selection)
+        case graceOver
+    }
+
+    /// A miss advances the latest probe immediately. Once an address answers, only probes already running
+    /// can compete, and only within the comparison window.
+    private static func rttRace<C: Clock>(_ candidates: [Candidate], clock: C, inspect: @escaping Inspect)
+        async -> Selection where C.Duration == Duration {
+        guard !candidates.isEmpty else { return (nil, nil, []) }
+        return await withTaskGroup(of: RaceEvent<C.Instant>.self) { group in
+            var next = 0
+            var pending = 0
+            var tried: [Int: Tried] = [:]
+            var best: Tried?
+            var identity: HealthIdentity?
+            var compareUntil: C.Instant?
+
+            func startNext() {
+                let index = next, candidate = candidates[index], started = clock.now
+                next += 1
+                pending += 1
+                group.addTask {
+                    let start = clock.now
+                    let (outcome, identity) = await inspect(candidate)
+                    let end = clock.now
+                    let rtt = outcome == .answers ? start.duration(to: end) : nil
+                    return .checked(index, Tried(candidate: candidate, outcome: outcome, at: Date(), rtt: rtt), identity, end)
+                }
+                if next < candidates.count {
+                    group.addTask {
+                        try? await clock.sleep(until: started.advanced(by: stagger), tolerance: .zero)
+                        return .startNext(after: index)
+                    }
+                }
+            }
+
+            startNext()
+            race: while let event = await group.next(), !Task.isCancelled {
+                switch event {
+                case .startNext(let index):
+                    if best == nil, index == next - 1 { startNext() }
+                case .checked(let index, let sample, let health, let end):
+                    if let compareUntil, end > compareUntil { break race }
+                    pending -= 1
+                    tried[index] = sample
+                    if let rtt = sample.rtt {
+                        if let current = best?.rtt {
+                            if rtt < current {
+                                best = sample
+                                identity = health
+                            }
+                        } else {
+                            best = sample
+                            identity = health
+                            if pending > 0 {
+                                let deadline = end.advanced(by: stagger)
+                                compareUntil = deadline
+                                group.addTask {
+                                    try? await clock.sleep(until: deadline, tolerance: .zero)
+                                    return .comparisonEnded
+                                }
+                            }
+                        }
+                    } else if best == nil, next < candidates.count, index == next - 1 {
+                        startNext()
+                    }
+                    if pending == 0 { break race }
+                case .comparisonEnded:
+                    break race
+                }
+            }
+            group.cancelAll()
+            let now = Date()
+            let attempts = candidates.indices.map { tried[$0] ?? Tried(candidate: candidates[$0], outcome: .unknown, at: now) }
+            return (best?.candidate, identity, attempts)
+        }
+    }
+
+    /// A foreground recheck measures the active address and every alternative in the same round.
+    static func measure<C: Clock>(_ candidates: [Candidate], clock: C = ContinuousClock(), check: @escaping Check)
+        async -> [Tried] where C.Duration == Duration {
+        await withTaskGroup(of: (Int, Tried).self) { group in
+            for (index, candidate) in candidates.enumerated() {
+                group.addTask {
+                    let start = clock.now
+                    let outcome = await check(candidate)
+                    let rtt = outcome == .answers ? start.duration(to: clock.now) : nil
+                    return (index, Tried(candidate: candidate, outcome: outcome, at: Date(), rtt: rtt))
+                }
+            }
+            var tried: [Int: Tried] = [:]
+            for await (index, sample) in group { tried[index] = sample }
+            return settled(candidates.indices.compactMap { tried[$0] }, among: candidates)
+        }
+    }
+
+    /// Pairing compares the direct addresses by RTT and keeps relay fallback behind the direct tier.
+    static func probePairing(_ candidates: [Candidate], grace: Duration = priorityGrace,
+                             inspect: @escaping Inspect = { await healthInspect($0, direct: true) })
+        async -> Selection {
+        let direct = candidates.filter(\.center)
+        let relays = candidates.filter { !$0.center }
+        let clock = ContinuousClock()
+        if relays.isEmpty {
+            let result = await rttRace(direct, clock: clock, inspect: inspect)
+            return (Task.isCancelled ? nil : result.winner, result.identity, result.tried)
+        }
+        if direct.isEmpty {
+            return await priorityRace(relays, grace: grace, clock: clock, settle: false, inspect: inspect)
+        }
+        return await withTaskGroup(of: PairingAnswer.self) { group in
+            group.addTask { await .direct(rttRace(direct, clock: clock, inspect: inspect)) }
+            group.addTask { await .relay(priorityRace(relays, grace: grace, clock: clock, settle: false, inspect: inspect)) }
+            var directResult: Selection?
+            var relayResult: Selection?
+            for await answer in group {
+                switch answer {
+                case .direct(let result):
+                    directResult = result
+                    if result.winner != nil { group.cancelAll() }
+                case .relay(let result):
+                    relayResult = result
+                    if result.winner != nil, directResult == nil, !Task.isCancelled {
+                        group.addTask { try? await clock.sleep(for: grace); return .graceOver }
+                    }
+                case .graceOver:
+                    group.cancelAll()
+                }
+                if let directResult, let relayResult {
+                    group.cancelAll()
+                    let winner = directResult.winner != nil ? directResult : relayResult
+                    return (Task.isCancelled ? nil : winner.winner, winner.identity, directResult.tried + relayResult.tried)
+                }
+            }
+            return (nil, nil, [])
+        }
+    }
+
+    /// Probes still running when priority selection finishes count as unknown.
+    private static func priorityRace<C: Clock>(_ candidates: [Candidate], grace: Duration, clock: C, settle: Bool = true,
+                                               inspect: @escaping Inspect)
+        async -> Selection where C.Duration == Duration {
+        guard !candidates.isEmpty else { return (nil, nil, []) }
+        return await withTaskGroup(of: PriorityAnswer.self) { group in
+            for (i, c) in candidates.enumerated() {
+                group.addTask {
+                    let res = await inspect(c)
+                    return .done(i, res.outcome, res.identity)
+                }
+            }
             var pending = Set(candidates.indices)
-            var best: Candidate?
+            var best: (candidate: Candidate, identity: HealthIdentity?)?
             var got: [Int: (HubOutcome, Date)] = [:]
-            func decided() -> (winner: Candidate?, tried: [Tried]) {
+            func decided() -> (winner: Candidate?, identity: HealthIdentity?, tried: [Tried]) {
                 let now = Date()
                 let tried = candidates.indices.map { i in
                     Tried(candidate: candidates[i], outcome: got[i]?.0 ?? .unknown, at: got[i]?.1 ?? now)
                 }
-                return (best, settled(tried, among: candidates))
+                return (best?.candidate, best?.identity, settle ? settled(tried, among: candidates) : tried)
             }
             for await answer in group {
                 switch answer {
-                case .done(let i, let outcome):
+                case .done(let i, let outcome, let identity):
                     pending.remove(i)
                     got[i] = (outcome, Date())
                     if outcome == .answers {
-                        if best == nil { group.addTask { try? await Task.sleep(for: grace); return .graceOver } }
-                        if best.map({ candidates[i].rank < $0.rank }) ?? true { best = candidates[i] }
+                        if best == nil { group.addTask { try? await clock.sleep(for: grace); return .graceOver } }
+                        if best.map({ candidates[i].rank < $0.candidate.rank }) ?? true { best = (candidates[i], identity) }
                     }
                 case .graceOver:
                     group.cancelAll()
                     return decided()
                 }
-                if let best, !pending.contains(where: { candidates[$0].rank < best.rank }) {
+                if let best, !pending.contains(where: { candidates[$0].rank < best.candidate.rank }) {
                     group.cancelAll()
                     return decided()
                 }
@@ -467,33 +833,96 @@ nonisolated enum HubRoute {
         url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
+    /// Pure classification of one `GET /api/v1/health` HTTP response against an optional expected `hub_id` (and
+    /// optionally `center.hub_id` on a member hub when `allowCenter` is true, #19592).
+    static func healthOutcome(status: Int, data: Data, expectedHubID: String?, allowCenter: Bool = false)
+        -> (outcome: HubOutcome, identity: HealthIdentity?) {
+        guard status == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (.unreachable, nil) }
+        func nonEmpty(_ raw: Any?) -> String? {
+            guard let s = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+            return s
+        }
+        let gotHubID = nonEmpty(obj["hub_id"])
+        let gotHubName = nonEmpty(obj["hub_name"])
+        let gotCenterHubID = nonEmpty((obj["center"] as? [String: Any])?["hub_id"])
+        let identity = HealthIdentity(hubID: gotHubID, hubName: gotHubName, centerHubID: gotCenterHubID)
+        if let want = nonEmpty(expectedHubID) {
+            let matchesHub = gotHubID == want
+            let matchesCenter = allowCenter && gotCenterHubID == want
+            if !matchesHub && !matchesCenter {
+                if gotHubID != nil || (allowCenter && gotCenterHubID != nil) { return (.notYourHub, identity) }
+                return (.unreachable, identity)
+            }
+        }
+        return (obj["ok"] as? Bool == true ? .answers : .unreachable, identity)
+    }
+
+    /// Runs `GET /api/v1/health` for `candidate`, returning both its `HubOutcome` and parsed `HealthIdentity`.
+    static func healthInspect(_ candidate: Candidate, direct: Bool = true, session: URLSession = .shared)
+        async -> (outcome: HubOutcome, identity: HealthIdentity?) {
+        let config = candidate.config
+        var req = URLRequest(url: APIClient(config: config).url("/api/v1/health", direct: direct),
+                             cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        req.httpMethod = "GET"
+        RequestClientMetadata.current.apply(to: &req)
+        CloudflareAccess.apply(config.access, to: &req, hub: config.url) // Access in front would answer with its login
+        let data: Data, resp: URLResponse
+        do {
+            (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: HubOriginRedirects.strict)
+        } catch {
+            // URLSession reports a rejected trust challenge as cancelled, independently of probe cancellation.
+            if config.spkiPin != nil, CloudflareAccess.sameOrigin(req.url, config.url),
+               !Task.isCancelled, (error as? URLError)?.code == .cancelled {
+                return (.untrusted, nil)
+            }
+            return (HubOutcome(failure: error), nil)
+        }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        return healthOutcome(status: status, data: data, expectedHubID: candidate.hubID, allowCenter: candidate.allowCenter)
+    }
+
+    /// Ensures the paired center (`center: true`) and the member address used to reach it are present in `PairedHub.mesh`
+    /// so cold start and routing reuse the existing mesh candidate storage without adding a separate store (#19592).
+    static func meshWithMember(_ mesh: [MeshHub]?, centerID: String, centerName: String?,
+                               memberID: String?, memberName: String?, memberURL: URL) -> [MeshHub] {
+        var out = mesh ?? []
+        if let ci = out.firstIndex(where: { $0.hubID == centerID }) {
+            if out[ci].center != true { out[ci].center = true }
+            if out[ci].name == nil, let centerName, !centerName.isEmpty { out[ci].name = centerName }
+        } else {
+            out.append(MeshHub(hubID: centerID, name: centerName, online: true, center: true))
+        }
+        let targetKey = key(memberURL)
+        let memberURLString = memberURL.absoluteString
+        if let existing = out.firstIndex(where: { m in
+            m.hubID != centerID && m.endpoints?.contains { URL(string: $0).map(key) == targetKey } == true
+        }) {
+            if out[existing].online == false { out[existing].online = true }
+            return out
+        }
+        let cleanMemberID = memberID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usableMemberID = cleanMemberID.flatMap { !$0.isEmpty && $0 != centerID ? $0 : nil }
+        if let mid = usableMemberID, let mi = out.firstIndex(where: { $0.hubID == mid }) {
+            var endpoints = out[mi].endpoints ?? []
+            endpoints.append(memberURLString)
+            out[mi].endpoints = endpoints
+            if out[mi].online == false { out[mi].online = true }
+            if out[mi].name == nil, let memberName, !memberName.isEmpty { out[mi].name = memberName }
+            return out
+        }
+        out.append(MeshHub(hubID: usableMemberID ?? ("via-" + targetKey), name: memberName, online: true,
+                           endpoints: [memberURLString], center: false))
+        return out
+    }
+
     /// Whether the hub answers at its own address (never through its SSH tunnel: this is how the app finds out it
     /// does not need it). An added address must answer as the paired hub (docs/operations/network.md "Client-added
     /// candidates"); the answer is only evidence the address reaches it, never a source of trust.
     static let healthProbe: Probe = { await healthCheck($0) == .answers }
 
     /// `healthProbe` with why it failed (#11390): passes (`answers`) exactly when `healthProbe` does.
-    static let healthCheck: Check = { candidate in
-        let config = candidate.config
-        var req = URLRequest(url: APIClient(config: config).url("/api/v1/health", direct: true), timeoutInterval: 3)
-        req.httpMethod = "GET"
-        RequestClientMetadata.current.apply(to: &req)
-        CloudflareAccess.apply(config.access, to: &req, hub: config.url) // Access in front would answer with its login
-        let data: Data, resp: URLResponse
-        do {
-            (data, resp) = try await URLSession.shared.data(for: req, delegate: HubRedirects.shared)
-        } catch {
-            return HubOutcome(failure: error)
-        }
-        guard (resp as? HTTPURLResponse)?.statusCode == 200,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .unreachable }
-        // Known hub_id: the answer must carry the same one (an answer without it could be any server, or an older hub).
-        if let want = candidate.hubID, !want.isEmpty, obj["hub_id"] as? String != want {
-            if let other = obj["hub_id"] as? String, !other.isEmpty { return .notYourHub }
-            return .unreachable
-        }
-        return obj["ok"] as? Bool == true ? .answers : .unreachable
-    }
+    static let healthCheck: Check = { await healthInspect($0, direct: true).outcome }
 }
 
 /// The paired hubs, kept in the keychain. The old single pairing (`Keychain.legacyServerAccount`, the device id in

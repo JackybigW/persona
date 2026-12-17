@@ -200,21 +200,28 @@ func TestRepeatedCommitReturnsPreflightFailureWithoutCancelingRollback(t *testin
 	m.ResponseWritten(id)
 	reason := errors.New("exit status 23")
 	m.PreflightFailed(id, reason)
-	if again := receive(t, m, data, target); again != id {
-		t.Fatalf("upload ID = %q, want %q", again, id)
+	if restarts.Load() != 1 || hash(t, m.exe) != oldHash {
+		t.Fatal("failed preflight did not restore the previous executable")
 	}
-	if _, err := m.Commit(t.Context(), id, nil); err != reason {
+	if _, err := os.Stat(markerPath(m.exe)); !os.IsNotExist(err) {
+		t.Fatalf("failed preflight left pending marker behind: %v", err)
+	}
+	if _, err := os.Stat(backupPath(m.exe, id)); !os.IsNotExist(err) {
+		t.Fatalf("failed preflight left backup binary behind: %v", err)
+	}
+	if _, err := m.Commit(t.Context(), id, nil); !errors.Is(err, reason) {
 		t.Fatalf("commit error = %v, want %v", err, reason)
 	}
-	if err := m.Abort(id); err == nil {
-		t.Fatal("abort accepted after the candidate was installed")
+	// A refused handover clears the active slot so the hub can retry cleanly with a new upload.
+	again := receive(t, m, data, target)
+	if again == "" || again == id {
+		t.Fatalf("retry upload ID = %q, want a fresh ID distinct from %q", again, id)
 	}
-	p, err := loadPending(markerPath(m.exe))
-	if err != nil {
+	if res, err := m.Commit(t.Context(), again, nil); err != nil || !res.Accepted {
+		t.Fatalf("retried commit = %+v, %v", res, err)
+	}
+	if err := m.RollbackKeepCurrent(again); err != nil {
 		t.Fatal(err)
-	}
-	if restarts.Load() != 1 || hash(t, p.Backup) != oldHash || hash(t, m.exe) != target.SHA256 {
-		t.Fatal("failed preflight disturbed the rollback transaction")
 	}
 }
 
@@ -890,6 +897,63 @@ func TestCapabilityRequiresResidentSupervisor(t *testing.T) {
 	}
 }
 
+func TestUnmanagedManagerPopulatesExecutableAndRefusesRemoteUpdate(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XPC_SERVICE_NAME", "")
+	t.Setenv("INVOCATION_ID", "")
+	old, next := fixtures(t)
+	data, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "personad")
+	if err := copyFile(old, exe); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "personad-link")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+
+	oldCurrentExe := currentExecutable
+	t.Cleanup(func() { currentExecutable = oldCurrentExe })
+	currentExecutable = func() (string, error) { return link, nil }
+
+	m := New("old", func(string) {}, Options{})
+	t.Cleanup(m.Close)
+	if got := m.Executable(); got != exe {
+		t.Fatalf("Executable() = %q, want resolved %q", got, exe)
+	}
+	ok, reason := m.Capability()
+	if ok || reason == "" {
+		t.Fatalf("Capability() = (%v, %q), want (false, non-empty)", ok, reason)
+	}
+	if _, err := m.Begin(spec(data, "next")); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("Begin() error = %v, want error containing %q", err, reason)
+	}
+	if err := m.Confirm("old"); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("Confirm() error = %v, want error containing %q", err, reason)
+	}
+	if m.RestartRequired() {
+		t.Fatal("unmanaged node should not require restart")
+	}
+
+	// Best-effort executable resolution failure must preserve the unmanaged capability reason.
+	currentExecutable = func() (string, error) { return "", errors.New("procfs unavailable") }
+	mErr := New("old", func(string) {}, Options{})
+	t.Cleanup(mErr.Close)
+	if got := mErr.Executable(); got != "" {
+		t.Fatalf("Executable() after resolution failure = %q, want empty", got)
+	}
+	if ok2, reason2 := mErr.Capability(); ok2 || reason2 != reason {
+		t.Fatalf("Capability() = (%v, %q), want (false, %q)", ok2, reason2, reason)
+	}
+}
+
 func TestNewProcessCrashAndMissingConfirmationRollbackWithoutHub(t *testing.T) {
 	old, next := fixtures(t)
 	for _, crash := range []bool{true, false} {
@@ -1028,7 +1092,8 @@ func TestDeclaredSupervisorNeedsPsThatReportsStartTimes(t *testing.T) {
 	}
 	t.Setenv("XPC_SERVICE_NAME", "")
 	t.Setenv("INVOCATION_ID", "")
-	// BusyBox's ps fails on -p / -o lstart; another may answer with nothing.
+	// Linux shells out to ps, so BusyBox's failing ps or empty output blocks supervised updates.
+	// macOS reads kern.proc.pid directly and continues to work even if ps is unavailable.
 	for name, script := range map[string]string{
 		"busybox": "#!/bin/sh\necho \"ps: invalid option -- 'p'\" >&2\nexit 1\n",
 		"empty":   "#!/bin/sh\nexit 0\n",
@@ -1037,7 +1102,14 @@ func TestDeclaredSupervisorNeedsPsThatReportsStartTimes(t *testing.T) {
 			onlyPS(t, script)
 			m := New("old", func(string) {}, Options{Supervised: true})
 			t.Cleanup(m.Close)
-			if ok, reason := m.Capability(); ok || reason != psNoStart {
+			ok, reason := m.Capability()
+			if runtime.GOOS == "darwin" {
+				if !ok {
+					t.Fatalf("darwin reads kern.proc.pid without ps, got %v %q", ok, reason)
+				}
+				return
+			}
+			if ok || reason != psNoStart {
 				t.Fatalf("got %v %q, want the ps reason", ok, reason)
 			}
 		})
@@ -1045,6 +1117,9 @@ func TestDeclaredSupervisorNeedsPsThatReportsStartTimes(t *testing.T) {
 	// The hub shows the node's reason in the app's language by matching this original text.
 	if got := i18n.T(i18n.ZhHans, "devices-deploy.node_ps_no_start"); got != psNoStart {
 		t.Fatalf("hub catalog has %q for the node's %q", got, psNoStart)
+	}
+	if got := i18n.T(i18n.ZhHans, "devices-deploy.node_mac_app_bundle"); got != macAppBundleUpdate {
+		t.Fatalf("hub catalog has %q for the node's %q", got, macAppBundleUpdate)
 	}
 }
 
@@ -1280,5 +1355,127 @@ func TestDeclaredSupervisorUpdateConfirmsOrRollsBack(t *testing.T) {
 				t.Fatal("a declared supervisor's update went through systemd-run")
 			}
 		})
+	}
+}
+
+func TestCheckEqualAndRuntimePackagesValidation(t *testing.T) {
+	a := Check{
+		Version:                 "v2",
+		OS:                      runtime.GOOS,
+		Arch:                    runtime.GOARCH,
+		Program:                 "personad",
+		ResidentHandover:        true,
+		RuntimePackages:         []string{"persona-antigravity-runtime", "persona-pi-runtime"},
+		RuntimePackagesReported: true,
+	}
+	b := a
+	b.RuntimePackages = append([]string(nil), a.RuntimePackages...)
+	if !a.Equal(b) {
+		t.Fatal("identical Checks compared unequal")
+	}
+	b.RuntimePackages = []string{"persona-antigravity-runtime"}
+	if a.Equal(b) {
+		t.Fatal("Checks with different RuntimePackages compared equal")
+	}
+
+	buildCheckBin := func(t *testing.T, withDistIndex bool, reportJSON string) string {
+		t.Helper()
+		src := t.TempDir()
+		if err := os.WriteFile(filepath.Join(src, "go.mod"), []byte("module example.test/check\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmdDir := filepath.Join(src, "cmd", "personad")
+		distDir := filepath.Join(cmdDir, "dist")
+		if err := os.MkdirAll(distDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(distDir, "README.md"), []byte("Generated\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if withDistIndex {
+			const part = "antigravity-0123456789abcdef.tar.gz"
+			if err := os.WriteFile(filepath.Join(distDir, part), []byte("packed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(distDir, "index.json"), []byte(`{"persona-antigravity-runtime":["`+part+`"]}`+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mainGo := `package main
+
+import (
+	"embed"
+	"fmt"
+	"os"
+)
+
+//go:embed all:dist
+var embedded embed.FS
+
+func main() {
+	_, _ = embedded.ReadDir("dist")
+	if len(os.Args) > 1 && os.Args[1] == "node-update-check" {
+		fmt.Println(` + "`" + reportJSON + "`" + `)
+	}
+}
+`
+		if err := os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte(mainGo), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "personad")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w", "-o", out, "./cmd/personad")
+		cmd.Dir = src
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
+		if raw, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build fixture: %v\n%s", err, raw)
+		}
+		return out
+	}
+
+	makeSpec := func(t *testing.T, path string) proto.NodeUpdateBeginParams {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return spec(raw, "next")
+	}
+
+	reportedEmptyJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true, RuntimePackagesReported: true,
+	})
+	reportedValidJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true, RuntimePackagesReported: true,
+		RuntimePackages: []string{"persona-antigravity-runtime"},
+	})
+	legacyJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true,
+	})
+
+	emptyReported := buildCheckBin(t, false, string(reportedEmptyJSON))
+	validReported := buildCheckBin(t, true, string(reportedValidJSON))
+	legacyEmpty := buildCheckBin(t, false, string(legacyJSON))
+	legacyValid := buildCheckBin(t, true, string(legacyJSON))
+
+	if _, err := validateReplacement(t.Context(), emptyReported, makeSpec(t, emptyReported), true, true); err == nil ||
+		!strings.Contains(err.Error(), "built without go generate ./internal/runtimepkg") {
+		t.Fatalf("validateReplacement(emptyReported, required=true) = %v, want missing runtime packages error", err)
+	}
+	if _, err := validateReplacement(t.Context(), emptyReported, makeSpec(t, emptyReported), true, false); err != nil {
+		t.Fatalf("validateReplacement(emptyReported, required=false) = %v, want nil", err)
+	}
+	if got, err := validateReplacement(t.Context(), validReported, makeSpec(t, validReported), true, true); err != nil ||
+		!got.RuntimePackagesReported || len(got.RuntimePackages) != 1 {
+		t.Fatalf("validateReplacement(validReported, required=true) = %+v, %v", got, err)
+	}
+	if _, err := validateReplacement(t.Context(), legacyEmpty, makeSpec(t, legacyEmpty), true, true); err == nil ||
+		!strings.Contains(err.Error(), "built without go generate ./internal/runtimepkg") {
+		t.Fatalf("validateReplacement(legacyEmpty, required=true) = %v, want fallback rejection", err)
+	}
+	if _, err := validateReplacement(t.Context(), legacyValid, makeSpec(t, legacyValid), true, true); err != nil {
+		t.Fatalf("validateReplacement(legacyValid, required=true) = %v, want nil", err)
 	}
 }

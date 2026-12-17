@@ -34,6 +34,8 @@ import persona.core.contracts.api.DigitalAssistantModelCatalog
 import persona.core.contracts.api.DigitalAssistantModelChoice
 import persona.core.contracts.api.OutboxMessage
 import java.time.Instant
+import persona.core.contracts.FeedItem
+import persona.core.designsystem.AssistantVisualSettings
 import persona.core.domain.ComposerMessage
 import persona.core.hub.HubFailure
 import persona.feature.chat.ChatAppBindings
@@ -63,6 +65,8 @@ internal class AssistHubBridge(
     private val scope: CoroutineScope,
     private val onSnapshot: (AssistHubSnapshot) -> Unit,
     private val onModelChoice: (DigitalAssistantModelChoice) -> Unit = {},
+    private val onSelection: (AssistOverlaySelection) -> Unit = {},
+    private val onRecentModels: (List<DigitalAssistantModelChoice>) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val app: PersonaApp? = appContext as? PersonaApp
@@ -73,6 +77,8 @@ internal class AssistHubBridge(
     private val targetSessionOverride = MutableStateFlow<SessionKey?>(null)
     private var observeJob: Job? = null
     private var modelChoiceJob: Job? = null
+    private var selectionJob: Job? = null
+    private var recentModelsJob: Job? = null
 
     fun wakeHub() {
         val _ = runCatching { entryPoint?.assistConnections()?.wake() }
@@ -94,14 +100,33 @@ internal class AssistHubBridge(
         entryPoint?.assistModelRuntime()?.selectModel(choice)
     }
 
-    suspend fun loadModelCatalog(refresh: Boolean = false): DigitalAssistantModelCatalog {
+    fun currentSelection(): AssistOverlaySelection =
+        entryPoint?.assistModelRuntime()?.selection?.value ?: AssistOverlaySelection()
+
+    fun saveSelection(selection: AssistOverlaySelection) {
+        entryPoint?.assistModelRuntime()?.saveSelection(selection)
+    }
+
+    fun currentRecentModels(): List<DigitalAssistantModelChoice> =
+        entryPoint?.assistModelRuntime()?.recentModels?.value.orEmpty()
+
+    fun recordRecentModel(choice: DigitalAssistantModelChoice) {
+        entryPoint?.assistModelRuntime()?.recordRecentModel(choice)
+    }
+
+    suspend fun loadModelCatalog(refresh: Boolean = false): DigitalAssistantModelCatalog =
+        loadOverlayModelCatalog(refresh).catalog
+
+    suspend fun loadOverlayModelCatalog(refresh: Boolean = false): AssistOverlayModelCatalogPayload {
         val runtime = entryPoint?.assistModelRuntime()
-            ?: return DigitalAssistantModelCatalog(
-                loading = false,
-                hubAvailable = false,
-                error = context.getString(R.string.app_assist_hub_unpaired_title),
+            ?: return AssistOverlayModelCatalogPayload(
+                catalog = DigitalAssistantModelCatalog(
+                    loading = false,
+                    hubAvailable = false,
+                    error = context.getString(R.string.app_assist_hub_unpaired_title),
+                ),
             )
-        return runtime.loadCatalog(refresh)
+        return runtime.loadOverlayCatalog(refresh)
     }
 
     fun start() {
@@ -111,6 +136,24 @@ internal class AssistHubBridge(
                 onModelChoice(modelFlow.value)
                 modelChoiceJob = scope.launch {
                     modelFlow.collect { choice -> onModelChoice(choice) }
+                }
+            }
+        }
+        if (selectionJob?.isActive != true) {
+            val selectionFlow = entryPoint?.assistModelRuntime()?.selection
+            if (selectionFlow != null) {
+                onSelection(selectionFlow.value)
+                selectionJob = scope.launch {
+                    selectionFlow.collect { selection -> onSelection(selection) }
+                }
+            }
+        }
+        if (recentModelsJob?.isActive != true) {
+            val recentFlow = entryPoint?.assistModelRuntime()?.recentModels
+            if (recentFlow != null) {
+                onRecentModels(recentFlow.value)
+                recentModelsJob = scope.launch {
+                    recentFlow.collect { recent -> onRecentModels(recent) }
                 }
             }
         }
@@ -144,7 +187,10 @@ internal class AssistHubBridge(
                     session.assistant.assistant.map { it.mainSession }.distinctUntilChanged(),
                     targetSessionOverride,
                 ) { mainKey, overrideKey -> overrideKey ?: mainKey }.distinctUntilChanged()
-                val chatFlow = observedKeyFlow.flatMapLatest { key ->
+                // The pairing's assistant cards (live cards, answers, registered reply blocks) live in its TasksStore, as
+                // the chat's: the overlay reads the same store so its cards answer through the hub like the chat's.
+                val tasks = activeBinding?.tasks
+                val transcriptFlow = observedKeyFlow.flatMapLatest { key ->
                     if (key == null) {
                         flowOf(ObservedChat(key = null, snapshot = null))
                     } else {
@@ -153,6 +199,18 @@ internal class AssistHubBridge(
                             .onStart { emit(ObservedChat(key = key, snapshot = null)) }
                     }
                 }
+                val feedViewsFlow = observedKeyFlow.flatMapLatest { key ->
+                    if (key == null || tasks == null) {
+                        flowOf(emptyList())
+                    } else {
+                        tasks.feeds
+                            .map { feeds -> overlayFeedViews(feeds[key.sessionId].orEmpty()) }
+                            .distinctUntilChanged()
+                            // Pull the conversation's feed and its full card snapshot, as the chat page does on open.
+                            .onStart { tasks.load(key.sessionId) }
+                    }
+                }
+                val chatFlow = combine(transcriptFlow, feedViewsFlow) { observed, views -> observed.copy(feedViews = views) }
                 val mainOutboxFlow = activeBinding?.mainSender?.outbox
                 val outboxFlow = if (mainOutboxFlow != null && mainOutboxFlow !== session.sender.outbox) {
                     combine(session.sender.outbox, mainOutboxFlow) { senderItems, mainItems ->
@@ -198,8 +256,21 @@ internal class AssistHubBridge(
                         connectionState = connState,
                         hasBinding = activeBinding != null || session.demo != null,
                     )
+                    val conversationsLoaded = hubStatus == AssistHubStatus.Ready &&
+                        (mainKey != null || assistant.conversations.isNotEmpty() || sessions.isNotEmpty())
+                    val eligibleKeys = if (conversationsLoaded) {
+                        collectEligibleOverlayConversationKeys(assistant, sessions)
+                    } else {
+                        null
+                    }
                     AssistHubSnapshot(
                         status = hubStatus,
+                        tasks = tasks,
+                        feedViews = if (chat != null) observedChat.feedViews else emptyList(),
+                        visualSettings = AssistantVisualSettings(
+                            intelligentUiV1 = assistant.intelligentUiV1Enabled,
+                            density = assistant.effectiveVisualAnswersDensity,
+                        ),
                         mainSession = mainKey,
                         mainModelPick = mainRow?.modelPick,
                         mainWorking = mainWorking,
@@ -208,6 +279,8 @@ internal class AssistHubBridge(
                         activeModelPick = activeRow?.modelPick,
                         activeWorking = activeWorking,
                         conversations = selectOverlayConversations(assistant, sessions, pinned),
+                        conversationsLoaded = conversationsLoaded,
+                        availableConversationKeys = eligibleKeys,
                         chatSnapshot = chat,
                         outbox = outbox,
                     )
@@ -224,6 +297,10 @@ internal class AssistHubBridge(
         observeJob = null
         modelChoiceJob?.cancel()
         modelChoiceJob = null
+        selectionJob?.cancel()
+        selectionJob = null
+        recentModelsJob?.cancel()
+        recentModelsJob = null
     }
 
     /**
@@ -375,8 +452,13 @@ internal class AssistHubBridge(
     private data class ObservedChat(
         val key: SessionKey?,
         val snapshot: ChatSnapshot?,
+        val feedViews: List<FeedItem> = emptyList(),
     )
 }
+
+/** The live cards (`view` feed items, docs/assistant/assistant-views.md "Live cards") in a conversation's feed, once each. */
+internal fun overlayFeedViews(feed: List<FeedItem>): List<FeedItem> =
+    feed.filter { it.kind == "view" && !it.ref.isNullOrBlank() }.distinctBy { it.ref }
 
 internal const val MAX_OVERLAY_CONVERSATIONS = 5
 internal const val OVERLAY_FALLBACK_RECENT_LIMIT = 2
@@ -412,6 +494,35 @@ private data class EligibleOverlayConversation(
  * - Falls back to at most 2 recent user-initiated chats updated within 24 hours only when both leaders
  *   and pinned chats are empty.
  */
+/**
+ * Returns the full set of active, non-archived, sendable non-main assistant conversation keys
+ * (not capped at [MAX_OVERLAY_CONVERSATIONS]) so restored persisted targets outside the top 5
+ * remain valid while truly archived, deleted, read-only, or task conversations are safely detected.
+ */
+internal fun collectEligibleOverlayConversationKeys(
+    assistant: AssistantSnapshot,
+    sessions: List<Session>,
+): Set<SessionKey> {
+    val mainKey = assistant.mainSession
+    val backgroundId = assistant.backgroundSupervisor?.takeIf(String::isNotBlank)
+    val liveByKey = sessions.associateBy { it.key }
+    val keys = HashSet<SessionKey>()
+    for (row in assistant.conversations) {
+        val live = liveByKey[row.key]
+        val archived = live?.archived ?: row.archived
+        val isSpace = live?.isSpace == true || row.isSpace
+        val readOnly = live?.readOnlyReason ?: row.readOnlyReason
+        if (archived || isSpace || readOnly != null) continue
+        if (row.key == mainKey || row.sessionId.isBlank() || row.machineId.isBlank()) continue
+        if (backgroundId != null && row.sessionId == backgroundId) continue
+        val liveOrigin = live?.origin?.trim().orEmpty().lowercase()
+        val rowOrigin = row.origin?.trim().orEmpty().lowercase()
+        if (liveOrigin == OVERLAY_TASK_ORIGIN || rowOrigin == OVERLAY_TASK_ORIGIN) continue
+        keys += row.key
+    }
+    return keys
+}
+
 internal fun selectOverlayConversations(
     assistant: AssistantSnapshot,
     sessions: List<Session>,
@@ -502,9 +613,25 @@ internal fun selectOverlayConversations(
         ordered + userRegularEntries.filter { it.sessionId !in seen }
     }
 
-    val pinnedRegularOptions = orderedRegularEntries
+    val regularBySessionId = orderedRegularEntries.associateBy { it.sessionId }
+    val seenPinnedKeys = HashSet<SessionKey>()
+    val conversationPinnedOptions = assistant.conversationPins.mapNotNull { rawPin ->
+        val pin = rawPin.normalized() ?: return@mapNotNull null
+        val entry = orderedRegularEntries.firstOrNull {
+            it.sessionId == pin.conversationId && pin.machineId.isNotEmpty() && it.key.machineId == pin.machineId
+        } ?: regularBySessionId[pin.conversationId]
+        entry?.takeIf { seenPinnedKeys.add(it.key) }?.let {
+            AssistConversationOption(
+                key = it.key,
+                title = it.regularTitle,
+                modelPick = it.modelPick,
+                working = it.working,
+            )
+        }
+    }
+    val pinnedRegularOptions = conversationPinnedOptions + orderedRegularEntries
         .asSequence()
-        .filter { it.key in pinned }
+        .filter { it.key in pinned && seenPinnedKeys.add(it.key) }
         .map { entry ->
             AssistConversationOption(
                 key = entry.key,
@@ -563,6 +690,8 @@ internal fun mapConnectionStateToHubStatus(
     ConnectionState.NeedsLocalNetworkPermission,
     ConnectionState.CertificateMismatch,
     ConnectionState.Revoked,
+    ConnectionState.AppTooOld,
+    ConnectionState.HubTooOld,
     -> AssistHubStatus.Offline
 }
 

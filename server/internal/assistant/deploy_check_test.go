@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_repo_pr
+
 package assistant
 
 import (
@@ -5,158 +7,19 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeForge is GitHub as a deploy check sees it: one PR (merged or not, its merge commit) and which hub commits
-// contain it.
-type fakeForge struct {
-	mu            sync.Mutex
-	merged        bool
-	sha           string
-	contains      map[string]bool // by hub commit; a commit not in it is not in the repository
-	err           error
-	issueOnly     bool
-	issueErr      error
-	issueState    string            // default issue state ("open" when empty)
-	issueStates   map[string]string // optional per-issue states keyed by "owner/repo#number"
-	issueStateErr error
-	// ownedPRs maps "owner/repo#number" to whether the viewer opened it; a missing key means ownership is unknown
-	// (known=false), so the gate keeps its conservative delivery default.
-	ownedPRs     map[string]bool
-	calls        int
-	compareCalls int
-}
-
-// PROwnedByViewer backs prOwnershipForge in tests; a missing key reads as unknown, never foreign.
-func (f *fakeForge) PROwnedByViewer(_ context.Context, repo string, number int) (bool, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	owned, known := f.ownedPRs[repo+"#"+strconv.Itoa(number)]
-	return owned, known, nil
-}
-
-func (f *fakeForge) IssueState(_ context.Context, repo string, number int) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.issueStateErr != nil {
-		return "", f.issueStateErr
-	}
-	if f.issueStates != nil {
-		if st, ok := f.issueStates[repo+"#"+strconv.Itoa(number)]; ok {
-			return st, nil
-		}
-	}
-	if f.issueState != "" {
-		return f.issueState, nil
-	}
-	return "open", nil
-}
-
-func (f *fakeForge) IsPR(context.Context, string, int) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return !f.issueOnly, f.issueErr
-}
-
-func (f *fakeForge) PRMerge(_ context.Context, repo string, number int) (bool, string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls++
-	if f.err != nil {
-		return false, "", f.err
-	}
-	return f.merged, f.sha, nil
-}
-
-func (f *fakeForge) Contains(_ context.Context, repo, base, head string) (bool, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.compareCalls++
-	if base != f.sha {
-		return false, false, errors.New("unexpected base")
-	}
-	in, found := f.contains[head]
-	return in, found, nil
-}
-
-// runningHub is the hub's commit as the deploy check reads it, changed by a deploy.
-type runningHub struct {
-	mu     sync.Mutex
-	commit string
-}
-
-func (h *runningHub) build(context.Context) (string, string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return "v0.3.0-12-g" + h.commit[:7] + "-202611101200", h.commit + "-dirty", nil
-}
-
-func (h *runningHub) deploy(commit string) {
-	h.mu.Lock()
-	h.commit = commit
-	h.mu.Unlock()
-}
-
-const (
-	oldHub   = "aaaaaaa1111111111111111111111111111111aa"
-	newHub   = "ccccccc3333333333333333333333333333333cc"
-	mergeSHA = "bbbbbbb2222222222222222222222222222222bb"
-)
-
-// deployService is acceptService (owner-asked tasks are only the big ones) with the hub running oldHub and PR 9 of o/r
-// merged as mergeSHA, in newHub and not in oldHub.
-func deployService(t *testing.T) (*Service, *fakeHub, func() []string, *runningHub, *fakeForge) {
-	t.Helper()
-	s, f, posts := acceptService(t)
-	s.ownerVerifiesAll = false
-	hub := &runningHub{commit: oldHub}
-	forge := &fakeForge{merged: true, sha: mergeSHA, contains: map[string]bool{oldHub: false, newHub: true}}
-	s.deploy.hubBuild, s.deploy.forge = hub.build, forge
-	s.deploy.listPaths = []string{} // no deployed-commits file unless a test writes one (deployed_commits_test.go)
-	return s, f, posts, hub, forge
-}
-
-func verifyCards(posts []string) (n int) {
-	for _, p := range posts {
-		if strings.Contains(p, "请验收") {
-			n++
-		}
-	}
-	return n
-}
-
-// The hub's commit: the build's (without -dirty), else the -g<hash> of its version; nothing when neither says.
-func TestHubCommitOf(t *testing.T) {
-	for _, tc := range []struct{ version, commit, want string }{
-		{"v0.3.0-12-gabc1234-202611101200", "abc1234def5678abc1234def5678abc1234def56-dirty", "abc1234def5678abc1234def5678abc1234def56"},
-		{"v0.3.0-12-gabc1234-202611101200", "", "abc1234"},
-		{"v0.3.0-12-gabc1234-dirty-202611101200", "", "abc1234"},
-		{"4420a9d0c-202611100810", "", "4420a9d0c"}, // deploy.sh with no tag: git describe --always
-		{"4420a9d0c-dirty-202611100810", "", "4420a9d0c"},
-		{"v0.3.0-202611100810", "", ""}, // a tag alone names no commit
-		{"cafe-202611100810", "", ""},   // too short to be a commit
-
-		{"dev", "", ""},
-		{"1.2.3", "not-a-commit", ""},
-	} {
-		if got := hubCommitOf(tc.version, tc.commit); got != tc.want {
-			t.Errorf("hubCommitOf(%q, %q) = %q, want %q", tc.version, tc.commit, got, tc.want)
-		}
-	}
-}
-
 // Merged but not in the running hub: the turn that says "deployed" leaves the task at merge, its delivery "merged, not
 // deployed" saying why, with no "Please verify". Once the hub runs a commit that contains the merge, the task is
 // deployed and — not a big feature — accepted by the supervising assistant, still with no card to the owner.
 func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	s, f, posts, hub, forge := deployService(t)
+	setDeliveryGate(t, s, deliveryGateLive)
 	todo := startedTask(t, s, f)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
@@ -175,7 +38,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	if a := askOf(s, todo.ID); a != nil {
 		t.Fatalf("asked to verify work not deployed: %+v", a)
 	}
-	if n := verifyCards(posts()); n != 0 {
+	if n := countAcceptCards(posts()); n != 0 {
 		t.Fatalf("%d 请验收 cards", n)
 	}
 
@@ -200,7 +63,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 		t.Fatalf("stage %q", got.Stage)
 	}
 	waitReportQueue(t, s)
-	if n := verifyCards(posts()); n != 0 {
+	if n := countAcceptCards(posts()); n != 0 {
 		t.Fatalf("%d 请验收 cards to the owner for a small task", n)
 	}
 	s.reports.mu.Lock()
@@ -213,6 +76,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 
 func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.T) {
 	s, _, _, hub, forge := deployService(t)
+	setDeliveryGate(t, s, deliveryGateLive)
 	ctx := t.Context()
 	now := time.Now()
 	const pr = "https://github.com/o/r/pull/9"
@@ -237,7 +101,7 @@ func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.
 	if stage, live := s.gateDeployStage(ctx, got, "deploy", pr, "", "", ""); stage != "merge" || live {
 		t.Fatalf("repeat deployment claim during outage: stage %s, live %v", stage, live)
 	}
-	if d := s.gateDelivery(ctx, got, TodoDelivery{State: deliveryLive}, "https://github.com/o/r/pull/10"); d.State != deliveryPR {
+	if d := s.gateDelivery(ctx, got, TodoDelivery{State: deliveryLive}, "https://github.com/o/r/pull/10", true); d.State != deliveryPR {
 		t.Fatalf("another PR inherited merge evidence: %+v", d)
 	}
 }
@@ -261,7 +125,7 @@ func TestDeployedInTheRunningHub(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.Stage != "verify" || got.Delivery != nil && got.Delivery.held() {
 		t.Fatalf("todo %q %+v", got.Stage, got.Delivery)
 	}
-	if n := verifyCards(posts()); n != 0 {
+	if n := countAcceptCards(posts()); n != 0 {
 		t.Fatalf("%d 请验收 cards", n)
 	}
 
@@ -296,7 +160,7 @@ func TestDeployCheckFailingIsNotDeployed(t *testing.T) {
 		t.Fatalf("todo %q %+v", got.Stage, got.Delivery)
 	}
 	waitReportQueue(t, s)
-	if askOf(s, todo.ID) != nil || verifyCards(posts()) != 0 {
+	if askOf(s, todo.ID) != nil || countAcceptCards(posts()) != 0 {
 		t.Fatal("asked to verify work the check could not confirm")
 	}
 
@@ -316,14 +180,18 @@ func TestJudgedLiveIsGated(t *testing.T) {
 	s, _, _, hub, _ := deployService(t)
 	ctx := context.Background()
 	todo := Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryMerged || d.Unblock != unblockOther {
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Gate != "" || d.Unblock == unblockOther {
+		t.Fatalf("the default floor must check the build without requiring deployment: %+v", d)
+	}
+	setDeliveryGate(t, s, deliveryGateLive)
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Unblock != unblockOther {
 		t.Fatalf("not deployed: %+v", d)
 	}
 	hub.deploy(newHub)
-	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
 		t.Fatalf("deployed: %+v", d)
 	}
-	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, TodoDelivery{State: deliveryLive}, ""); d.State != deliveryLive {
+	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryLive {
 		t.Fatalf("no PR: %+v", d)
 	}
 }
@@ -406,7 +274,7 @@ func TestMergedPRIsNotAPRToMerge(t *testing.T) {
 	if got.Delivery == nil || got.Delivery.State != deliveryLive || got.Stage != "deploy" {
 		t.Fatalf("deployed: %q %+v", got.Stage, got.Delivery)
 	}
-	if askOf(s, "todo_m") != nil || verifyCards(posts()) != 0 {
+	if askOf(s, "todo_m") != nil || countAcceptCards(posts()) != 0 {
 		t.Fatal("asked to verify a to-do no turn said deployed")
 	}
 

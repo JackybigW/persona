@@ -19,7 +19,9 @@ function line(step) {
   return JSON.stringify(step) + '\n'
 }
 
-test('settled list summaries survive transcript-cache eviction without hiding changes', { timeout: 30_000 }, async (t) => {
+// The fixture writes and rewrites two 33 MiB exports across a dozen refreshes.
+// Keep the individual refresh deadlines and measure cache hits in bytes.
+test('settled list summaries survive transcript-cache eviction without hiding changes', { timeout: 120_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-list-cache-'))
   const agyDir = join(home, 'agy')
   const brain = join(agyDir, 'brain')
@@ -121,13 +123,26 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   let raceAfterStat = false
   let raceVersion = false
   const originalReadFileSync = fs.readFileSync
+  const originalReadFileAsync = fs.promises.readFile
   const originalExistsSync = fs.existsSync
   const originalStatSync = fs.statSync
+  const originalStatAsync = fs.promises.stat
   fs.readFileSync = function (path, ...args) {
     if (String(path) === join(brain, IDS[2], '.system_generated', 'logs', 'transcript_full.jsonl')) {
       throw new Error('injected full transcript read failure')
     }
     const result = originalReadFileSync.call(this, path, ...args)
+    if (String(path).endsWith('/transcript_full.jsonl')) {
+      transcriptReads++
+      transcriptBytes += result?.length || 0
+    }
+    return result
+  }
+  fs.promises.readFile = async function (path, ...args) {
+    if (String(path) === join(brain, IDS[2], '.system_generated', 'logs', 'transcript_full.jsonl')) {
+      throw new Error('injected full transcript read failure')
+    }
+    const result = await originalReadFileAsync.call(this, path, ...args)
     if (String(path).endsWith('/transcript_full.jsonl')) {
       transcriptReads++
       transcriptBytes += result?.length || 0
@@ -142,6 +157,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return originalExistsSync.call(this, path, ...args)
   }
   fs.statSync = function (path, ...args) {
+    if (raceVersion && String(path) === raceFile) {
+      raceVersion = false
+      const err = new Error('ENOENT')
+      err.code = 'ENOENT'
+      throw err
+    }
     const result = originalStatSync.call(this, path, ...args)
     if (raceAfterStat && String(path) === raceFile) {
       raceAfterStat = false
@@ -149,11 +170,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     return result
   }
+  fs.promises.stat = async function (path, ...args) {
+    if (raceVersion && String(path) === raceFile) {
+      raceVersion = false
+      const err = new Error('ENOENT')
+      err.code = 'ENOENT'
+      throw err
+    }
+    return originalStatAsync.call(this, path, ...args)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = originalReadFileSync
+    fs.promises.readFile = originalReadFileAsync
     fs.existsSync = originalExistsSync
     fs.statSync = originalStatSync
+    fs.promises.stat = originalStatAsync
     syncBuiltinESMExports()
   })
   const { createAgyRuntime } = await import('../lib/runtime.js')
@@ -347,14 +379,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
   let transcriptReads = 0
   const originalReadFileSync = fs.readFileSync
+  const originalReadFileAsync = fs.promises.readFile
   fs.readFileSync = function (path, ...args) {
     const result = originalReadFileSync.call(this, path, ...args)
+    if (String(path).endsWith('/transcript_full.jsonl')) transcriptReads++
+    return result
+  }
+  fs.promises.readFile = async function (path, ...args) {
+    const result = await originalReadFileAsync.call(this, path, ...args)
     if (String(path).endsWith('/transcript_full.jsonl')) transcriptReads++
     return result
   }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = originalReadFileSync
+    fs.promises.readFile = originalReadFileAsync
     syncBuiltinESMExports()
   })
   const { createAgyRuntime } = await import('../lib/runtime.js')
@@ -379,6 +418,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(transcriptReads, 0, 'a selected list larger than 256 entries must not thrash its snapshot LRU')
 
   await node.peer.call('session.watch', { session_id: `agy-${ids[0]}` })
+  const beforeRewrite = await node.peer.call('session.items', { session_id: `agy-${ids[0]}` })
   // The watcher can read before the next list restores every retained revision baseline.
   const watchedItems = node.all('session.items').length
   writeFileSync(join(brain, ids[0], '.system_generated', 'logs', 'transcript_full.jsonl'), line({
@@ -388,10 +428,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     created_at: '2026-11-25T00:00:00.000Z',
     content: 'Session-0',
   }))
-  await until('same-step rewrite delivered after revision pressure', () =>
+  await until('same-step rewrite resets after revision pressure', () =>
     node.all('session.items').slice(watchedItems).some((event) =>
-      event.items?.some((item) => item.text === 'Session-0')
+      event.history !== beforeRewrite.history && event.items?.length === 0 && event.from_seq === event.to_seq
     ), 5_000)
+  const rewritten = await node.peer.call('session.items', { session_id: `agy-${ids[0]}` })
+  assert.equal(rewritten.items.find((item) => item.kind === 'text')?.text, 'Session-0')
 })
 
 // P1-1 (#16001): a lagging summary_behind row must be list-cacheable once its state is provably
@@ -451,13 +493,19 @@ async function setupBehindListCache(t) {
 
   const counts = { fullReadFile: 0 }
   const originalReadFileSync = fs.readFileSync
+  const originalReadFileAsync = fs.promises.readFile
   fs.readFileSync = function (path, ...args) {
     if (String(path) === fullFile) counts.fullReadFile += 1
     return originalReadFileSync.call(this, path, ...args)
   }
+  fs.promises.readFile = async function (path, ...args) {
+    if (String(path) === fullFile) counts.fullReadFile += 1
+    return originalReadFileAsync.call(this, path, ...args)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = originalReadFileSync
+    fs.promises.readFile = originalReadFileAsync
     syncBuiltinESMExports()
   })
 
@@ -509,7 +557,7 @@ async function setupBehindListCache(t) {
   return { counts, markerFile, writeMarker, setStepCount, evictTranscriptCache, refresh }
 }
 
-test('a completion-marker-restored done summary_behind row lists once and invalidates when the marker changes', { timeout: 30_000 }, async (t) => {
+test('a completion marker changes summary_behind status without rereading the transcript', { timeout: 30_000 }, async (t) => {
   const api = await setupBehindListCache(t)
 
   api.writeMarker()
@@ -517,7 +565,7 @@ test('a completion-marker-restored done summary_behind row lists once and invali
   api.counts.fullReadFile = 0
   const first = await api.refresh('completion-marker-first')
   assert.equal(first.status, 'done', 'the valid .persona-turn-completion marker restores done via #15782')
-  assert.ok(api.counts.fullReadFile >= 1, 'the key change to a present marker is a listed-cache miss that reads once')
+  assert.equal(api.counts.fullReadFile, 0, 'creating a marker must reuse the file summary')
 
   api.evictTranscriptCache()
   api.counts.fullReadFile = 0
@@ -525,16 +573,15 @@ test('a completion-marker-restored done summary_behind row lists once and invali
   assert.equal(second.status, 'done')
   assert.equal(api.counts.fullReadFile, 0, 'consecutive unchanged lists hit listedTranscriptCache and never re-read the transcript')
 
-  // Change the marker's size: its (size, mtimeMs, ino) key changes immediately, forcing recompute.
-  api.writeMarker(':edge-bytes-changed')
+  writeFileSync(api.markerFile, 'different completion')
   api.evictTranscriptCache()
   api.counts.fullReadFile = 0
   const changed = await api.refresh('completion-marker-mutated')
-  assert.equal(changed.status, 'done')
-  assert.ok(api.counts.fullReadFile >= 1, 'modifying .persona-turn-completion must invalidate the listed cache key')
+  assert.equal(changed.status, 'unknown')
+  assert.equal(api.counts.fullReadFile, 0, 'changing a marker must reuse the file summary')
 })
 
-test('a negatively checked static summary_behind row lists with zero reads and invalidates on step_count or marker changes', { timeout: 30_000 }, async (t) => {
+test('a negatively checked static summary_behind row recomputes status on step_count or marker changes without file reads', { timeout: 30_000 }, async (t) => {
   const api = await setupBehindListCache(t)
 
   // One list after the authoritative noCutChecks entry is settled admits the static unknown row.
@@ -545,13 +592,13 @@ test('a negatively checked static summary_behind row lists with zero reads and i
   assert.equal(cached.status, 'unknown')
   assert.equal(api.counts.fullReadFile, 0, 'a settled noCutChecks summary_behind row must hit listedTranscriptCache with no transcript read')
 
-  // conversation_summaries.step_count is part of nativeKey, so changing it invalidates at once.
+  // A changed step count updates status without invalidating file evidence.
   api.setStepCount(7)
   api.evictTranscriptCache()
   api.counts.fullReadFile = 0
   const nativeChanged = await api.refresh('summary-behind-step-count')
-  assert.ok(api.counts.fullReadFile >= 1, 'a step_count change must invalidate the listed cache')
-  assert.ok(nativeChanged, 'a recomputed row is returned')
+  assert.equal(api.counts.fullReadFile, 0)
+  assert.equal(nativeChanged.status, 'done')
 
   // Restore a lagging count, re-prime the static row, then add the completion marker: keyed invalidation.
   api.setStepCount(2)
@@ -560,6 +607,23 @@ test('a negatively checked static summary_behind row lists with zero reads and i
   api.evictTranscriptCache()
   api.counts.fullReadFile = 0
   const markerAdded = await api.refresh('summary-behind-marker-added')
-  assert.ok(api.counts.fullReadFile >= 1, 'creating .persona-turn-completion must invalidate the static summary_behind cache')
+  assert.equal(api.counts.fullReadFile, 0)
   assert.equal(markerAdded.status, 'done')
+})
+
+test('listedTranscriptCache serves background tasks without retaining full exported steps', { timeout: 30_000 }, async (t) => {
+  const api = await setupBehindListCache(t)
+  api.writeMarker()
+  api.evictTranscriptCache()
+  api.counts.fullReadFile = 0
+  const first = await api.refresh('bg-summary-first')
+  assert.equal(first.status, 'done')
+  assert.equal(api.counts.fullReadFile, 0, 'the marker change reuses the initial list file summary')
+
+  api.evictTranscriptCache()
+  api.counts.fullReadFile = 0
+  const second = await api.refresh('bg-summary-second')
+  assert.equal(second.status, 'done')
+  assert.equal(api.counts.fullReadFile, 0, 'cached list reuses compact background summary with zero transcript reads')
+  assert.deepEqual(second.agy_pane_background, first.agy_pane_background)
 })

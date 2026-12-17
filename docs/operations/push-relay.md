@@ -33,7 +33,7 @@ A hub in [office network mode](network.md#office-network-mode) never uses the re
 - HPKE (RFC 9180) base mode: DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM, `info = "persona push v1"`.
   Go uses the standard library `crypto/hpke`; iOS uses CryptoKit `HPKE` (`P256_SHA256_AES_GCM_256`). Ciphertext = `enc` (65 bytes) ‖ AEAD output, base64 in the push's `e` field.
 - The plaintext is exactly the JSON the hub would send when direct (`aps.alert` title / subtitle / body, `category`, `thread-id`, `interruption-level`,
-  `interaction_id` / `machine_id` / `session_id`, an optional question `ask`, the pairing receipt `pair`, a decision's `todo` (`../assistant/todos.md` "Waiting for the owner"), `persona_wake`), plus an `iat` (Unix seconds).
+  `interaction_id` / `interaction_created_at` / `machine_id` / `session_id`, an optional question `ask`, the pairing receipt `pair`, a decision's `todo` (`../assistant/todos.md` "Waiting for the owner"), `persona_wake`), plus an `iat` (Unix seconds). The optional occurrence is the exact RFC3339Nano `created_at` the button answers; older hubs omit it.
 - The phone's private key: a `P256.KeyAgreement.PrivateKey` stored in the keychain access group shared by the App and the Notification Service Extension, `AfterFirstUnlockThisDeviceOnly`
   (readable by the extension on the lock screen once the device has been unlocked after boot; not in iCloud backups, regenerated on a new phone). Generated the first time it's needed, then never changes.
 
@@ -119,12 +119,14 @@ lost alerts and Live Activity updates. Live Activity pushes carry `aps.timestamp
 ## App
 
 - The build config `app.push_relay` (`config.json`, e.g. `https://<relay domain>/relay`) goes into Info.plist's `PersonaPushRelay`; when empty, the App doesn't register with a relay.
+  A TestFlight / App Store build must have it (#25892): a phone that installs a build without it reports no relay, the hub replaces its push registration with that, and every hub without `apns.json` stops pushing to it.
+  `scripts/release/release.sh` runs `scripts/release/check_push_relay.py` on the config before the archive and on the archived Info.plist after it; the hosted release jobs pass it from the `persona-release` environment's `PERSONA_PUSH_RELAY` (`docs/operations/release.md`).
 - After getting the APNs device token: make sure a push key exists → register with the relay for a grant (cached in the keychain per device token; re-registered when the token changes) →
   report `apns_token`, `push_key`, `relay_url`, `relay_grant` together to the hub.
 - Notification Service Extension `PersonaNotify`: if `e` is present, decrypt it and swap in the title / subtitle / body / category (the notification's buttons) / thread / interruption level / userInfo;
   without `e` the extension leaves the content as it is. A direct push wakes it (`mutable-content`) only where it has work: an extension notice with actions, whose category it registers before the notification shows, and a decision whose push carries `todo.options`, for a newer app to offer as actions (`../assistant/todos.md` "Waiting for the owner").
 - Urgent calls (`../assistant/urgent-call.md`): only while the owner has them on, the App registers with PushKit, gets a grant for that token with topic `<bundle id>.voip` (cached apart from the notifications' grant) and reports `voip_token` / `voip_grant` / `voip_error` with its other fields; turning calls off unregisters and reports none. A VoIP push is opened in the App process with the same key and reported as a LiveCommunicationKit call at once.
-- Silent pushes (`background`) are decrypted in the App process; `persona_wake` wakes the connection as before, and `resolved_interaction_ids` removes the notifications of cards and to-do asks (`todo-ask:<todo id>`, #13916) that are over (#4349, only to apps that registered with `features: ["withdraw"]`).
+- Silent pushes (`background`) are decrypted in the App process; `persona_wake` wakes the connection as before, and `resolved_interaction_ids` removes the notifications of cards and to-do asks (`todo-ask:<todo id>`, #13916) that are over (#4349, only to apps that registered with `features: ["withdraw"]`). New hubs also send `resolved_interactions` as `{"id","created_at"?}` entries; new Apps prefer those so a delayed withdrawal cannot remove a same-ID replacement, while old Apps keep reading the ID list.
 - MCP forms and links (`INTERACTION_ELICITATION`, no buttons) are pushed only to apps that registered with `features: ["elicitation"]`, sealed like any other alert. Their alert carries neither the link to open nor a form's values ([protocol.md](../protocol/protocol.md) "MCP elicitation", #2433).
 
 ## Which way a device is pushed (#5998)
@@ -226,7 +228,7 @@ never on the command line, and never print the values. Delete the temporary file
 - Registering an invalid device token: 400; a topic not on the allowed list: 403.
 - Registering with the correct topic and a test token: 200, grant not printed; a push without a grant: 401.
 - A valid grant with invalid ciphertext: 400, nothing sent to APNs. Don't use a real device token in tests, to avoid sending notifications by mistake.
-- `app.push_relay` is filled in `config.json`, the notification extension's provisioning profile is valid, the archived `PersonaPushRelay` points to the website's `/relay`,
+- `app.push_relay` is filled in `config.json`, the notification extension's provisioning profile is valid, the archived `PersonaPushRelay` points to the website's `/relay` (`release.sh` refuses an archive whose value is empty or differs from the config),
   and the App's and extension's shared push keychain group both pass `entitlements.py check`.
 - After installing the new TestFlight build, verify ordinary notification decryption and Live Activities on a hub without its own APNs key; a simulator health check doesn't replace acceptance on a real device.
 

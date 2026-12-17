@@ -1,11 +1,16 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DECISIONS_FIRST, shownDecisions } from "../features/tasks/todo-history";
 import { describe, expect, it } from "vitest";
+import { currentLanguage, initI18n, t } from "../i18n";
+import { repoGatePRLook } from "../features/tasks/repo-gate";
 import { hasRequestPieces } from "./request-pieces";
-import type { Machine, Session } from "./types";
+import type { Interaction, Machine, Session } from "./types";
 import {
-  DECISIONS_FIRST,
-  shownDecisions,
   heldDelivery,
   isCancelled,
+  isClosedForHistory,
+  isSupersededFailedStart,
   isAutoDone,
   isRemovable,
   TODO_STATUS_INFO,
@@ -16,6 +21,7 @@ import {
   buildTodoAgentGroups,
   dockAgents,
   findTodoForSpace,
+  interruptedAgent,
   interruption,
   isOverdue,
   isSpacesSupported,
@@ -30,11 +36,12 @@ import {
   taskNow,
   todoDueBy,
   todoStatus,
+  todoSupervisorLabel,
   type Todo,
   type TodoAgent,
   type TodoSpace,
 } from "./todos";
-import { cancellationReason, formatAgentSource, formatTodoContext, resolveLinkCurrentTodoId } from "./todo-details";
+import { cancellationReason, formatAgentSource, formatTodoContext, resolveLinkCurrentTodoId, supersededSummary } from "./todo-details";
 import type { AgentMutes } from "./agent-groups";
 import { machineSessionOrder } from "./herdr-tree";
 import { BOARD_ORDER, boardSectionOf } from "./task-board";
@@ -104,6 +111,24 @@ describe("待办状态计算 (todoStatus)", () => {
       ],
     };
     expect(todoStatus(todo, lookup)).toBe("needs_you");
+  });
+
+  it("counts only supervisor-held cards as working and gives any owner card priority", () => {
+    const held: Interaction = { id: "ix-held", machine_id: "mac-2", session_id: "child", folded_under: "s1", folded_under_machine_id: "mac-1", kind: "screen", delegating: true };
+    const owner: Interaction = { id: "ix-owner", machine_id: "mac-1", session_id: "s2", kind: "question" };
+    const sessions = [mockSession("mac-1", "s1", "needs_you"), mockSession("mac-1", "s2", "working")];
+    const at = "2026-11-02T10:00:00Z";
+    const todo: Todo = {
+      id: "t1", title: "Check the release", created_at: at, updated_at: at,
+      agents: sessions.map(({ machine_id, session_id }) => ({ machine_id, session_id, linked_at: at })),
+    };
+    const heldLookup = makeSessionLookup(sessions, [held, { ...owner, mirror_of: held.id }]);
+    expect(todoStatus(todo, heldLookup)).toBe("working");
+    expect(todoSupervisorLabel(todo, "working", heldLookup)).toBe("督办处理中");
+    expect(todoStatus(todo, makeSessionLookup(sessions, [held, owner]))).toBe("needs_you");
+    expect(todoStatus(todo, makeSessionLookup(sessions, [{ ...held, delegating: false }]))).toBe("needs_you");
+    expect(todoSupervisorLabel(todo, "working", makeSessionLookup(sessions, [held, { ...owner, delegating: true }]))).toBeUndefined();
+    expect(todoStatus(todo, makeSessionLookup(sessions))).toBe("needs_you");
   });
 
   it("没有等你，但有挂着的 Agent 完成了未看，状态为待查看 (unread)", () => {
@@ -223,8 +248,8 @@ describe("Agent 没开起来的任务 (#1077 / #1142)", () => {
 
   it("hub 结束掉的失败任务是「没开起来」，不是已完成", () => {
     expect(todoStatus(failed)).toBe("failed");
-    expect(TODO_STATUS_INFO.failed).toEqual({ label: "没开起来", tone: "red" });
-    expect(todoStatusLabel(failed, "failed")).toBe("没开起来");
+    expect(TODO_STATUS_INFO.failed).toEqual({ label: "启动失败", tone: "red" });
+    expect(todoStatusLabel(failed, "failed")).toBe("启动失败");
     expect(todoStatus({ ...failed, start_error: undefined })).toBe("done");
   });
 
@@ -290,6 +315,7 @@ describe("待办列表排序 (sortTodos)", () => {
       { id: "stopped", title: "", created_at: at, updated_at: "", agents: on("s-idle") },
       { id: "unread", title: "", created_at: at, updated_at: "", agents: on("s-unread") },
       { id: "not-started", title: "", created_at: at, updated_at: "", agents: [] },
+      { id: "queued", title: "", created_at: at, updated_at: "", view: { phase: "todo", section: "todo", reason: "queued", rank: 0 } },
       { id: "working", title: "", created_at: at, updated_at: "", agents: on("s-work") },
       { id: "failed", title: "", created_at: at, updated_at: "", done_at: at, start_error: "spawn failed" },
       { id: "review-unread", title: "", created_at: at, updated_at: "", agents: on("s-unread"), supervision: review },
@@ -298,7 +324,7 @@ describe("待办列表排序 (sortTodos)", () => {
       { id: "needs", title: "", created_at: at, updated_at: "", agents: on("s-needs") },
     ];
     const sorted = sortTodos(todos, lookup);
-    expect(sorted.map((t) => t.id)).toEqual(["needs", "interrupted", "review-stopped", "review-unread", "failed", "working", "not-started", "unread", "stopped", "done", "cancelled"]);
+    expect(sorted.map((t) => t.id)).toEqual(["needs", "interrupted", "review-stopped", "review-unread", "failed", "working", "queued", "not-started", "unread", "stopped", "done", "cancelled"]);
     // the same order as the board's sections
     const sections = sorted.map((t) => BOARD_ORDER.indexOf(boardSectionOf({ todo: t, status: todoStatus(t, lookup) })));
     expect(sections).toEqual([...sections].sort((a, b) => a - b));
@@ -409,8 +435,8 @@ describe("Agents 侧边栏「按待办」分组 (buildTodoAgentGroups)", () => {
     ];
 
     const groups = buildTodoAgentGroups(all, machines, todos, mutes);
-    expect(groups.map((g) => g.name)).toEqual(["天气 App 发 1.3 版", "博客迁移到 Astro", "没挂待办的"]);
-    expect(groups[2].hint).toContain("没挂在任何待办上");
+    expect(groups.map((g) => g.name)).toEqual(["天气 App 发 1.3 版", "博客迁移到 Astro", "未关联待办"]);
+    expect(groups[2].hint).toContain("未关联到任何待办");
     expect(groups[0].hint).toBeUndefined();
     expect(groups[groups.length - 1].folded).toBe(true);
     expect(groups[0].todoStatus).toBe("needs_you");
@@ -431,9 +457,9 @@ describe("Agents 侧边栏「按待办」分组 (buildTodoAgentGroups)", () => {
 
     const groups = buildTodoAgentGroups([sOnTodo, sManual, sByPersona, sBotmux], machines, todos, mutes);
     expect(groups.map((g) => g.key)).toEqual(["todo:todo-a", "todo:none"]);
-    expect(groups[1].name).toBe("没挂待办的");
+    expect(groups[1].name).toBe("未关联待办");
     // the name alone does not say why these are here: the group says it (#3057), the terminal ones included
-    expect(groups[1].hint).toContain("没挂在任何待办上");
+    expect(groups[1].hint).toContain("未关联到任何待办");
     expect(groups[1].hint).toContain("终端");
     expect(groups[1].sessions.map((s) => s.session_id).sort()).toEqual(["botmux-chat", "manual-herdr", "persona-herdr"]);
     expect(groups[1].folded).toBe(true);
@@ -495,7 +521,7 @@ describe("Agents 侧边栏「按待办」分组 (buildTodoAgentGroups)", () => {
 
     const groups = buildTodoAgentGroups([sDoneTask], machines, todos, mutes);
     // todo-done is done, so it makes no segment as an unfinished todo; that session goes under "Unassigned"
-    expect(groups.map((g) => g.name)).toEqual(["没挂待办的"]);
+    expect(groups.map((g) => g.name)).toEqual(["未关联待办"]);
     // nothing above it: the whole list, open
     expect(groups[0].folded).toBe(false);
     expect(groups[0].sessions.map((s) => s.session_id)).toEqual(["done-task"]);
@@ -545,6 +571,12 @@ describe("Agents 侧边栏「按待办」分组 (buildTodoAgentGroups)", () => {
 });
 
 describe("格式化上下文标签 (formatTodoContext)", () => {
+  // #24893: handed over from the Tasks page, a task says so; elsewhere it stays a to-do
+  it("names a task 任务 when it is handed over from the Tasks page", () => {
+    expect(formatTodoContext("发布周报", "")).toContain('title="待办 · 发布周报"');
+    expect(formatTodoContext("发布周报", "", "task")).toContain('title="任务 · 发布周报"');
+  });
+
   it("转义 HTML 特殊字符并拼装标准 persona-context", () => {
     const xml = formatTodoContext('天气 "App" <1.3>', "测试重试 & 超时\n周五前完成");
     expect(xml).toBe(
@@ -552,8 +584,10 @@ describe("格式化上下文标签 (formatTodoContext)", () => {
     );
   });
   it("说明里的结束标签（新旧两个名字）不会提前闭合 (#3182)", () => {
+    // #17028: literal context tags in notes are escaped (&lt;…) instead of being deleted, so the block
+    // boundary stays intact and the original text is still visible/restorable.
     expect(formatTodoContext("t", "a</persona-context>b</persona-context>c")).toBe(
-      '<persona-context kind="context" title="待办 · t" url="">abc</persona-context>',
+      '<persona-context kind="context" title="待办 · t" url="">a&lt;/persona-context>b&lt;/persona-context>c</persona-context>',
     );
   });
 });
@@ -764,9 +798,9 @@ describe("交付与等待处理的状态标签 (#5732)", () => {
     expect(shownStatus(concern, "not_started")).toBe("unread");
   });
 
-  it("needs_user 复用待处理标签，而不是普通的需要你", () => {
+  it("uses the shared Needs you label for an owner decision", () => {
     const waiting = { ...base, supervision: { supervisor: "main", state: "needs_user" as const } };
-    expect(todoStatusLabel(waiting, "follow_up")).toBe("待处理");
+    expect(todoStatusLabel(waiting, "follow_up")).toBe("需要你");
     expect(shownStatus(waiting, "follow_up")).toBe("needs_you");
   });
 
@@ -915,7 +949,7 @@ describe("模型服务出错中断的任务 (#1516)", () => {
   it("这一轮以 API 错误结束：中断了，不是待查看", () => {
     const s = mockSession("mac-1", "s1", "unread", { last_text: cut, turn_error: cut });
     expect(todoStatus(todo, makeSessionLookup([s]))).toBe("interrupted");
-    expect(TODO_STATUS_INFO.interrupted).toEqual({ label: "中断了", tone: "red" });
+    expect(TODO_STATUS_INFO.interrupted).toEqual({ label: "已中断", tone: "red" });
     expect(isRemovable("interrupted")).toBe(true);
     // still interrupted (not finished) after the user has seen it
     expect(todoStatus(todo, makeSessionLookup([mockSession("mac-1", "s1", "idle", { turn_error: cut })]))).toBe("interrupted");
@@ -935,20 +969,39 @@ describe("模型服务出错中断的任务 (#1516)", () => {
   });
 
   it("说清为什么中断、继续有没有用", () => {
-    expect(interruption(mockSession("mac-1", "s1", "unread", { turn_error: cut }))).toEqual({ reason: "连不上模型服务", canContinue: true });
+    expect(interruption(mockSession("mac-1", "s1", "unread", { turn_error: cut }))).toEqual({ reason: "无法连接模型服务", canContinue: true });
     expect(interruption(mockSession("mac-1", "s1", "unread", { turn_error: "API Error: 401 authentication_error" }))).toEqual({
-      reason: "登录过期了，要在电脑上重新 /login",
+      reason: "登录已过期，请在电脑上重新运行 /login",
       canContinue: false,
     });
     expect(interruption(mockSession("mac-1", "s1", "unread", { last_text: "修好了" }))).toBeUndefined();
   });
 
   it("没有输出的一轮说 hub 的原话，不说模型请求失败 (#10187)", () => {
-    for (const kind of ["no_output", "stopped"]) {
+    for (const kind of ["no_output", "stopped", "user_stopped"]) {
       const s = mockSession("mac-1", "s1", "unread", { turn_error: "随对话一起停下了，这一轮还没有任何输出", turn_error_kind: kind });
       expect(interruption(s)).toEqual({ reason: "随对话一起停下了，这一轮还没有任何输出", canContinue: true });
       expect(todoStatus(todo, makeSessionLookup([s]))).toBe("interrupted");
     }
+  });
+
+  it("用户在工作卡点先不管后，旧的 turn_error 不再让任务停留在已中断", () => {
+    const active = mockSession("mac-1", "s1", "idle", {
+      turn_error: cut,
+      turn_error_code: "model_route",
+      work: { phase: "blocked", on: "user", deferred: false },
+    });
+    expect(interruptedAgent(active)).toBe(true);
+    expect(todoStatus(todo, makeSessionLookup([active]))).toBe("interrupted");
+
+    const deferred = mockSession("mac-1", "s1", "idle", {
+      turn_error: cut,
+      turn_error_code: "model_route",
+      work: { phase: "blocked", on: "user", deferred: true },
+    });
+    expect(interruptedAgent(deferred)).toBe(false);
+    expect(interruption(deferred)).toBeUndefined();
+    expect(todoStatus(todo, makeSessionLookup([deferred]))).not.toBe("interrupted");
   });
 });
 
@@ -1198,12 +1251,13 @@ describe("open PR, parked, and concern status labels when no active agent runs",
         ...patch,
       },
     });
-    expect(todoStatusLabel(withPR({}), "not_started", now)).toBe("等合入");
+    expect(todoStatusLabel(withPR({}), "not_started", now)).toBe("待合入");
     expect(todoStatusLabel(withPR({ review: "required" }), "not_started", now)).toBe("评审中");
     expect(todoStatusLabel(withPR({ checks: "pending" }), "not_started", now)).toBe("检查中");
     expect(todoStatusLabel(withPR({ checks: "failure" }), "not_started", now)).toBe("检查未通过");
     expect(todoStatusLabel(withPR({ review: "changes_requested" }), "not_started", now)).toBe("需要修改");
-    expect(todoStatusLabel(withPR({ conflicts: true, review: "changes_requested", checks: "failure" }), "not_started", now)).toBe("存在合并冲突");
+    expect(todoStatusLabel(withPR({ conflicts: true, review: "changes_requested", checks: "failure" }), "not_started", now)).toBe("检查未通过");
+    expect(todoStatusLabel(withPR({ conflicts: true, review: "changes_requested" }), "not_started", now)).toBe("存在合并冲突");
     // Also works for follow_up (stopped agent at rest) and other_prs.
     expect(todoStatusLabel(withPR({ review: "required" }), "follow_up", now)).toBe("评审中");
     const otherPR: Todo = {
@@ -1235,26 +1289,27 @@ describe("open PR, parked, and concern status labels when no active agent runs",
   });
 
   it("maps target repo_gate open non-draft PR states while ignoring draft/missing/reference/ready", () => {
-    const withGate = (state: string, reason?: string): Todo => ({
+    const withGate = (state: NonNullable<Todo["repo_gate"]>["state"], reason?: string): Todo => ({
       ...base,
       repo_gate: { state, target_count: 1, ready_count: 0, reference_count: 0, reason },
     });
-    expect(todoStatusLabel(withGate("blocked_conflict", "merge_conflicts"), "not_started", now)).toBe("存在合并冲突");
-    expect(todoStatusLabel(withGate("blocked_changes", "changes_requested"), "not_started", now)).toBe("需要修改");
-    expect(todoStatusLabel(withGate("blocked_ci", "ci_failed"), "not_started", now)).toBe("检查未通过");
-    expect(todoStatusLabel(withGate("awaiting_review", "review_required"), "not_started", now)).toBe("评审中");
-    expect(todoStatusLabel(withGate("checks_pending", "checks_pending"), "not_started", now)).toBe("检查中");
-    expect(todoStatusLabel(withGate("checks_pending", "pr_open"), "not_started", now)).toBe("等合入");
-    expect(todoStatusLabel(withGate("awaiting_review", "draft_pr"), "not_started", now)).toBe("未开始");
-    expect(todoStatusLabel(withGate("missing_pr", "missing_pr"), "not_started", now)).toBe("未开始");
-    expect(todoStatusLabel({ ...base, repo_gate: { state: "reference_only", target_count: 0, ready_count: 0, reference_count: 1 } }, "not_started", now)).toBe("未开始");
-    expect(todoStatusLabel({ ...base, repo_gate: { state: "ready", target_count: 1, ready_count: 1, reference_count: 0 } }, "not_started", now)).toBe("未开始");
+    expect(todoStatusLabel(withGate("blocked_conflict", "merge_conflicts"), "not_started", now)).toBe("未开始");
+    expect(todoStatusLabel(withGate("blocked_conflict", "merge_conflicts"), "not_started", now, repoGatePRLook)).toBe("存在合并冲突");
+    expect(todoStatusLabel(withGate("blocked_changes", "changes_requested"), "not_started", now, repoGatePRLook)).toBe("需要修改");
+    expect(todoStatusLabel(withGate("blocked_ci", "ci_failed"), "not_started", now, repoGatePRLook)).toBe("检查未通过");
+    expect(todoStatusLabel(withGate("awaiting_review", "review_required"), "not_started", now, repoGatePRLook)).toBe("评审中");
+    expect(todoStatusLabel(withGate("checks_pending", "checks_pending"), "not_started", now, repoGatePRLook)).toBe("检查中");
+    expect(todoStatusLabel(withGate("checks_pending", "pr_open"), "not_started", now, repoGatePRLook)).toBe("待合入");
+    expect(todoStatusLabel(withGate("awaiting_review", "draft_pr"), "not_started", now, repoGatePRLook)).toBe("未开始");
+    expect(todoStatusLabel(withGate("missing_pr", "missing_pr"), "not_started", now, repoGatePRLook)).toBe("未开始");
+    expect(todoStatusLabel({ ...base, repo_gate: { state: "reference_only", target_count: 0, ready_count: 0, reference_count: 1 } }, "not_started", now, repoGatePRLook)).toBe("未开始");
+    expect(todoStatusLabel({ ...base, repo_gate: { state: "ready", target_count: 1, ready_count: 1, reference_count: 0 } }, "not_started", now, repoGatePRLook)).toBe("未开始");
   });
 
   it("uses Tracking for open concerns without an active agent and preserves higher-priority states", () => {
     const concern: Todo = { ...base, kind: "concern" };
     expect(todoStatusLabel(concern, "not_started", now)).toBe("跟进中");
-    expect(todoStatusLabel(concern, "working", now)).toBe("工作中");
+    expect(todoStatusLabel(concern, "working", now)).toBe("进行中");
     expect(todoStatusLabel(concern, "needs_you", now)).toBe("需要你");
     expect(todoStatusLabel({ ...concern, done_at: fresh }, "done", now)).toBe("已完成");
     const concernWithPR: Todo = {
@@ -1262,12 +1317,120 @@ describe("open PR, parked, and concern status labels when no active agent runs",
       pr_url: "https://github.com/org/repo/pull/20",
       pr_status: { url: "https://github.com/org/repo/pull/20", state: "open", draft: false, review: "approved", checks: "success", conflicts: false, checked_at: fresh },
     };
-    expect(todoStatusLabel(concernWithPR, "not_started", now)).toBe("等合入");
-    expect(todoStatusLabel({ ...concernWithPR, supervision: { supervisor: "main", state: "needs_user" } }, "not_started", now)).toBe("待处理");
+    expect(todoStatusLabel(concernWithPR, "not_started", now)).toBe("待合入");
+    expect(todoStatusLabel({ ...concernWithPR, supervision: { supervisor: "main", state: "needs_user" } }, "not_started", now)).toBe("需要你");
     const parked: Todo = {
       ...base,
       supervision: { supervisor: "main", state: "parked", parked: { reason: "Waiting on release", until: "2026-11-27T00:00:00Z", waiting_on: "external_event", count: 1 } },
     };
-    expect(todoStatusLabel(parked, "not_started", now)).toBe("已搁置");
+    expect(todoStatusLabel(parked, "not_started", now)).toBe("等待中");
+  });
+});
+
+describe("superseded failed-start helpers and TodoLineKeySuperseded formatting (#21809)", () => {
+  const baseFailed: Todo = {
+    id: "todo_failed",
+    title: "Deploy release check",
+    created_at: "2026-11-26T09:00:00Z",
+    updated_at: "2026-11-26T09:05:00Z",
+    done_at: "2026-11-26T09:05:00Z",
+    start_error: "machine offline",
+    agents: [],
+  };
+
+  it("identifies superseded failed starts from server view and treats them as closed history", () => {
+    expect(isSupersededFailedStart(baseFailed)).toBe(false);
+    expect(isClosedForHistory(baseFailed)).toBe(false);
+
+    const serverSuperseded: Todo = {
+      ...baseFailed,
+      done_at: null,
+      view: {
+        phase: "done",
+        section: "done",
+        reason: "superseded",
+        rank: 8,
+        line: { key: "superseded", args: { todo_id: "todo_active", todo_title: "Deploy release check (retry)" } },
+      },
+    };
+    expect(isSupersededFailedStart(serverSuperseded)).toBe(true);
+    expect(isClosedForHistory(serverSuperseded)).toBe(true);
+  });
+
+  it.each(["en", "zh-Hans", "ja"] as const)("formats superseded line with todo_title and degrades cleanly on parameterless fixture in %s", async (lang) => {
+    const prev = currentLanguage();
+    await initI18n(lang);
+    try {
+      // Load the shared spec fixture (spec/fixtures/todo-view/todo_view.json) for parameterless old-hub / standalone coverage.
+      const fixturePath = resolve(import.meta.dirname, "../../../spec/fixtures/todo-view/todo_view.json");
+      const raw = JSON.parse(readFileSync(fixturePath, "utf8")) as { cases: Array<{ name: string; expected?: { view?: Todo["view"] } }> };
+      const supersededCase = raw.cases.find((c) => c.name === "superseded_failed_start");
+      expect(supersededCase?.expected?.view?.reason).toBe("superseded");
+      expect(supersededCase?.expected?.view?.line?.key).toBe("superseded");
+
+      const legacyFixtureTodo: Todo = { ...baseFailed, view: supersededCase!.expected!.view };
+      const fallbackInfo = supersededSummary(legacyFixtureTodo);
+      expect(fallbackInfo).toEqual({ text: t("todos.covered_by_other"), todoId: undefined, todoTitle: undefined });
+
+      const withArgs: Todo = {
+        ...baseFailed,
+        view: {
+          phase: "done",
+          section: "done",
+          reason: "superseded",
+          rank: 8,
+          line: { key: "superseded", args: { todo_id: "todo_cover", todo_title: "Fix release pipeline" } },
+        },
+      };
+      const titledInfo = supersededSummary(withArgs);
+      expect(titledInfo).toEqual({
+        text: t("todos.covered_by_todo", { title: "Fix release pipeline" }),
+        todoId: "todo_cover",
+        todoTitle: "Fix release pipeline",
+      });
+      expect(titledInfo?.text).toContain("Fix release pipeline");
+      expect(titledInfo?.text).not.toContain("todo_cover");
+
+      // todo_id without todo_title resolves via todosById, or degrades without leaking the raw ID.
+      const idOnly: Todo = {
+        ...baseFailed,
+        view: {
+          phase: "done",
+          section: "done",
+          reason: "superseded",
+          rank: 8,
+          line: { key: "superseded", args: { todo_id: "todo_cover" } },
+        },
+      };
+      const coverTodo: Todo = { id: "todo_cover", title: "Active pipeline run", created_at: baseFailed.created_at, updated_at: baseFailed.updated_at };
+      expect(supersededSummary(idOnly, { todosById: new Map([[coverTodo.id, coverTodo]]) })).toEqual({
+        text: t("todos.covered_by_todo", { title: "Active pipeline run" }),
+        todoId: "todo_cover",
+        todoTitle: "Active pipeline run",
+      });
+      const unresolved = supersededSummary(idOnly);
+      expect(unresolved).toEqual({ text: t("todos.covered_by_other"), todoId: "todo_cover", todoTitle: undefined });
+      expect(unresolved?.text).not.toContain("todo_cover");
+
+      // Older hub without server view: falls back to client-computed target (both with and without explicit superseded flag).
+      expect(supersededSummary(baseFailed, { superseded: true, target: { id: "todo_cover", title: "Active pipeline run" } })).toEqual({
+        text: t("todos.covered_by_todo", { title: "Active pipeline run" }),
+        todoId: "todo_cover",
+        todoTitle: "Active pipeline run",
+      });
+      expect(supersededSummary(baseFailed, { target: { id: "todo_cover", title: "Active pipeline run" } })).toEqual({
+        text: t("todos.covered_by_todo", { title: "Active pipeline run" }),
+        todoId: "todo_cover",
+        todoTitle: "Active pipeline run",
+      });
+      expect(supersededSummary(baseFailed, { target: { id: "todo_cover" }, todosById: new Map([[coverTodo.id, coverTodo]]) })).toEqual({
+        text: t("todos.covered_by_todo", { title: "Active pipeline run" }),
+        todoId: "todo_cover",
+        todoTitle: "Active pipeline run",
+      });
+      expect(supersededSummary(baseFailed)).toBeNull();
+    } finally {
+      await initI18n(prev);
+    }
   });
 });

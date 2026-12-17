@@ -84,7 +84,7 @@ func TestExtensionIdentityChecksConfiguredNodesBeforeCommit(t *testing.T) {
 			t.Fatalf("refusal does not name %q: %s", want, text)
 		}
 	}
-	refused(check(`["legacy-node"]`), "extension-identity.node_outdated", "Update the node on legacy-node ")
+	refused(check(`["legacy-node"]`), "extension-identity.node_outdated", "Update Persona on legacy-node ")
 	if len(during) == 0 {
 		t.Fatal("the preflight did not probe the legacy node")
 	}
@@ -160,7 +160,7 @@ func TestPluginIdentityCapabilityBeforeAnyDestructivePhase(t *testing.T) {
 		t.Fatal("capable node did not apply identity and synchronize")
 	}
 	// A late old revision cannot replace the newly recorded node state.
-	h.extensions.keepNodeState(p.Record.ID, p.Record.Version, modern.cfg.ID, proto.PluginNodeState{ID: p.Record.ID, Version: p.Record.Version, Revision: 1, State: "error"})
+	h.extensions.keepNodeState(p.Record.ID, p.Record.Version, modern.cfg.ID, proto.PluginNodeState{ID: proto.PluginNodeExtensionID(p.Record.ID), Version: p.Record.Version, Revision: 1, State: "error"})
 	for _, st := range h.extensions.nodes.views(p.Record.ID) {
 		if st.MachineID == modern.cfg.ID && st.State != "running" {
 			t.Fatalf("late revision overwrote current state: %+v", st)
@@ -195,6 +195,11 @@ func TestPluginIdentityCapabilityBeforeAnyDestructivePhase(t *testing.T) {
 // as one from before them), and says what it was asked.
 func extensionNodeMachine(t *testing.T, h *Manager, id, goos, goarch string, old bool, identity ...bool) (*Machine, func() []browserCallSeen) {
 	t.Helper()
+	return extensionNodeMachineServing(t, h, id, goos, goarch, nil, old, identity...)
+}
+
+func extensionNodeMachineServing(t *testing.T, h *Manager, id, goos, goarch string, answer func(string, json.RawMessage) (any, error), old bool, identity ...bool) (*Machine, func() []browserCallSeen) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	h2nR, h2nW := io.Pipe()
 	n2hR, n2hW := io.Pipe()
@@ -222,7 +227,7 @@ func extensionNodeMachine(t *testing.T, h *Manager, id, goos, goarch string, old
 				return nil, err
 			}
 			for _, slot := range request.Slots {
-				bound[slot.StorageID] = slot
+				bound[slot.StorageID.String()] = slot
 			}
 			reply := proto.PluginNodeIdentityReply{Supported: true}
 			for _, slot := range bound {
@@ -243,9 +248,16 @@ func extensionNodeMachine(t *testing.T, h *Manager, id, goos, goarch string, old
 				return nil, err
 			}
 			return proto.PluginNodeState{ID: start.ID, Version: start.Version, Revision: start.Revision, State: "running"}, nil
-		case "plugin.node.sync":
-			return proto.PluginNodeStates{}, nil
+		case "plugin.node.status", "plugin.node.sync":
+			return proto.PluginNodeStates{Programs: []proto.PluginNodeState{}}, nil
 		case "plugin.node.call":
+			if answer != nil {
+				var call proto.PluginNodeCall
+				if err := json.Unmarshal(params, &call); err != nil {
+					return nil, err
+				}
+				return answer(call.Method, json.RawMessage(call.Params))
+			}
 			return json.RawMessage(`{"echo":` + string(must(json.Marshal(p["params"]))) + `}`), nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
@@ -811,7 +823,7 @@ func TestNodePackageBuildLocksReleasedAfterDrop(t *testing.T) {
 			}
 		})
 	}
-	pn.drop(ps.root, ext.Record.ID, "")
+	ps.dropNodePackages(ext.Record.ID)
 	pn.mu.Lock()
 	retained := entry != nil && pn.pkgLocks[key] == entry
 	pn.mu.Unlock()

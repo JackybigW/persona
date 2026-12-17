@@ -28,7 +28,8 @@ final class PushRegistrar {
     struct System {
         /// Paired with a hub that takes pushes (not the demo, not simulator automation).
         var paired: @MainActor () -> Bool
-        /// Asks for permission, with the system's prompt the first time.
+        /// Asks for permission, with the system's prompt the first time (only from Persona's own ask, #18008, or
+        /// Settings › Notifications' Turn On).
         var request: @MainActor () async -> Bool
         /// Whether notifications are allowed now, without asking (nil: not asked yet).
         var allowed: @MainActor () async -> Bool?
@@ -96,16 +97,34 @@ final class PushRegistrar {
         self.health = health
     }
 
-    /// Asks for permission and registers if it is given: at launch, after pairing and on a sign-out that leaves a hub.
-    /// Registers each time, so a newly paired hub learns this device's token.
+    /// Registers if notifications are already allowed: at launch, after pairing and on a sign-out that leaves a hub.
+    /// Registers each time, so a newly paired hub learns this device's token. Never shows the system's prompt (HIG-069,
+    /// #18008): a permission not asked yet waits for `requestPermission()`, which Persona's own one-sentence ask calls
+    /// when notifications start to matter (`PushPermissionAsk`). Installs that allowed them keep registering silently.
     @discardableResult
     func registerIfPossible() -> Task<Void, Never>? {
         guard system.paired() else { return nil }
         return queue { [self] in
-            // Asked here, not when the first notification is due: a push that comes while the app is closed shows
-            // only if this was allowed before.
+            let allowed = await system.allowed()
+            health.update { $0.notificationsAllowed = allowed }
+            if allowed == true { register() }
+        }
+    }
+
+    /// The user tapped Turn On under Persona's explanation (`PushPermissionAskNotice`) or in Settings › Notifications
+    /// (`NotificationSettingsView`): the system's prompt the first time (asked here, not when the first notification is
+    /// due: a push that comes while the app is closed shows only if this was allowed before), then registers if it is
+    /// given. The first Allow forgets a missing route read before: a device never asked had no registration at any hub,
+    /// and the registration that follows tells each hub. An answer after an earlier one keeps it.
+    @discardableResult
+    func requestPermission() -> Task<Void, Never>? {
+        guard system.paired() else { return nil }
+        return queue { [self] in
             let granted = await system.request()
-            health.update { $0.notificationsAllowed = granted }
+            health.update {
+                if granted && $0.notificationsAllowed == nil { $0.missingRoutes = nil }
+                $0.notificationsAllowed = granted
+            }
             if granted { register() }
         }
     }
@@ -113,7 +132,7 @@ final class PushRegistrar {
     /// The app came back to the front (#1861). Notifications allowed in Settings after a denial take effect now: this
     /// registers, which tells every hub this device's token, as a launch does. Before, nothing registered until the app
     /// was quit and opened again, so the hub had no token for it. Never prompts: a permission not asked yet is left to
-    /// the launch's or the pairing's request.
+    /// Persona's own ask (`requestPermission`).
     ///
     /// Already registered (#9612): a registration that did not reach a hub is tried again once its backoff is over,
     /// and at most once an hour each hub is asked whether it still has a push route for this device's credential
@@ -161,8 +180,11 @@ final class PushRegistrar {
     /// so pushes that started failing since (or stopped failing) showed only after the next launch, while Settings ›
     /// Devices already said so. No entry for this credential: the hub has no push registration from it. A hub that sends
     /// no routes (older) leaves what is known. A failed read says so instead of the older route; a cancelled one is no
-    /// answer.
+    /// answer. Read only once this process has an APNs token and no registration is on its way: without a token the hub
+    /// has no registration from this process to read yet, and one on its way brings the route with its answer
+    /// (`readRegistration`).
     func refreshRoute(group: String, tokens: () async throws -> APIClient.DeviceTokens) async {
+        guard lastToken != nil, sending == nil else { return }
         _ = await readRoute(group: group, tokens: tokens)
     }
 
@@ -400,7 +422,7 @@ extension PushRegistrar.System {
         grants: { token, env, topic in
             var g = PushRegistrar.Grants()
             #if os(iOS)
-            g.voip = UrgentCallPush.shared.token // only while urgent calls are on
+            g.voip = UrgentCallPush.shared.token // only while urgent calls are on or a review meeting is booked
             #endif
             guard let relay = PushRelay.url, let topic else { return g }
             do {

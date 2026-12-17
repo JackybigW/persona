@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  canBind, capabilityText, channelOf, channelSections, channelsSummary, channelStateText, channelSubtitle,
+  canBind, capabilityText, channelOf, channelStateText, channelSubtitle,
   conversationChannel, isPolled, isValidThreadIdleHours, MAX_THREAD_IDLE_HOURS, normalizeThreadMode,
   settingsTarget, supportsThreadRouting, targetText, type Channel,
 } from "./channels";
@@ -16,24 +16,12 @@ const fresh = ch({ id: "examplechat", name: "Example Chat", state: "not_connecte
 const market = ch({ id: "examplemarket", name: "Example Rooms", source: "market", installed: false, state: "not_installed", bind: "none", market: "m", plugin: "p" });
 
 describe("the list", () => {
-  it("puts the apps, the installed and the markets' in their sections", () => {
-    const s = channelSections([app, wechat, feishu, fresh, market]);
-    expect(s.map((x) => [x.title, x.channels.map((c) => c.id)])).toEqual([
-      ["Persona", ["app"]],
-      ["已接入", ["wechat", "feishu", "examplechat"]],
-      ["可以安装", ["examplemarket"]],
-    ]);
-    expect(channelSections([app]).map((x) => x.title)).toEqual(["Persona"]);
-  });
-
   it("says how each is doing, in words", () => {
-    expect([wechat, feishu, fresh, market].map(channelStateText)).toEqual(["已连接", "出错了", "未连接", "没安装"]);
+    expect([wechat, feishu, fresh, market].map(channelStateText)).toEqual(["已连接", "出错", "未连接", "未安装"]);
     expect(channelSubtitle(app)).toBe("iPhone · 网页");
     expect(channelSubtitle(wechat)).toBe("微信用户 a1b2c3");
     expect(channelSubtitle(feishu)).toBe("长连接断了");
     expect(channelSubtitle(fresh)).toBe("示例");
-    expect(channelsSummary([app, wechat, feishu, fresh])).toBe("1 个已连接 · 1 个出错");
-    expect(channelsSummary([app, wechat])).toBe("1 个已连接");
   });
 });
 
@@ -56,16 +44,16 @@ describe("a channel's page", () => {
 
   it("names where messages go", () => {
     expect(targetText(undefined)).toBe("主对话");
-    expect(targetText({ kind: "new" })).toBe("新对话（下一条消息开）");
+    expect(targetText({ kind: "new" })).toBe("新对话（发送下一条消息时创建）");
     expect(targetText({ kind: "conversation", machine_id: "m", session_id: "s", title: "周报" })).toBe("周报");
   });
 
   it("says what it can do", () => {
     expect(capabilityText({ images_in: true, voice_in: true, format: "plain", max_text: 3500, asks: "text", typing: true })).toEqual([
-      "收文字、图片、语音", "回答是纯文字", "一条最多 3500 字，长的拆开发", "提问和批准回复序号或文字", "处理时显示「正在输入」",
+      "支持接收文字、图片、语音", "以纯文本格式回复", "单条消息最多 3500 字，超出部分将自动分段发送", "可通过回复序号或文字响应提问与批准请求", "处理时显示「正在输入」",
     ]);
     expect(capabilityText({ format: "plain", reply_only: true })).toEqual([
-      "收文字", "回答是纯文字", "仅回复收到的消息",
+      "支持接收文字", "以纯文本格式回复", "仅回复收到的消息",
     ]);
   });
 
@@ -103,6 +91,7 @@ describe("where a message came from", () => {
     expect(normalizeThreadMode("future_mode")).toBe("channel_default");
     expect(normalizeThreadMode("per_group_and_topic")).toBe("per_group_and_topic");
     expect(normalizeThreadMode("per_topic")).toBe("per_topic");
+    expect(normalizeThreadMode("per_chat_and_topic")).toBe("per_chat_and_topic");
 
     expect(supportsThreadRouting({ thread_mode: "channel_default" })).toBe(true);
     expect(supportsThreadRouting({ thread_mode: undefined })).toBe(false);

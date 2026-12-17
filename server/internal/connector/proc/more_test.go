@@ -16,8 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// settingsProgram has the user's settings, settles its inbox, hears of computers and takes a sign-in source: what the
-// hub's own GitHub connector does, for a program taking its place. Its status's account says what it was given.
+// settingsProgram reports the sign-in source it received through its status.
 type settingsProgram struct {
 	mu       sync.Mutex
 	options  json.RawMessage
@@ -242,6 +241,50 @@ func TestSetOptionsKeptWhenReadFails(t *testing.T) {
 	}
 	if len(logs) != 1 {
 		t.Fatal("no_capability is not logged:", logs)
+	}
+}
+
+func TestStageOptionsPublishesOnlyAfterCommit(t *testing.T) {
+	const old, next = `{"ci":"all"}`, `{"ci":"none"}`
+	p := &settingsProgram{}
+	if err := p.SetOptions(json.RawMessage(old)); err != nil {
+		t.Fatal(err)
+	}
+	c := New(Config{ID: "example", Name: "Example", Manifest: p.Manifest()})
+	c.options = json.RawMessage(old)
+	c.peer = pipedProgram(t, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case serve.MOptionsSet:
+			var in serve.OptionsParams
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return struct{}{}, p.SetOptions(in.Options)
+		case serve.MOptionsGet:
+			return serve.OptionsResult{Options: p.Options()}, nil
+		default:
+			return nil, fmt.Errorf("unexpected %s", method)
+		}
+	})
+	for _, commit := range []bool{false, true} {
+		accepted, publish, discard, err := c.StageOptions(json.RawMessage(next))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(accepted) != next || string(c.Options()) != old {
+			_ = discard()
+			t.Fatalf("staging returned %s and published %s", accepted, c.Options())
+		}
+		want := old
+		if commit {
+			publish()
+			want = next
+		} else if err := discard(); err != nil {
+			t.Fatal(err)
+		}
+		if string(c.Options()) != want || string(p.Options()) != want {
+			t.Fatalf("commit=%v: cache %s, program %s, want %s", commit, c.Options(), p.Options(), want)
+		}
 	}
 }
 

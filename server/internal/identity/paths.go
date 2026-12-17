@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -13,26 +14,27 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 )
 
+func normalizeExplicitRoot(home, root string) string {
+	if root == "~" {
+		return home
+	}
+	if strings.HasPrefix(root, "~/") {
+		return filepath.Join(home, root[2:])
+	}
+	if !filepath.IsAbs(root) {
+		return filepath.Join(home, root)
+	}
+	return filepath.Clean(root)
+}
+
 func explicitRoot(home string) string {
 	if root := Getenv("PERSONA_HOME"); root != "" {
-		if root == "~" {
-			return home
-		}
-		if strings.HasPrefix(root, "~/") {
-			return filepath.Join(home, root[2:])
-		}
-		if !filepath.IsAbs(root) {
-			return filepath.Join(home, root)
-		}
-		return filepath.Clean(root)
+		return normalizeExplicitRoot(home, root)
 	}
 	return ""
 }
 
-func DataDir(home string) string {
-	if root := explicitRoot(home); root != "" {
-		return root
-	}
+func defaultDataDir(home string) string {
 	current, legacy := filepath.Join(home, ".persona"), filepath.Join(home, compat.StateDir)
 	if _, err := os.Lstat(legacy); err == nil {
 		if a, err := os.Stat(current); err == nil {
@@ -43,6 +45,40 @@ func DataDir(home string) string {
 		return legacy
 	}
 	return current
+}
+
+func DataDir(home string) string {
+	if root := explicitRoot(home); root != "" {
+		return root
+	}
+	return defaultDataDir(home)
+}
+
+// MacServiceDataDir resolves PERSONA_HOME for --mac-service using the precedence:
+//  1. Explicit PERSONA_HOME in process env (empty string selects the default root)
+//  2. ~/.config/persona/mac-service.json (respecting XDG_CONFIG_HOME)
+//  3. Legacy ~/Library/LaunchAgents/com.persona.node.plist (or compat.NodeLabel) EnvironmentVariables.PERSONA_HOME
+//  4. Default ~/.persona
+func MacServiceDataDir(home string) (string, error) {
+	if explicit, ok := LookupEnv("PERSONA_HOME"); ok {
+		if explicit != "" {
+			return normalizeExplicitRoot(home, explicit), nil
+		}
+		return defaultDataDir(home), nil
+	}
+	if profilePath := MacServiceProfilePath(home); profilePath != "" {
+		profile, err := LoadMacServiceProfile(profilePath)
+		if err == nil {
+			return profile.PersonaHome(), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	if legacy := legacyMacNodePersonaHome(home); legacy != "" {
+		return legacy, nil
+	}
+	return defaultDataDir(home), nil
 }
 
 func HomeDir() string {
@@ -138,17 +174,32 @@ func managerDirName(base, id string) string {
 // IsManagerDirName: name is base or base-<id> for a manager id the hub makes ("m-" and hex digits). Other names that
 // start the same (assistant-bin, assistant-hooks) are not.
 func IsManagerDirName(name, base string) bool {
-	if name == base {
+	if strings.EqualFold(name, base) {
 		return true
 	}
-	hex, ok := strings.CutPrefix(name, base+"-m-")
-	return ok && hex != "" && strings.Trim(hex, "0123456789abcdef") == ""
+	prefix := base + "-m-"
+	if len(name) <= len(prefix) || !strings.EqualFold(name[:len(prefix)], prefix) {
+		return false
+	}
+	hex := name[len(prefix):]
+	return hex != "" && strings.Trim(hex, "0123456789abcdefABCDEF") == ""
 }
 
-// IsAssistantDir: path is one of the assistant's directories, its own, the health space's or a track's
-// (tracks/<slug>), of any manager.
+// IsMainAssistantDir: path is the main assistant's own directory, <state>/assistant or <state>/assistant-<manager>.
+// A worker may never run there. Space directories are separate (IsSpaceDir).
+func IsMainAssistantDir(path string) bool {
+	return isManagerStateDir(path, "assistant")
+}
+
+// IsSpaceDir: path is a Space root, of any manager: the health space's or a track's (tracks/<slug>).
+func IsSpaceDir(path string) bool {
+	return isManagerStateDir(path, SpaceHealth) || isTrackDir(path)
+}
+
+// IsAssistantDir: path is one of the assistant's directories: its own, the health space's or a track's
+// (tracks/<slug>), of any manager. It keeps its historical meaning as the union of the main assistant and Spaces.
 func IsAssistantDir(path string) bool {
-	return isManagerStateDir(path, "assistant") || isManagerStateDir(path, SpaceHealth) || isTrackDir(path)
+	return IsMainAssistantDir(path) || IsSpaceDir(path)
 }
 
 // IsAssistantDirOf: path is one of manager id's assistant directories, its own, its health space's or one of its
@@ -161,7 +212,13 @@ func IsAssistantDirOf(path, id string) bool {
 // where every track whose template is space keeps its directory (#13472).
 func isTrackDir(path string) bool {
 	p := filepath.Clean(NodePath(path))
-	return ValidTrackSlug(filepath.Base(p)) && isManagerStateDir(filepath.Dir(p), "tracks")
+	return validTrackSlugFold(filepath.Base(p)) && isManagerStateDir(filepath.Dir(p), "tracks")
+}
+
+// validTrackSlugFold recognizes a track directory on case-insensitive volumes while preserving ValidTrackSlug for
+// slugs the manager itself creates.
+func validTrackSlugFold(slug string) bool {
+	return ValidTrackSlug(strings.ToLower(slug))
 }
 
 // isTrackDirOf: path is a track's directory in manager id's tracks directory.
@@ -258,8 +315,8 @@ func spaceDirSlug(path string) string {
 	if slug := namedTrackDir(p); slug != "" {
 		return slug
 	}
-	if slug := filepath.Base(p); ValidTrackSlug(slug) && isManagerStateDir(filepath.Dir(p), "tracks") {
-		return slug
+	if slug := filepath.Base(p); validTrackSlugFold(slug) && isManagerStateDir(filepath.Dir(p), "tracks") {
+		return strings.ToLower(slug)
 	}
 	return ""
 }
@@ -334,7 +391,8 @@ func isStateDir(path, name string) bool {
 	if filepath.Base(path) != name {
 		return false
 	}
-	if compat.IsStateDir(filepath.Base(filepath.Dir(path))) {
+	parent := filepath.Base(filepath.Dir(path))
+	if strings.EqualFold(parent, ".persona") || strings.EqualFold(parent, compat.StateDir) {
 		return true
 	}
 	expected := filepath.Join(HomeDir(), name)

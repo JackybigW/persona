@@ -13,9 +13,11 @@ android {
             isIncludeAndroidResources = true
             all {
                 // RecentSetupsFixtureTest reads spec/fixtures/recents: persona.android.library passes the repository root.
-                // The screens' screenshots (the to-dos calendar's day, week and month in three styles, dark and light)
-                // share one test process; retain the bounded heap they need rather than the 512 MB default, as feature/settings does.
-                it.maxHeapSize = "1g"
+                // Recycle the test worker every 40 classes under a bounded 1.5 GiB heap so Robolectric resource/theme
+                // tables and screenshot state do not accumulate into Full GC stalls, and fail fast on OOM.
+                it.maxHeapSize = "1536m"
+                it.forkEvery = 40
+                it.jvmArgs("-XX:+ExitOnOutOfMemoryError")
             }
         }
     }
@@ -28,6 +30,7 @@ dependencies {
     implementation(project(":core:data"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:navigation"))
+    implementation(project(":core:moduleapi"))
     implementation(libs.androidx.lifecycle.compose)
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:${libs.versions.lifecycle.get()}")
     implementation(libs.androidx.activity)

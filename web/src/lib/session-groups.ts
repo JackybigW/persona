@@ -18,6 +18,8 @@ export const SESSIONS_QUICK_FILTERS_FEATURE = "sessions_quick_filters";
 /** The hub lists the Just finished rows apart: `just_finished=0|1` and the counts' `just_finished`
  *  (docs/protocol/protocol.md "Just finished rows", #9751). */
 export const SESSIONS_JUST_FINISHED_FEATURE = "sessions_just_finished";
+/** The hub marks agent-introduced sessions, filters with `agent_introduced=0|1`, and reports `agent_introduced_unread`. */
+export const SESSIONS_AGENT_INTRODUCED_FEATURE = "sessions_agent_introduced";
 
 export type GroupDimension = "machine" | "project" | "group" | "state" | "todo";
 
@@ -31,7 +33,9 @@ export interface TodoNames { order: readonly string[]; title: (id: string) => st
 export interface CatalogPlace { machine_id: string; path: string; total: number; needs_you?: number }
 export interface CatalogProject { id: string; name: string; origin?: string; total: number; needs_you?: number; places: CatalogPlace[] }
 /** `path`: the folder its rows are in, from a hub that says it (#13522). */
-export interface CatalogSpace { machine_id: string; id: string; name: string; path?: string; total: number; needs_you?: number }
+/** `role`: "home" when the space is its computer's home space (My terminals), as its rows' space_role say; older hubs
+ *  leave it out (docs/protocol/protocol.md "Projects and spaces"). */
+export interface CatalogSpace { machine_id: string; id: string; name: string; path?: string; role?: "home"; total: number; needs_you?: number }
 export interface SessionCatalog {
   revision: string;
   total: number;
@@ -67,6 +71,8 @@ export interface SessionGroup {
   needs: number;
   /** A project's remote as its computer spells it (`host/path`). */
   origin?: string;
+  /** The hub's space id, when the heading identifies one space on one computer. */
+  spaceId?: string;
   /** A project's directories, most used first, or a space's computer. Empty for a group the hub did not place. */
   places: GroupPlace[];
   /** The sessions with no folder or in no space: listed after the others. */
@@ -110,8 +116,11 @@ function qualifySpaces(groups: SessionGroup[]): SessionGroup[] {
   });
 }
 
-/** The projects or spaces of a hub's catalog, each with how many of its sessions need the user, as the hub counted. */
-export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "group"): SessionGroup[] {
+/** The projects or spaces of a hub's catalog, each with how many of its sessions need the user, as the hub counted.
+ *  A space the hub marks `role: "home"`, or one `home` says is its computer's home space (lib/space-name.ts
+ *  knownHomeSpace, for hubs from before the role), is named My terminals and not by the hub's name for it, its node's
+ *  label (docs/integrations/terminal.md §19). */
+export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "group", home?: (machine: string, id: string) => boolean): SessionGroup[] {
   if (dimension === "project") {
     return catalog.projects.filter((p) => p.total > 0).map((p): SessionGroup => {
       const members = p.places.map((x) => listPair(x.machine_id, x.path));
@@ -128,8 +137,8 @@ export function catalogGroups(catalog: SessionCatalog, dimension: "project" | "g
   return qualifySpaces(catalog.spaces.filter((s) => s.total > 0).map((s): SessionGroup => {
     const pair = listPair(s.machine_id, s.id);
     return {
-      key: pair, name: s.id ? s.name || s.id : t("paged-agents.no_space"), count: s.total, needs: s.needs_you ?? 0, rest: !s.id || undefined,
-      members: [pair], filters: { space: [pair] }, places: [{ machine: s.machine_id, path: s.id ? s.path ?? "" : "", count: s.total }],
+      key: pair, name: !s.id ? t("paged-agents.no_space") : (s.role === "home" || home?.(s.machine_id, s.id)) ? t("lib-terminals.my_terminals") : s.name || s.id, count: s.total, needs: s.needs_you ?? 0, rest: !s.id || undefined,
+      spaceId: s.id || undefined, members: [pair], filters: { space: [pair] }, places: [{ machine: s.machine_id, path: s.id ? s.path ?? "" : "", count: s.total }],
     };
   })).sort(byGroupPlace);
 }
@@ -221,4 +230,72 @@ export function holdsPlace(group: SessionGroup, dimension: GroupDimension, where
 /** How many computers the groups' places are on: a space or a directory names its computer only when there are several. */
 export function groupMachines(groups: readonly SessionGroup[]): number {
   return new Set(groups.flatMap((g) => g.places.map((p) => p.machine)).filter(Boolean)).size;
+}
+
+/** Synthesize a zero-count group for a held seen row whose section left the hub's Unread groups (#19618). */
+export function heldGroupForSession(
+  dimension: GroupDimension,
+  place: SessionPlace,
+  names: { spaceName?: string; todoTitle?: string; catalog?: boolean } = {},
+): SessionGroup | undefined {
+  if (dimension === "machine") {
+    if (!place.machine) return undefined;
+    return { key: place.machine, name: place.machine, count: 0, needs: 0, places: [], filters: { machine_id: place.machine } };
+  }
+  if (dimension === "todo") {
+    if (place.todo) {
+      return { key: place.todo, name: names.todoTitle || t("lib-agent-groups.seg_todo"), count: 0, needs: 0, places: [], filters: { todo: place.todo } };
+    }
+    return { key: REST_KEY, name: t("lib-todos.unassigned"), count: 0, needs: 0, places: [], rest: true, filters: { todo: "none" } };
+  }
+  if (dimension === "group") {
+    if (names.catalog) {
+      const pair = listPair(place.machine, place.group);
+      return {
+        key: pair,
+        name: place.group ? (names.spaceName || place.group) : t("paged-agents.no_space"),
+        count: 0,
+        needs: 0,
+        rest: !place.group || undefined,
+        spaceId: place.group || undefined,
+        members: [pair],
+        filters: { space: [pair] },
+        places: [{ machine: place.machine, path: place.group ? place.project : "", count: 0 }],
+      };
+    }
+    if (!place.group) return undefined;
+    return {
+      key: place.group,
+      name: names.spaceName || place.group,
+      count: 0,
+      needs: 0,
+      places: place.machine ? [{ machine: place.machine, path: place.project, count: 0 }] : [],
+      filters: { group: place.group, ...(place.machine ? { machine_id: place.machine } : {}) },
+    };
+  }
+  if (dimension === "project") {
+    if (names.catalog) {
+      const pair = listPair(place.machine, place.project);
+      return {
+        key: place.project ? pair : REST_KEY,
+        name: place.project ? (baseName(place.project) || place.project) : t("paged-agents.no_folder"),
+        count: 0,
+        needs: 0,
+        rest: !place.project || undefined,
+        members: [pair],
+        filters: { place: [pair] },
+        places: place.project ? [{ machine: place.machine, path: place.project, count: 0 }] : [],
+      };
+    }
+    if (!place.project) return undefined;
+    return {
+      key: place.project,
+      name: baseName(place.project) || place.project,
+      count: 0,
+      needs: 0,
+      places: baseName(place.project) !== place.project ? [{ machine: place.machine, path: place.project, count: 0 }] : [],
+      filters: { project: place.project },
+    };
+  }
+  return undefined;
 }

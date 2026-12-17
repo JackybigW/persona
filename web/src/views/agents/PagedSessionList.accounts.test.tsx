@@ -5,10 +5,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { api } from "../../lib/api";
+import { api, setToken } from "../../lib/api";
 import type { AgentSourceStatus } from "../../lib/agents";
 import { loadPages } from "../../lib/lazy-page";
 import { SessionList, type ListCounts } from "../../lib/session-list";
+import { resetSignedURLCache } from "../../lib/url-sign";
+import { mockUrlSignResponse } from "../../test/url-sign-fixture";
 import { PagedSessionList } from "./PagedSessionList";
 import { useAccountGroups } from "./account-groups";
 
@@ -17,8 +19,17 @@ vi.mock("../../lib/store", () => ({
   onHubEvent: () => () => {},
   // the grouped list reads the computers' online state (GroupedSessions, #13522): none here
   useStore: (select: (state: { machines: [] }) => unknown) => select({ machines: [] }),
+  // since #29317 the list's imports load ui-placements-client, which subscribes to these when it loads; no test sends one
+  onUIPlacementMessage: () => () => {},
+  onAppSocket: () => () => {},
+  // lib/outbox.ts empties every outbox when the credential changes (#32670)
+  getState: () => ({ outbox: {} }),
+  setOutbox: () => {},
 }));
-const agents = vi.hoisted(() => ({ sources: null as AgentSourceStatus[] | null, sessions: [] as { id: string; accountId: string; provider: string }[] }));
+const agents = vi.hoisted(() => ({
+  sources: null as AgentSourceStatus[] | null,
+  sessions: [] as { id: string; accountId: string; provider: string; kind?: string; hasAvatar?: boolean; avatarVersion?: string }[],
+}));
 vi.mock("../../lib/agents", async (original) => ({
   ...await original<typeof import("../../lib/agents")>(),
   useAgentList: () => ({ sessions: agents.sessions, loaded: true, error: "", hints: [], sources: agents.sources }),
@@ -55,9 +66,12 @@ let list: SessionList<Row>;
 beforeAll(() => loadPages(), 60_000);
 beforeEach(() => {
   localStorage.clear();
+  resetSignedURLCache();
+  setToken("tok-test");
   agents.sources = SOURCES;
   agents.sessions = ROWS;
-  vi.mocked(api).mockReset().mockImplementation((path) => {
+  vi.mocked(api).mockReset().mockImplementation((path, init) => {
+    if (path === "/auth/url-sign") return Promise.resolve(mockUrlSignResponse(init)) as ReturnType<typeof api>;
     const q = params(path as string);
     const rows = ROWS.filter((r) => !q.get("group") || q.get("group") === r.accountId);
     const counts: ListCounts = { total: rows.length, revision: "r", group: tally((r) => r.accountId), state: {}, machine: {}, project: {} };
@@ -71,6 +85,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetSignedURLCache();
 });
 
 function Personal() {
@@ -142,5 +157,29 @@ describe("the personal list by account", () => {
     await act(async () => grok.click());
     expect(pill.textContent).toContain("Grok Bot");
     expect(vi.mocked(api).mock.calls.some(([path]) => params(path as string).get("provider") === "grok_bot")).toBe(true);
+  });
+
+  it("draws hub-proxied account and session avatars in headings and falls back to the letter mark on image error", async () => {
+    agents.sources = [
+      { source: "pac", enabled: true, accounts: [{ accountId: "acct-grok", provider: "grok_bot", displayName: "Grok Bot · example", hasAvatar: true, avatarVersion: "abc123" }] },
+      { source: "pac", enabled: true, accounts: [{ accountId: "acct-dots", provider: "dots", displayName: "Dots · Example User" }] },
+    ];
+    agents.sessions = [
+      { id: "s1", accountId: "acct-grok", provider: "grok_bot" },
+      { id: "s2", accountId: "acct-dots", provider: "dots", kind: "main", hasAvatar: true, avatarVersion: "dot999" },
+    ];
+    await byAccount();
+    const grokSec = sections().find((s) => s.dataset.sessionGroup === "acct-grok")!;
+    const grokImg = heading(grokSec).querySelector<HTMLImageElement>("img")!;
+    expect(grokImg.getAttribute("src")).toContain("/api/v1/agents/accounts/pac/acct-grok/avatar?v=abc123");
+
+    const dotsSec = sections().find((s) => s.dataset.sessionGroup === "acct-dots")!;
+    const dotsImg = heading(dotsSec).querySelector<HTMLImageElement>("img")!;
+    expect(dotsImg.getAttribute("src")).toContain("/api/v1/agents/sessions/s2/avatar?v=dot999");
+
+    // On image error, falls back cleanly to the letter mark (never xAI's Grok mark)
+    await act(async () => { grokImg.dispatchEvent(new Event("error")); });
+    expect(heading(grokSec).querySelector("img")).toBeNull();
+    expect(heading(grokSec).querySelector<HTMLElement>("[data-agent-mark]")?.dataset.agentMark).toBe("letter");
   });
 });

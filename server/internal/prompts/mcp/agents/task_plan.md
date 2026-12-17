@@ -1,18 +1,6 @@
-Split code, repo research and multi-step work. Use machines_list, KB, agents_list and preferences to explain choices. Main/lead, read-only, user_requested and preapproved plans start now; others and owner_step need 开始. Queued means dispatched; check the to-do. Reuse suggested idle Agents via agent_send, even after closure, when context and permissions fit.
+Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-Explicit machine keeps fixed (default, refuses unavailable launchers) or flexible (moves portable work on failed health checks, explain why). Omit machine for automatic placement with optional placement_constraints. Planning leads own their tasks; main owns its own and receives needs_user escalations. Main may pick a lead; agent_transfer persists ownership. Incompatible leads need supervision_policy first. Check returned supervisor and similar work, reusing an active same-directory Agent before starting a new one. Pass todo_id for caller's unassigned to-do (Lark topic, split, failed start).
-
-Started tasks keep a hub brief (owner request or started_why). Give goal, done_when, out_of_bounds: writable needs done_when (PR/Issue defaults to merged+closed unless PR/draft-only); read-only needs goal. Omit expect_minutes for auto estimate; positive overrides. Use continues+continues_why to continue, task_retry for failed starts, task_scope+scope_revision for approved changes.
-
-Edits need readonly=false and write permission; replace read-only Codex with writable for fixes, or use agent_send when permissions match. readonly=true adds read-only constraint. Claude-family and companion agy use bypassPermissions; Codex uses plan unless assistant.readonly_mode=prompt; pi/cursor refuse readonly. Set role=worker, or leader for direct workers via restricted task_plan/task_review.
-
-Resolve repository via repositories_list (repository_get when useful); an explicit repository URL or path takes precedence. Saved bindings are references only; never infer machine/cwd. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Closing terminal on acceptance is owner-only.
-
-Saved workspace naming plan on existing todo: {"backend":{"operation_id":"<id>"}}. Multi-repo container: {"container":{"selected_repo_ids":[...]}} (or operation_id with todo_id). Optional host picks enabled engine; selected repos must be ready.
-
-Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names branch; {"existing":"<cwd or id>","queue":true} picks one (queue:true or owner in after queues FIFO, else busy refuses); "none" creates nothing. Omitted: readonly=none; writable Git follows assistant.task_workspace_preference, busy cwd uses new. Explicit existing never switches silently. Reusing explicit new branch needs clean checkout, no live Agent/owner. Engine owns creation; never run git worktree add. Default branch: task/<todo id>. Failed creation starts no Agent; workspaces stay after acceptance. Follow org read-only refusals.
-
-`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply. Only an immediately dispatchable single-task plan waits; approval cards and multi-task plans return immediately.{{template "shared/mcp_language" .}}
+wait_seconds observes one immediate start ≤50s. Returns IDs and completed(reply), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed. No answers, acceptance, resend or cancel. Keep task_review. Older nodes may time out.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -23,12 +11,15 @@ Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names br
   "properties": {
     "wait_seconds": {
       "type": "integer",
-      "minimum": 0,
-      "description": "0/omitted: normal receipt"
+      "minimum": 0
     },
     "supervisor": {
       "type": "string",
-      "description": "optional leader id (assistant.leaders), selected by main; omitted: planning lead or main"
+      "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Parent candidates + evidence"
     },
     "tasks": {
       "type": "array",
@@ -44,73 +35,74 @@ Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names br
           "user_requested",
           "why"
         ],
-        "anyOf": [
-          {"required": ["cwd"]},
-          {"type": "object", "required": ["workspace", "todo_id"], "properties": {"workspace": {"type": "object", "required": ["backend"]}}},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "object", "required": ["container"]}}}
-        ],
         "properties": {
+          "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}Card title in English, under 20 characters.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Card title in Chinese, under 20 characters.{{end}}"
+            "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
           },
-          "context": {"type": "string", "description": "extra facts; no project background"},
+          "context": {"type": "string"},
           "prompt": {
-            "type": "string",
-            "description": "goal, bounds and facts; manager adds context, criteria and rules"
+            "type": "string"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; true skips project/direction memory in prompt"
+            "description": "default false; no project/direction memory in prompt"
           },
-          "machine": {
+{{if .ExecutionPools}}          "pool": {
             "type": "string",
-            "description": "Machine id; omit for automatic placement."
+            "description": "id/alias"
+          },
+{{end}}          "machine": {
+            "type": "string",
+            "description": "omit for auto placement"
           },
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed (default) or flexible (health-based moves for portable work)"
+            "description": "fixed (default) or flexible (overflow)"
           },
           "placement_constraints": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Optional auto-placement constraints when machine is omitted.",
             "properties": {
               "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
               "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
-              "require_hub": {"type": "boolean", "description": "default false (excludes hub)"},
+              "require_hub": {"type": "boolean"},
               "workload": {"type": "string", "enum": ["light", "standard", "heavy"]},
               "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
             }
           },
           "cwd": {
             "type": "string",
-            "description": "Abs or ~/ dir, unless workspace.backend/container supplies it."
+            "description": "{{if eq .Lang "en"}}abs or ~/ dir; optional in Space{{else if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}绝对路径或 ~/；空间可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
-            "description": "workspace policy; omit for default; existing: path or workspace id",
             "oneOf": [
-              { "type": "string", "enum": ["new", "none"] },
+              { "type": "string", "enum": ["new", "none", "scratch"] },
+              { "type": "object", "required": ["none"], "additionalProperties": false, "properties": { "none": { "type": "boolean", "const": true } } },
+              { "type": "object", "required": ["scratch"], "additionalProperties": false, "properties": { "scratch": { "type": "boolean", "const": true } } },
               { "type": "object", "required": ["backend"], "additionalProperties": false, "properties": { "backend": { "type": "object", "required": ["operation_id"], "additionalProperties": false, "properties": { "operation_id": { "type": "string", "minLength": 1 }, "host": { "type": "string" } } } } },
               { "type": "object", "required": ["container"], "additionalProperties": false, "properties": { "container": { "type": "object", "additionalProperties": false, "properties": { "selected_repo_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }, "operation_id": { "type": "string", "minLength": 1 }, "host": { "type": "string" } } } } },
               { "type": "object", "required": ["existing"], "additionalProperties": false, "properties": { "existing": { "type": "string", "minLength": 1 }, "queue": { "type": "boolean" } } },
               { "type": "object", "required": ["new"], "additionalProperties": false, "properties": { "new": { "type": "object", "additionalProperties": false, "properties": { "branch": { "type": "string" } } } } }
             ]
           },
-          "launcher": {
-            "type": "string",
-            "description": "listed launcher; empty: default/fallback, claude first"
+{{if not .CollaborationRoles}}          "runtime": {"type": "string"},
+{{end}}{{if not .CollaborationRoles}}          "channel": {"type": "string"},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"]},
+{{if not .CollaborationRoles}}          "launcher": {
+            "type": "string"
           },
-          "host": {
-            "type": "string",
-            "description": "agy (companion) or enabled engine"
+{{end}}          "host": {
+            "type": "string"
           },
           "model": {
-            "type": "string",
-            "description": "model id/alias; empty: launcher default"
+            "type": "string"
           },
+          "model_aliases": {"type":"object","description":"Claude Code ids","additionalProperties":{"type":"string"}},
           "permission": {
             "type": "string",
             "enum": [
@@ -119,31 +111,44 @@ Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names br
               "plan",
               "auto",
               "bypassPermissions"
-            ],
-            "description": "mode; empty: writable default; TRAE/omp take none"
+            ]
           },
           "role": {
             "type": "string",
             "enum": ["worker", "leader"],
-            "description": "worker or leader (starts/reviews direct workers)"
+            "description": "leader starts/reviews workers"
           },
+{{if .CollaborationRoles}}
+          "role_pipeline": {"type": "object", "description": "enabled, stages[{role,prompt,kind?,parallel_roles?}] (parallel_roles: 2-4 unique read-only @roles for review/verify)"},
+{{end}}
           "ultracode": {
             "type": "boolean",
-            "description": "large tasks only (Claude Code 2.1.284+ multi-agent); small: false; never in prompt/title"
+            "description": "large tasks; not in prompt"
           },
-          "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
+          "agy_mode": {
+            "type": "string",
+            "enum": ["boost", "goal", "teamwork"]
+          },
+          "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true only for read-only tasks; false for authorized edits. Adds「本任务只读：不改项目文件、不提交、不对外写入」when true"
+            "type": "boolean"
+          },
+          "work_mode": {
+            "type": "string",
+            "enum": ["execute", "research", "coordinate"]
+          },
+          "completion_mode": {
+            "type": "string",
+            "enum": ["inherit", "draft", "ready", "landed", "verified"]
           },
           "user_requested": {
             "type": "boolean",
-            "description": "True only if user's latest message asked for it."
+            "description": "if user's last message asked"
           },
-          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"], "description": "money, outward speech, or unagreed irreversible step"},
+          "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}One-line reason in English for the machine, directory and model.{{else if eq .Lang "ja"}}コンピュータ、ディレクトリ、モデルを選ぶ理由を日本語で一行に記述します。{{else}}Chinese one-line reason for machine, directory and model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English reason: dir/model.{{else if eq .Lang "ja"}}ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: dir/model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -151,11 +156,11 @@ Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names br
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "en"}}Checkable acceptance results in English, one per entry, shared with the Agent. Nonempty for writable tasks; ignored with continues.{{else if eq .Lang "ja"}}Agent に伝える確認可能な完了条件を日本語で一項目ずつ記述します。書き込み可能なタスクは一つ以上必須です。continues 指定時は無視されます。{{else}}Chinese checkable acceptance results told to Agent, one per entry. Nonempty for writable tasks; ignored with continues.{{end}}"
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable results ({{if eq .Lang "en"}}English{{else}}Chinese{{end}}).{{end}} Guided writes require; model-led optional."
           },
           "goal": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}Owner's one-line outcome in English. Required for read-only tasks; writable tasks default to the title.{{else if eq .Lang "ja"}}ユーザーが得る結果を日本語で一行に記述します。読み取り専用タスクでは必須です。書き込み可能なタスクで省略した場合はタイトルを使います。{{else}}Owner's one-line Chinese outcome. Required read-only; writable defaults to title.{{end}}"
+            "description": "{{if eq .Lang "en"}}English outcome; readonly.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; readonly.{{end}}"
           },
           "out_of_bounds": {
             "type": "array",
@@ -163,84 +168,100 @@ Workspace: "new" isolates checkout; {"new":{"branch":"task/my-change"}} names br
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "en"}}Optional forbidden actions or areas in English, one per entry.{{else if eq .Lang "ja"}}任意の禁止事項や対象外の範囲を日本語で一項目ずつ記述します。{{else}}Optional forbidden actions/areas, in Chinese, one per entry.{{end}}"
+            "description": "{{if eq .Lang "en"}}Forbidden bounds (English).{{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden bounds (Chinese).{{end}}"
           },
+          "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "Original todo id; reuses todo/brief, stops prior Agents, reopens if closed."
+            "description": "original todo id + continues_why"
           },
           "scope_revision": {
             "type": "string",
-            "description": "With continues after scope change: exact task_scope scope_revision."
+            "description": "task_scope revision"
           },
           "continues_why": {
-            "type": "string",
-            "description": "With continues: one-line replacement reason."
+            "type": "string"
+          },
+          "distinct_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "todo_id",
+                "reason"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "todo_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "description": "why each open todo differs"
           },
           "started_why": {
             "type": "string",
-            "description": "Non-owner-requested start reason saved in brief."
+            "description": "why start unrequested"
           },
           "attachments": {
             "type": "array",
             "maxItems": 8,
             "items": {
               "type": "string"
-            },
-            "description": "Abs paths of chat files (Claude/app); copied with updated mentions."
+            }
           },
           "expect_minutes": {
             "type": "integer",
-            "minimum": 0,
-            "description": "Optional minutes override (0/omit: auto or 60m)."
+            "minimum": 0
           },
           "project": {
             "type": "string",
-            "description": "Existing kb_list projects slug/name; no near-duplicates."
+            "description": "existing kb project"
           },
           "audience": {
             "type": "string",
+            "description": "autonomous: caller; human: owner",
             "enum": [
               "human",
               "autonomous"
-            ],
-            "description": "Optional: human or autonomous."
+            ]
           },
           "direction_id": {
-            "type": "string",
-            "description": "Direction id."
+            "type": "string"
           },
           "part_of": {
             "type": "string",
-            "description": "Request todo this is a piece of."
+            "description": "matter root; separate acceptance"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "With part_of: prerequisite pieces."
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",
-            "description": "Caller's open/failed-start todo with no live Agent; equals continues if both set."
+            "description": "own todo, no live Agent"
           },
           "inbox_item": {
             "type": "string",
-            "description": "Handed-off Inbox ID or 'none'; links without filing/replying."
+            "description": "Inbox id or none"
           },
           "tier": {
             "type": "string",
-            "description": "Agent preset from 模型档位; explicit launcher/model/effort/speed override."
+            "description": "{{if .CollaborationRoles}}{{if eq .Lang "ja"}}派遣する協力ロールのハンドル。省略すると既定のロールを使う。{{else if eq .Lang "en"}}Worker collaboration role handle. Omit to use the default role.{{else}}派发角色的句柄，省略时使用默认角色。{{end}}{{else}}preset; launcher/model/effort/speed win{{end}}"
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "new-start speed; standard/omitted: default; Codex: fast/ultrafast; Claude Code: fast"
+            "enum": ["standard", "fast", "ultrafast"]
           },
           "effort": {
-            "type": "string",
-            "description": "Explicit effort; omit for tier/purpose default."
+            "type": "string"
           }
         }
       }

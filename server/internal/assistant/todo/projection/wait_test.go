@@ -35,6 +35,106 @@ func holdsToWait(t *testing.T, raw []byte) string {
 	return jsonsubset.ValidateAt(root, root["$defs"].(map[string]any)["TodoWait"].(map[string]any), v, "$", 0)
 }
 
+func TestProjectionStructuredWaitKinds(t *testing.T) {
+	at := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	until := at.Add(time.Hour)
+	for _, tc := range []struct {
+		on      assistantwire.WaitKind
+		target  assistantwire.TaskWaitTarget
+		kind    assistantwire.TodoWaitKind
+		label   string
+		handoff string
+		url     string
+		wake    time.Time
+	}{
+		{on: assistantwire.WaitDependency, target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTodo, Ref: "todo_translation", Summary: "Translated copy"},
+			kind: assistantwire.TodoWaitKindTodoHandoff, label: "Translated copy", handoff: "todo_translation"},
+		{on: assistantwire.WaitDate, target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: "Release day"},
+			kind: assistantwire.TodoWaitKindDate, label: "Release day", wake: until},
+		{on: assistantwire.WaitExternal, target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetIssue, Ref: "https://github.com/example/app/issues/6", Summary: "Provider response"},
+			kind: assistantwire.TodoWaitKindExternalEvent, label: "Provider response", url: "https://github.com/example/app/issues/6"},
+		{on: assistantwire.WaitUser, target: assistantwire.TaskWaitTarget{Ref: "Trip preference"},
+			kind: assistantwire.TodoWaitKindPersonReply, label: "Trip preference"},
+	} {
+		t.Run(string(tc.on), func(t *testing.T) {
+			f := Facts{Phase: assistantwire.TaskPhaseWaiting, RuntimeAt: at,
+				WaitState: &assistantwire.TaskWaitState{WaitingOn: tc.on, Target: tc.target, Reason: "A decision is pending", Until: until}}
+			if tc.on == assistantwire.WaitDependency {
+				f.Delivery = &Delivery{State: deliveryLive} // A deployed PR does not resolve a separate dependency.
+			}
+			views, waits := ViewsAndWaits([]Facts{f}, at)
+			v, w := views[0], waits[0]
+			if v.Phase != assistantwire.TodoPhaseWaiting || v.Section != assistantwire.TodoListSectionWaiting ||
+				v.Line == nil || !v.Line.HasKey(assistantwire.TodoLineKeyParked) || len(v.Asks) != 0 {
+				t.Fatalf("unexpected view: %+v", v)
+			}
+			if w == nil || w.Kind != tc.kind || w.WaitingOn != tc.label || w.HandoffTodoID.String() != tc.handoff ||
+				w.URL != tc.url || w.Reason != f.WaitState.Reason || !w.Since.Equal(at) || !w.Until.Equal(until) || !w.WakeAt.Equal(tc.wake) {
+				t.Fatalf("unexpected wait: %+v", w)
+			}
+			raw, err := json.Marshal(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if problem := holdsToWait(t, raw); problem != "" {
+				t.Fatalf("structured wait violates wire schema: %s", problem)
+			}
+			f.DoneAt = &at
+			if got := View(f, at); got.Phase != assistantwire.TodoPhaseDone || Wait(f, at) != nil {
+				t.Fatalf("closed task was affected by its stale runtime wait: %+v", got)
+			}
+		})
+	}
+}
+
+func TestProjectionRuntimeWaitOnActivePrerequisite(t *testing.T) {
+	at := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	const target = "todo_translation"
+	const title = "Finish the translation"
+	f := Facts{
+		Phase: assistantwire.TaskPhaseWaiting, RuntimeAt: at,
+		WaitState: &assistantwire.TaskWaitState{
+			WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: target},
+			Reason: "Waiting for " + target, Until: at.Add(time.Hour),
+		},
+		ActiveBlockers: []assistantwire.TodoActiveBlocker{{
+			TargetRef: target, TargetTitle: title, TargetStatus: assistantwire.TodoBlockerTargetStatusOpen,
+		}},
+	}
+	withoutBlockers := f
+	withoutBlockers.ActiveBlockers = nil
+	if got := Wait(withoutBlockers, at); got == nil || got.Kind != assistantwire.TodoWaitKindExternalEvent || got.WaitingOn != target || got.Reason != f.WaitState.Reason {
+		t.Fatalf("wait without blockers = %+v", got)
+	}
+	v, w := View(f, at), Wait(f, at)
+	if w == nil || w.Kind != assistantwire.TodoWaitKindTodoHandoff || w.WaitingOn != title || w.Reason != "" ||
+		w.HandoffTodoID != target || !w.Since.Equal(at) || !w.Until.Equal(f.WaitState.Until) ||
+		v.Line == nil || v.Line.Args[assistantwire.TodoLineArgReason] != title {
+		t.Fatalf("unexpected prerequisite wait: wait=%+v, line=%+v", w, v.Line)
+	}
+}
+
+func TestProjectionKeepsExplicitPRWaitWithoutDeploymentRequirement(t *testing.T) {
+	now := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	f := Facts{
+		Phase: assistantwire.TaskPhaseWaiting,
+		WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+			Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: "https://github.com/example/app/pull/12"}},
+		Delivery: &Delivery{State: deliveryMerged},
+	}
+	if w := Wait(f, now); w == nil {
+		t.Fatal("an explicit external wait was discarded")
+	}
+	f.ObservedDeploymentWait = true
+	if w := Wait(f, now); w != nil {
+		t.Fatalf("a stale provider deploy wait held a merged landed task: %+v", w)
+	}
+	f.RequiresDeployment = true
+	if w := Wait(f, now); w == nil {
+		t.Fatal("deployment verification still holds the task")
+	}
+}
+
 func TestProjectionFollowsTheWaitCases(t *testing.T) {
 	data, err := os.ReadFile(fixtures + "todo-wait/todo_wait.json")
 	if err != nil {
@@ -155,5 +255,32 @@ func TestBuildPRWaitHandlesForgeReviewRequiredAndChecksFailure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(w.PrBlockers, want) {
 		t.Fatalf("PrBlockers = %+v, want %+v", w.PrBlockers, want)
+	}
+}
+
+func TestProjectionWatchSnapshot(t *testing.T) {
+	at := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	watch := &assistantwire.TodoWaitWatch{Stopped: true, ParkAt: at, Machine: "computer", Command: "check-build",
+		IntervalS: 300, TimeoutS: 30, Trigger: assistantwire.TodoWaitWatchTriggerExitCode,
+		ExitCode: 0, Risk: assistantwire.TodoWaitWatchRiskLow,
+		Observation: &assistantwire.TodoWaitWatchObservation{CheckedAt: at.Add(time.Minute), Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "unavailable"}, Failures: 2,
+			Result: &assistantwire.TodoWaitWatchResult{ExitCode: 1, Summary: "Still building"}}}
+	sv := &Supervision{State: "parked", Reviews: []Review{{At: at, Verdict: "parked"}}, Parked: &Parked{WatchStopped: true, Until: at.Add(time.Hour), WatchObservation: watch.Observation, Evidence: &ParkEvidence{Kind: "watch", Wake: "Build completes", Watch: watch}}}
+	got := cloneWait(buildParkedWait(sv))
+	if got.Kind != assistantwire.TodoWaitKindExternalEvent || got.WakeCondition != "Build completes" || !reflect.DeepEqual(got.Watch, watch) {
+		t.Fatalf("watch lost: %+v", got)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problem := holdsToWait(t, raw); problem != "" {
+		t.Fatal(problem)
+	}
+	got.Watch.Command = "changed"
+	got.Watch.Observation.Failure.Message = "changed"
+	got.Watch.Observation.Result.Summary = "changed"
+	if watch.Command != "check-build" || watch.Observation.Failure.Message != "unavailable" || watch.Observation.Result.Summary != "Still building" {
+		t.Fatal("watch snapshot aliases facts")
 	}
 }

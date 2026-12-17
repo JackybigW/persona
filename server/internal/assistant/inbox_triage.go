@@ -11,9 +11,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -26,7 +34,14 @@ const triageConcurrency = 4
 // TestInboxFallbackIsRetried); one given with no model or a held connection stays.
 // 1: "Needs you" is only what is aimed at the owner; pushes, alerts, chatter, @all notices and requests to others or to
 // bots are FYI (#7986).
-const inboxTriageRev = 1
+// 2: the rule fallback stops over-calling action: a Lark group mention needs an actual @me (not merely @all, and not a
+// mention kind with no @me flag at all) to be Needs you, and a doc notice is Needs you only when it is a mention of the
+// owner (a reply, a comment or a share falls back to FYI, since the owner may not even be the one being asked).
+// 3: tiers.md narrows "continuing a conversation" and "an @ in the body" to what actually names the owner (absent that,
+// default FYI), and narrows the "when unsure" default itself to needing a specific person waiting on a specific thing;
+// a plain card @ or bot @ in a lark-cli group (not a role-labeled card) now only sorts through the model, and an event
+// with nothing else to go on (fallbackEventTier) defaults to FYI instead of Needs you.
+const inboxTriageRev = 3
 
 // retriagePerPass is how many stale items one triage pass sorts again, besides the items with new content (which it
 // keeps waiting no longer than a couple of model calls). Rule-tiered items (RuleOf) get as many of their own.
@@ -55,11 +70,11 @@ func (s *Service) triageInbox(ctx context.Context) {
 			continue
 		}
 		if it.open() && it.TriagedAt != it.Last && it.Context != "" {
-			if it.handled() { // what joins an event being handled follows it: its conversation decides (inbox_handle.go)
-				it.TriagedAt = it.Last
+			if it.handlesNewMessages() { // its processing conversation decides (inbox_handle.go)
+				it.TriagedAt, it.RuleOf, it.GroupSummaryPending = it.Last, "", false
 				continue
 			}
-			if it.RuleOf == it.Last { // asked before, the model failed: retried below, a few at a time
+			if it.RuleOf == it.Last { // provisional rule tier: retried below, a few at a time
 				if b.retryRuled(it) {
 					ruled = append(ruled, it)
 				}
@@ -98,7 +113,9 @@ func (s *Service) triageInbox(ctx context.Context) {
 				defer func() { <-sem }()
 				if w := s.triage(ctx, it); w != nil {
 					// Undone, the item is untriaged again: the next pass asks the model again.
-					s.saveWrites(ctx, []*inboxWrite{w}, "its triage")
+					if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its triage"); !failed[it.ID] {
+						s.reconcileItemExternalEntityState(ctx, it)
+					}
 				}
 			}(it)
 		}
@@ -112,15 +129,15 @@ func (s *Service) triageInbox(ctx context.Context) {
 // fallback tier (and no summary). When its connection is held the item stays untriaged. An item without a fallback
 // (a connector's thing its rules leave to the model) keeps what it shows until a pass gets an answer. It returns the
 // change, settled (inbox_rollback.go); nil when the item was left as it was.
-func (s *Service) triage(ctx context.Context, it *InboxItem) *inboxWrite {
-	last, v := s.askTriage(ctx, it, 90*time.Second)
-	if ctx.Err() != nil || v.state == triageExcluded {
+func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string) *inboxWrite {
+	last, v := s.askTriage(ctx, it, 90*time.Second, onlyLast...)
+	if ctx.Err() != nil || v.state == triageExcluded || (len(onlyLast) > 0 && last != onlyLast[0]) {
 		return nil
 	}
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if it.Last != last { // new messages arrived meanwhile: the next pass sees them
+	if it.Last != last || it.handlesNewMessages() || it.externallyRouted() { // the item moved on while the model answered
 		return nil
 	}
 	ruled := it.RuleOf == last
@@ -147,17 +164,23 @@ func (s *Service) triage(ctx context.Context, it *InboxItem) *inboxWrite {
 		// The model's connection is held (quota used up, busy): not triaged, so a pass after it is back asks again.
 		// Meanwhile an untriaged item sits in its rule tier rather than in "Needs you".
 		if it.Tier == "" && fallback != "" {
-			it.Tier, it.Reason, it.TriageRev = fallback, b.byRules(), inboxTriageRev
+			it.Tier, it.Reason, it.TriageRev, it.ResponseTier = fallback, b.byRules(), inboxTriageRev, ""
 			b.applyPolicyTier(it)
 			return settled()
 		}
 		return nil
 	case v.state == "":
-		it.Tier, it.Reason = v.tier, v.reason
-		if !keepsWords(it) { // a title and summary the assistant or the user wrote stay
+		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}
+		if ruled && it.GroupSummaryPending { // the append already applied the rule floor and user policy
+			it.TriagedAt, it.TriageRev = last, inboxTriageRev
+			it.RuleOf, it.GroupSummaryPending = "", false
+			return settled()
+		}
+		it.Tier, it.Reason = v.tier, v.reason
 		it.Urgent = v.urgent && v.tier == TierAction
+		it.ResponseTier = inboxautoagent.ResolveTriageResponseTier(it.Tier, string(v.responseTier), it.Title, it.Summary, it.Preview, it.Context, it.Doc != nil, it.Mail != nil, it.Moment != nil)
 		if it.Group != nil { // an event sorted again: its tier is the model's now, not its connector's rule
 			it.TriagedBy = "model"
 		}
@@ -168,11 +191,11 @@ func (s *Service) triage(ctx context.Context, it *InboxItem) *inboxWrite {
 		if v.err != nil {
 			s.logf("inbox: triage %s: %v", it.ID, v.err)
 		}
-		it.Tier, it.Reason = fallback, b.byRules()
+		it.Tier, it.Reason, it.ResponseTier = fallback, b.byRules(), ""
 	}
 	b.applyPolicyTier(it) // the user's policy has the last word on the tier (inbox_policies.go)
 	b.liftMerged(it)      // a merged row stays at its rows' highest tier (inbox_merge.go, #7230)
-	it.TriageRev, it.RuleOf = inboxTriageRev, ""
+	it.TriageRev, it.RuleOf, it.GroupSummaryPending = inboxTriageRev, "", false
 	if v.state == triageFailed || v.state == triageTimeout {
 		// The model was asked and did not answer: the rule tier stands in until it does (retryRuled). Not "no model"
 		// (nothing to wait for), and not a held connection (handled above). The rule-tiered items are not asked again
@@ -184,18 +207,16 @@ func (s *Service) triage(ctx context.Context, it *InboxItem) *inboxWrite {
 	}
 	b.noteTriaged(it)
 	// Triage can settle an item read elsewhere while it was still untriaged (not one filed while the model thought).
-	if it.Read && it.Tier != TierAction && it.open() {
+	if it.Read && it.Tier != TierAction && it.open() && currentSuggestion(it) == nil {
 		b.file(it, time.Now(), "read")
 	}
 	return settled()
 }
 
-// retryRuled: an open item in its rule tier because the model failed on what it holds now (RuleOf), which the model
-// may still sort: not one handled, or anything the AI twin or a follow-up touched (handling, a suggestion, a due check,
-// its agent record: their tier is theirs), as retriageStale. Under b.mu.
+// retryRuled allows retries of a provisional rule decision until processing or a follow-up owns that activity. Under b.mu.
 func (b *inboxBook) retryRuled(it *InboxItem) bool {
-	return it.open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.handled() &&
-		currentSuggestion(it) == nil && it.Handling == nil && it.Follow == nil && it.Agent == nil
+	return it.open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.handlesNewMessages() &&
+		it.Follow == nil && (it.Agent == nil || it.Agent.SessionID == "" || it.Agent.Of != it.Last)
 }
 
 // ruledAnswered: the model answered, so the rule-tiered items' turn is the next pass. Under b.mu.
@@ -212,17 +233,9 @@ func (b *inboxBook) deferRuled(now time.Time) {
 // else the newest retriagePerPass; the next ones wait twice as long as these did, unless the model answers meanwhile
 // (triage resets it). Under b.mu.
 func (b *inboxBook) ruledDue(ruled []*InboxItem, now time.Time) []*InboxItem {
-	if len(ruled) == 0 || now.Before(b.ruledRetryAt) {
-		return nil
-	}
-	slices.SortFunc(ruled, func(x, y *InboxItem) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
-	wait := ruledBackoffMin << min(b.ruledFails, 16)
-	if wait <= 0 || wait > ruledBackoffMax {
-		wait = ruledBackoffMax
-	}
-	b.ruledFails++
-	b.ruledRetryAt = now.Add(wait)
-	return ruled[:min(len(ruled), retriagePerPass)]
+	var batch []*InboxItem
+	batch, b.ruledFails, b.ruledRetryAt = inboxcontext.RuledDueBatch(ruled, now, b.ruledRetryAt, b.ruledFails, ruledBackoffMin, ruledBackoffMax, retriagePerPass, func(it *InboxItem) time.Time { return it.UpdatedAt })
+	return batch
 }
 
 // retriageStale: an open "Needs you" item whose tier was given under older criteria (inboxTriageRev), not yet sorted
@@ -231,28 +244,20 @@ func (b *inboxBook) ruledDue(ruled []*InboxItem, now time.Time) []*InboxItem {
 // suggestion, a due check, its agent record: their Needs you is theirs), a tier a policy sets (it would set it again),
 // and items without text. Under b.mu.
 func (b *inboxBook) retriageStale(it *InboxItem, asked bool) bool {
-	if !it.open() || it.Tier != TierAction || it.TriageRev >= inboxTriageRev || it.Context == "" || it.TriagedAt != it.Last ||
-		it.handled() || currentSuggestion(it) != nil || it.Handling != nil || it.Follow != nil || it.Agent != nil ||
-		!asked && b.retriaged[it.ID] {
-		return false
-	}
-	if it.Connector != nil && it.Group == nil {
-		return false
-	}
-	if p := b.policyOf(it); p != nil && p.Tier != "" {
-		return false
-	}
-	return true
+	p := b.policyOf(it)
+	return inboxcontext.ShouldRetriageStale(it.open(), it.Tier, it.TriageRev, inboxTriageRev, it.Context, it.TriagedAt, it.Last,
+		it.handled(), currentSuggestion(it) != nil, it.Handling != nil, it.Follow != nil, it.Agent != nil,
+		!asked && b.retriaged[it.ID], it.Connector != nil, it.Group != nil, p != nil && p.Tier != "")
 }
 
 // Why the model gave no tier (a triage verdict's state, GET /api/v1/inbox triage.state), the most telling first.
 const (
-	triageUnconfigured = "unconfigured" // no model is set up for inbox.triage
-	triagePaused       = "paused"       // its connection is held: quota used up, or busy
-	triageFailed       = "error"        // it failed or answered without a tier
-	triageTimeout      = "timeout"      // too slow
-	triageBehind       = "behind"       // not asked: the round had more new items than it triages (admitInbox)
-	triageExcluded     = "excluded"     // not asked: the source-privacy boundary leaves the item for the owner
+	triageUnconfigured = inboxcontext.TriageUnconfigured // the model's outcomes are TriageOutcome's (one definition)
+	triagePaused       = inboxcontext.TriagePaused
+	triageFailed       = inboxcontext.TriageFailed
+	triageTimeout      = inboxcontext.TriageTimeout
+	triageBehind       = "behind"   // not asked: the round had more new items than it triages (admitInbox)
+	triageExcluded     = "excluded" // not asked: the source-privacy boundary leaves the item for the owner
 )
 
 var triageStates = []string{triageUnconfigured, triagePaused, triageFailed, triageTimeout, triageBehind}
@@ -260,6 +265,7 @@ var triageStates = []string{triageUnconfigured, triagePaused, triageFailed, tria
 // triageVerdict is the model's answer about one item, or (state) why there is none.
 type triageVerdict struct {
 	tier, summary, reason string
+	responseTier          assistantwire.InboxResponseTier
 	urgent                bool   // someone waits, a deadline is near (action only)
 	state                 string // "" when answered
 	why                   string // the state for people: "model out of quota"
@@ -268,7 +274,7 @@ type triageVerdict struct {
 
 // askTriage asks the model about one item, under the item's own rules when its source sent some (they replace
 // inbox.rules; the default criteria stay underneath). last is the Last it asked about.
-func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Duration) (last string, v triageVerdict) {
+func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Duration, onlyLast ...string) (last string, v triageVerdict) {
 	b := &s.inbox
 	b.mu.Lock()
 	last = it.Last
@@ -283,7 +289,12 @@ func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Dur
 	hello := s.hello(ctx)
 	language := answerLanguage(hello.Locale)
 	b.mu.Lock()
-	last, input, rules := it.Last, prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules)
+	last = it.Last
+	if len(onlyLast) > 0 && last != onlyLast[0] {
+		b.mu.Unlock()
+		return last, v
+	}
+	input, rules := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules)
 	b.mu.Unlock()
 	return last, s.triageModelIn(ctx, input, rules, timeout, hello)
 }
@@ -303,32 +314,20 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 	system := prompts.RenderInboxTriage(prompts.InboxTriage{Owner: hello.Owner, Rules: rules, Language: answerLanguage(hello.Locale),
 		Context: extContext})
 	var out struct {
-		Tier    string `json:"tier"`
-		Summary string `json:"summary"`
-		Reason  string `json:"reason"`
-		Urgent  bool   `json:"urgent"`
+		Tier         string `json:"tier"`
+		ResponseTier string `json:"response_tier"`
+		Summary      string `json:"summary"`
+		Reason       string `json:"reason"`
+		Urgent       bool   `json:"urgent"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
-	err := s.inboxModelJSON(cctx, purposeTriage, system, input, 0, &out)
+	err := s.inboxModelJSON(cctx, assistantwire.PurposeInboxTriageItem, system, input, 0, &out)
 	slow := errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
 	paused, quota := modelPaused(err)
-	l := s.lang(ctx)
-	switch {
-	case paused:
-		v.state, v.why = triagePaused, i18n.T(l, "assistant-inbox_triage.busy")
-		if quota {
-			v.why = i18n.T(l, "assistant-inbox_triage.no_quota")
-		}
-	case out.Tier == TierAction || out.Tier == TierFYI || out.Tier == TierNoise:
-		v.tier, v.summary, v.reason = out.Tier, clip(oneLine(out.Summary), 80), clip(oneLine(out.Reason), 30)
-		v.urgent = out.Urgent && out.Tier == TierAction
-	case modelUnconfigured(err):
-		v.state, v.why = triageUnconfigured, i18n.T(l, "assistant-inbox_triage.unconfigured")
-	case slow:
-		v.state, v.why = triageTimeout, i18n.T(l, "assistant-inbox_triage.slow")
-	default:
-		v.state, v.why = triageFailed, i18n.T(l, "assistant-inbox_triage.failed")
+	v.state, v.why, v.tier, v.summary, v.reason, v.urgent = inboxcontext.TriageOutcome(s.lang(ctx), paused, quota, modelUnconfigured(err), slow, out.Tier, out.Summary, out.Reason, out.Urgent, func(s string, n int) string { return clip(oneLine(s), n) })
+	if v.tier == TierAction {
+		v.responseTier = inboxautoagent.NormalizeResponseTier(out.ResponseTier)
 	}
 	v.err = err
 	return v
@@ -338,44 +337,37 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 // noise; a connector's item has the tier its rules gave, else noise; a plugin's connector's none ("": only the model
 // sorts it, inbox_admit.go), nor one's whose source is not known yet to be built in (the manager just started).
 func (b *inboxBook) ruleTier(it *InboxItem) string {
+	var connRule, docNotice, momentNotice string
 	if it.Connector != nil {
-		switch {
-		case it.Connector.RuleTier != "":
-			return it.Connector.RuleTier
-		case b.fromExtension(it.Source) || !b.builtinSource(it.Source):
-			return ""
-		}
-		return TierNoise
+		connRule = it.Connector.RuleTier
 	}
-	switch it.Kind {
-	case KindMention:
-		// An @all without an @me is an announcement: worth knowing, not waiting on me.
-		if it.Lark != nil && it.Lark.AtAll && !it.Lark.AtMe {
-			return TierFYI
-		}
-		return TierAction
-	case KindDM, KindDoc:
-		return TierAction
-	case KindMoment: // an @ asks for me; a comment or a reply is mostly chatter
-		if it.Moment != nil && strings.HasPrefix(it.Moment.Notice, "atIn") {
-			return TierAction
-		}
-		return TierFYI
-	case KindGroup:
-		return TierFYI
-	case KindMail:
-		if it.Mail != nil && it.Mail.Direct {
-			return TierFYI
-		}
+	if it.Doc != nil {
+		docNotice = it.Doc.Notice
 	}
-	return TierNoise
+	if it.Moment != nil {
+		momentNotice = it.Moment.Notice
+	}
+	return inboxcontext.RuleTier(it.Connector != nil, connRule, b.fromExtension(it.Source), b.builtinSource(it.Source),
+		it.Kind, it.Lark != nil && it.Lark.AtMe, docNotice, momentNotice, it.Mail != nil && it.Mail.Direct)
 }
 
-// triagePromptItem separates the latest Lark DM for triage and the no-write preview.
+// triagePromptItem separates the newest message from the older conversation
+// context the triage model sees. The larkcli DM path keeps its established
+// bare-preview boundary (#9124, pinned by goldens); other connector chat items
+// (the larkx chat connector, iMessage, …) bundle earlier history in Context while
+// Preview/Sender name only the newest message, so they get the same Latest
+// boundary with the newest sender prefixed (#25957). Non-chat kinds (bot, doc,
+// moment) and items without a bundled history keep the flat rendering.
 func (b *inboxBook) triagePromptItem(it *InboxItem, language string) prompts.InboxItem {
 	p := b.promptItemIn(it, language)
-	if it.Connector != nil && it.Source == "larkcli" && it.Kind == KindDM {
+	if it.Connector == nil {
+		return p
+	}
+	switch {
+	case it.Source == "larkcli" && it.Kind == KindDM:
 		p.Latest = it.Preview
+	case it.Source != "larkcli" && inboxreconcile.IsConnectorChatKind(it.Kind) && strings.TrimSpace(it.Context) != "":
+		p.Latest = inboxreconcile.TriageConnectorLatestLine(it.Preview, it.Sender, oneLine, clipRunesTo)
 	}
 	return p
 }
@@ -389,6 +381,15 @@ func (b *inboxBook) promptItemIn(it *InboxItem, language string) prompts.InboxIt
 	if it.Connector != nil {
 		p.Source = it.Source
 		p.Described = b.kindWords(it.Source, it.Kind)
+	}
+	if it.Doc != nil {
+		p.DocNotice = it.Doc.Notice
+	}
+	if it.Lark != nil {
+		p.AtMe, p.AtAll = it.Lark.AtMe, it.Lark.AtAll
+	}
+	if it.Moment != nil {
+		p.MomentNotice = it.Moment.Notice
 	}
 	return p
 }
@@ -407,6 +408,10 @@ type onDemandDraftAuthorization struct {
 	conversation   string
 	textAuthorized bool
 	textPolicy     *InboxReplyPolicySnapshot
+	card           proto.ToneCardRef // the tone card the draft is written with (#28985)
+	compose        *outboundcomposeadapt.FrozenPublishResult
+	composeApplied bool
+	composeMode    outboundcompose.Mode
 }
 
 // draftReply writes a reply to an inbox item in the user's voice (optionally following their instruction).
@@ -425,17 +430,12 @@ func (s *Service) draftReplyVersion(ctx context.Context, id, instruction string,
 func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction string, expectedVersion int, strictVersion bool, publishedVersion *int) (string, error) {
 	hello := s.hello(ctx)
 	language := answerLanguage(hello.Locale)
-	initialCfg, err := s.inboxConfigFresh(ctx)
+	composeMode := outboundComposeMode(s, ctx)
+	initialCfg, policy, err := inboxDraftPolicyInit(s, ctx, id)
 	if err != nil {
-		return "", errReplyPolicyDenied
-	}
-	if legacyReplyPolicyConfig(initialCfg.ReplyPolicy) {
-		if err := s.classifyInboxReplyPolicyForDraft(ctx, id, initialCfg.ReplyPolicy); err != nil {
-			return "", errReplyPolicyDenied
-		}
+		return "", err
 	}
 	policyCfg := initialCfg.ReplyPolicy
-	policy := compileReplyPolicy(policyCfg)
 	b := &s.inbox
 	b.mu.Lock()
 	it, ok := b.items[id]
@@ -453,9 +453,12 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	b.mu.Lock()
 	it, ok = b.items[id]
 	var item prompts.InboxItem
+	var styleTarget ownerstyle.Target
+	var draftSnap inboxcontext.ItemSnapshot
 	var authorization onDemandDraftAuthorization
 	var policyItem replyPolicyItemData
 	var existingSnap *InboxReplyPolicySnapshot
+	var composeSnapBase outboundcomposeadapt.InboxShadowSnapshot
 	if ok {
 		if expectedVersion > 0 {
 			g := currentSuggestion(it)
@@ -465,6 +468,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			}
 		}
 		authorization.before = itemState(it)
+		authorization.composeMode = composeMode
 		authorization.policy = cloneReplyPolicyForSend(policyCfg)
 		authorization.policyState, _ = json.Marshal(policyCfg)
 		authorization.applied = replyPolicyItemApplies(policyCfg, it)
@@ -485,9 +489,19 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			}
 		}
 		item = b.promptItemIn(it, language)
+		styleTarget = b.ownerStyleTargetLocked(it)
+		styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, instruction)
+		draftSnap = b.richContextSnapshotLocked(it, styleTarget.KbChat)
 		if policy.enabled {
 			policyItem = snapshotItemForReplyPolicyLocked(it)
 			existingSnap = cloneReplyPolicySnapshot(it.ReplyPolicy)
+		}
+		if composeMode == outboundcompose.ModeEnforce {
+			legacySeq := 0
+			if legacySuggestion(it) != nil {
+				legacySeq = 1
+			}
+			composeSnapBase = s.snapshotInboxShadowLocked(it, hello.Owner, nil, max(it.SuggestSeq, legacySeq)+1, "draft", strings.TrimSpace(instruction))
 		}
 	}
 	b.mu.Unlock()
@@ -499,23 +513,50 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			return "", errReplyPolicyBlocked
 		}
 	}
-	extContext, neverQuote := s.inboxExtensionContext(ctx)
+	trimmedInstruction := strings.TrimSpace(instruction)
+	freshCfg, freshErr := s.inboxConfigFresh(ctx)
+	if freshErr != nil {
+		return "", errReplyPolicyDenied
+	}
+	b.mu.Lock()
+	live := b.items[id]
+	visExcluded := live != nil && inboxVisibilityWithMembersExcludedLocked(b, live, freshCfg.Visibility)
+	b.mu.Unlock()
+	if live == nil {
+		return "", errNoInboxItem
+	}
+	if visExcluded {
+		s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
+		return "", errCannotReply
+	}
+	extContext, neverQuote, style, styleSamples, bg := inboxDraftContextBundle(s, ctx, hello.Owner, language, trimmedInstruction, styleTarget, draftSnap, freshCfg.Visibility)
+	authorization.card = style.Tone
 	// About me as the user last edited it in the app, else the config file's (notes), as the main chat has it.
-	d := prompts.InboxDraft{Owner: hello.Owner, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale), Context: extContext}
-	input := prompts.RenderInboxDraftInput(prompts.InboxDraftInput{Language: language, Item: item, Instruction: strings.TrimSpace(instruction)})
-	d.Context = append(d.Context, s.inboxMemoryContext(ctx, input)...) // memory_extension_source.go
+	d := prompts.InboxDraft{Owner: hello.Owner, Notes: s.notes(ctx), Language: language, Context: extContext, ToneCard: style.Card}
+	input, memoryQuery := inboxcontext.RenderDraftInputWithStyle(&d, item, bg, language, trimmedInstruction, styleSamples, style.Profile, ownerstyle.NewTag, ownerstyle.NewProfileTag)
+	d.Context = append(d.Context, s.inboxMemoryContext(ctx, memoryQuery)...) // memory_extension_source.go
 	cctx, cancel := context.WithTimeout(ctx, draftModelWait)
 	defer cancel()
 	// A draft that repeats a sentence an extension marked never to quote (what it keeps about people: evaluations,
 	// guesses) is written again once, told so; if that one repeats one too, there is no draft (extension_context.go).
 	for {
-		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 1024)
+		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 4096)
 		if err != nil {
 			return "", err
 		}
 		text = strings.TrimSpace(text)
 		hit := quotesAny(text, neverQuote)
 		if hit == "" {
+			if composeMode == outboundcompose.ModeEnforce {
+				if res, ran := s.enforceComposeInboxReply(cctx, composeSnapBase.WithDraft(text)); ran {
+					if res.PendingActionID() != "" {
+						authorization.compose = &res
+					}
+					if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != text && quotesAny(res.FinalText(), neverQuote) == "" {
+						text, authorization.composeApplied = res.FinalText(), true
+					}
+				}
+			}
 			if legacyReplyPolicyConfig(authorization.policy) && authorization.applied && authorization.instruction != "" {
 				// An instruction is owner-introduced text just like an edit on a suggestion card. Classify the generated
 				// result with that instruction and the original conversation; the item's old category alone cannot authorize it.
@@ -576,6 +617,33 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	}
 }
 
+// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305),
+// with the tone card it was written with: a card's draft is the item's reply suggestion's while it is the same text.
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *outboundvoice.SentDraft {
+	var body MessageCard
+	if card != "" {
+		if c, err := s.feedItem(ctx, card); err != nil || c == nil || c.Ref != id || json.Unmarshal(c.Body, &body) != nil {
+			return nil
+		}
+	}
+	var drafts []outboundvoice.ModelDraft
+	s.inbox.mu.Lock()
+	if it := s.inbox.items[id]; it != nil {
+		drafts = replyModelDrafts(it)
+	}
+	s.inbox.mu.Unlock()
+	return outboundvoice.ReplyDraft(card != "", body.Draft, drafts, text)
+}
+
+// replyModelDrafts are the model's texts a plain reply to it may send (#28305): its reply suggestion as the reply box
+// shows it (old clients' agent.draft too), then the drafts POST /draft handed the composer. Under b.mu.
+func replyModelDrafts(it *InboxItem) []outboundvoice.ModelDraft {
+	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback {
+		return outboundvoice.ReplyBoxDrafts(g.Text, g.Owner, g.ToneCard, it.HandedDrafts, it.HandedCards)
+	}
+	return outboundvoice.ReplyBoxDrafts("", nil, proto.ToneCardRef{}, it.HandedDrafts, it.HandedCards)
+}
+
 // finishOnDemandDraft keeps the legacy transient result only while the item remains outside reply-policy scope. Inside
 // scope, the exact same text becomes a normal reply suggestion and old-App mirror; direct /reply and workbench sends then
 // traverse edit veto, snapshot authorization and send-once instead of mistaking model output for owner-authored text.
@@ -585,6 +653,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	b := &s.inbox
+	owner := s.hello(ctx).Owner
 	b.mu.Lock()
 	it := b.items[id]
 	if it == nil {
@@ -600,7 +669,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	if !applies && !authorization.applied {
 		// A legacy transient draft took no authorization snapshot. Unrelated triage/read updates during generation must
 		// not turn the old, policy-disabled endpoint into a stale-suggestion failure.
+		it.HandedDrafts, it.HandedCards = outboundvoice.HandDraftWith(it.HandedDrafts, it.HandedCards, text, authorization.card) // a "Send" of it is the model's in the ledger (#28305)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	if !bytes.Equal(authorization.before, itemState(it)) {
@@ -615,7 +686,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	if !applies {
+		it.HandedDrafts, it.HandedCards = outboundvoice.HandDraftWith(it.HandedDrafts, it.HandedCards, text, authorization.card)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	legacyPolicy := legacyReplyPolicyConfig(cfg.ReplyPolicy)
@@ -655,8 +728,17 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		nextSeq = max(nextSeq, 1)
 	}
 	now := time.Now().UTC()
-	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, At: now,
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true}
+	wireLint, rawLint := outboundvoice.LintInboxReplyReports(outboundVoiceGateMode(s, ctx), text, it.Context, authorization.instruction)
+	var composeNote string
+	var composeAnnotated bool
+	if authorization.compose != nil {
+		missingDec, dialectRes := authorization.compose.EffectiveAnnotations(authorization.composeApplied)
+		wireLint, composeNote = outboundvoice.AttachComposeInboxAnnotations(b.userLang(), wireLint, "", authorization.composeApplied, text, authorization.compose.BaselineText(), missingDec, dialectRes)
+		composeAnnotated = authorization.composeApplied || missingDec || dialectRes
+	}
+	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, Note: composeNote, At: now,
+		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true,
+		LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card}
 	if it.Agent != nil {
 		g.Owner = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 	}
@@ -689,6 +771,10 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		b.restore(w)
 		b.mu.Unlock()
 		return "", errSuggestionStale
+	}
+	var shadowSnap outboundcomposeadapt.InboxShadowSnapshot
+	if authorization.composeMode == outboundcompose.ModeShadow {
+		shadowSnap = s.snapshotInboxShadowLocked(it, owner, nil, g.Version, text, authorization.instruction)
 	}
 	b.settle(w)
 	b.mu.Unlock()
@@ -759,6 +845,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	if publishedVersion != nil {
 		*publishedVersion = g.Version
 	}
+	if shadowSnap.Valid() {
+		s.shadowComposeInboxReply(ctx, shadowSnap)
+	}
 	return text, nil
 }
 
@@ -790,6 +879,7 @@ type inboxReplyReq struct {
 	text string
 	// clientID: the app's id for the send (POST …/reply client_id); empty for one derived from the item and the text.
 	clientID string
+	mentions []InboxMention
 	changes  []DocChange
 	once     *inboxReply
 	// sendID names the send for the hub, which sends it once however often it is asked (InboxSent): a retry after
@@ -800,12 +890,36 @@ type inboxReplyReq struct {
 // replySendID names one reply: the app's id for the send when it gave one, else the item, the text and the status
 // moves (the same reply asked again is the same send). Not the message it answers: a retry after new messages came
 // into the item (it stayed open, replyInboxFrom) would go out again (#1828), as the derived Feishu clientId is.
-func replySendID(id, text, clientID string, changes []DocChange) string {
-	if validClientID(clientID) {
-		return namedClientID("send\n" + id + "\n" + strings.ToLower(clientID))
+func replySendID(id, text, clientID string, changes []DocChange, mentions ...InboxMention) string {
+	var moves, ms []byte
+	if !validClientID(clientID) {
+		moves, _ = json.Marshal(changes)
+		if len(mentions) > 0 {
+			ms, _ = json.Marshal(mentions)
+		}
 	}
-	moves, _ := json.Marshal(changes)
-	return namedClientID("send\n" + id + "\n" + text + "\n" + string(moves))
+	return namedClientID(inboxcontext.ReplySendIDSeed(id, text, clientID, validClientID(clientID), moves, ms))
+}
+
+func inboxDraftPolicyInit(s *Service, ctx context.Context, id string) (assistantwire.InboxConfig, replyPolicySpec, error) {
+	cfg, err := s.inboxConfigFresh(ctx)
+	if err != nil {
+		return assistantwire.InboxConfig{}, replyPolicySpec{}, errReplyPolicyDenied
+	}
+	if legacyReplyPolicyConfig(cfg.ReplyPolicy) {
+		if err := s.classifyInboxReplyPolicyForDraft(ctx, id, cfg.ReplyPolicy); err != nil {
+			return assistantwire.InboxConfig{}, replyPolicySpec{}, errReplyPolicyDenied
+		}
+	}
+	return cfg, compileReplyPolicy(cfg.ReplyPolicy), nil
+}
+
+func inboxDraftContextBundle(s *Service, ctx context.Context, owner, language, instruction string, styleTarget ownerstyle.Target, snap inboxcontext.ItemSnapshot, vis *assistantwire.InboxVisibilityConfig) ([]prompts.ExtensionContext, []string, ownerstyle.Guidance, []string, *prompts.InboxDraftContext) {
+	extContext, neverQuote := s.inboxExtensionContext(ctx)
+	style := s.ownerstyle().GuidanceWithVisibility(ctx, styleTarget, vis)
+	styleSamples := inboxcontext.FilterOwnerStyleSamples(style.Samples)
+	bg := inboxDraftContext(ctx, s, snap, styleTarget, owner, language, instruction, s.location(ctx), time.Now(), false, len(styleSamples) == 0)
+	return extContext, neverQuote, style, styleSamples, bg
 }
 
 // replyInDoubt: the reply may have gone out though no answer said so: the link to the hub dropped while it was out,
@@ -813,7 +927,8 @@ func replySendID(id, text, clientID string, changes []DocChange) string {
 func replyInDoubt(err error) bool {
 	var re *rpc.Error
 	return errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &re) && re.Code == assistantwire.CodeAssistantInDoubt
+		errors.As(err, &re) && (re.Code == assistantwire.CodeAssistantInDoubt ||
+			re.Code == assistantwire.CodeChannelSendInDoubt || re.Code == "delivery_unknown" || nodeDelivered(err) == "unknown")
 }
 
 // replyInboxFrom sends text as the user's reply to the item's source — in the Feishu chat, a document's comments, a
@@ -836,7 +951,12 @@ func (s *Service) replyInboxFromVersion(ctx context.Context, id, text, clientID 
 // replyInboxDo is replyInboxFrom; file false keeps the item open (a confirmed suggestion's reply: the event waits for
 // the other side), a repeat of the reply still being answered as sent.
 func (s *Service) replyInboxDo(ctx context.Context, id, text, clientID string, fromCard, file bool, changes ...DocChange) (InboxItem, error) {
-	return s.replyInboxDoMode(ctx, id, text, clientID, fromCard, file, false, changes...)
+	return s.replyInboxDoFull(ctx, id, text, clientID, fromCard, file, false, 0, nil, changes...)
+}
+
+// replyInboxDoMentions is replyInboxDo with explicit bound mentions forwarded to the connector.
+func (s *Service) replyInboxDoMentions(ctx context.Context, id, text, clientID string, fromCard, file bool, mentions []InboxMention, changes ...DocChange) (InboxItem, error) {
+	return s.replyInboxDoFull(ctx, id, text, clientID, fromCard, file, false, 0, mentions, changes...)
 }
 
 // replyInboxDoMode adds the direct /reply route's waiting mode without changing the shared send-once path used by
@@ -978,10 +1098,14 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	if g == nil && !workbench && len(rejectedDrafts) == 0 {
 		return InboxItem{}, false, nil
 	}
+	var selectedSenderKey proto.SenderKey
+	if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+		selectedSenderKey = sel.key
+	}
 	if g != nil && (g.ReplyPublicationFailed || g.ReplyPublicationPending) {
 		// This mirror never completed publication. Keep it on the suggestion denial path even if policy scope later
 		// changes; falling through would reclassify its model text as an owner-authored direct reply.
-		out, err := s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes}, full)
+		out, err := s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes, SelectedSender: selectedSenderKey}, full)
 		return out, true, err
 	}
 	cfg, err := s.inboxConfigFresh(ctx)
@@ -1019,11 +1143,15 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	if g == nil {
 		return InboxItem{}, false, nil
 	}
-	out, err = s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes}, full)
+	out, err = s.actOnSuggestion(ctx, id, suggestionReq{Version: g.Version, Action: suggestConfirm, Text: &text, ClientID: clientID, Changes: &changes, SelectedSender: selectedSenderKey}, full)
 	return out, true, err
 }
 
 func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID string, fromCard, file, followDirect bool, expectedVersion int, changes ...DocChange) (InboxItem, error) {
+	return s.replyInboxDoFull(ctx, id, text, clientID, fromCard, file, followDirect, expectedVersion, nil, changes...)
+}
+
+func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID string, fromCard, file, followDirect bool, expectedVersion int, mentions []InboxMention, changes ...DocChange) (InboxItem, error) {
 	b := &s.inbox
 	b.mu.Lock()
 	it, ok := b.items[id]
@@ -1040,28 +1168,7 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 				legacyMirrorVersion, legacyMirrorText = g.Version, g.Text
 			}
 		}
-		c = *it
-		if it.Lark != nil { // collection rewrites these fields while the reply is out
-			l := *it.Lark
-			c.Lark = &l
-		}
-		if it.Mail != nil {
-			m := *it.Mail
-			m.UIDs = append([]uint32(nil), it.Mail.UIDs...)
-			c.Mail = &m
-		}
-		if it.Doc != nil {
-			d := *it.Doc
-			c.Doc = &d
-		}
-		if it.Moment != nil {
-			m := *it.Moment
-			c.Moment = &m
-		}
-		if it.Connector != nil {
-			k := *it.Connector
-			c.Connector = &k
-		}
+		c = it.sourceCopy() // collection rewrites the source fields while the reply is out
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -1131,18 +1238,22 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 			configChanged = configChanged || !replyPolicyItemApplies(beforePolicy, live) || !reflect.DeepEqual(beforePolicy, freshCfg.ReplyPolicy)
 		}
 		current := false
-		var policyErr error
+		var attemptErr, policyErr error
+		var approvedHash string
 		var out InboxItem
 		if live != nil {
 			out = live.listed()
 		}
 		switch {
 		case attempt != nil:
-			current = live == it && !configChanged && b.currentReplyAttempt(it, attempt) &&
-				replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&
-				!inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
-			if current {
-				policyErr = verifyReplyPolicySendAttemptLocked(it, attempt, freshPolicy)
+			approvedHash = attempt.approvedPayloadHash
+			if live == it && !configChanged {
+				attemptErr = b.replyAttemptConflict(it, attempt)
+				current = attemptErr == nil && replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&
+					!inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
+				if current {
+					policyErr = verifyReplyPolicySendAttemptLocked(it, attempt, freshPolicy)
+				}
 			}
 		case live != nil:
 			g := mirroredLegacyReply(live)
@@ -1165,6 +1276,9 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 		if configChanged {
 			return out, &rpc.Error{Code: assistantwire.CodeInboxSendFailed, Message: "reply policy configuration changed"}
 		}
+		if attemptErr != nil {
+			return out, attemptErr
+		}
 		if !current || policyErr != nil {
 			if errors.Is(policyErr, errSuggestionStale) {
 				return out, errSuggestionStale
@@ -1173,6 +1287,15 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 				return out, errReplyPolicyBlocked
 			}
 			return out, errSuggestionStale
+		}
+		if attempt != nil {
+			var selKey proto.SenderKey
+			if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+				selKey = sel.key
+			}
+			if err := outboundvoice.VerifyApprovedPayloadHash(approvedHash, inboxDispatchPayloadHash(&c, selKey, text, mentions, changes)); err != nil {
+				return out, err
+			}
 		}
 	}
 	if fromCard {
@@ -1185,21 +1308,25 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 			return InboxItem{}, errInboxItemDone
 		}
 	}
-	req := inboxReplyReq{id: id, live: it, item: c, text: text, clientID: clientID, changes: changes, once: once,
-		sendID: replySendID(id, text, clientID, changes)}
+	req := inboxReplyReq{id: id, live: it, item: c, text: text, clientID: clientID, mentions: slices.Clone(mentions), changes: changes, once: once,
+		sendID: replySendID(id, text, clientID, changes, mentions...)}
 	var already bool
 	var err error
-	switch {
-	case c.Connector == nil && migratedThread(&c) != "": // a plugin took Feishu over (inbox_migrate.go)
-		already, err = s.replyMigrated(ctx, req)
-	case len(changes) > 0:
-		return InboxItem{}, i18n.ErrEnglish("inbox-errors.document_only")
-	case c.Connector != nil:
-		already, err = s.replyConnectorItem(ctx, req)
-	case c.Mail != nil:
-		already, err = s.replyMail(ctx, req)
-	default:
-		return InboxItem{}, errCannotReply
+	if sel := inboxSelectedSenderFromCtx(ctx); sel != nil {
+		already, err = s.replyInboxSelectedSender(ctx, req, sel)
+	} else {
+		switch {
+		case c.Connector == nil && migratedThread(&c) != "": // a plugin took Feishu over (inbox_migrate.go)
+			already, err = s.replyMigrated(ctx, req)
+		case len(changes) > 0:
+			err = i18n.ErrEnglish("inbox-errors.document_only")
+		case c.Connector != nil:
+			already, err = s.replyConnectorItem(ctx, req)
+		case c.Mail != nil:
+			already, err = s.replyMail(ctx, req)
+		default:
+			err = errCannotReply
+		}
 	}
 	if err != nil {
 		return InboxItem{}, err
@@ -1221,6 +1348,7 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 		out := it.listed()
 		b.mu.Unlock()
 		s.markCardsSent(ctx, id, now, text, true)
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerReplied)
 		return out, nil
 	}
 	var loc *time.Location
@@ -1267,6 +1395,7 @@ func (s *Service) replyInboxDoModeDirect(ctx context.Context, id, text, clientID
 	}
 	// The item's cards in the assistant's conversations show it sent, wherever it was sent from.
 	s.markCardsSent(ctx, id, now, text, true)
+	settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerReplied)
 	return out, nil
 }
 
@@ -1295,8 +1424,12 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 		return true, nil
 	}
 	var sent assistantwire.InboxSent
-	err := s.appCall(ctx, AppInbox, inboxReplyMail, map[string]any{"account_id": m.AccountID, "uid": m.UIDs[len(m.UIDs)-1],
-		"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID}, &sent)
+	err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
+		err := s.appCall(ctx, AppInbox, inboxReplyMail, map[string]any{"account_id": m.AccountID, "uid": m.UIDs[len(m.UIDs)-1],
+			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID, "draft": inboxDraftSent(ctx)}, &sent)
+		noteOutboundReadback(ctx, sent.Already)
+		return err
+	})
 	s.inboxSent(sent, r.sendID)
 	// A hub "already" can be the first answer this manager got after an in-doubt send: this manager still writes the
 	// resulting item state. Only the local repeat check above may skip that write.
@@ -1305,15 +1438,5 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 
 // inboxPromptOwner keeps the legacy default while naming the owner in new prompt languages.
 func inboxPromptOwner(hello Hello) string {
-	if owner := strings.TrimSpace(hello.Owner); owner != "" {
-		return owner
-	}
-	switch answerLanguage(hello.Locale) {
-	case i18n.Ja.Name():
-		return "ユーザー" // i18n-ignore: the owner's name inside a Japanese model prompt, not interface text
-	case "":
-		return "用户" // i18n-ignore: the legacy prompt's owner word, kept byte for byte
-	default:
-		return "the user"
-	}
+	return inboxcontext.PromptOwner(hello.Owner, answerLanguage(hello.Locale))
 }

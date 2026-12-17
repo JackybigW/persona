@@ -47,6 +47,7 @@ func writeThread(t *testing.T, home, id, cwd, first string) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-12T10-00-00-"+id+".jsonl"), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	clearRolloutCache(filepath.Join(home, ".codex")) // a look before the file is cached for 5 s (writeWaitRollout)
 }
 
 // codexComesUp plays Codex in pane: once codex-start is typed there, it keeps what the file held (the words, message
@@ -60,12 +61,12 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != pane {
 			return
 		}
-		m := startFileRE.FindStringSubmatch(str(c.Params["text"]))
-		if m == nil {
+		path := codexStartFilePath(str(c.Params["text"]))
+		if path == "" {
 			return
 		}
 		var file codexStartFile
-		if b, err := os.ReadFile(m[1]); err != nil || json.Unmarshal(b, &file) != nil {
+		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &file) != nil {
 			return
 		}
 		mu.Lock()
@@ -213,7 +214,7 @@ func TestEngineSwitchRefusals(t *testing.T) {
 		{"launcher not on this computer", nil, map[string]any{"launcher": "nowhere"}, proto.CodeSwitchLauncherMissing},
 		{"an assistant conversation", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			n.mu.Lock()
-			n.procs[sidA] = &assistantProc{}
+			n.processes.Register(sidA, "", &assistantProc{})
 			n.mu.Unlock()
 		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
 		{"a runtime's session", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
@@ -226,7 +227,8 @@ func TestEngineSwitchRefusals(t *testing.T) {
 			}
 			n.runtimes.known[sidA] = knownSession{runtime: "rt", label: "Runtime", at: time.Now()}
 			n.runtimes.mu.Unlock()
-		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
+			// A runtime's session keeps its launcher: session.modes refuses any other, the other engine's too (#21852).
+		}, map[string]any{"launcher": "cx"}, proto.CodeLauncherIncompatible},
 		{"a session Persona cannot tell the launcher of", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			n.state.mu.Lock()
 			delete(n.state.Sessions, sidA)
@@ -253,6 +255,48 @@ func TestEngineSwitchRefusals(t *testing.T) {
 			}
 			if got := drove(f); len(got) != 0 {
 				t.Errorf("a refused switch drove the terminal: %q", got)
+			}
+		})
+	}
+}
+
+func TestEngineSwitchRefusesAndEvictsVanishedPane(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reads int
+	}{
+		{name: "initial check", reads: 1},
+		{name: "before quitting", reads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
+			n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
+			missing := herdrFail{Code: "pane_not_found", Message: "pane not found"}
+			if tc.reads == 1 {
+				f.reply("pane.read", missing)
+			} else {
+				f.after(func(c herdrCall) {
+					if c.Method == "pane.read" && c.Params["format"] == "ansi" {
+						f.reply("pane.read", missing)
+					}
+				})
+			}
+
+			err := tell(t, n, "continue", true)
+			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "terminal_finished" || data["delivered"] != deliveredNone {
+				t.Fatalf("send = %v, data = %v", err, data)
+			}
+			if got := f.trace("pane.read"); len(got) != tc.reads {
+				t.Errorf("screen reads = %v, want %d", got, tc.reads)
+			}
+			if got := drove(f); len(got) != 0 {
+				t.Errorf("the switch drove a vanished terminal: %v", got)
+			}
+			if a, ok := n.agent(sidA); ok {
+				t.Errorf("the vanished terminal still has a live agent: %+v", a)
+			}
+			if n.pendingSwitch(sidA) == nil {
+				t.Error("the switch no longer waits")
 			}
 		})
 	}
@@ -310,7 +354,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	if got := f.trace("tab.create", "workspace.create", "tab.close", "pane.close"); len(got) != 0 {
 		t.Errorf("a tab was opened or closed: %q", got)
 	}
-	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || !startFileRE.MatchString(starts[0]) {
+	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || codexStartFilePath(starts[0]) == "" {
 		t.Fatalf("typed %q", starts)
 	}
 	if got := promptsTo(f); len(got) != 0 {
@@ -353,6 +397,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 // the block saying so (resumed) and the user's words after it; its record carries both earlier stretches, itself
 // among them, and it is listed, its own earlier stretch naming it notwithstanding.
 func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, until := codexSwitchNode(t)
 	// Persona joined the Codex thread on its app-server: it does not join it again once the conversation moved on.
 	n.codices = newCodexRegistry()
@@ -406,6 +451,7 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 // An earlier session that does not come up gives way to a fresh one, once: the block then says the conversation goes
 // on from the summary (not resumed), and the earlier session's record is put back as it was.
 func TestEngineSwitchFallsBackToAFreshSession(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.claudeStart, n.claudeReady = time.Second, time.Second
 	before, _ := n.state.get(sidA)
@@ -442,6 +488,7 @@ func TestEngineSwitchFallsBackToAFreshSession(t *testing.T) {
 // resumed on its own launcher in the same shell, the message is refused with nothing typed (switch_failed), and the
 // switch is dropped.
 func TestEngineSwitchFailureRollsBack(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	old := codexStartWait
 	codexStartWait = time.Second
 	t.Cleanup(func() { codexStartWait = old })
@@ -459,7 +506,7 @@ func TestEngineSwitchFailureRollsBack(t *testing.T) {
 		t.Errorf("closed the terminal: %q", got)
 	}
 	starts := typedStarts(f, "w1:p1")
-	if len(starts) != 2 || !startFileRE.MatchString(starts[0]) || !strings.Contains(starts[1], "--resume "+sidA) {
+	if len(starts) != 2 || codexStartFilePath(starts[0]) == "" || !strings.Contains(starts[1], "--resume "+sidA) {
 		t.Fatalf("typed %q", starts)
 	}
 	if got := promptsTo(f); len(got) != 0 {
@@ -661,8 +708,8 @@ func codexReadsAndRuns(f *fakeHerdr) func() []codexStartFile {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p1" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			b, err := claimCodexStartFile(m[1])
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			b, err := claimCodexStartFile(path)
 			var file codexStartFile
 			mu.Lock()
 			if err == nil && json.Unmarshal(b, &file) == nil {
@@ -716,7 +763,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 		t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 	}
 	starts := typedStarts(f, "w1:p1")
-	if len(starts) != 1 || !startFileRE.MatchString(starts[0]) {
+	if len(starts) != 1 || codexStartFilePath(starts[0]) == "" {
 		t.Fatalf("typed %q", starts)
 	}
 	trace := strings.Join(f.trace("pane.send_keys", "pane.send_input"), "\n")
@@ -755,6 +802,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 // nothing typed): the earlier session it resumed is not given up for a fresh one with the message again; it takes the
 // conversation, as far as the records go.
 func TestEngineSwitchStopsWhenTheFirstPromptIsUnconfirmed(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.claudeStart, n.claudeReady = 2*time.Second, 2*time.Second
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
@@ -789,6 +837,7 @@ func TestEngineSwitchHoldsTheEarlierSessionWhileItResumesIt(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, _, cwd, _ := codexSwitchNode(t)
 			n.claudeStart, n.claudeReady = 10*time.Second, 10*time.Second
 			f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
@@ -871,6 +920,7 @@ func TestEngineSwitchHoldsTheEarlierSessionWhileItResumesIt(t *testing.T) {
 // A switch does not resume an earlier session the user's Resume is starting right now: a fresh session takes the
 // conversation, and the Resume's start is the only one of that session.
 func TestEngineSwitchLeavesAnEarlierSessionBeingResumed(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
@@ -995,6 +1045,7 @@ func TestEngineSwitchToAnUnrecordedCodexThread(t *testing.T) {
 // A switch whose new claude came up behind a dialog of its own did not type its first message: the handoff waits on
 // the session's record and goes in front of the next message sent to it, whoever sends it, once.
 func TestEngineSwitchKeepsTheHandoffForTheNextMessage(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
@@ -1049,6 +1100,7 @@ func TestEngineSwitchKeepsTheHandoffForTheNextMessage(t *testing.T) {
 // dialog (firstAfterDialog) goes in with the handoff, and the handoff still on the record is not put in front of the
 // next message as well.
 func TestEngineSwitchHandoffGoesInOnceWithTheHeldFirstMessage(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withFirstAfterDialog(t, 10*time.Second, 20*time.Millisecond)
 	n, f, home, cwd, _ := codexSwitchNode(t)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
@@ -1171,6 +1223,7 @@ func TestEngineSwitchKeepsTheHandoffUntilTheMessageIsIn(t *testing.T) {
 // A switch whose codex-start said it could not run the launcher falls back, even when the shell it failed back to
 // comes in front only a moment after the start gave up.
 func TestEngineSwitchFallsBackWhenCodexStartFailedLate(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	withShortCodexWaits(t, time.Second, time.Second)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
@@ -1182,8 +1235,8 @@ func TestEngineSwitchFallsBackWhenCodexStartFailedLate(t *testing.T) {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p1" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			_, _ = claimCodexStartFile(m[1]) // codex-start claimed it, then could not run the launcher
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			_, _ = claimCodexStartFile(path) // codex-start claimed it, then could not run the launcher
 			f.setScreen("w1:p1", codexStartError+" codex not found in PATH\n% ")
 			mu.Lock()
 			failedAt = time.Now()
@@ -1274,8 +1327,9 @@ func TestTookUpAgain(t *testing.T) {
 // is looked at again as soon as the switch holds it, before the first Ctrl+C: a fresh session takes the conversation at
 // once, without waiting for that lock.
 func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
-	unlock := n.typing.lock(sidA) // a message to it going in
+	unlock := n.execution().Writes().Take(sidA) // a message to it going in
 	t.Cleanup(unlock)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	// The last look before the quit reads the pane a second time: by then sidA runs in another pane.
@@ -1308,5 +1362,51 @@ func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
 	}
 	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || !sessionIDArg.MatchString(starts[0]) {
 		t.Fatalf("typed %q", starts)
+	}
+}
+
+func TestEngineSwitchToCodexAcceptsMinimalAndUltraEffort(t *testing.T) {
+	for _, tc := range []struct {
+		to, effort string
+		wantErr    bool
+	}{
+		{"codex", "", false},
+		{"codex", effortAuto, false},
+		{"codex", "minimal", false},
+		{"codex", "ultra", false},
+		{"codex", "high", false},
+		{"codex", "bogus", true},
+		{"claude", "minimal", true},
+		{"claude", "ultra", true},
+		{"claude", "high", false},
+		{agyAgent, "minimal", true},
+		{agyAgent, "ultra", true},
+		{agyAgent, "high", false},
+	} {
+		err := validEngineEffort(tc.to, tc.effort)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("validEngineEffort(%q, %q) = %v, wantErr=%v", tc.to, tc.effort, err, tc.wantErr)
+		}
+	}
+
+	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
+	for _, level := range []string{"minimal", "ultra"} {
+		if err := pickFor(t, n, sidA, map[string]any{"launcher": "cx", "effort": level}); err != nil {
+			t.Fatalf("switch to Codex with effort %q: %v", level, err)
+		}
+		ps := n.pendingSwitch(sidA)
+		if ps == nil || ps.Agent != "codex" || ps.Launcher != "cx" || ps.Effort != level {
+			t.Fatalf("pending switch for effort %q = %+v", level, ps)
+		}
+	}
+	if err := pickFor(t, n, sidA, map[string]any{"launcher": "cx", "effort": "bogus"}); err == nil {
+		t.Fatal("switch to Codex accepted unknown effort level")
+	}
+
+	nc, _, _, _, _ := codexSwitchNode(t)
+	for _, level := range []string{"minimal", "ultra"} {
+		if err := pickFor(t, nc, sidB, map[string]any{"launcher": "claude", "from": "codex", "effort": level}); err == nil {
+			t.Fatalf("switch to Claude accepted Codex-only effort %q", level)
+		}
 	}
 }

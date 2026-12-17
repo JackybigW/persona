@@ -1,8 +1,13 @@
 // The browser's side of the voice extension's socket (docs/assistant/voice.md 3: protocol 2). Pure data, as iOS's
 // VoiceWire.swift: the frames' types, and what the first screen reads from a conversation's lines and runs. The frames
 // themselves are read and written in frames.ts, which only a call loads (#3461).
-import { CONTEXT_RE } from "../../lib/compatibility";
+import { replaceContextBlocks } from "../../lib/compatibility";
 import type { Item } from "../../lib/types";
+import type { OutboundCallContextPacket } from "../../lib/voice-request";
+import type { VoiceAvatarOffer, VoiceAvatarReady, VoiceAvatarStatus } from "./avatar-wire";
+
+export { AVATAR_FEATURE } from "./avatar-wire";
+export type { AvatarMediaStamp, VoiceAvatarOffer, VoiceAvatarReady, VoiceAvatarState, VoiceAvatarStatus } from "./avatar-wire";
 
 /** The conversation a call is bound to, as `start.target` sends it. */
 export interface VoiceTarget {
@@ -39,13 +44,15 @@ export const DEFAULT_OUTPUT_RATE = 24000;
 
 /** Text without the page's context blocks, its runs of blank space made one. */
 export function cleanLine(raw: string): string {
-  return raw.replace(new RegExp(CONTEXT_RE.source, "g"), " ").split(/\s+/).filter(Boolean).join(" ");
+  return replaceContextBlocks(raw, () => " ").split(/\s+/).filter(Boolean).join(" ");
 }
 
 /** At most `limit` characters (code points), the last one an ellipsis when cut. */
 export function cutLine(text: string, limit: number): string {
+  const max = Math.trunc(limit);
+  if (max <= 0) return "";
   const chars = Array.from(text);
-  return chars.length <= limit ? text : chars.slice(0, limit - 1).join("") + "…";
+  return chars.length <= max ? text : chars.slice(0, max - 1).join("") + "…";
 }
 
 /** The conversation's last three turns as `start.recent`: what the user and the agent wrote, nothing else (tool calls,
@@ -82,7 +89,10 @@ export type VoiceStamp = string | number;
 /** When it started: a number is Unix seconds, or milliseconds when it is that large. */
 export function stampDate(stamp: VoiceStamp | undefined): number | undefined {
   if (stamp === undefined) return undefined;
-  if (typeof stamp === "number") return stamp > 100_000_000_000 ? stamp : stamp * 1000;
+  if (typeof stamp === "number") {
+    if (!Number.isFinite(stamp) || stamp <= 0) return undefined;
+    return stamp > 100_000_000_000 ? stamp : stamp * 1000;
+  }
   const ms = Date.parse(stamp);
   return Number.isFinite(ms) ? ms : undefined;
 }
@@ -121,6 +131,9 @@ export interface VoiceAsk {
 /** The upstream model's connection as the extension reports it (`link` frame). */
 export type VoiceLink = "live" | "paused" | "waking" | "reconnecting" | (string & {});
 
+/** Explicit reply boundary emitted by protocol-2 extensions with the `reply` feature (docs/assistant/voice.md 3.3). */
+export type VoiceReplyState = "start" | "end";
+
 /** An `error` frame. `message` is the extension's (or the upstream's) own words: for Details, not the line on screen. */
 export interface VoiceFailure {
   code?: string;
@@ -143,6 +156,9 @@ export interface VoiceReady {
   model?: string;
   voice?: string;
   target?: VoiceTargetInfo;
+  streamingTTS?: boolean;
+  /** Present when the call negotiated the live talking-head avatar (docs/assistant/voice.md 5.13). */
+  avatar?: VoiceAvatarReady;
 }
 
 export interface VoiceTranscript {
@@ -157,13 +173,15 @@ export interface VoiceTranscript {
 
 export type VoiceFrame =
   | { type: "ready"; ready: VoiceReady }
-  | { type: "clear" }
+  | { type: "clear"; gen?: number }
   | { type: "transcript"; transcript: VoiceTranscript }
   /** A read-only function tool at work. */
   | { type: "tool"; id: string; label: string; done: boolean }
   | { type: "run"; run: VoiceRun }
   | { type: "ask"; ask: VoiceAsk }
   | { type: "link"; state: VoiceLink }
+  | { type: "reply"; state: VoiceReplyState }
+  | { type: "avatar"; avatar: VoiceAvatarStatus }
   | { type: "error"; failure: VoiceFailure }
   | { type: "other"; name: string };
 
@@ -182,6 +200,12 @@ export interface VoiceStart {
   /** The user-speech gate on (true) or off (false) for the call (#5904, docs/assistant/voice.md 3.2). Saying it also tells
    *  the extension this page has Send anyway; a page from before it says nothing, and an older extension ignores it. */
   speechGate?: boolean;
+  /** Offered only when this browser can decode both H.264 Annex-B and Opus via WebCodecs (docs/assistant/voice.md 5.13). */
+  avatar?: VoiceAvatarOffer;
+  /** Outbound proactive call mode (`mode: "call"` with `call_id` and reusable `context_packet`). */
+  mode?: "call";
+  callID?: string;
+  contextPacket?: OutboundCallContextPacket;
 }
 
 /** Extension ids are a-z, 0-9, `_` and `-` (docs/extensions/extensions.md): anything else must not become a path. */

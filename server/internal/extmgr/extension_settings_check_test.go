@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/egress"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -133,41 +136,195 @@ func TestSettingsCheckRoutes(t *testing.T) {
 		hp := h.extensions.get("example-gateway")
 		return hp != nil && hp.proc != nil && hp.proc.Ready()
 	})
-	put := func(value string) (int, map[string]any) {
+	put := func(t *testing.T, value string, lang i18n.Lang) (int, map[string]any) {
 		b, _ := json.Marshal(map[string]string{"value": value})
-		return call(t, mux, "PUT", "/api/v1/extensions/example-gateway/-/secrets/key", master, string(b))
-	}
-	key := "ag-echo-key-0123456789-zyxw"
-	code, out := put(key)
-	msg, _ := out["error"].(string)
-	if code != 400 || out["code"] != "check_failed" || !strings.Contains(msg, "网关不认这把 Key") {
-		t.Fatalf("refused: %d %v", code, out)
-	}
-	for _, part := range []string{key, key[:10], key[len(key)-8:]} {
-		if strings.Contains(msg, part) {
-			t.Fatalf("the refusal quotes the key (%q): %q", part, msg)
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/extensions/example-gateway/-/secrets/key", bytes.NewReader(b))
+		if lang != "" {
+			req.Header.Set("Accept-Language", string(lang))
 		}
+		return callReq(t, mux, req, master)
+	}
+	const key = "ag-echo-key-0123456789-zyxw"
+	for _, tt := range []struct {
+		name string
+		lang i18n.Lang
+	}{
+		{name: "legacy"},
+		{name: "with_language", lang: i18n.En},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, out := put(t, key, tt.lang)
+			msg, _ := out["error"].(string)
+			_, hasDetail := out["detail"]
+			if code != http.StatusBadRequest || out["code"] != "check_failed" || !strings.Contains(msg, "网关不认这把 Key") || hasDetail {
+				t.Fatalf("refused: %d %v", code, out)
+			}
+			for _, part := range []string{key, key[:10], key[len(key)-8:]} {
+				if strings.Contains(msg, part) {
+					t.Fatalf("the refusal quotes the key (%q): %q", part, msg)
+				}
+			}
+		})
 	}
 	if set := h.extensions.reg.SecretsSet(context.Background(), h.extensions.reg.Get("example-gateway")); set["key"] {
 		t.Fatal("a refused key was saved")
 	}
-	if code, out := put("ag-boom-key-0123456789"); code != 400 || strings.Contains(fmt.Sprint(out), "ag-boom-key-0123456789") {
+	if code, out := put(t, "ag-boom-key-0123456789", ""); code != 400 || strings.Contains(fmt.Sprint(out), "ag-boom-key-0123456789") {
 		t.Fatalf("an RPC error quoting the key: %d %v", code, out)
 	}
-	if code, out := put("ag-slow-key-0123456789"); code != 400 || out["code"] != "check_failed" {
+	if code, out := put(t, "ag-slow-key-0123456789", ""); code != 400 || out["code"] != "check_failed" {
 		t.Fatalf("no answer in time: %d %v", code, out)
 	}
-	if code, out := put("ag-good-key-0123456789-7f3a"); code != 200 {
+	if code, out := put(t, "ag-good-key-0123456789-7f3a", ""); code != 200 {
 		t.Fatalf("a key that works: %d %v", code, out)
 	} else if s := fmt.Sprint(out["secrets"]); !strings.Contains(s, "hint:7f3a") || strings.Contains(s, "ag-good") {
 		t.Fatalf("shown by its last four characters only: %s", s)
 	}
-	// Six checks a minute (four so far): the next two reach it, the one after is refused before it.
-	put("ag-good-key-0123456789-0001")
-	put("ag-good-key-0123456789-0002")
-	if code, out := put("ag-good-key-0123456789-0003"); code != 429 || out["code"] != "check_rate_limited" {
+	// Six checks a minute (five so far). The next reaches the extension, then the limiter refuses the seventh.
+	put(t, "ag-good-key-0123456789-0001", "")
+	if code, out := put(t, "ag-good-key-0123456789-0002", ""); code != 429 || out["code"] != "check_rate_limited" {
 		t.Fatalf("too many checks: %d %v", code, out)
 	}
+}
+
+func TestSettingsCheckNotRunningWithLanguage(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	const id = "example-config"
+	m := &extension.Manifest{ID: id, Name: "Example Config", Version: "1.0.0", SettingsCheck: true,
+		Configuration: json.RawMessage(`{"type":"object","properties":{"label":{"type":"string"}}}`)}
+	if err := h.extensions.reg.AddBuiltin(m, "", false); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/extensions/"+id+"/-/config", strings.NewReader(`{"config":{"label":"Example"}}`))
+	req.Header.Set("Accept-Language", string(i18n.En))
+	code, out := callReq(t, h.routes(), req, h.cfg.Token)
+	want := i18n.T(h.userLang(), "hub-extension_settings.check_not_running")
+	_, hasDetail := out["detail"]
+	if code != http.StatusBadRequest || out["code"] != "check_failed" || out["error"] != want || hasDetail {
+		t.Fatalf("disabled extension: HTTP %d %v, want error %q", code, out, want)
+	}
+}
+
+func TestExtensionConfigHTTPChecksRevisionAtCommit(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	const id = "example-config"
+	const path = "/api/v1/extensions/" + id + "/-/"
+	m := &extension.Manifest{ID: id, Name: "Example Config", Version: "1.0.0", SettingsCheck: true,
+		Configuration: json.RawMessage(`{"type":"object","properties":{"first":{"type":"string"},"second":{"type":"string"}}}`)}
+	reg := h.extensions.reg
+	if err := reg.AddBuiltin(m, "", false); err != nil {
+		t.Fatal(err)
+	}
+	started, resume := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	reg.SettingsCheck = func(_ context.Context, _ *extension.Extension, cfg json.RawMessage, _ map[string]string) error {
+		if strings.Contains(string(cfg), "paused") {
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	mux := h.routes()
+	first := deviceToken("first-device", roleFull)
+	second := deviceToken("second-device", roleFull)
+	code, out := call(t, mux, http.MethodGet, path, first, "")
+	revision, _ := out["revision"].(string)
+	if code != http.StatusOK || revision == "" {
+		t.Fatalf("initial config: %d %v", code, out)
+	}
+	if code, out := call(t, mux, http.MethodGet, path, second, ""); code != http.StatusOK || out["revision"] != revision {
+		t.Fatalf("second device baseline: %d %v", code, out)
+	}
+	change := func(config string) string {
+		return fmt.Sprintf(`{"config":%s,"expected_revision":%q}`, config, revision)
+	}
+	type response struct {
+		code int
+		body map[string]any
+	}
+	pending := make(chan response, 1)
+	go func() {
+		code, body := call(t, mux, http.MethodPut, path+"config", first, `{"config":{"second":"paused"}}`)
+		pending <- response{code, body}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the first edit did not reach its settings check")
+	}
+	code, winner := call(t, mux, http.MethodPut, path+"config?entry_lists=1", second, change(`{"first":"kept"}`))
+	close(resume)
+	loser := <-pending
+	if code != http.StatusOK || winner["revision"] == nil || winner["revision"] == revision {
+		t.Fatalf("second device save: %d %v", code, winner)
+	}
+	checkConflict := func(code int, body map[string]any) {
+		t.Helper()
+		current, _ := body["current"].(map[string]any)
+		if code != http.StatusConflict || body["code"] != "settings_moved" ||
+			current["revision"] != winner["revision"] || !reflect.DeepEqual(current["config"], winner["config"]) {
+			t.Fatalf("stale save: %d %v", code, body)
+		}
+	}
+	checkConflict(loser.code, loser.body)
+	code, out = call(t, mux, http.MethodPut, path+"config", first, change(`{"second":"late"}`))
+	checkConflict(code, out)
+	for _, empty := range []string{`""`, "null"} {
+		code, out = call(t, mux, http.MethodPut, path+"config", first,
+			fmt.Sprintf(`{"config":{"second":"empty revision"},"expected_revision":%s}`, empty))
+		checkConflict(code, out)
+	}
+	code, out = call(t, mux, http.MethodGet, path, first, "")
+	if code != http.StatusOK || out["revision"] != winner["revision"] || !reflect.DeepEqual(out["config"], winner["config"]) {
+		t.Fatalf("current config: %d %v", code, out)
+	}
+
+	code, legacy := call(t, mux, http.MethodPut, path+"config?entry_lists=1", first, `{"config":{"first":"kept","second":"legacy"}}`)
+	want := map[string]any{"first": "kept", "second": "legacy"}
+	if code != http.StatusOK || legacy["revision"] == nil || legacy["revision"] == winner["revision"] ||
+		!reflect.DeepEqual(legacy["config"], want) {
+		t.Fatalf("legacy save without a revision: %d %v", code, legacy)
+	}
+	code, out = call(t, mux, http.MethodGet, path, first, "")
+	if code != http.StatusOK || out["revision"] != legacy["revision"] || !reflect.DeepEqual(out["config"], want) {
+		t.Fatalf("saved legacy config: %d %v", code, out)
+	}
+}
+
+func configEditAtRevision(t *testing.T, detail map[string]any, body string) string {
+	t.Helper()
+	revision, _ := detail["revision"].(string)
+	if revision == "" {
+		t.Fatalf("extension detail has no settings revision: %v", detail)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &fields); err != nil || fields == nil {
+		t.Fatalf("invalid config request %s: %v", body, err)
+	}
+	fields["expected_revision"], _ = json.Marshal(revision)
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func putTestExtensionConfig(t *testing.T, mux http.Handler, path, token, body string) (int, map[string]any) {
+	t.Helper()
+	prefix, _, ok := strings.Cut(path, "/-/config")
+	if !ok {
+		t.Fatalf("invalid config path %s", path)
+	}
+	code, detail := call(t, mux, http.MethodGet, prefix+"/-/", token, "")
+	if code != http.StatusOK {
+		t.Fatalf("read extension config: %d %v", code, detail)
+	}
+	return call(t, mux, http.MethodPut, path, token, configEditAtRevision(t, detail, body))
 }
 
 // An extension waiting for a required key has no program to check it: the first key goes in unchecked and starts it,

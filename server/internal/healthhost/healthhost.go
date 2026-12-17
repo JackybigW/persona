@@ -39,6 +39,8 @@ type Layer interface {
 	CardAction(context.Context, CardAction) (CardResult, error)
 	WorkoutReceived(context.Context, assistantwire.StrengthWorkout) error
 	WorkoutReport(context.Context, string, string) (assistantwire.StrengthReportPrompt, bool, error)
+	// StrengthAtlasChanged refreshes connected strength training pages.
+	StrengthAtlasChanged(context.Context)
 	// Routes registers the module's HTTP routes through handle, in their order.
 	Routes(handle func(pattern string, fn http.HandlerFunc))
 	// Tool runs the health_intake tool; the core has checked that the caller is a Health conversation.
@@ -70,6 +72,7 @@ type ImportStore = interface {
 type StrengthStore = interface {
 	HealthStrengthExercises(context.Context, bool) ([]assistantwire.StrengthExercise, error)
 	HealthStrengthExerciseSave(context.Context, assistantwire.StrengthExercise) (assistantwire.StrengthExercise, bool, error)
+	HealthStrengthExerciseLink(ctx context.Context, id, expected, key string) (bool, error)
 	HealthStrengthExerciseDelete(context.Context, string) (bool, error)
 	HealthStrengthSetAdd(context.Context, []assistantwire.StrengthSet) ([]assistantwire.StrengthSet, error)
 	HealthStrengthSetUndo(context.Context, string) (*assistantwire.StrengthSet, bool, error)
@@ -87,6 +90,16 @@ type StrengthStore = interface {
 	HealthStrengthDraftMove(context.Context, string, int64, json.RawMessage, assistantwire.StrengthCard) (assistantwire.StrengthDraft, error)
 }
 
+// ArchiveStore keeps the Health archive (docs/assistant/health-archive.md): raw HealthKit samples by uuid, with a
+// commit-ordered change feed.
+type ArchiveStore = interface {
+	HealthArchiveWrite(context.Context, assistantwire.HealthArchiveBatch, time.Time) (assistantwire.HealthArchiveBatchResult, error)
+	HealthArchiveBatchStatus(context.Context, assistantwire.HealthArchiveBatchID) (assistantwire.HealthArchiveBatchStatus, bool, error)
+	HealthArchiveChanges(context.Context, assistantwire.HealthArchiveSeq, int, []assistantwire.HealthArchiveSampleType) (assistantwire.HealthArchiveChanges, error)
+	HealthArchiveSamples(context.Context, assistantwire.HealthArchiveSampleQuery) (assistantwire.HealthArchiveSamplePage, error)
+	HealthArchiveStatus(context.Context) (assistantwire.HealthArchiveStatus, error)
+}
+
 // WaterExtensions exposes only the legacy water extension's migration, never arbitrary extension files.
 type WaterExtensions = interface {
 	WaterExtension(ctx context.Context, withState bool) (*assistantwire.WaterExtension, error)
@@ -99,11 +112,16 @@ type Host interface {
 	// Settings is nil when the manager has no store; IntakeStore and ImportStore are nil when its store keeps no intake.
 	Settings() Settings
 	IntakeStore() IntakeStore
+	StrengthAtlasEnabled(context.Context) bool
+	CatalogDirectory() string
+	RunCtx() context.Context
 	StrengthStore() StrengthStore
 	CardShown(context.Context, assistantwire.StrengthCard)
 	CardChanged(context.Context, assistantwire.StrengthCard)
 	PageLink(context.Context, string, string) string
 	ImportStore() ImportStore
+	// ArchiveStore is nil when the manager's store keeps no Health archive.
+	ArchiveStore() ArchiveStore
 	// WaterExtensions is nil when the hub offers no water extension migration.
 	WaterExtensions() WaterExtensions
 	// Event sends an event to the open apps.

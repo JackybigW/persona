@@ -382,6 +382,41 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			return nil, recallError(err)
 		}
 		return RecallResult{Recalled: true}, nil
+	case MOutboundPrepare:
+		o, ok := connector.As[connector.OutboundSender](c)
+		if !ok {
+			return nil, noCapability(c, "outbound_send")
+		}
+		var p OutboundPrepareParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		if err := SanitizeOutboundPrepareParams(&p); err != nil {
+			return nil, err
+		}
+		res, err := o.PrepareOutbound(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		return SanitizeOutboundPrepareResult(res), nil
+	case MOutboundSend:
+		o, ok := connector.As[connector.OutboundSender](c)
+		if !ok {
+			return nil, noCapability(c, "outbound_send")
+		}
+		var p OutboundSendParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		if err := SanitizeOutboundSendParams(&p); err != nil {
+			return OutboundSendResult{
+				Outcome: connector.OutboundOutcomeRefused,
+				Reason:  err.Error(),
+			}, nil
+		}
+		return s.outbound.do(p.RequestKey, func() (OutboundSendResult, error) {
+			return o.SendOutbound(ctx, p)
+		})
 	}
 	return nil, &rpc.Error{Code: CodeUnknownMethod, Message: "unknown method " + method}
 }
@@ -409,7 +444,7 @@ func historyCall(ctx context.Context, c connector.Connector, method string, para
 		if err := q.Check(); err != nil {
 			return nil, err
 		}
-		return h.History(ctx, q.Clamped())
+		return h.History(ctx, q.Bounded(c.Manifest().HistoryPageLimit))
 	}
 	a, ok := connector.As[connector.HistoryAnchors](c)
 	if !ok {

@@ -1,37 +1,40 @@
 // Repositories and their Issue/PR links: the to-do detail shows them as rows (the Agent keeps this store), and editing
 // opens a dialog. The store is metadata only: nothing here creates folders or moves a task's stage.
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRepositoryRequestContext as useRequestContext } from "../lib/use-repository-request-context";
 import { t } from "../i18n";
 import { ApiError, errorText } from "../lib/api";
+import { safeWebURL } from "../lib/format";
 import {
-  cleanRepositoryDraft, formatRequestedRef, isExtensionProvider, isReferenceRepositoryLink, loadRepositoryCatalog, loadTaskRepositories,
-  partitionTaskRepositories, repositoryDraft, repositoryLinkKindLabel, repositoryLinkView, repositoryProviderName,
+  cleanRepositoryDraft, isCustomProvider, loadRepositoryCatalog, loadTaskRepositories,
+  repositoryDraft, repositoryLinkKindLabel, repositoryLinkView, repositoryProviderName,
   saveTaskRepositories, validRepositoryAlias, validRepositoryDraft, validRequestedRef, repositoryDuplicateLink,
   type CreateRepositoryBindings, type RepositoryCatalog, type RepositoryRequestContext, type RepositoryLinkInput, type RequestedRef,
   type RepositoryLinkLabel, type RepositoryLinkView, type TaskRepository, type TaskRepositoryInput, type TaskRepositoryLink,
-  type TaskRepositoryRole, type TaskRepositorySet,
+  type TaskRepositorySet,
 } from "../lib/task-repositories";
 import { normalizedPR } from "../lib/todo-triage";
-import type { PRFacts, TodoRepoGate } from "../lib/todos";
-import { repoGatePRLabel, repoGateReasonLabel, repoGateTone, type RepoGateTone } from "../features/todos/repo-gate";
+import type { PRFacts } from "../lib/todos";
 import type { RepositoryIdentity } from "../lib/repository-identity";
 import { Group, Pill, Row, RowFailed, settingsInputClass } from "../views/settings/SettingsParts";
 import { Button, Collapse, Dialog, IconButton, Loading, Menu, toast, useMenu } from "./atoms";
+import { DisclosureSection } from "./DisclosureSection";
 import { Icon } from "./icons";
 import { RepositoryMark } from "./RepositoryMark";
 import { SearchField } from "./SearchField";
 
 const hostOf = (identity: RepositoryIdentity) => { try { return new URL(identity.instance_url).host; } catch { return identity.instance_url; } };
-const linkTag = (identity: RepositoryIdentity, view: RepositoryLinkView) => `${identity.provider === "gitlab" && view.kind === "pull_request" ? "!" : "#"}${view.number}`;
+const isMergeRequest = (identity: RepositoryIdentity, view: RepositoryLinkView) =>
+  view.kind === "pull_request" && (identity.provider === "gitlab" || view.url.includes("/merge_requests/"));
+const linkTag = (identity: RepositoryIdentity, view: RepositoryLinkView) => `${isMergeRequest(identity, view) ? "!" : "#"}${view.number}`;
 /** The address a person recognises as the project, without the scheme every row shares. */
 const repositoryAddress = (identity: RepositoryIdentity) => identity.canonical_url.replace(/^https?:\/\//, "");
 /**
- * An extension's source as a row names it (the name saved with the repository, never its raw id), and whether it is
+ * A custom source as a row names it (the name saved with the repository, never its raw id), and whether it is
  * unavailable; nothing for GitHub and GitLab, whose own marks say it.
  */
-function extensionSource(identity: RepositoryIdentity, saved?: string, state?: TaskRepository["provider_state"]) {
-  if (!isExtensionProvider(identity.provider)) return undefined;
+function customSource(identity: RepositoryIdentity, saved?: string, state?: TaskRepository["provider_state"]) {
+  if (!isCustomProvider(identity.provider)) return undefined;
   return { name: repositoryProviderName(identity.provider, undefined, saved) ?? t("task-repositories.another_source"), unavailable: state === "off" || state === "missing" };
 }
 /** Why an extension row can't take new links, beneath it in the note style of the catalog's states. */
@@ -46,14 +49,22 @@ const SourceNote = ({ name }: { name: string }) => <p role="status" data-reposit
  * the full value in its tooltip. An extension's source is named after the address, so a narrow line cuts its name
  * before the repository's path.
  */
-function RepositoryRow({ identity, name, source, role, children }: { identity: RepositoryIdentity; name?: string; source?: string; role?: TaskRepositoryRole; children?: React.ReactNode }) {
-  return <div className="flex items-center gap-2.5 px-4 py-2" data-repository-row data-repo-role={role}>
+function RepositoryRow({ identity, name, source, children }: { identity: RepositoryIdentity; name?: string; source?: string; children?: React.ReactNode }) {
+  const href = safeWebURL(identity.canonical_url);
+  const label = <>
+    {name && <span className="min-w-0 max-w-1/2 shrink-0 truncate text-meta text-ink">{name}</span>}
+    <span className="min-w-0 flex-1 truncate text-submeta text-ink-3">{repositoryAddress(identity)}{source && <span data-repository-source> · {source}</span>}</span>
+  </>;
+  return <div className="flex items-center gap-2.5 px-4 py-2" data-repository-row>
     <RepositoryMark provider={identity.provider} />
-    <a href={identity.canonical_url} target="_blank" rel="noreferrer noopener" title={source ? `${identity.canonical_url} · ${source}` : identity.canonical_url}
-      className="flex touch-hit min-w-0 flex-1 items-center gap-2">
-      {name && <span className="min-w-0 max-w-1/2 shrink-0 truncate text-meta text-ink">{name}</span>}
-      <span className="min-w-0 flex-1 truncate text-submeta text-ink-3">{repositoryAddress(identity)}{source && <span data-repository-source> · {source}</span>}</span>
-    </a>
+    {href ? (
+      <a href={href} target="_blank" rel="noreferrer noopener" title={source ? `${href} · ${source}` : href}
+        className="flex touch-hit min-w-0 flex-1 items-center gap-2">
+        {label}
+      </a>
+    ) : (
+      <span className="flex min-w-0 flex-1 items-center gap-2">{label}</span>
+    )}
     {children}
   </div>;
 }
@@ -63,23 +74,30 @@ function RepositoryRow({ identity, name, source, role, children }: { identity: R
  * source may name the kinds its own way (`labels`, shown as given); a pasted address its source has not read yet is
  * the address itself, said to be checked on save.
  */
-function LinkRow({ identity, view, labels, pr, referenceBadge, onRemove, disabled }: { identity: RepositoryIdentity; view: RepositoryLinkView; labels?: readonly RepositoryLinkLabel[]; pr?: PRFacts; referenceBadge?: boolean; onRemove?: () => void; disabled?: boolean }) {
+function LinkRow({ identity, view, labels, pr, onRemove, disabled }: { identity: RepositoryIdentity; view: RepositoryLinkView; labels?: readonly RepositoryLinkLabel[]; pr?: PRFacts; onRemove?: () => void; disabled?: boolean }) {
+  const href = safeWebURL(view.url);
   if (view.pending) {
     return <div className="flex items-start gap-2 py-2 pr-4 pl-10" data-repository-link data-link-pending>
       <span data-link-icon="link" className="mt-0.5 shrink-0 text-ink-3"><Icon name="link" size={14} /></span>
       <div className="min-w-0 flex-1">
-        <a href={view.url} target="_blank" rel="noreferrer noopener" className="flex touch-hit items-start gap-2 text-meta leading-snug text-ink-3 hover:underline">
-          <span className="min-w-0 break-all">{view.url}</span>
-          <Icon name="external" size={11} className="mt-1 ml-auto shrink-0 text-ink-3" />
-        </a>
+        {href ? (
+          <a href={href} target="_blank" rel="noreferrer noopener" className="flex touch-hit items-start gap-2 text-meta leading-snug text-ink-3 hover:underline">
+            <span className="min-w-0 break-all">{view.url}</span>
+            <Icon name="external" size={11} className="mt-1 ml-auto shrink-0 text-ink-3" />
+          </a>
+        ) : (
+          <span className="flex items-start gap-2 text-meta leading-snug text-ink-3">
+            <span className="min-w-0 break-all">{view.url}</span>
+          </span>
+        )}
         <p className="text-submeta leading-snug text-ink-3">{t("task-repositories.link_pending")}</p>
       </div>
       {onRemove && <IconButton icon="x" size={24} iconSize={12} className="-mt-0.5" label={t("task-repositories.remove_link", { link: view.url })} onClick={onRemove} disabled={disabled} />}
     </div>;
   }
-  const kind = (isExtensionProvider(identity.provider) ? repositoryLinkKindLabel(view.kind, labels) : undefined)
+  const kind = (isCustomProvider(identity.provider) ? repositoryLinkKindLabel(view.kind, labels) : undefined)
     ?? t(view.kind === "issue" ? "task-repositories.issue" : "task-repositories.pull_request");
-  const icon = view.kind === "issue" ? "target" : identity.provider === "gitlab" ? "merge" : "pullRequest";
+  const icon = view.kind === "issue" ? "target" : isMergeRequest(identity, view) ? "merge" : "pullRequest";
   const tag = linkTag(identity, view);
   const title = view.title || pr?.title?.trim();
   const state = pr?.state === "open" && pr.draft ? "draft" : pr?.state;
@@ -87,13 +105,19 @@ function LinkRow({ identity, view, labels, pr, referenceBadge, onRemove, disable
   return <div className="flex items-start gap-2 py-2 pr-4 pl-10" data-repository-link>
     <span data-link-icon={icon} className="mt-0.5 shrink-0 text-ink-3"><Icon name={icon} size={14} /></span>
     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-      <a href={view.url} target="_blank" rel="noreferrer noopener" aria-label={`${kind} ${tag} · ${identity.path}${title ? ` · ${title}` : ""}`}
-        className="flex touch-hit min-w-0 flex-auto items-start gap-2 text-meta leading-snug text-ink-3 hover:underline">
-        <span className="min-w-0 break-words">{title || kind}</span>
-        <span className="shrink-0 font-medium tabular-nums text-accent-ink">{tag}</span>
-        <Icon name="external" size={11} className="mt-1 ml-auto shrink-0 text-ink-3" />
-      </a>
-      {referenceBadge && <span data-link-role="reference"><Pill>{t("task-repositories.link_role_reference")}</Pill></span>}
+      {href ? (
+        <a href={href} target="_blank" rel="noreferrer noopener" aria-label={`${kind} ${tag} · ${identity.path}${title ? ` · ${title}` : ""}`}
+          className="flex touch-hit min-w-0 flex-auto items-start gap-2 text-meta leading-snug text-ink-3 hover:underline">
+          <span className="min-w-0 break-words">{title || kind}</span>
+          <span className="shrink-0 font-medium tabular-nums text-accent-ink">{tag}</span>
+          <Icon name="external" size={11} className="mt-1 ml-auto shrink-0 text-ink-3" />
+        </a>
+      ) : (
+        <span className="flex min-w-0 flex-auto items-start gap-2 text-meta leading-snug text-ink-3">
+          <span className="min-w-0 break-words">{title || kind}</span>
+          <span className="shrink-0 font-medium tabular-nums text-accent-ink">{tag}</span>
+        </span>
+      )}
       {state && <Pill tone={tones[state]}>{t(`session-gitpr.state_${state}`)}</Pill>}
       {pr?.state === "open" && pr.conflicts && <Pill tone="orange">{t("task-repositories.pr_conflict")}</Pill>}
     </div>
@@ -150,7 +174,7 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
   const refValid = validRequestedRef(ref);
   if (!identity) return null;
   const name = entry && entry.canonical_url === identity.canonical_url ? entry.name || identity.path : identity.path;
-  const source = extensionSource(identity, saved?.source_snapshot.provider_name ?? entry?.provider_name, saved?.provider_state);
+  const source = customSource(identity, saved?.source_snapshot.provider_name ?? entry?.provider_name, saved?.provider_state);
   return <Group>
     <RepositoryRow identity={identity} name={name === identity.path ? undefined : name} source={source?.name}>
       {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
@@ -167,19 +191,17 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
           onRemove={() => onChange({ links: links.filter((_, i) => i !== index) })} /> : null;
       })}
     </div>
-    <div className="py-2 pr-4 pl-10"><AddLink identity={identity} links={links} saved={saved?.links} pending={pending} unavailable={source?.unavailable} onAdd={(link) => onChange({ links: [...links, link] })} /></div>
+    {identity.provider !== "reference" && <div className="py-2 pr-4 pl-10"><AddLink identity={identity} links={links} saved={saved?.links} pending={pending} unavailable={source?.unavailable} onAdd={(link) => onChange({ links: [...links, link] })} /></div>}
     {source?.unavailable && <SourceNote name={source.name} />}
     {!!saved?.catalog_state && saved.catalog_state !== "current" && <p role="status" data-repository-note className="py-2 pr-4 pl-10 text-submeta leading-snug text-ink-3">
       {t(saved.catalog_state === "removed" ? "task-repositories.catalog_removed" : saved.catalog_state === "identity_changed" ? "task-repositories.identity_changed" : "task-repositories.unlisted")}
     </p>}
-    <details className="pr-4 pl-10 text-submeta text-ink-3">
-      <summary className="flex min-h-11 cursor-pointer items-center gap-2">
+    <DisclosureSection data-repository-source-options="" className="pr-4 pl-10 text-submeta text-ink-3" chevron="end" chevronSize={11} bodyClassName="space-y-3 pt-1 pb-4"
+      headerClassName="flex min-h-11 w-full min-w-0 items-center gap-2" header={<>
         <Icon name="branch" size={13} />
         <span className="min-w-0 flex-1 truncate">{t("task-repositories.source_options")}</span>
         <span className="truncate" style={{ maxWidth: "50%" }}>{ref.kind === "default" ? t("task-repositories.default") : ref.value}</span>
-        <Icon name="chevron" size={11} />
-      </summary>
-      <div className="space-y-3 pt-1 pb-4">
+      </>}>
         <label className="block">{t("task-repositories.alias")}
           <input className={`${settingsInputClass} mt-1 min-h-11`} maxLength={64} value={row.directory_alias ?? ""} aria-invalid={!aliasValid} disabled={pending}
             onChange={(e) => onChange({ directory_alias: e.target.value })} />
@@ -199,8 +221,7 @@ function RepositoryDraftRow({ row, entry, saved, pending, duplicateAlias, onChan
             onChange={(e) => onChange({ requested_ref: { kind: ref.kind, value: e.target.value } as RequestedRef })} />
         </label>}
         {ref.kind !== "default" && !refValid && <p role="alert" className="text-red">{t("task-repositories.ref_invalid")}</p>}
-      </div>
-    </details>
+    </DisclosureSection>
   </Group>;
 }
 
@@ -210,8 +231,8 @@ function RepositoryPicker({ catalog, selected, disabled, onPick }: { catalog: Re
   const [query, setQuery] = useState("");
   const box = useRef<HTMLDivElement | null>(null);
   const available = catalog.repositories.filter((r) => !selected.some((s) => s.repo_id === r.id));
-  const sourceOf = (r: RepositoryCatalog["repositories"][number]) => extensionSource(r, r.provider_name)?.name;
-  const rows = available.filter((r) => `${r.name ?? ""} ${r.path} ${hostOf(r)}${isExtensionProvider(r.provider) ? ` ${sourceOf(r)}` : ""}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const sourceOf = (r: RepositoryCatalog["repositories"][number]) => customSource(r, r.provider_name)?.name;
+  const rows = available.filter((r) => `${r.name ?? ""} ${r.path} ${hostOf(r)}${isCustomProvider(r.provider) ? ` ${sourceOf(r)}` : ""}`.toLowerCase().includes(query.trim().toLowerCase()));
   // Closing hands the focus back to the button that opened this, not to the page.
   const close = () => { setOpen(false); setQuery(""); box.current?.querySelector("button")?.focus(); };
   const pick = (id: string) => { onPick(id); setOpen(false); setQuery(""); };
@@ -241,7 +262,7 @@ function RepositoryPicker({ catalog, selected, disabled, onPick }: { catalog: Re
             <RepositoryMark provider={row.provider} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-meta font-medium text-ink">{row.name || row.path}</span>
-              <span className="block truncate text-submeta text-ink-3">{row.path} · {hostOf(row)}{isExtensionProvider(row.provider) && ` · ${sourceOf(row)}`}</span>
+              <span className="block truncate text-submeta text-ink-3">{row.path} · {hostOf(row)}{isCustomProvider(row.provider) && ` · ${sourceOf(row)}`}</span>
             </span>
             <Icon name="plus" size={13} className="shrink-0 text-ink-3" />
           </button>)}
@@ -296,7 +317,20 @@ const isUnsupported = (error: unknown) => error instanceof ApiError && error.sta
 
 /** A to-do's own PR, as the page already parses it (the editor does not read the stage bar, a first-screen chunk). */
 type LegacyPR = { url: string; text: string };
-type TodoRepositoryBindingsProps = { manager: string; owner: string; todoId: string; legacyPRs?: LegacyPR[]; prStatus?: PRFacts; otherPRs?: PRFacts[]; version?: unknown; todosV2?: boolean; repoGate?: TodoRepoGate; onRepositoriesCount?: (count: number) => void };
+type TodoRepositoryBindingsProps = {
+  manager: string;
+  owner: string;
+  todoId: string;
+  legacyPRs?: LegacyPR[];
+  prStatus?: PRFacts;
+  otherPRs?: PRFacts[];
+  version?: unknown;
+  compactEmpty?: boolean;
+  hideWhenEmpty?: boolean;
+  /** While nothing is linked, no section: what to draw instead, given Add repository's action (the classic to-do page's
+   *  "+" chip); nothing until the store has answered. A failed read or a hub without the route draws the section. */
+  emptyAs?: (add: () => void) => ReactNode;
+};
 
 function hasNewPRLinkTitle(previous: Map<string, PRFacts>, current: Map<string, PRFacts>, saved?: TaskRepositorySet) {
   if (previous === current) return false;
@@ -312,7 +346,7 @@ function hasNewPRLinkTitle(previous: Map<string, PRFacts>, current: Map<string, 
 export function TodoRepositoryBindings(props: TodoRepositoryBindingsProps) {
   return <TodoRepositoryBindingsSession key={`${props.owner}:${props.manager}:${props.todoId}`} {...props} />;
 }
-function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [], prStatus, otherPRs, version, todosV2, repoGate, onRepositoriesCount }: TodoRepositoryBindingsProps) {
+function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [], prStatus, otherPRs, version, compactEmpty = false, hideWhenEmpty = false, emptyAs }: TodoRepositoryBindingsProps) {
   const prByURL = useMemo(() => {
     const facts = new Map<string, PRFacts>();
     if (prStatus) facts.set(normalizedPR(prStatus.url), prStatus);
@@ -422,7 +456,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     const load = startRead(versionAtStart);
     let opened = false;
     try {
-      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context), load.promise]);
+      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context, true), load.promise]);
       if (!context.isCurrent() || !latest) return;
       // A version change while this load was pending is newer than what it answered: keep it for the close refresh.
       pendingRefresh.current = versionNow.current !== versionAtStart;
@@ -448,7 +482,7 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     inFlight.current = undefined;
     const load = startRead(versionAtStart);
     try {
-      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context), load.promise]);
+      const [nextCatalog, latest] = await Promise.all([loadRepositoryCatalog(context, true), load.promise]);
       if (!context.isCurrent() || !latest) return;
       pendingRefresh.current = versionNow.current !== versionAtStart;
       setCatalog(nextCatalog); setSaved(latest); setDraft(repositoryDraft(latest.repositories));
@@ -476,182 +510,81 @@ function TodoRepositoryBindingsSession({ manager, owner, todoId, legacyPRs = [],
     finally { lock.current = false; endBusy(busy); }
   };
   const repositories = saved?.repositories ?? [];
-  useEffect(() => {
-    onRepositoriesCount?.(repositories.length);
-  }, [onRepositoriesCount, repositories.length]);
-  const matrix = useMemo(() => (todosV2 === true && repositories.length ? partitionTaskRepositories(repositories) : undefined), [todosV2, repositories]);
   const cleanDraft = cleanRepositoryDraft(draft);
   const duplicateLinks = repositoryDuplicateLink(cleanDraft, identities, saved?.repositories);
   const dirty = !!saved && JSON.stringify(cleanDraft) !== JSON.stringify(repositoryDraft(saved.repositories));
   if (unsupported && !legacyPRs.length) return null;
-  const renderMatrixGroup = (role: TaskRepositoryRole, rows: readonly TaskRepository[]) => {
-    if (!rows.length) return null;
-    const isTarget = role === "target";
-    return <Fragment key={role}>
-      <div data-repo-matrix-group={role} className="flex flex-wrap items-center justify-between gap-2 bg-inset px-4 py-1.5 text-submeta text-ink-3">
-        <span className="font-medium text-ink-2">{t(isTarget ? "task-repositories.role_target" : "task-repositories.role_reference")} ({rows.length})</span>
-        <span>{t(isTarget ? "task-repositories.role_target_hint" : "task-repositories.role_reference_hint")}</span>
-      </div>
-      {rows.map((repository) => {
-        const source = extensionSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
-        const refLabel = formatRequestedRef(repository.requested_ref);
-        return <Fragment key={repository.repo_id}>
-          <RepositoryRow identity={repository.source_snapshot.identity} source={source?.name} role={role}>
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-              <span data-repo-role-badge={role}>
-                <Pill tone={isTarget ? "accent" : undefined}>
-                  {t(isTarget ? "task-repositories.role_target" : "task-repositories.role_reference")}
-                </Pill>
-              </span>
-              {refLabel && <span data-repo-ref={repository.requested_ref.value} title={repository.requested_ref.value}>
-                <Pill>
-                  <span className="inline-flex items-center gap-1">
-                    <Icon name="branch" size={11} />
-                    <span className="max-w-28 truncate">{refLabel}</span>
-                  </span>
-                </Pill>
-              </span>}
-              {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
-              {!!repository.links.length && <Pill>{repository.links.length}</Pill>}
-            </div>
-          </RepositoryRow>
-          {repository.links.map((link) => {
-            const view = repositoryLinkView(repository.source_snapshot.identity, link);
-            return view ? <LinkRow key={`${link.kind}:${link.number}`} identity={repository.source_snapshot.identity} view={view} labels={repository.link_kinds}
-              pr={link.kind === "pull_request" ? prByURL.get(normalizedPR(link.canonical_url)) : undefined}
-              referenceBadge={isTarget && isReferenceRepositoryLink(link)} /> : null;
-          })}
-          {source?.unavailable && <SourceNote name={source.name} />}
-          {!!repository.catalog_state && repository.catalog_state !== "current" && <p role="status" data-repository-note className="py-2 pr-4 pl-10 text-submeta leading-snug text-ink-3">
-            {t(repository.catalog_state === "removed" ? "task-repositories.catalog_removed" : repository.catalog_state === "identity_changed" ? "task-repositories.identity_changed" : "task-repositories.unlisted")}
-          </p>}
-        </Fragment>;
-      })}
-    </Fragment>;
-  };
-  const renderRepoGateBanner = () => {
-    if (todosV2 !== true || !repoGate) return null;
-    const tone = repoGateTone(repoGate.state);
-    const toneText: Record<RepoGateTone, string> = {
-      green: "text-green",
-      red: "text-red",
-      orange: "text-orange",
-      muted: "text-ink-3",
-    };
-    const toneBg: Record<RepoGateTone, string> = {
-      green: "bg-inset",
-      red: "bg-danger-wash",
-      orange: "bg-orange-tint",
-      muted: "bg-inset",
-    };
-    const headline =
-      repoGate.state === "reference_only"
-        ? t("todos.repo_gate_detail_reference_only", { count: repoGate.reference_count })
-        : repoGate.state === "ready"
-          ? t("todos.repo_gate_detail_ready", { ready: repoGate.ready_count, total: repoGate.target_count })
-          : repoGate.blocking_repo?.trim()
-            ? t("todos.repo_gate_detail_blocked", {
-                ready: repoGate.ready_count,
-                total: repoGate.target_count,
-                repo: repoGate.blocking_repo.trim(),
-              })
-            : t("todos.repo_gate_detail_pending", { ready: repoGate.ready_count, total: repoGate.target_count });
-    const reasonText = repoGateReasonLabel(repoGate);
-    const blockingPR = repoGate.blocking_pr?.trim();
-    return (
+  if (hideWhenEmpty && !editing && repositories.length === 0 && !legacyPRs.length) return null;
+  const compactEmptyView = compactEmpty && !unsupported && !error && (!saved || repositories.length === 0);
+  const editorDialog = <Dialog open={editing} onClose={() => { if (!busy) setEditing(false); }} title={t("task-repositories.manage")} width={480}
+    footer={<>
+      <Button disabled={busy} onClick={() => setEditing(false)}>{t("common.cancel")}</Button>
+      <Button tone="primary" busy={busy} disabled={!catalog || !dirty || !validRepositoryDraft(cleanDraft, identities, saved?.repositories)} onClick={() => void save()}>{t("common.save")}</Button>
+    </>}>
+    <p className="mb-4 text-submeta leading-relaxed text-ink-3">{t("task-repositories.hint")}</p>
+    {catalog && <TaskRepositoryBindingsEditor catalog={catalog} value={draft} snapshots={saved?.repositories} pending={busy} onChange={setDraft} />}
+    {!validRepositoryDraft(cleanDraft, identities, saved?.repositories) && <p role="alert" className="mt-3 text-submeta text-red">{t(duplicateLinks ? "task-repositories.duplicate_link" : "task-repositories.save_invalid")}</p>}
+    {busy && !catalog && <Loading />}
+    {error && <div className="mt-3 space-y-2">
+      <p role="alert" className="text-submeta text-red">{error}</p>
+      <Button tone="quiet" disabled={busy} onClick={() => void reloadForEdit()}>{t("task-repositories.reload")}</Button>
+    </div>}
+  </Dialog>;
+  // The dialog stays in one place whichever is drawn: a failed save turning the chip into the section keeps it open.
+  if (emptyAs && !unsupported && !error && (!saved || repositories.length === 0)) {
+    return <>{saved && emptyAs(() => void openEditor())}{editorDialog}</>;
+  }
+  return <><section className={compactEmptyView ? "mt-4" : "mt-6"} data-todo-repositories>
+    {compactEmptyView ? (
       <div
-        data-testid="todo-detail-repo-gate"
-        data-gate-state={repoGate.state}
-        className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-submeta ${toneBg[tone]}`}
+        data-testid="todo-repo-compact-empty"
+        className="flex flex-wrap items-center gap-2 rounded-control border border-dashed border-line bg-inset/50 px-3 py-2"
       >
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span className={`inline-flex items-center gap-1.5 font-medium ${toneText[tone]}`}>
-            <Icon name={tone === "green" ? "check" : "alertCircle"} size={13} className="shrink-0" />
-            <span className="tabular-nums">{headline}</span>
-          </span>
-          {repoGate.state !== "reference_only" && repoGate.state !== "ready" && reasonText && (
-            <span data-testid="todo-detail-repo-gate-reason" className="text-ink-2">
-              · {reasonText}
-            </span>
-          )}
-          {repoGate.state !== "reference_only" && repoGate.reference_count > 0 && (
-            <span data-testid="todo-detail-repo-gate-refs" className="text-ink-3 tabular-nums">
-              · {t("todos.repo_gate_detail_refs_note", { count: repoGate.reference_count })}
-            </span>
-          )}
-        </div>
-        {blockingPR && (
-          <a
-            href={blockingPR}
-            target="_blank"
-            rel="noreferrer noopener"
-            data-testid="todo-detail-repo-gate-pr"
-            className="touch-hit inline-flex shrink-0 items-center gap-1 font-medium whitespace-nowrap text-accent-ink hover:underline"
-          >
-            <span>{repoGatePRLabel(blockingPR)}</span>
-            <Icon name="external" size={11} />
-          </a>
-        )}
+        <Button icon="plus" tone="quiet" size="sm" onClick={() => void openEditor()} className="h-7 shrink-0 px-2 text-label whitespace-nowrap text-ink-2 hover:text-ink">
+          {t("task-repositories.add")}
+        </Button>
       </div>
-    );
-  };
-  return <section className="mt-6" data-todo-repositories>
-    <Group title={t("task-repositories.section")} right={!unsupported &&
-      // It stays enabled while the editor opens: a disabled button that had the focus drops it to the page, and the
-      // dialog would then have nothing to hand it back to. Opening is guarded against a second press by its lock.
-      <Button icon={repositories.length ? "pencil" : "plus"} tone="quiet" size="sm" onClick={() => void openEditor()}>
-        {t(repositories.length ? "task-repositories.manage" : "task-repositories.add")}
-      </Button>}>
-      {unsupported
-        ? legacyPRs.map((p) => <Row key={p.url} icon="pullRequest" hint={t("task-repositories.legacy_note")}
-            label={<a href={p.url} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">{p.text}</a>} />)
-        : <>
-          {renderRepoGateBanner()}
-          {matrix
-            ? <div data-repo-matrix className="divide-y divide-line">
-                {renderMatrixGroup("target", matrix.target)}
-                {renderMatrixGroup("reference", matrix.reference)}
-              </div>
-            : repositories.map((repository) => {
-                const source = extensionSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
-                return <Fragment key={repository.repo_id}>
-                  <RepositoryRow identity={repository.source_snapshot.identity} source={source?.name}>
-                    {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
-                    {!!repository.links.length && <Pill>{repository.links.length}</Pill>}
-                  </RepositoryRow>
-                  {repository.links.map((link) => {
-                    const view = repositoryLinkView(repository.source_snapshot.identity, link);
-                    return view ? <LinkRow key={`${link.kind}:${link.number}`} identity={repository.source_snapshot.identity} view={view} labels={repository.link_kinds}
-                      pr={link.kind === "pull_request" ? prByURL.get(normalizedPR(link.canonical_url)) : undefined} /> : null;
-                  })}
-                  {source?.unavailable && <SourceNote name={source.name} />}
-                  {!!repository.catalog_state && repository.catalog_state !== "current" && <p role="status" data-repository-note className="py-2 pr-4 pl-10 text-submeta leading-snug text-ink-3">
-                    {t(repository.catalog_state === "removed" ? "task-repositories.catalog_removed" : repository.catalog_state === "identity_changed" ? "task-repositories.identity_changed" : "task-repositories.unlisted")}
-                  </p>}
-                </Fragment>;
-              })}
-          {!saved && !error && <div className="px-4 py-3"><Loading /></div>}
-          {/* A successful answer is the store's whole word, even empty: the manager imports the legacy history once and
-              honours an explicit removal, so `pr_url` is a fallback for a missing route (above) and nowhere else. */}
-          {saved && !repositories.length && <Row label={t("task-repositories.no_links")} hint={t("task-repositories.agent_hint")} wrapHint />}
-          {error && <RowFailed text={error} retry={t("task-repositories.retry")} onRetry={() => { setError(""); setAttempt((n) => n + 1); }} />}
-        </>}
-    </Group>
-    <Dialog open={editing} onClose={() => { if (!busy) setEditing(false); }} title={t("task-repositories.manage")} width={480}
-      footer={<>
-        <Button disabled={busy} onClick={() => setEditing(false)}>{t("common.cancel")}</Button>
-        <Button tone="primary" busy={busy} disabled={!catalog || !dirty || !validRepositoryDraft(cleanDraft, identities, saved?.repositories)} onClick={() => void save()}>{t("common.save")}</Button>
-      </>}>
-      <p className="mb-4 text-submeta leading-relaxed text-ink-3">{t("task-repositories.hint")}</p>
-      {catalog && <TaskRepositoryBindingsEditor catalog={catalog} value={draft} snapshots={saved?.repositories} pending={busy} onChange={setDraft} />}
-      {!validRepositoryDraft(cleanDraft, identities, saved?.repositories) && <p role="alert" className="mt-3 text-submeta text-red">{t(duplicateLinks ? "task-repositories.duplicate_link" : "task-repositories.save_invalid")}</p>}
-      {busy && !catalog && <Loading />}
-      {error && <div className="mt-3 space-y-2">
-        <p role="alert" className="text-submeta text-red">{error}</p>
-        <Button tone="quiet" disabled={busy} onClick={() => void reloadForEdit()}>{t("task-repositories.reload")}</Button>
-      </div>}
-    </Dialog>
-  </section>;
+    ) : (
+      <Group title={t("task-repositories.section")} right={!unsupported &&
+        // It stays enabled while the editor opens: a disabled button that had the focus drops it to the page, and the
+        // dialog would then have nothing to hand it back to. Opening is guarded against a second press by its lock.
+        <Button icon={repositories.length ? "pencil" : "plus"} tone="quiet" size="sm" onClick={() => void openEditor()}>
+          {t(repositories.length ? "task-repositories.manage" : "task-repositories.add")}
+        </Button>}>
+        {unsupported
+          ? legacyPRs.map((p) => {
+              const href = safeWebURL(p.url);
+              return <Row key={p.url} icon="pullRequest" hint={t("task-repositories.legacy_note")}
+                label={href ? <a href={href} target="_blank" rel="noreferrer noopener" className="text-accent-ink hover:underline">{p.text}</a> : p.text} />;
+            })
+          : <>
+            {repositories.map((repository) => {
+              const source = customSource(repository.source_snapshot.identity, repository.source_snapshot.provider_name, repository.provider_state);
+              return <Fragment key={repository.repo_id}>
+                <RepositoryRow identity={repository.source_snapshot.identity} source={source?.name}>
+                  {source?.unavailable && <Pill>{t("task-repositories.unavailable")}</Pill>}
+                  {!!repository.links.length && <Pill>{repository.links.length}</Pill>}
+                </RepositoryRow>
+                {repository.links.map((link) => {
+                  const view = repositoryLinkView(repository.source_snapshot.identity, link);
+                  return view ? <LinkRow key={`${link.kind}:${link.number}`} identity={repository.source_snapshot.identity} view={view} labels={repository.link_kinds}
+                    pr={link.kind === "pull_request" ? prByURL.get(normalizedPR(link.canonical_url)) : undefined} /> : null;
+                })}
+                {source?.unavailable && <SourceNote name={source.name} />}
+                {!!repository.catalog_state && repository.catalog_state !== "current" && <p role="status" data-repository-note className="py-2 pr-4 pl-10 text-submeta leading-snug text-ink-3">
+                  {t(repository.catalog_state === "removed" ? "task-repositories.catalog_removed" : repository.catalog_state === "identity_changed" ? "task-repositories.identity_changed" : "task-repositories.unlisted")}
+                </p>}
+              </Fragment>;
+            })}
+            {!saved && !error && <div className="px-4 py-3"><Loading /></div>}
+            {/* A successful answer is the store's whole word, even empty: the manager imports the legacy history once and
+                honours an explicit removal, so `pr_url` is a fallback for a missing route (above) and nowhere else. */}
+            {saved && !repositories.length && <Row label={t("task-repositories.no_links")} hint={t("task-repositories.agent_hint")} wrapHint />}
+            {error && <RowFailed text={error} retry={t("task-repositories.retry")} onRetry={() => { setError(""); setAttempt((n) => n + 1); }} />}
+          </>}
+      </Group>
+    )}
+  </section>{editorDialog}</>;
 }
 
 /** Creation remains one POST: the parent sends this optional controlled draft. */
@@ -667,7 +600,7 @@ export function NewTodoRepositoryBindings({ context, value, onChange, pending, o
     if (busy || !context.isCurrent()) return;
     setBusy(true); setError("");
     try {
-      const result = await loadRepositoryCatalog(context);
+      const result = await loadRepositoryCatalog(context, true);
       if (context.isCurrent()) { setCatalog(result); onCatalog?.(result); }
     } catch { if (context.isCurrent()) setError(t("task-repositories.failed")); }
     finally { if (context.isCurrent()) setBusy(false); }

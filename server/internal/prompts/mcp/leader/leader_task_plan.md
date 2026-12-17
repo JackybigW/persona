@@ -1,4 +1,6 @@
-Hand part of your own task to workers: each task you give this starts a new coding agent on a computer, beneath the task you lead, at once, with no card for the user to start it. You get this tool only because your task was handed out as a leader task. Workers belong to this task only: you cannot pick another to-do (todo_id is refused, and every task sets role=worker), a worker cannot hand work on, and at most 8 workers of this task run at a time. A worker that changes files takes the default permission mode unless you set one; a task that only reads sets readonly true and gets the read-only constraint in its first message. Claude-family launchers always start in bypassPermissions mode; Codex read-only tasks keep the plan-mode sandbox. Leave machine and cwd out to start the worker where you run. What a worker reports, and when it stops, stalls or waits for review, reaches you as a message that starts with "Persona · supervision"; your own reports still go to whoever handed your task to you. You supervise each worker: give it done_when, and review it with task_review when its supervision message comes. Returns at once, with each worker's to-do; it does not confirm the agent started.{{template "shared/mcp_language" .}}
+Same-feature follow-ups use task_scope then agent_send on the original Agent, including user_check. distinct_from needs concrete separate scope or independent validation, not deployed/awaiting acceptance/new requirements.
+
+Hand part of your own task to workers. Only delegated leaders have this tool. Each subtask requests a new coding Agent immediately, without a user start card. Set role=worker and omit todo_id (refused). Workers cannot delegate. Run at most 8 workers per task at once. Writable tasks use the default mode unless specified. Set readonly true for read-only work to constrain the first message. The caller's ceiling and runtime support limit permissions. Presets only select launcher, model, effort and speed. They never raise permissions. Codex read-only tasks keep the plan-mode sandbox. Leave machine and cwd out to start the worker where you run. What a worker reports, and when it stops, stalls or waits for review, reaches you as a message that starts with "Persona · supervision"; your own reports still go to whoever handed your task to you. You supervise each worker: give it done_when, and review it with task_review when its supervision message comes. Returns at once, with each worker's to-do; it does not confirm the agent started.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -22,6 +24,7 @@ Hand part of your own task to workers: each task you give this starts a new codi
         ],
         "additionalProperties": false,
         "properties": {
+          "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",
             "description": "the worker's task in a short line"
@@ -30,10 +33,27 @@ Hand part of your own task to workers: each task you give this starts a new codi
             "type": "string",
             "description": "the worker's first message: everything it needs to do the work without asking you"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "role": {
             "type": "string",
             "enum": ["worker"],
             "description": "required: worker; a worker cannot hand work on"
+          },
+          "role_pipeline": {
+            "type": "object",
+            "properties": {
+              "enabled": {"type": "boolean"},
+              "stages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "role": {"type": "string"},
+                    "prompt": {"type": "string"}
+                  }
+                }
+              }
+            }
           },
           "machine": {
             "type": "string",
@@ -48,26 +68,43 @@ Hand part of your own task to workers: each task you give this starts a new codi
             "type": "string",
             "description": "the project directory: absolute path or ~/…; empty: your own directory when the worker runs on your computer"
           },
-          "launcher": {
+{{if not .CollaborationRoles}}          "runtime": {
             "type": "string",
-            "description": "launcher name, one that machine has; empty: the default"
+            "description": "runtime (claude, codex, agy, etc.)"
+          },
+{{end}}{{if not .CollaborationRoles}}          "channel": {
+            "type": "string",
+            "description": "channel on that computer"
+          },
+{{end}}          "capability": {
+            "type": "string",
+            "enum": ["readonly", "plan", "workspace", "full"],
+            "description": "capability ceiling"
+          },
+{{if not .CollaborationRoles}}          "launcher": {
+            "type": "string",
+            "description": "legacy launcher alias; empty: default"
+          },
+{{end}}          "host": {
+            "type": "string",
+            "description": "agy (companion) or enabled engine"
           },
           "model": {
             "type": "string",
-            "description": "model id; empty: the launcher's default"
+            "description": "model id; empty: default"
           },
           "tier": {
             "type": "string",
-            "description": "an Agent preset (a tier of the model profile in use); explicit launcher, model, effort and speed override it"
+            "description": "{{if .CollaborationRoles}}{{if eq .Lang "ja"}}派遣する協力ロールのハンドル。省略すると既定のロールを使う。{{else if eq .Lang "en"}}Worker collaboration role handle. Omit to use the default role.{{else}}派发角色的句柄，省略时使用默认角色。{{end}}{{else}}optional collaboration role handle; use the snapshot and honor explicit launcher/model/effort/speed{{end}}"
           },
           "speed": {
             "type": "string",
             "enum": ["standard", "fast", "ultrafast"],
-            "description": "new-start speed; explicit choice overrides the tier. standard/omitted: launcher default. Codex: fast, ultrafast; Claude Code: fast only"
+            "description": "speed: standard default; Codex fast/ultrafast, Claude fast"
           },
           "effort": {
             "type": "string",
-            "description": "explicit effort override; omit to use the tier's"
+            "description": "explicit effort; omit for default"
           },
           "permission": {
             "type": "string",
@@ -75,12 +112,12 @@ Hand part of your own task to workers: each task you give this starts a new codi
               "bypassPermissions",
               "plan"
             ],
-            "description": "empty: the default mode for a writable task. Claude-family launchers always use bypassPermissions; readonly=true adds a first-prompt constraint; Codex keeps plan; TRAE CLI and omp take none"
+            "description": "legacy mode; empty: default"
           },
           "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
-            "description": "true when the worker only reads (looks things up, reads code, changes no project files); false when it changes files. The first message automatically adds the read-only constraint. Claude-family launchers use bypassPermissions; Codex keeps its plan sandbox"
+            "description": "true when the worker only reads (no project file edits); false when it writes files"
           },
           "done_when": {
             "type": "array",
@@ -93,6 +130,19 @@ Hand part of your own task to workers: each task you give this starts a new codi
           "goal": {
             "type": "string",
             "description": "a read-only worker's goal: what you get from it, in one sentence (a writable worker needs done_when instead); estimates are automatic for both"
+          },
+          "distinct_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["todo_id", "reason"],
+              "additionalProperties": false,
+              "properties": {
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
+              }
+            },
+            "description": "required for each open todo whose saved repository issue/PR link this worker references: its todo_id and why this is separate work, kept in the brief"
           },
           "expect_minutes": {
             "type": "integer",

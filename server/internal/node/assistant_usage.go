@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -237,9 +237,12 @@ func backupCopy(src *os.File, path string, size int64) error {
 	return err
 }
 
-// promptTooLong: a turn's result is Claude Code refusing the message as over the context window.
+// promptTooLong: a turn's result is Claude Code (or its gateway) refusing the message as over the context window.
+// The shared classifier recognizes the classic "Prompt is too long" line and the gateway numeric
+// "prompt length <N> exceeds max length <M>" forms (#24951), so the impossible-usage repair retry applies to all
+// of them while output-token and command/line-length errors stay excluded.
 func promptTooLong(result string) bool {
-	return strings.Contains(result, "Prompt is too long")
+	return assistantwire.ContextTooLongErrorText(result)
 }
 
 // checkTurnUsage runs after a claude turn ended (readAssistant's result): it repairs an impossible usage in the
@@ -266,17 +269,36 @@ func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
 	}
 	n.logger.Printf("assistant %s: %d replies reported an impossible usage (up to %d tokens), set to 0 (copy: %s)", p.id[:8], r.lines, r.largest, r.backup)
 	p.mu.Lock()
-	tasks, busy := len(p.tasks) > 0, p.busy
+	busy := p.busy
 	launcher, cwd, execution := p.launcher, p.cwd, p.model
 	p.mu.Unlock()
-	if busy || tasks && !tooLong {
-		// A message sent meanwhile is being answered, or its tasks would go with it: it stays, and the file is
-		// repaired for its next start.
+	if !tooLong {
+		unlock, ok := n.assistantExec().Life().TryTake(p.id)
+		if !ok {
+			return
+		}
+		if !n.stopIdleAssistant(p.id, p) {
+			// A message sent meanwhile is being answered, or background tasks/subagents would go with it: it stays, and
+			// the file is repaired for its next start.
+			unlock()
+			return
+		}
+		n.forgetCacheWarm(p.id)
+		n.cancelAssistantRecovery(p.id)
+		unlock()
+		select {
+		case <-p.exited:
+		case <-time.After(10 * time.Second):
+		}
+		return
+	}
+	if busy {
+		// A message sent meanwhile is being answered: it stays, and the file is repaired for its next start.
 		return
 	}
 	n.mu.Lock()
-	mine := n.procs[p.id] == p
-	retry := tooLong && mine && time.Since(n.usageRetried[p.id]) > usageRetryEvery
+	mine := n.processes.Session(p.id) == p
+	retry := mine && time.Since(n.usageRetried[p.id]) > usageRetryEvery
 	if retry {
 		if n.usageRetried == nil {
 			n.usageRetried = map[string]time.Time{}

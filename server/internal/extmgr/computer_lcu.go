@@ -44,11 +44,14 @@ func (h *Manager) answerComputerElicit(ctx context.Context, m *Machine, params j
 	ix.ID = "ix_" + randomHex(6)
 	ix.MachineID = m.cfg.ID
 	ix.SessionTitle = "Persona"
+	ix.DecisionClass = proto.DecisionInPerson
 	ix.CreatedAt = time.Now().UTC()
 	ix.ExpiresAt = time.Now().Add(15 * time.Minute).UTC()
 	if home := h.sessionHome(p.Conversation); home != "" {
 		// On the assistant conversation the card is enabled, and the assistant's own answer tool refuses it.
 		ix.MachineID, ix.SessionID = home, p.Conversation
+	} else if by := h.assistantAsker(p.Conversation, m.cfg.ID); by.session != "" {
+		ix.MachineID, ix.SessionID = by.machine, by.session
 	}
 	if ix.Summary != "" {
 		ix.Summary = i18n.T(l, "hub-computer.lcu_machine", i18n.Args{"machine": m.name(), "summary": ix.Summary})

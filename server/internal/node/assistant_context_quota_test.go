@@ -21,15 +21,20 @@ func TestContextDeltaQuotaLine(t *testing.T) {
 			Machines: []prompts.SnapshotMachine{{Name: machine, ID: "m1", Online: true}}})
 	}
 	first, seen := contextDelta(nil, snap(20, "box"))
-	if !strings.Contains(first, "- 模型额度（") {
+	if !strings.Contains(first, "- Model allowances (") {
 		t.Fatalf("first block lacks the line:\n%s", first)
 	}
 	same, seen := contextDelta(seen, snap(20, "box2"))
-	if strings.Contains(same, "模型额度") {
+	if strings.Contains(same, "Model allowances") {
 		t.Fatalf("unchanged line sent again:\n%s", same)
 	}
+	for _, sec := range snapshotSections(snap(20, "box")) {
+		if strings.HasPrefix(sec.text, quotaSection) && sec.key != quotaSection {
+			t.Fatalf("section key %q, want %q", sec.key, quotaSection)
+		}
+	}
 	changed, _ := contextDelta(seen, snap(30, "box2"))
-	if !strings.Contains(changed, "Claude 5h用30%") {
+	if !strings.Contains(changed, "Claude 5h 30%") {
 		t.Fatalf("changed line not sent:\n%s", changed)
 	}
 }

@@ -18,7 +18,7 @@ var errNoAssistantMachine = i18n.Err("hub-skills.no_assistant_machine")
 type skill struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	Source      string `json:"source"` // user | builtin
+	Source      string `json:"source"` // user | builtin | plugin
 }
 
 // machineSkills asks m's node for manager id's assistant's skills there: another manager's in its own directory (the
@@ -54,7 +54,7 @@ func (h *Hub) serveSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.machineSkills(r.Context(), m, id)
 	if err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	if list == nil {

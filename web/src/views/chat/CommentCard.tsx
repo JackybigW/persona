@@ -1,88 +1,42 @@
-// A comment on picked words or on lines of code (#2437, #11585): a single compact chip above the composer
-// (`CommentsChip`, opening a popover list to jump to any pin or remove one) and a card in a sent bubble (`CommentBlock`).
-// The number is the one the spot carries in the transcript (`CommentMarks.tsx`) and the one the agent reads.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { jumpToComment } from "../../lib/comment-marks";
-import { codePreview, diffLabel, openSpot, rangeLabel, type CodeSpot, type ElementSpot } from "../../lib/comments";
+// Pending and sent comments share the same compact preview. Their details open on demand.
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { jumpToComment, readElementBounds, sameBounds } from "../../lib/comment-marks";
+import type { CodeSpot, ElementSpot } from "../../lib/comments";
+import { openSpot } from "../../lib/open-comment-spot";
 import { openPanel, type Panel } from "../../lib/panel";
 import { getSession } from "../../lib/store";
 import { uuid } from "../../lib/format";
 import { addressOf } from "../../lib/preview";
 import { cancelNote, setCommentImages, setNote, type CommentImage, type CommentImagePicker, type DraftQuote } from "../../lib/drafts";
-import { cx, EASE, toast } from "../../ui/atoms";
+import { cx, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import type { CommentBarAnchor } from "./CommentBar";
+import { useHoverPopover } from "../../ui/useHoverPopover";
+import type { Item } from "../../lib/types";
+import type { CommentBarAnchor, CommentBarBounds } from "./CommentBar";
 import { CommentBarOverlay, preloadCommentBar } from "./CommentBarOverlay";
+import { NumberDot } from "./CommentNumber";
+import { CommentPreview, previewExcerpt, whereOf } from "./QuotePreview";
+import { ReferenceBar } from "./ReferenceBar";
+import { lazyOverlay } from "../LazyOverlay";
 import { t } from "../../i18n";
 
-/** `staged`, `unstaged`, `commit 1a2b3c4d`, worded for the reader. */
-export function diffName(d: NonNullable<CodeSpot["diff"]>): string {
-  if (d.kind === "review") {
-    if (d.scope === "uncommitted") return t("chat-comments.review_uncommitted");
-    return t(d.scope === "branch" ? "chat-comments.review_branch" : d.scope === "turn" ? "chat-comments.review_turn" : "chat-comments.review_since", { sha: d.base });
-  }
-  return d.kind === "commit" ? t("chat-comments.commit", { sha: diffLabel(d).slice(7) }) : t(d.kind === "staged" ? "chat-comments.staged" : "chat-comments.unstaged");
-}
-
-/** `src/app.ts:12-14 · staged`, worded for the reader. */
-export function spotWhere(s: CodeSpot): string {
-  return [`${s.file}:${rangeLabel(s.from, s.to)}`, s.old ? t("chat-comments.side_old") : "", s.diff ? diffName(s.diff) : ""].filter(Boolean).join(" · ");
-}
-
-/** `button.save · /settings`: an element comment's element and the page it is on. */
-export function elementWhere(e: ElementSpot): string {
-  return [e.selector, e.port ? addressOf(e.url, e.port) : e.url].join(" · ");
-}
-
-/** Where a comment points, worded for the reader: a file's lines, or an element of a preview. */
-function whereOf(c: NonNullable<DraftQuote["comment"]>): string {
-  if (c.file) return c.file.location;
-  return c.element ? elementWhere(c.element) : c.spot ? spotWhere(c.spot) : "";
-}
+export { diffName, elementWhere, spotWhere, whereOf } from "./QuotePreview";
 
 /** Lines of code (or of an element's HTML) a comment carries beyond the ones sent. */
 function omittedOf(c: NonNullable<DraftQuote["comment"]>): number {
   return c.element?.omitted ?? c.spot?.omitted ?? 0;
 }
 
-/** The round number a comment carries, in the popover and next to its words in the transcript. */
-export function NumberDot({ n, className }: { n: number; className?: string }) {
-  return (
-    <span aria-hidden className={cx("flex size-4 shrink-0 items-center justify-center rounded-full bg-accent text-[10px] leading-none font-semibold text-white tabular-nums", className)}>
-      {n}
-    </span>
-  );
-}
-
-/** The words or the lines a comment is about: code in mono, one line of it each. */
-function Excerpt({ q, lines }: { q: DraftQuote; lines: number }) {
-  const spot = q.comment?.spot ?? q.comment?.element;
-  const text = q.text.trim();
-  if (!text) return null;
-  if (spot) {
-    return (
-      <span className="flex min-w-0 flex-col font-mono text-[12px] leading-[1.5] text-ink-2" data-comment-excerpt>
-        {codePreview(text, lines).map((l, i) => (
-          <span key={i} className="truncate whitespace-pre">
-            {l || " "}
-          </span>
-        ))}
-      </span>
-    );
-  }
-  return (
-    <span className={cx(lines === 3 ? "line-clamp-3" : "line-clamp-2", "text-[12.5px] leading-[1.5] text-ink-2 [overflow-wrap:anywhere]")} data-comment-excerpt>
-      {text}
-    </span>
-  );
-}
-
 /** Recover the viewer target from a sent comment in its Agent session. Drafts already carry the original target. */
 export function fileCommentPanel(file: NonNullable<DraftQuote["comment"]>["file"], mid?: string, sid?: string): Extract<Panel, { kind: "file" }> | undefined {
-  if (!file || file.panel) return file?.panel;
+  if (!file) return;
+  if (file.panel) return file.markdown ? { ...file.panel, markdown: file.markdown } : file.panel;
   if (!mid || !sid) return;
   const cwd = getSession(mid, sid)?.cwd;
+  if (file.markdown) {
+    if (file.markdown.mid !== mid) return;
+    return { kind: "file", mid, sid, cwd, path: file.markdown.path, markdown: file.markdown };
+  }
   const range = /^(.+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(file.location);
   if (range) {
     const line = Number(range[2]);
@@ -124,6 +78,21 @@ export function goToComment(q: DraftQuote, handlers?: CommentNavigationHandlers)
   const c = q.comment;
   if (!c) return false;
   const notice = handlers?.onNotice ?? toast;
+  if (c.image) {
+    const { item, src } = c.image;
+    const key = `${handlers?.mid}/${handlers?.sid}`;
+    const chat = [...document.querySelectorAll<HTMLElement>("[data-chat-draft-key]")].find((el) => el.dataset.chatDraftKey === key);
+    const reply = [...chat?.querySelectorAll<HTMLElement>("[data-items]") ?? []].find((el) => el.dataset.items?.split(/\s+/).includes(item));
+    if (!reply) {
+      notice(t("chat-comments.jump_reply_gone"));
+      return false;
+    }
+    // A gallery only draws its first six tiles. The reply remains the entry point for the rest.
+    const tile = [...reply.querySelectorAll<HTMLButtonElement>("button[data-reply-picture-src]")].find((el) => el.dataset.replyPictureSrc === src);
+    (tile ?? reply).scrollIntoView({ block: "center" });
+    tile?.focus({ preventScroll: true });
+    return true;
+  }
   const file = fileCommentPanel(c.file, handlers?.mid, handlers?.sid);
   if (file) {
     // Jump again even if the same file is open and the viewer has switched modes or scrolled away.
@@ -159,15 +128,41 @@ export function goToComment(q: DraftQuote, handlers?: CommentNavigationHandlers)
     return ok;
   }
   if (q.id && (handlers?.jumpToText ?? jumpToComment)(q.id)) return true;
-  notice(t("chat-comments.jump_text_gone"));
+  notice(t("chat-chatview.search_not_found"));
   return false;
 }
 
-const POPOVER_MAX_W = 340;
-const EDGE = 8;
-const GAP = 6;
+const CommentsPopover = lazyOverlay(() => import("./CommentsPopover").then((m) => m.CommentsPopover));
+export const preloadCommentsPopover = CommentsPopover.preload;
 
-/** Single compact `"N comments"` chip above the composer; clicking opens a popover list to jump to a pin, edit a note, or remove one. */
+const INLINE_COMMENTS = 3;
+const COMMENT_ACTION = "flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2 hover:text-ink pointer-coarse:min-h-11 pointer-coarse:min-w-11";
+const COMMENT_LIST_ACTION = "-ml-1 inline-flex h-5 max-w-full min-w-0 items-center gap-1 rounded-control px-1 text-submeta font-medium text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2 pointer-coarse:min-h-11";
+
+/** How many comments the preview leaves for the full list. */
+function MoreComments({ count }: { count: number }) {
+  return <span className="truncate">{t("chat-comments.more", { count })}</span>;
+}
+
+function readChipPaneBounds(chip: HTMLElement | null): CommentBarBounds | null {
+  if (!chip) return null;
+  const pane = chip.closest("[data-chat-pane]");
+  const scroller = pane?.querySelector("[data-chat-scroll]");
+  const scrollBounds = readElementBounds(scroller);
+  if (scrollBounds) return scrollBounds;
+  const paneBounds = readElementBounds(pane);
+  if (paneBounds) return paneBounds;
+  const dock = chip.closest("[data-chat-dock]");
+  const dockBounds = readElementBounds(dock);
+  if (dockBounds) {
+    const chipRect = chip.getBoundingClientRect();
+    const bottom = chipRect.top > 0 ? chipRect.top : dockBounds.bottom;
+    return { left: dockBounds.left, top: 0, right: dockBounds.right, bottom };
+  }
+  return null;
+}
+
+/** Pending comments, with inline actions and a full list when a preview is truncated or folded away. */
 export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
   draftKey?: string; comments: readonly DraftQuote[]; onRemove: (id: string) => void; onAddImages?: CommentImagePicker;
 }) {
@@ -175,177 +170,149 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
   const [editing, setEditing] = useState<{
     id: string; n: number; context: string; originalBody: string; originalImages?: readonly CommentImage[]; anchor: CommentBarAnchor | null;
   } | null>(null);
+  const [paneBounds, setPaneBounds] = useState<CommentBarBounds | null>(null);
   const editedQuote = editing && comments.find((q) => q.id === editing.id);
   const chipRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  const [place, setPlace] = useState<{ left: number; bottom: number; maxHeight: number } | null>(null);
+
+  const syncPaneBounds = useCallback(() => {
+    const next = readChipPaneBounds(chipRef.current);
+    setPaneBounds((prev) => (sameBounds(prev, next) ? prev : next));
+  }, []);
 
   useEffect(() => {
     if (editing && !editedQuote) setEditing(null);
   }, [editing, editedQuote]);
 
-  useLayoutEffect(() => {
-    if (!open || !chipRef.current || typeof window === "undefined") return;
-    const update = () => {
-      const btn = chipRef.current;
-      if (!btn) return;
-      const r = btn.getBoundingClientRect();
-      const w = Math.min(POPOVER_MAX_W, Math.max(180, window.innerWidth - EDGE * 2));
-      const left = Math.min(Math.max(r.left, EDGE), Math.max(EDGE, window.innerWidth - w - EDGE));
-      const bottom = Math.max(EDGE, window.innerHeight - r.top + GAP);
-      const maxHeight = Math.max(120, Math.min(280, r.top - GAP - EDGE));
-      setPlace({ left: Math.round(left), bottom: Math.round(bottom), maxHeight: Math.round(maxHeight) });
-    };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-    };
-  }, [open, comments.length]);
-
   useEffect(() => {
-    if (!open) return;
+    if (!editing) return;
+    syncPaneBounds();
+    const chip = chipRef.current;
+    const container = chip?.closest("[data-chat-pane]") ?? chip?.closest("[data-chat-dock]") ?? null;
+    const scroller = container?.querySelector("[data-chat-scroll]") ?? null;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncPaneBounds) : null;
+    if (ro && container) ro.observe(container);
+    if (ro && scroller) ro.observe(scroller);
+    window.addEventListener("resize", syncPaneBounds);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncPaneBounds);
+    };
+  }, [editing, syncPaneBounds]);
+
+  const dismissCleanup = useRef<(() => void) | null>(null);
+  const close = () => {
+    dismissCleanup.current?.();
+    dismissCleanup.current = null;
+    setOpen(false);
+  };
+  const armDismissal = () => {
+    dismissCleanup.current?.();
     const onDown = (e: PointerEvent) => {
       if (!(e.target instanceof Node)) return;
       if (chipRef.current?.contains(e.target) || popRef.current?.contains(e.target)) return;
-      setOpen(false);
+      close();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      setOpen(false);
+      close();
       chipRef.current?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
-    return () => {
+    dismissCleanup.current = () => {
       document.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open]);
+  };
+  useEffect(() => () => dismissCleanup.current?.(), []);
 
   if (!comments.length) return null;
 
-  const label = t("chat-comments.count", { count: comments.length });
-  const popover =
-    open && typeof document !== "undefined"
-      ? createPortal(
-          <div
-            ref={popRef}
-            role="dialog"
-            aria-label={t("chat-comments.list_label")}
-            data-comment-popover
-            className="fixed z-40 flex w-[min(340px,calc(100vw-16px))] flex-col gap-0.5 overflow-y-auto overscroll-contain rounded-[12px] border border-line-strong bg-surface p-1.5 text-ink shadow-overlay"
-            style={{
-              left: place?.left ?? EDGE,
-              bottom: place?.bottom ?? EDGE,
-              maxHeight: place?.maxHeight ?? 280,
-              animation: `pop-in 140ms ${EASE} both`,
-            }}
-          >
-            {comments.map((q, idx) => {
-              const n = idx + 1;
-              const c = q.comment!;
-              const where = whereOf(c);
-              const firstWords = where || q.text.replace(/\s+/g, " ").trim();
-              const note = c.body.trim();
-              return (
-                <div
-                  key={q.id ?? idx}
-                  data-comment-item={n}
-                  className="flex min-w-0 items-start gap-1.5 rounded-[8px] p-1 transition-colors hover:bg-hover"
-                >
-                  <button
-                    type="button"
-                    data-comment-jump={n}
-                    title={t("chat-comments.jump")}
-                    onClick={() => {
-                      if (draftKey) {
-                        const [mid, ...sid] = draftKey.split("/");
-                        goToComment(q, { mid, sid: sid.join("/") });
-                      } else {
-                        goToComment(q);
-                      }
-                      setOpen(false);
-                    }}
-                    className="flex min-w-0 flex-1 items-start gap-2 rounded-[6px] px-1 py-0.5 text-left focus-visible:outline-2 focus-visible:outline-accent"
-                  >
-                    <NumberDot n={n} className="mt-0.5" />
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className={cx("truncate text-[12px] leading-[1.35] text-ink-2", where && "font-mono text-[11.5px]")}>{firstWords}</span>
-                      {note && <span className="truncate text-[12.5px] leading-[1.35] text-ink">{note}</span>}
-                    </span>
-                  </button>
-                  {draftKey && q.id && (
-                    <button
-                      type="button"
-                      data-comment-edit={n}
-                      aria-label={t("chat-comments.edit")}
-                      title={t("chat-comments.edit")}
-                      onClick={() => {
-                        const r = chipRef.current?.getBoundingClientRect();
-                        setOpen(false);
-                        setEditing({
-                          id: q.id!,
-                          n,
-                          context: firstWords,
-                          originalBody: c.body,
-                          originalImages: q.images,
-                          anchor: r ? { x: (r.left + r.right) / 2, top: r.top, bottom: r.bottom } : null,
-                        });
-                      }}
-                      className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink"
-                    >
-                      <Icon name="pencil" size={12} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-comment-remove={n}
-                    aria-label={t("chat-comments.remove")}
-                    title={t("chat-comments.remove")}
-                    onClick={() => onRemove(q.id!)}
-                    className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink"
-                  >
-                    <Icon name="x" size={12} stroke={2.4} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>,
-          document.body,
-        )
-      : null;
+  const overflow = comments.length - INLINE_COMMENTS;
+  const jump = (q: DraftQuote) => {
+    const [mid, ...sid] = draftKey?.split("/") ?? [];
+    return goToComment(q, draftKey ? { mid, sid: sid.join("/") } : undefined);
+  };
+  const edit = (q: DraftQuote, n: number, trigger: HTMLElement | null) => {
+    const r = trigger?.getBoundingClientRect();
+    close();
+    syncPaneBounds();
+    setEditing({
+      id: q.id!,
+      n,
+      context: previewExcerpt(q),
+      originalBody: q.comment!.body,
+      originalImages: q.images,
+      anchor: r && (r.width > 0 || r.height > 0) ? { x: (r.left + r.right) / 2, top: r.top, bottom: r.bottom } : null,
+    });
+  };
+  const popover = open ? (
+    <CommentsPopover
+      draftKey={draftKey}
+      comments={comments}
+      chipRef={chipRef}
+      popRef={popRef}
+      onClose={close}
+      onRemove={onRemove}
+      onJump={jump}
+      onEdit={(q, n) => edit(q, n, chipRef.current)}
+    />
+  ) : null;
 
+  // One bar among the references (#29430): its heading is the full list's button ("Comments", and "+N more" past three),
+  // so the list takes no line of its own; under it, the first three comments.
+  const list = (
+    <button
+      ref={chipRef}
+      type="button"
+      data-comment-chip
+      aria-expanded={open}
+      aria-haspopup="dialog"
+      onClick={() => {
+        if (open) close();
+        else {
+          if (draftKey) void preloadCommentBar().catch(() => {});
+          armDismissal();
+          setOpen(true);
+        }
+        // Edits are live-persisted to the quote store via onDraftChange, so closing the editor keeps any typed note.
+        setEditing(null);
+      }}
+      className={COMMENT_LIST_ACTION}
+    >
+      <Icon name="quote" size={12} className="shrink-0" />
+      <span className="truncate">{t("chat-comments.list_label")}</span>
+      {overflow > 0 && <><span aria-hidden>·</span><MoreComments count={overflow} /></>}
+      <Icon name="chevron" size={11} className={cx("shrink-0", open && "rotate-180")} />
+    </button>
+  );
   return (
-    <div className="flex items-center px-0.5 pt-0.5" data-comment-chip-row>
-      <button
-        ref={chipRef}
-        type="button"
-        data-comment-chip
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        onClick={() => {
-          if (!open && draftKey) void preloadCommentBar().catch(() => {});
-          // Edits are live-persisted to the quote store via onDraftChange, so closing the editor keeps any typed note.
-          setEditing(null);
-          setOpen((o) => !o);
-        }}
-        className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full bg-accent-tint px-2.5 text-[12px] font-medium whitespace-nowrap text-accent-ink transition-[filter,transform] duration-150 hover:brightness-95 active:scale-[0.98] dark:hover:brightness-110"
-        style={{ animation: `pop-in 160ms ${EASE} both` }}
-      >
-        <Icon name="chat" size={12} className="shrink-0" />
-        <span className="tabular-nums">{label}</span>
-        <Icon name="chevron" size={11} className={cx("shrink-0 transition-transform duration-150", open && "rotate-180")} />
-      </button>
+    <ReferenceBar data-comment-chip-row heading={list}>
+      <div className="flex w-full min-w-0 flex-col">
+        {comments.slice(0, INLINE_COMMENTS).map((q, index) => (
+          <CommentPreview key={q.id ?? index} quote={q} onJump={() => jump(q)}>
+            {draftKey && q.id && (
+              <button type="button" aria-label={t("chat-comments.edit")} title={t("chat-comments.edit")}
+                data-comment-preview-edit className={COMMENT_ACTION} onClick={(e) => edit(q, index + 1, e.currentTarget)}>
+                <Icon name="pencil" size={12} />
+              </button>
+            )}
+            <button type="button" aria-label={t("chat-comments.remove")} title={t("chat-comments.remove")}
+              data-comment-preview-remove className={COMMENT_ACTION} onClick={() => onRemove(q.id!)}>
+              <Icon name="x" size={12} stroke={2.4} />
+            </button>
+          </CommentPreview>
+        ))}
+      </div>
       {popover}
       {editing && editedQuote && draftKey && (
         <CommentBarOverlay
           key={editing.id}
           anchor={editing.anchor}
+          bounds={paneBounds}
           number={editing.n}
           context={editing.context}
           showContextOnDesktop
@@ -356,6 +323,13 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
           onRemoveImage={(id) => setCommentImages(draftKey, editing.id, (images) => images.filter((image) => image.id !== id))}
           autoFocus
           captureEscape
+          onJumpToSource={
+            editedQuote.comment?.anchor || editedQuote.comment?.image || editedQuote.comment?.file || editedQuote.comment?.spot || editedQuote.comment?.element
+              ? () => {
+                  if (jump(editedQuote) && editedQuote.comment?.image) setEditing(null);
+                }
+              : undefined
+          }
           onDraftChange={(next) => {
             setNote(draftKey, editing.id, next, true);
           }}
@@ -376,7 +350,73 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
           ariaLabel={t("chat-comments.note_label", { n: editing.n })}
         />
       )}
+    </ReferenceBar>
+  );
+}
+
+/** One comment of a sent bubble, with a jump scoped to its trigger and any attached images. */
+export interface SentComment {
+  quote: DraftQuote;
+  n: number;
+  open?: (origin: HTMLElement) => boolean | void;
+  images?: Item[];
+}
+
+const SentCommentsPopover = lazyOverlay(() => import("./SentCommentsPopover").then((m) => m.SentCommentsPopover));
+const preloadSentCommentsPopover = () => SentCommentsPopover.preload().catch(() => {});
+
+/** Show the first few comments in the bubble, with details per row and a full list for overflow. */
+export function SentCommentsChip({ comments, mid, sid }: { comments: readonly SentComment[]; mid?: string; sid?: string }) {
+  if (!comments.length) return null;
+  const overflow = comments.length - INLINE_COMMENTS;
+  return (
+    <div className="flex min-w-0 flex-col" data-sent-comment-rows>
+      {comments.slice(0, INLINE_COMMENTS).map((comment) => (
+        <SentCommentDisclosure key={comment.n} comments={[comment]} preview={comment} mid={mid} sid={sid} />
+      ))}
+      {overflow > 0 && <SentCommentDisclosure comments={comments} overflow={overflow} mid={mid} sid={sid} />}
     </div>
+  );
+}
+
+function SentCommentDisclosure({ comments, preview, overflow = 0, mid, sid }: {
+  comments: readonly SentComment[]; preview?: SentComment; overflow?: number; mid?: string; sid?: string;
+}) {
+  const pop = useHoverPopover(preloadSentCommentsPopover);
+  const label = preview ? t("chat-comments.details", { n: preview.n }) : undefined;
+  const button = (
+    <button
+      ref={pop.anchorRef}
+      type="button"
+      data-sent-comment-details={preview?.n}
+      data-sent-comments-chip={preview ? undefined : ""}
+      aria-label={label}
+      title={label}
+      aria-expanded={Boolean(pop.open)}
+      aria-haspopup="dialog"
+      onPointerEnter={pop.enter}
+      onPointerLeave={pop.leave}
+      onClick={pop.toggle}
+      className={preview ? COMMENT_ACTION : COMMENT_LIST_ACTION}
+    >
+      {preview ? <Icon name="more" size={12} /> : <><MoreComments count={overflow} /><Icon name="chevron" size={11} className={cx("shrink-0", pop.open && "rotate-180")} /></>}
+    </button>
+  );
+  return (
+    <>
+      {preview ? (
+        <CommentPreview quote={preview.quote} onJump={(e) => {
+          if (preview.open && preview.open(e.currentTarget) !== false) pop.close();
+          else pop.toggle(e);
+        }}>
+          {button}
+        </CommentPreview>
+      ) : button}
+      {pop.open && (
+        <SentCommentsPopover comments={comments} mid={mid} sid={sid} chipRef={pop.anchorRef} popRef={pop.popRef}
+          autoFocus={pop.byKeyboard} onClose={pop.close} onPointerEnter={pop.enter} onPointerLeave={pop.leave} />
+      )}
+    </>
   );
 }
 
@@ -387,11 +427,12 @@ export interface CommentBlockProps {
   open?: () => void;
   /** Controlled navigation handlers used when `open` is omitted. */
   navigation?: CommentNavigationHandlers;
+  children?: ReactNode;
 }
 
 /** A comment in a sent bubble: its number and where, the words or the code, the note. The code one opens its file or
  *  diff when the session's folder is known (`cwd`). */
-export function CommentBlock({ quote, n, open, navigation }: CommentBlockProps) {
+export function CommentBlock({ quote, n, open, navigation, children }: CommentBlockProps) {
   const c = quote.comment!;
   const where = whereOf(c);
   const onOpen = open ?? (navigation ? () => { goToComment(quote, navigation); } : undefined);
@@ -413,10 +454,15 @@ export function CommentBlock({ quote, n, open, navigation }: CommentBlockProps) 
         ) : (
           <span className={headClass}>{head}</span>
         )}
-        {where && <span className="max-w-full truncate font-mono text-[11px] text-ink-3">{where}</span>}
-        <Excerpt q={quote} lines={3} />
+        {where && <span className="max-w-full font-mono text-[11px] text-ink-3 [overflow-wrap:anywhere]">{where}</span>}
+        {!c.image && quote.text.trim() && (
+          <span data-comment-excerpt className={cx("max-w-full text-tree-row leading-normal whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]", (c.spot || c.element) && "font-mono")}>
+            {quote.text}
+          </span>
+        )}
         {omittedOf(c) > 0 && <span className="text-[11px] text-ink-3">{t("chat-comments.omitted", { count: omittedOf(c) })}</span>}
         {c.body && <span className="text-[13px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">{c.body}</span>}
+        {children}
       </div>
     </div>
   );

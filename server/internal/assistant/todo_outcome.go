@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -10,18 +11,24 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // What a finished task came to (#2820, docs/assistant/todos.md "Record conclusions on completion"). When a task the main conversation opened (its todo
 // has an origin) is done, closed by the judge (done.go) or by the user, its agents' last replies are read and a model
 // pulls out a one-line outcome, its links, the decisions made and the pitfalls hit. They go in the todo's decisions
 // (source "outcome", once per completion) and in the timelines of the projects the agents worked in («to-do · <title>», in Chinese),
-// where the next agent started for the project finds them (projectContext). Without a model the outcome is the
-// receipt's text, without decisions or pitfalls.
+// where the next agent started for the project finds them (projectContext). A review that accepted the task gives its
+// note and evidence too, and a line that only leads into tool calls is no reply (#25023). Without a model the outcome
+// is the receipt's text, without decisions or pitfalls, and nothing usable writes none.
 
 const (
 	outcomeReadTimeout  = time.Minute      // reading the agents' last replies
@@ -61,24 +68,11 @@ func outcomeKey(todoID string, doneAt time.Time) string {
 
 // completionOfDecision recognizes only the rows written by outcomeDecisions, not manual or extension outcome notes.
 func completionOfDecision(d db.TodoDecisionRow) (time.Time, bool) {
-	if d.Source != db.DecisionOutcome {
-		return time.Time{}, false
-	}
-	key, ok := strings.CutPrefix(d.SourceMessage, "outcome:"+d.TodoID+":")
-	if !ok {
-		return time.Time{}, false
-	}
-	stamp, _, ok := strings.Cut(key, "#")
-	if !ok {
-		return time.Time{}, false
-	}
-	at, err := time.Parse(time.RFC3339Nano, stamp)
-	return at, err == nil
+	return visual.CompletionOfDecision(d)
 }
 
 func earlierPhase(t Todo, d db.TodoDecisionRow) (time.Time, bool) {
-	at, ok := completionOfDecision(d)
-	return at, ok && (t.DoneAt == nil || !at.Truncate(time.Microsecond).Equal(t.DoneAt.Truncate(time.Microsecond)))
+	return visual.EarlierPhase(t.DoneAt, d)
 }
 
 func earlierOutcomeSummary(t Todo, d db.TodoDecisionRow) (time.Time, bool) {
@@ -114,34 +108,61 @@ func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
 	if s.outcomeRecorded(rctx, t.ID, key) {
 		return // another assistant on the same store got there first
 	}
-	agents := s.outcomeAgents(rctx, t)
-	if len(agents) == 0 {
+	all, unlinked := s.taskOutcomeAgents(rctx, t, true)
+	agents := repliedAgents(all)
+	closing := s.outcomeClose(t, doneAt)
+	if len(agents) == 0 && closing.empty() {
+		if len(unlinked) > 0 {
+			recipient := cmp.Or(supervisorOf(t), t.Origin)
+			machine := s.conversationMachine(rctx, recipient, "")
+			s.logf("task %s: outcome: no agent reply to read: agy_unlinked %s", t.ID, s.agyUnlinkedDetail(rctx, t, unlinked, machine, recipient))
+			return
+		}
 		s.logf("task %s: outcome: no agent reply to read", t.ID)
 		return
 	}
+	// Where the outcome came from and where it goes: the newest agent that replied, else the newest still linked; the
+	// timelines of the projects those that replied worked in, else of all of them.
+	by, located := outcomeAgent{}, agents
+	if len(located) == 0 {
+		located = all
+	}
+	if len(located) > 0 {
+		by = located[0]
+	}
 	mctx, mcancel := context.WithTimeout(context.Background(), outcomeModelTimeout)
 	defer mcancel()
-	out, err := s.pullOutcome(mctx, t, agents)
+	out, err := s.pullOutcome(mctx, t, agents, closing)
+	why := ""
+	switch {
+	case ai.IsPaused(err):
+		why = "the model is paused"
+	case err != nil:
+		why = err.Error()
+	}
 	if err != nil {
-		if !ai.IsPaused(err) {
-			s.logf("task %s: outcome: %v (the receipt's text instead)", t.ID, err)
-		}
-		out = taskOutcome{Outcome: receiptOutcome(agents), Links: replyLinks(agents)}
+		out = taskOutcome{Links: replyLinks(agents)}
 	}
 	out = tidyOutcome(out)
 	if out.Outcome == "" {
-		out.Outcome = receiptOutcome(agents)
-	}
-	if out.Outcome == "" {
-		return
+		// The fallback is logged every time, a paused model too, so a wrong conclusion can be traced to the model or to
+		// it; nothing usable left writes no conclusion at all, rather than a wrong one (#25023).
+		why = cmp.Or(why, "the model gave no outcome")
+		text, from := fallbackOutcome(agents, closing)
+		if text == "" {
+			s.logf("task %s: outcome: %s, and nothing to fall back on: no conclusion recorded", t.ID, why)
+			return
+		}
+		s.logf("task %s: outcome: %s (%s instead)", t.ID, why, from)
+		out.Outcome = text
 	}
 	// The writes get a context of their own: a slow model must not leave even the fallback unwritten.
 	ctx, wcancel := context.WithTimeout(context.Background(), outcomeWriteTimeout)
 	defer wcancel()
-	if !s.outcomeDecisions(ctx, t, key, agents[0], out) {
+	if !s.outcomeDecisions(ctx, t, key, by, out) {
 		return // recorded by another assistant on the same store, or the todo is gone
 	}
-	s.outcomeLog(ctx, t, agents, out)
+	s.outcomeLog(ctx, t, located, out, doneAt, closing.Accepted, by.SessionID)
 }
 
 // goRecordTaskOutcome records task t's outcome in the background (recordTaskOutcome), counted in tasks.outcomeRuns.
@@ -173,9 +194,23 @@ func (s *Service) outcomeRecorded(ctx context.Context, todoID, key string) bool 
 }
 
 // outcomeAgents are t's agents that said something last, the most recently linked first: their whole last reply
-// from the transcript, else the session list's clipped last_text.
-func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
-	var out []outcomeAgent
+// from the transcript (the turn's last text, turnExchange's), else the session list's clipped last_text. The task's
+// lessons read them so (task_lessons.go); only the outcome passes over lead-ins (recordTaskOutcome).
+func (s *Service) outcomeAgents(ctx context.Context, t Todo) ([]outcomeAgent, []unlinkedPane) {
+	all, unlinked := s.taskOutcomeAgents(ctx, t, false)
+	return repliedAgents(all), unlinked
+}
+
+// repliedAgents are those of agents with a reply.
+func repliedAgents(agents []outcomeAgent) []outcomeAgent {
+	return slices.DeleteFunc(slices.Clone(agents), func(a outcomeAgent) bool { return a.Text == "" })
+}
+
+// taskOutcomeAgents are t's agents still linked, the most recently linked first, each with its last reply ("" when it
+// has none to read): outcomeAgents' and, for where the work was done, those that said nothing usable too. skipLeadIn:
+// the reply is the outcome's (outcomeTurnReply), else the turn's last text (turnExchange's).
+func (s *Service) taskOutcomeAgents(ctx context.Context, t Todo, skipLeadIn bool) (out []outcomeAgent, unlinked []unlinkedPane) {
+	awaitingAnswer := false
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -186,43 +221,170 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
 			name = m.Name
 		}
 		resolved, sid, listed := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
-		_, text := s.lastTurn(ctx, a.MachineID, sid)
+		items, _ := s.lastTurnItems(ctx, a.MachineID, sid)
+		if listed && isUnlinkedAgyPane(resolved, items) {
+			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			continue
+		}
+		awaitingAnswer = awaitingAnswer || taskTurnAwaitingAnswer(items)
+		var text string
+		leadIn := false
+		if skipLeadIn {
+			text, leadIn = outcomeTurnReply(items)
+		} else {
+			_, text = turnread.Exchange(items)
+		}
 		cwd := a.Cwd
 		if listed {
-			if text == "" {
-				text = strings.TrimSpace(resolved.LastText)
+			// The list's last_text is the same line a passed-over lead-in was, and one ending as a lead-in is none either.
+			if last := strings.TrimSpace(resolved.LastText); text == "" && !leadIn && (!skipLeadIn || !leadsIn(last)) {
+				text = last
 			}
 			if cwd == "" {
 				cwd = resolved.Cwd
 			}
 		}
-		if text = strings.TrimSpace(text); text == "" || cutOff(text) {
-			continue
+		if text = strings.TrimSpace(text); schedule.CutOff(text) {
+			text = ""
 		}
 		out = append(out, outcomeAgent{MachineID: a.MachineID, Machine: name, SessionID: a.SessionID, Cwd: cwd, Text: text})
+	}
+	if awaitingAnswer {
+		unlinked = nil // an unfinished turn also explains why the task has no outcome yet
+	}
+	return out, unlinked
+}
+
+// outcomeTurnReply is an agent's reply in its last turn's items as what the task came to reads it: turnExchange's answer,
+// except that a text which only leads into the tool calls after it ("Let me check what's left before deleting it:")
+// is no reply (#25023); an earlier text of the turn that is not one still is. leadIn: one was passed over. Only the
+// outcome reads replies so: the other readers of taskReplyItem keep the turn's last text.
+func outcomeTurnReply(items []proto.Item) (reply string, leadIn bool) {
+	tools := false
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		switch {
+		case it.Kind == proto.KindToolUse:
+			tools = true
+		case it.Kind == proto.KindText && it.Role == "assistant" && strings.TrimSpace(it.Text) != "":
+			if tools && leadsIn(it.Text) {
+				leadIn = true
+				continue
+			}
+			return turnread.ReplyText(it.Text, it.FullSize > 0), leadIn
+		}
+	}
+	return "", leadIn
+}
+
+// leadsIn: text ends as a line that introduces what comes next, with a colon (full-width too) or an ellipsis.
+func leadsIn(text string) bool {
+	text = strings.TrimRight(strings.TrimSpace(text), "*_` ")
+	for _, end := range []string{":", "：", "…", "..."} { // i18n-ignore: the ends an Agent's lead-in line may have, matched, never shown
+		if strings.HasSuffix(text, end) {
+			return true
+		}
+	}
+	return false
+}
+
+// outcomeClose is what the task's close says besides its agents' replies (#25023): the accepted review's note and
+// each criterion's evidence, and the done report its agent sent its supervisor (report_to_supervisor): its one-line
+// Text, as the supervision messages carry it, never its Detail.
+type outcomeClose struct {
+	Accepted bool
+	Note     string
+	Checks   []prompts.TodoOutcomeCheck
+	Report   string
+}
+
+func (c outcomeClose) empty() bool { return c.Note == "" && len(c.Checks) == 0 && c.Report == "" }
+
+// outcomeClose reads t's ledger, as the close at doneAt left it when it is still that close (t is the to-do as it was
+// before: the accepting review is only in the ledger after), else as t had it. The review counts only when the latest
+// is accepted, the report only when it is a done report; neither from before the to-do was last reopened.
+func (s *Service) outcomeClose(t Todo, doneAt time.Time) outcomeClose {
+	v := t.Supervision
+	if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil && cur.DoneAt != nil &&
+		cur.DoneAt.Truncate(time.Microsecond).Equal(doneAt.Truncate(time.Microsecond)) {
+		v = cur.Supervision
+	}
+	var out outcomeClose
+	if v == nil {
+		return out
+	}
+	current := func(at time.Time) bool { return t.ReopenedAt == nil || at.After(*t.ReopenedAt) }
+	if p := v.Progress; p != nil && p.Kind == upReportDone && current(p.At) {
+		out.Report = strings.TrimSpace(p.Text) // never Detail: it is the apps' only, no prompt reads it (TaskProgress, #3181)
+	}
+	if len(v.Reviews) == 0 {
+		return out
+	}
+	r := v.Reviews[len(v.Reviews)-1]
+	if r.Verdict != reviewAccepted || !current(r.At) {
+		return out
+	}
+	out.Accepted = true
+	out.Note = clipMiddle(strings.TrimSpace(r.Note), 1500)
+	add := func(criterion, evidence string) {
+		if evidence = clip(oneLine(evidence), 500); evidence != "" {
+			out.Checks = append(out.Checks, prompts.TodoOutcomeCheck{Criterion: clip(oneLine(criterion), 200), Evidence: evidence})
+		}
+	}
+	for _, c := range r.Checks {
+		if c.Met {
+			add(c.Criterion, c.Evidence)
+		}
+	}
+	if len(r.Checks) == 0 {
+		for _, c := range v.Criteria {
+			if c.State == "met" {
+				add(c.Criterion, c.Evidence)
+			}
+		}
 	}
 	return out
 }
 
-// pullOutcome asks the model what the task came to (the kb.project purpose: it writes the projects' timelines).
-func (s *Service) pullOutcome(ctx context.Context, t Todo, agents []outcomeAgent) (taskOutcome, error) {
+// pullOutcome asks the model what the task came to (the kb.project purpose: it writes the projects' timelines), from
+// its agents' replies and what its close says.
+func (s *Service) pullOutcome(ctx context.Context, t Todo, agents []outcomeAgent, closing outcomeClose) (taskOutcome, error) {
 	language := answerLanguage(s.hello(ctx).Locale)
-	in := prompts.TodoOutcomeInput{Language: language, Title: t.Title, Prompt: clipMiddle(strings.TrimSpace(t.Notes), 1500)}
+	in := prompts.TodoOutcomeInput{Language: language, Title: t.Title, Prompt: clipMiddle(strings.TrimSpace(t.Notes), 1500),
+		Report: closing.Report}
 	for _, a := range agents {
 		in.Replies = append(in.Replies, prompts.TodoOutcomeReply{Machine: a.Machine, Cwd: a.Cwd, Text: clipMiddle(a.Text, outcomeReplyMax)})
 	}
+	if closing.Note != "" || len(closing.Checks) > 0 {
+		in.Review = &prompts.TodoOutcomeReview{Note: closing.Note, Checks: closing.Checks}
+	}
+	if ask := s.tasks.outcomeAsk; ask != nil {
+		return ask(ctx, in)
+	}
 	var out taskOutcome
-	err := s.purposeModel("kb.project").JSONMax(ctx, prompts.RenderTodoOutcome(prompts.TodoOutcome{Language: language, Owner: s.owner(ctx)}),
+	err := s.models().PurposeModel("kb.project").JSONMaxNoThinking(ctx, prompts.RenderTodoOutcome(prompts.TodoOutcome{Language: language, Owner: s.owner(ctx)}),
 		prompts.RenderTodoOutcomeInput(in), 2048, &out)
 	return out, err
 }
 
-// receiptOutcome is the outcome without a model: the newest reply's text as the receipt shows it, on one line.
-func receiptOutcome(agents []outcomeAgent) string {
+// fallbackOutcome is the outcome without the model's, on one line, and what it was taken from: the newest reply's text
+// as the receipt shows it, else the agent's done report, else the accepted review's note; "" when there is none.
+func fallbackOutcome(agents []outcomeAgent, closing outcomeClose) (text, from string) {
+	for _, c := range []struct{ text, from string }{
+		{firstReply(agents), "the latest reply"}, {closing.Report, "the done report"}, {closing.Note, "the review's note"},
+	} {
+		if text = clip(oneLine(clipMarkdown(c.text, 600)), outcomeTextMax); text != "" {
+			return text, c.from
+		}
+	}
+	return "", ""
+}
+
+func firstReply(agents []outcomeAgent) string {
 	if len(agents) == 0 {
 		return ""
 	}
-	return clip(oneLine(clipMarkdown(agents[0].Text, 600)), outcomeTextMax)
+	return agents[0].Text
 }
 
 // replyLinks are the pull requests the replies name, the newest last (as the receipt picks its PR).
@@ -306,71 +468,114 @@ func (s *Service) outcomeDecisions(ctx context.Context, t Todo, key string, by o
 	return true
 }
 
-// outcomeLog appends "Outcome: …" (in Chinese) to the timeline of the project t was put in (todo_project.go), or, when it has
-// none (or it is gone), of each project an agent of t worked in (kb.ProjectsForWork), once a project: «to-do · <title>», not
-// bounded like an agent's turns (kb_bus.go). Nothing of a to-do whose history holds the health space's words
-// (todoVerdicts' todoHidden, #10941): its outcome is read off its runs' last replies, and a project's timeline is
-// outside the space, where kb.read reads it. Nor yet of one whose verdict cannot be told now (todoUntold): its line
-// waits (holdOutcomeLine), and is written once the verdict is told shown.
-func (s *Service) outcomeLog(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome) {
-	if !s.kbWritable(ctx) {
+func (s *Service) outcomeAgentsStaticHidden(ctx context.Context, t Todo, agents []outcomeAgent) bool {
+	if len(agents) == 0 {
+		return s.workerOutcomeStaticHidden(ctx, t, "")
+	}
+	return slices.ContainsFunc(agents, func(a outcomeAgent) bool { return s.workerOutcomeStaticHidden(ctx, t, a.Cwd) })
+}
+
+func (s *Service) outcomeKBVerdict(ctx context.Context, t Todo, agents []outcomeAgent) todoVerdict {
+	if s.outcomeAgentsStaticHidden(ctx, t, agents) {
+		return todoHidden
+	}
+	return s.todoVerdictsFor(ctx, []string{t.ID}, map[string]Todo{t.ID: t}, nil, workerOutcomeBlocked)[t.ID]
+}
+
+// outcomeLog appends "Outcome: …" to the timeline of t's resolved project(s) and, on supervisor acceptance, settles
+// project memory.jsonl. Fails closed for health/protected spaces and NoKBWrite/HideFromExtensions tracks.
+func (s *Service) outcomeLog(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
+	if !s.knowledge.Writable(ctx) {
 		return
 	}
-	switch s.todoVerdicts(ctx, []string{t.ID}, map[string]Todo{t.ID: t}, nil)[t.ID] {
+	switch s.outcomeKBVerdict(ctx, t, agents) {
 	case todoHidden:
 		return
 	case todoUntold:
-		s.holdOutcomeLine(heldOutcomeLine{t: t, agents: agents, o: o})
+		s.holdOutcomeLine(heldOutcomeLine{t: t, agents: agents, o: o, doneAt: doneAt, accepted: accepted, bySession: bySession})
 		return
 	}
-	s.writeOutcomeLine(ctx, t, agents, o)
+	s.writeOutcomeLine(ctx, t, agents, o, doneAt, accepted, bySession)
 }
 
 // writeOutcomeLine is outcomeLog's write, its verdict told shown.
-func (s *Service) writeOutcomeLine(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome) {
-	e, err := s.kbGet(ctx)
-	if errors.Is(err, errKBNotOpen) {
+func (s *Service) writeOutcomeLine(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
+	e, err := s.knowledge.Get(ctx)
+	if errors.Is(err, knowledge.ErrKBNotOpen) {
 		select { // it opens once the hub's hello came and the archive's zone is read: one more try
 		case <-time.After(30 * time.Second):
 		case <-ctx.Done():
 		}
-		e, err = s.kbGet(ctx)
+		e, err = s.knowledge.Get(ctx)
 	}
 	if err != nil || e == nil {
 		return
 	}
 	line := outcomeLogLine(o)
 	source := kb.TodoLogSource + kb.TodoLogTitle(t.Title)
-	for _, p := range outcomeProjects(e, t, agents) {
+	var settleIn kb.AcceptedProjectMemoryInput
+	if accepted && !doneAt.IsZero() {
+		settleIn = kb.NewAcceptedProjectMemoryInput(t.ID, bySession, doneAt, o.Outcome, o.Links, o.Pitfalls)
+		for _, d := range o.Decisions {
+			settleIn.AddDecision(d.Question, d.Choice, d.Reason)
+		}
+	}
+	for _, p := range s.outcomeProjects(ctx, e, t, agents) {
 		if _, err := e.Apply(kb.KindProject, p.Slug, kb.Update{Log: line, Source: source}); err != nil {
 			s.logf("task %s: outcome log %s: %v", t.ID, p.Slug, err)
+		}
+		if accepted && !doneAt.IsZero() {
+			if err := e.SettleAcceptedProjectMemory(p.Slug, settleIn); err != nil {
+				s.logf("task %s: outcome memory %s: %v", t.ID, p.Slug, err)
+			}
 		}
 	}
 }
 
+// outcomeLinesHeldKey persists outcome lines waiting for their to-do's verdict across manager restarts (#12216).
+const outcomeLinesHeldKey = "assistant.outcome_lines_held"
+
 // heldOutcomeLine is an outcome line whose to-do's verdict could not be told when its task closed: the to-do as it was
 // then, its agents and what it came to.
 type heldOutcomeLine struct {
-	t      Todo
-	agents []outcomeAgent
-	o      taskOutcome
+	t         Todo
+	agents    []outcomeAgent
+	o         taskOutcome
+	doneAt    time.Time
+	accepted  bool
+	bySession string
+}
+
+type savedOutcomeLine struct {
+	Todo      Todo           `json:"todo"`
+	Agents    []outcomeAgent `json:"agents,omitempty"`
+	Outcome   taskOutcome    `json:"outcome"`
+	DoneAt    time.Time      `json:"done_at,omitempty"`
+	Accepted  bool           `json:"accepted,omitempty"`
+	BySession string         `json:"by_session,omitempty"`
 }
 
 // outcomeLines are the outcome lines that wait for their to-do's verdict (holdOutcomeLine), in order; armed: a judgement
-// again is scheduled, tries how many in a row found one still untold (todoRetryDelay). In memory only: a manager that
-// starts again has none, and such an outcome stays in its to-do's decisions alone.
+// again is scheduled, tries how many in a row found one still untold (todoRetryDelay). Persisted under
+// outcomeLinesHeldKey so a manager restart does not lose what waits (#12216).
 type outcomeLines struct {
-	mu    sync.Mutex
-	held  []heldOutcomeLine
-	armed bool
-	tries int
-	after func(d time.Duration, f func()) // tests replace the timer
+	mu       sync.Mutex
+	held     []heldOutcomeLine
+	inFlight []heldOutcomeLine // batch currently being judged by retryOutcomeLines
+	armed    bool
+	tries    int
+	loaded   bool
+	after    func(d time.Duration, f func()) // tests replace the timer
+	saveMu   sync.Mutex                      // serializes PutSetting writes to outcomeLinesHeldKey
 }
 
 // holdOutcomeLine keeps l, whose to-do's verdict could not be told, to be judged again after todoRetryDelay, as a held
 // todo.decision is (todoHold): written once its verdict is told shown, dropped once hidden. Past todoEventLimit the
 // oldest held is dropped.
 func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	s.loadHeldOutcomeLines(ctx)
+	cancel()
 	h := &s.outcomeLines
 	h.mu.Lock()
 	if len(h.held) >= todoEventLimit {
@@ -380,6 +585,108 @@ func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
 	h.held = append(h.held, l)
 	arm := !h.armed
 	h.armed = true
+	delay := todoRetryDelay(h.tries)
+	after := h.after
+	h.mu.Unlock()
+	s.saveHeldOutcomeLines()
+	if !arm {
+		return
+	}
+	if after == nil {
+		after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+	}
+	after(delay, s.retryOutcomeLines)
+}
+
+func (s *Service) saveHeldOutcomeLines() {
+	st := s.store()
+	if st == nil {
+		return
+	}
+	h := &s.outcomeLines
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	combined := make([]heldOutcomeLine, 0, len(h.inFlight)+len(h.held))
+	combined = append(combined, h.inFlight...)
+	combined = append(combined, h.held...)
+	h.mu.Unlock()
+	if len(combined) > todoEventLimit {
+		combined = combined[len(combined)-todoEventLimit:]
+	}
+	snap := make([]savedOutcomeLine, len(combined))
+	for i, l := range combined {
+		snap[i] = savedOutcomeLine{Todo: l.t, Agents: l.agents, Outcome: l.o, DoneAt: l.doneAt, Accepted: l.accepted, BySession: l.bySession}
+	}
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	defer cancel()
+	if err := st.PutSetting(ctx, outcomeLinesHeldKey, snap); err != nil {
+		s.logf("todos: save held outcome lines: %v", err)
+	}
+}
+
+func (s *Service) loadHeldOutcomeLines(ctx context.Context) bool {
+	st := s.store()
+	if st == nil {
+		return false
+	}
+	h := &s.outcomeLines
+	h.mu.Lock()
+	if h.loaded {
+		h.mu.Unlock()
+		return false
+	}
+	h.mu.Unlock()
+
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	if h.loaded {
+		h.mu.Unlock()
+		return false
+	}
+	h.mu.Unlock()
+
+	var saved []savedOutcomeLine
+	ok, err := st.Setting(ctx, outcomeLinesHeldKey, &saved)
+	if err != nil {
+		s.logf("todos: load held outcome lines: %v", err)
+		return false
+	}
+	var restored []heldOutcomeLine
+	if ok && len(saved) > 0 {
+		restored = make([]heldOutcomeLine, 0, len(saved))
+		for _, sl := range saved {
+			if sl.Todo.ID == "" {
+				continue
+			}
+			restored = append(restored, heldOutcomeLine{t: sl.Todo, agents: sl.Agents, o: sl.Outcome, doneAt: sl.DoneAt, accepted: sl.Accepted, bySession: sl.BySession})
+		}
+	}
+	h.mu.Lock()
+	h.loaded = true
+	if len(restored) > 0 {
+		combined := append(restored, h.held...)
+		if len(combined) > todoEventLimit {
+			combined = combined[len(combined)-todoEventLimit:]
+		}
+		h.held = combined
+	}
+	hasHeld := len(h.held) > 0
+	h.mu.Unlock()
+	return hasHeld
+}
+
+func (s *Service) recoverHeldOutcomeLines(ctx context.Context) {
+	if !s.loadHeldOutcomeLines(ctx) {
+		return
+	}
+	h := &s.outcomeLines
+	h.mu.Lock()
+	arm := len(h.held) > 0 && !h.armed
+	if arm {
+		h.armed = true
+	}
 	delay := todoRetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
@@ -400,8 +707,12 @@ func (s *Service) retryOutcomeLines() {
 	h.armed = false
 	held := h.held
 	h.held = nil
+	h.inFlight = held
 	h.mu.Unlock()
 	if len(held) == 0 || s.runCtx().Err() != nil {
+		h.mu.Lock()
+		h.inFlight = nil
+		h.mu.Unlock()
 		return
 	}
 	ids := make([]string, 0, len(held))
@@ -411,19 +722,31 @@ func (s *Service) retryOutcomeLines() {
 		gone[l.t.ID] = l.t
 	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
-	verdicts := s.todoVerdicts(ctx, ids, gone, nil)
+	loadErr := s.ensureTodosLoaded(ctx)
+	var verdicts map[string]todoVerdict
+	if loadErr == nil {
+		verdicts = s.todoVerdictsFor(ctx, ids, gone, nil, workerOutcomeBlocked)
+	}
 	cancel()
 	var again []heldOutcomeLine
-	for _, l := range held {
-		switch verdicts[l.t.ID] {
-		case todoShown:
-			wctx, wcancel := context.WithTimeout(s.runCtx(), outcomeWriteTimeout)
-			if s.kbWritable(wctx) {
-				s.writeOutcomeLine(wctx, l.t, l.agents, l.o)
+	if loadErr != nil {
+		again = held
+	} else {
+		for _, l := range held {
+			v := verdicts[l.t.ID]
+			if v != todoHidden && s.outcomeAgentsStaticHidden(s.runCtx(), l.t, l.agents) {
+				v = todoHidden
 			}
-			wcancel()
-		case todoUntold:
-			again = append(again, l)
+			switch v {
+			case todoShown:
+				wctx, wcancel := context.WithTimeout(s.runCtx(), outcomeWriteTimeout)
+				if s.knowledge.Writable(wctx) {
+					s.writeOutcomeLine(wctx, l.t, l.agents, l.o, l.doneAt, l.accepted, l.bySession)
+				}
+				wcancel()
+			case todoUntold:
+				again = append(again, l)
+			}
 		}
 	}
 	h.mu.Lock()
@@ -432,12 +755,18 @@ func (s *Service) retryOutcomeLines() {
 	} else {
 		h.tries++
 	}
-	h.held = append(again, h.held...)
+	combined := append(again, h.held...)
+	if len(combined) > todoEventLimit {
+		combined = combined[len(combined)-todoEventLimit:]
+	}
+	h.held = combined
+	h.inFlight = nil
 	arm := len(h.held) > 0 && !h.armed
 	h.armed = h.armed || arm
 	delay := todoRetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
+	s.saveHeldOutcomeLines()
 	if !arm {
 		return
 	}
@@ -447,11 +776,16 @@ func (s *Service) retryOutcomeLines() {
 	after(delay, s.retryOutcomeLines)
 }
 
-// outcomeProjects are the projects whose timelines get t's outcome: the one it was put in, else those its agents worked
-// in, each once.
-func outcomeProjects(e *kb.Engine, t Todo, agents []outcomeAgent) []*kb.Project {
+// outcomeProjects resolves t's KB projects using the same ownership chain as projectsForTask: live todo.Project,
+// then live project of t's unique direction, then each agent's working directory (deduplicated).
+func (s *Service) outcomeProjects(ctx context.Context, e *kb.Engine, t Todo, agents []outcomeAgent) []*kb.Project {
 	if p := ownProject(e, t); p != nil {
 		return []*kb.Project{p}
+	}
+	if _, d, ok := s.directionForTodo(ctx, t); ok && d.Project != "" {
+		if p := ownProject(e, Todo{Project: d.Project}); p != nil {
+			return []*kb.Project{p}
+		}
 	}
 	var out []*kb.Project
 	done := map[string]bool{}
@@ -508,10 +842,10 @@ func (s *Service) projectContext(ctx context.Context, machine, dir string) strin
 
 // projectContextSlugs is projectContext and the slugs of the projects dir belongs to.
 func (s *Service) projectContextSlugs(ctx context.Context, machine, dir string) (string, []string) {
-	if strings.TrimSpace(dir) == "" || s.isWorkMachine(machine) {
+	if strings.TrimSpace(dir) == "" {
 		return "", nil
 	}
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return "", nil
 	}
@@ -522,10 +856,7 @@ func (s *Service) projectContextSlugs(ctx context.Context, machine, dir string) 
 // projectContextForTodoSlugs applies task ownership before directory inference. It is the read counterpart of the
 // worker-memory writer, so a spawned worker whose cwd belongs to another project still sees its explicit direction.
 func (s *Service) projectContextForTodoSlugs(ctx context.Context, machine, dir string, t Todo) (string, []string) {
-	if s.isWorkMachine(machine) {
-		return "", nil
-	}
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return "", nil
 	}
@@ -662,9 +993,6 @@ func (s *Service) projectHandoffContext(ctx context.Context, machine, dir, lead 
 }
 
 func (s *Service) projectHandoffContextForTodo(ctx context.Context, machine, dir, lead string, t Todo) string {
-	if s.isWorkMachine(machine) {
-		return ""
-	}
 	if id, _, ok := s.directionForTodo(ctx, t); ok {
 		lead = id
 	}

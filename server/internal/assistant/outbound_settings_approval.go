@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -18,17 +20,21 @@ import (
 )
 
 const outboundSettingsCardPrefix = "ix_outbound_settings_"
+const toneProposalCardPrefix = "ix_tone_proposal_" // a tone card proposal (rulebooks_wire.go), the same kind of card
 const outboundSettingsCardTTL = 24 * time.Hour
 
 var errOutboundSettingsChanged = i18n.Err("assistant-outbound.settings_changed")
+var errOwnerCardsBusy = errors.New("too many pending outward-message approvals")
 
 var errOutboundOwnerAnswer = i18n.Err("assistant-standing_authorizations.full_access")
 
 type outboundSettingsProposal struct {
-	Identity string                `json:"identity,omitempty"`
-	Before   string                `json:"before,omitempty"`
-	Revision int64                 `json:"revision"`
-	Scope    *MessageAuthorization `json:"scope,omitempty"`
+	AgentCommunication *bool                 `json:"agent_communication,omitempty"`
+	Identity           string                `json:"identity,omitempty"`
+	Privacy            string                `json:"privacy,omitempty"`
+	Before             string                `json:"before,omitempty"`
+	Revision           int64                 `json:"revision"`
+	Scope              *MessageAuthorization `json:"scope,omitempty"`
 }
 
 type outboundSettingsStore interface {
@@ -37,7 +43,11 @@ type outboundSettingsStore interface {
 
 func outboundSettingsCard(ix proto.Interaction) bool {
 	return ix.Kind == proto.IxPermission && ix.ToolName == "persona_settings" && ix.Resumable &&
-		ix.MachineID == "" && ix.SessionID == "" && strings.HasPrefix(ix.ID, outboundSettingsCardPrefix)
+		ix.MachineID == "" && ix.SessionID == "" && ownerSettingsCardID(ix.ID)
+}
+
+func ownerSettingsCardID(id string) bool {
+	return strings.HasPrefix(id, outboundSettingsCardPrefix) || strings.HasPrefix(id, toneProposalCardPrefix) || strings.HasPrefix(id, appointments.CardPrefix)
 }
 
 func (p outboundSettingsProposal) standingChange(before StandingAuthorizations, now time.Time) (StandingAuthorizations, error) {
@@ -49,6 +59,13 @@ func (p outboundSettingsProposal) standingChange(before StandingAuthorizations, 
 }
 
 func (s *Service) outboundMessageRoutes() {
+	s.handle("GET /api/v1/style/resolve", func(w http.ResponseWriter, r *http.Request) { // tone cards (rulebooks_wire.go)
+		if !todoWriter(r) { // a full device, or an extension token the hub let through with style.read
+			apierr.Write(w, http.StatusForbidden, errOutboundOwnerAnswer)
+			return
+		}
+		s.tonecards().ServeResolve(w, r)
+	})
 	s.handle("GET /api/v1/assistant/outbound-messages", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errOutboundOwnerAnswer)
@@ -63,11 +80,19 @@ func (s *Service) outboundMessageRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		result := map[string]string{"identity": identity}
+		enabled, err := s.agentCommunicationEnabled(r.Context())
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		result := map[string]any{"identity": identity, "agent_communication": enabled}
+		if privacy, err := s.outboundPrivacyMode(r.Context()); err == nil {
+			result["privacy"] = privacy
+		}
 		s.fleet.mu.Lock()
 		var latest proto.Interaction
 		for _, p := range s.fleet.interactions {
-			if !p.claimed && outboundSettingsCard(p.ix) && time.Now().Before(p.ix.ExpiresAt) && p.ix.CreatedAt.After(latest.CreatedAt) {
+			if !p.claimed && outboundSettingsCard(p.ix) && strings.HasPrefix(p.ix.ID, outboundSettingsCardPrefix) && time.Now().Before(p.ix.ExpiresAt) && p.ix.CreatedAt.After(latest.CreatedAt) {
 				latest = p.ix
 			}
 		}
@@ -84,15 +109,17 @@ func (s *Service) outboundMessageRoutes() {
 		}
 		// Before is captured by the manager; it is never supplied by the client.
 		var in struct {
-			Identity string                `json:"identity"`
-			Revision int64                 `json:"revision"`
-			Scope    *MessageAuthorization `json:"scope"`
+			AgentCommunication *bool                 `json:"agent_communication"`
+			Identity           string                `json:"identity"`
+			Privacy            string                `json:"privacy"`
+			Revision           int64                 `json:"revision"`
+			Scope              *MessageAuthorization `json:"scope"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		ix, err := s.createOutboundSettingsCard(r.Context(), outboundSettingsProposal{Identity: in.Identity, Revision: in.Revision, Scope: in.Scope})
+		ix, err := s.createOutboundSettingsCard(r.Context(), outboundSettingsProposal{AgentCommunication: in.AgentCommunication, Identity: in.Identity, Privacy: in.Privacy, Revision: in.Revision, Scope: in.Scope})
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errStandingConflict) {
@@ -114,15 +141,37 @@ func (s *Service) outboundMessageRoutes() {
 
 func (s *Service) createOutboundSettingsCard(ctx context.Context, proposal outboundSettingsProposal) (proto.Interaction, error) {
 	var ix proto.Interaction
-	st := s.fleetStore()
-	if _, ok := s.store().(outboundSettingsStore); !ok || st == nil {
+	if _, ok := s.store().(outboundSettingsStore); !ok || s.fleetStore() == nil {
 		return ix, errors.New("outward-message approvals need persistent settings")
 	}
 	s.standingMu.Lock()
 	defer s.standingMu.Unlock()
 	now, lang := time.Now().UTC(), s.lang(ctx)
 	var summary string
-	if proposal.Scope == nil {
+	var decisionClass proto.DecisionClass
+	if proposal.AgentCommunication != nil {
+		if proposal.Privacy != "" || proposal.Scope != nil || proposal.Identity != "" {
+			return ix, errors.New("only one setting may change")
+		}
+		before, err := s.agentCommunicationEnabled(ctx)
+		if err != nil || before == *proposal.AgentCommunication {
+			return ix, err
+		}
+		proposal.Before = fmt.Sprint(before)
+		summary = i18n.T(lang, "assistant-agent_communication.setting_change", i18n.Args{"enabled": fmt.Sprint(*proposal.AgentCommunication)})
+		decisionClass = proto.DecisionOutward
+	} else if proposal.Privacy != "" {
+		if proposal.Scope != nil || proposal.Identity != "" || !validOutboundPrivacyMode(proposal.Privacy) {
+			return ix, errors.New("invalid outbound privacy setting proposal")
+		}
+		before, err := s.outboundPrivacyMode(ctx)
+		if err != nil || before == proposal.Privacy {
+			return ix, err
+		}
+		proposal.Before = before
+		summary = outboundPrivacyChange(lang, before, proposal.Privacy)
+		decisionClass = proto.SettingDecisionClass(outboundPrivacyKey, "set", false)
+	} else if proposal.Scope == nil {
 		if !validMessageIdentity(proposal.Identity) {
 			return ix, errors.New("identity must be bot or user")
 		}
@@ -132,6 +181,7 @@ func (s *Service) createOutboundSettingsCard(ctx context.Context, proposal outbo
 		}
 		proposal.Before = before
 		summary = i18n.T(lang, "assistant-outbound.identity_change", i18n.Args{"identity": i18n.T(lang, "assistant-outbound."+proposal.Identity)})
+		decisionClass = proto.SettingDecisionClass(outboundIdentityKey, "set", false)
 	} else {
 		before, err := s.standingAuthorizations(ctx)
 		if err != nil {
@@ -141,15 +191,27 @@ func (s *Service) createOutboundSettingsCard(ctx context.Context, proposal outbo
 			return ix, err
 		}
 		summary = messageScopeText(lang, *proposal.Scope)
+		decisionClass = proto.DecisionOutward
 	}
 	raw, err := json.Marshal(proposal)
 	if err != nil {
 		return ix, err
 	}
+	return s.ownerSettingsCard(ctx, outboundSettingsCardPrefix, summary, raw, decisionClass)
+}
+
+// ownerSettingsCard puts a persona_settings card only the owner answers (outboundSettingsCard) on the apps, kept for
+// outboundSettingsCardTTL across restarts. An identical pending card is answered instead.
+func (s *Service) ownerSettingsCard(ctx context.Context, prefix, summary string, raw json.RawMessage, decisionClass proto.DecisionClass) (proto.Interaction, error) {
+	var ix proto.Interaction
+	st, now := s.fleetStore(), time.Now().UTC()
+	if _, ok := s.store().(outboundSettingsStore); !ok || st == nil {
+		return ix, errors.New("outward-message approvals need persistent settings")
+	}
 	s.fleet.mu.Lock()
 	active := 0
 	for _, p := range s.fleet.interactions {
-		if outboundSettingsCard(p.ix) && now.Before(p.ix.ExpiresAt) {
+		if outboundSettingsCard(p.ix) && strings.HasPrefix(p.ix.ID, prefix) && now.Before(p.ix.ExpiresAt) { // each kind its own budget
 			active++
 			if !p.claimed && bytes.Equal(p.ix.ToolInput, raw) {
 				s.fleet.mu.Unlock()
@@ -158,12 +220,12 @@ func (s *Service) createOutboundSettingsCard(ctx context.Context, proposal outbo
 		}
 	}
 	s.fleet.mu.Unlock()
-	if active >= 64 {
-		return ix, errors.New("too many pending outward-message approvals")
+	if active >= 64 || prefix != outboundSettingsCardPrefix && active >= 8 {
+		return ix, errOwnerCardsBusy
 	}
-	ix = s.ownCard(ctx, proto.Interaction{ID: outboundSettingsCardPrefix + rand.Text(),
+	ix = s.ownCard(ctx, proto.Interaction{ID: prefix + rand.Text(),
 		Kind: proto.IxPermission, ToolName: "persona_settings", SessionTitle: "Persona", Summary: summary,
-		ToolInput: raw, CreatedAt: now, ExpiresAt: now.Add(outboundSettingsCardTTL), Resumable: true})
+		ToolInput: raw, DecisionClass: decisionClass, CreatedAt: now, ExpiresAt: now.Add(outboundSettingsCardTTL), Resumable: true})
 	if err := st.InsertInteraction(ctx, ix); err != nil {
 		return proto.Interaction{}, err
 	}
@@ -178,6 +240,9 @@ func (s *Service) createOutboundSettingsCard(ctx context.Context, proposal outbo
 func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r proto.Resolution) error {
 	if !devicewire.IsOwnerAnswer(ctx) {
 		return errOutboundOwnerAnswer
+	}
+	if r.SelectedSender != "" {
+		return errInvalidSenderSelection
 	}
 	if r.Always || r.EditedText != "" || !(r.UserAllowed() || r.UserDenied() || r.Dismiss && r.Allow == nil) {
 		return errInvalidEditedAnswer
@@ -196,14 +261,25 @@ func (s *Service) resolveOutboundSettingsCard(ctx context.Context, id string, r 
 		return errors.New("outward-message approvals need persistent settings")
 	}
 	answer := proto.Resolution{Allow: r.Allow, Dismiss: r.Dismiss}
-	status := endStatus(answer)
+	status, answer, err := tonecardsHost{s}.commit(ctx, ix, answer) // endStatus(answer), or a tone proposal's own end
+	if err != nil {
+		return err
+	}
 	var change *db.ApprovedSetting
-	if answer.UserAllowed() {
+	if answer.UserAllowed() && strings.HasPrefix(id, outboundSettingsCardPrefix) {
 		var proposal outboundSettingsProposal
 		if err := json.Unmarshal(ix.ToolInput, &proposal); err != nil {
 			return err
 		}
-		if proposal.Scope == nil {
+		if proposal.AgentCommunication != nil {
+			before := proposal.Before == "true"
+			change = &db.ApprovedSetting{Key: agentCommunicationKey, BeforeBoolean: &before, Value: *proposal.AgentCommunication}
+		} else if proposal.Privacy != "" {
+			if !validOutboundPrivacyMode(proposal.Privacy) || !validOutboundPrivacyMode(proposal.Before) {
+				return errOutboundOwnerAnswer
+			}
+			change = &db.ApprovedSetting{Key: outboundPrivacyKey, Before: proposal.Before, Default: privacyCombined, Value: proposal.Privacy}
+		} else if proposal.Scope == nil {
 			if !validMessageIdentity(proposal.Identity) || !validMessageIdentity(proposal.Before) {
 				return errOutboundOwnerAnswer
 			}

@@ -4,12 +4,15 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/imessageport"
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // want are the node-side modules this build's tags keep (each one's <id>_test.go adds it).
@@ -52,5 +55,37 @@ func TestPhoneExtraFollowsTheBuildTags(t *testing.T) {
 func TestLarkFollowsTheBuildTags(t *testing.T) {
 	if got, want := larkgateport.Get(moduleswitch.Set{}) != nil, slices.Contains(want, "lark"); got != want {
 		t.Fatalf("lark gate rules provided to the node: %v, want %v for this build's tags", got, want)
+	}
+}
+
+// The extra terminal engines (Tern, Rex) are provided to the node exactly when the build tags keep engines-extra
+// and the run-time module switch has it on.
+func TestEnginesExtraFollowsTheBuildTags(t *testing.T) {
+	built := slices.Contains(want, "engines-extra")
+	known := []string{"engines-extra"}
+	for _, tc := range []struct {
+		name string
+		set  moduleswitch.Set
+		on   bool
+	}{
+		{"default", moduleswitch.Set{}, built},
+		{"disabled", moduleswitch.Off("engines-extra"), false},
+		{"enabled", moduleswitch.FromFeatures([]string{moduleswitch.Marker, "module.engines-extra"}, known), built},
+		{"flag omitted", moduleswitch.FromFeatures([]string{moduleswitch.Marker}, known), false},
+		{"legacy hub", moduleswitch.FromFeatures(nil, known), built},
+	} {
+		drivers, on := engineport.Get(tc.set)
+		if on != tc.on {
+			t.Fatalf("%s: provided=%t, want %t", tc.name, on, tc.on)
+		}
+		// A single-engine choice from an older node must still resolve its own saved pane.
+		for kind, pane := range map[string]string{"tern": "tern:11", "rex": "rex:block:old"} {
+			choice := proto.EngineHostsOf(kind)
+			opened := drivers.Open(choice.Default, nil)
+			h, ref := host.NewRegistry(opened).Pane(pane)
+			if ref.Kind != kind || ref.String() != pane || (opened != nil) != tc.on || h != opened {
+				t.Errorf("%s: %s opened %T and routed %v to %T", tc.name, kind, opened, ref, h)
+			}
+		}
 	}
 }

@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,9 +48,11 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
+import kotlin.math.roundToInt
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 
@@ -149,12 +152,13 @@ fun ChatTopBar(
 }
 
 /** The user's message: a neutral glass bubble, wash bubble or bordered box. Right-aligned, at most 86% wide.
- *  [own] uses the user's bubble color; forwarded messages keep the ordinary surface. [leading]: a mark before the bubble,
- *  level with its last line (an unsent message's state, iOS `PendingBubble`), inside the 86%; [faded]: the bubble at
- *  [UnsentBubbleAlpha], a message that waits or did not go. */
+ *  [own] uses the user's bubble color; forwarded messages keep the ordinary surface. [leading]: a mark in the outer
+ *  left gutter outside the 86% bubble width allocation, level with its last line (an unsent message's state, iOS
+ *  `PendingBubble`); [faded]: the bubble at [UnsentBubbleAlpha], a message that waits or did not go. */
 @Composable
 fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Unit)? = null, own: Boolean = true,
-    faded: Boolean = false, leading: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+    faded: Boolean = false, leading: (@Composable () -> Unit)? = null, bubbleModifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit) {
     val palette = PersonaTheme.palette
     val style = PersonaTheme.style
     val shape = when (style) {
@@ -164,20 +168,57 @@ fun UserBubbleFrame(modifier: Modifier = Modifier, footer: (@Composable () -> Un
     }
     val chrome = LocalHomeChrome.current
     val bubble = { frame: Modifier ->
-        frame.clip(shape)
+        // clipDrawing keeps rounded visuals without a GraphicsLayer path clip: Compose's asymmetric RoundRect
+        // path hit-test collapses its tiny probe rect past ~8192px (tall Brief bubbles drop bottom taps).
+        frame.clipDrawing(shape)
             .then(when (style) {
                 AppStyle.Glass -> Modifier.background(if (own) homeUserFill(palette, chrome) else palette.surface)
                     .border(HomeTokens.composerStroke, palette.line, shape)
                 AppStyle.Brief -> Modifier.background(if (own) palette.statusSurface else palette.surface)
                 AppStyle.Board -> Modifier.background(if (own) palette.statusSurface else palette.surface).border(1.dp, palette.line, shape)
             })
+            .then(bubbleModifier)
             .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.m)
     }
+    val density = LocalDensity.current
+    val lastLineAnchorPx = with(density) { (Tokens.Space.l + Tokens.Space.s).roundToPx() }
+    val minGutterPx = with(density) { Tokens.MinTouch.android.roundToPx() }
     Column(modifier.fillMaxWidth().padding(vertical = Tokens.Space.sm), horizontalAlignment = Alignment.End) {
-        if (leading == null && !faded) Column(bubble(Modifier.fillMaxWidth(0.86f).wrapContentWidth(Alignment.End))) { content() }
-        else Row(Modifier.fillMaxWidth(0.86f).wrapContentWidth(Alignment.End), verticalAlignment = Alignment.Bottom) {
-            leading?.invoke()
-            Column(bubble(Modifier.weight(1f, fill = false).stableAlpha(if (faded) UnsentBubbleAlpha else 1f))) { content() }
+        // Measure the bubble first at a fixed max width leaving at least one touch-target gutter, then place any
+        // leading mark in the outer gutter so state transitions never alter bubble width, line wrapping, or row height.
+        Layout(
+            content = {
+                Column(bubble(Modifier.stableAlpha(if (faded) UnsentBubbleAlpha else 1f))) { content() }
+                if (leading != null) {
+                    Box { leading() }
+                }
+            },
+        ) { measurables, constraints ->
+            val maxBubbleWidth = if (constraints.hasBoundedWidth) {
+                minOf(
+                    (constraints.maxWidth * 0.86f).roundToInt(),
+                    (constraints.maxWidth - minGutterPx).coerceAtLeast(0),
+                ).coerceAtLeast(0)
+            } else {
+                constraints.maxWidth
+            }
+            val bubbleConstraints = constraints.copy(minWidth = 0, maxWidth = maxBubbleWidth, minHeight = 0)
+            val bubblePlaceable = measurables[0].measure(bubbleConstraints)
+            val leadingPlaceable = measurables.getOrNull(1)?.measure(
+                Constraints(minWidth = 0, maxWidth = constraints.maxWidth, minHeight = 0, maxHeight = constraints.maxHeight),
+            )
+            val rowWidth = if (constraints.hasBoundedWidth) constraints.maxWidth
+                else bubblePlaceable.width + (leadingPlaceable?.width ?: 0)
+            val bubbleX = (rowWidth - bubblePlaceable.width).coerceAtLeast(0)
+            layout(rowWidth, bubblePlaceable.height) {
+                if (leadingPlaceable != null) {
+                    val anchorY = maxOf(bubblePlaceable.height / 2, bubblePlaceable.height - lastLineAnchorPx)
+                    val leadingX = (bubbleX - leadingPlaceable.width).coerceAtLeast(0)
+                    val leadingY = anchorY - leadingPlaceable.height / 2
+                    leadingPlaceable.placeRelative(leadingX, leadingY)
+                }
+                bubblePlaceable.placeRelative(bubbleX, 0)
+            }
         }
         footer?.let { Spacer(Modifier.height(4.dp.dense)); it() }
     }
@@ -211,6 +252,8 @@ fun WorkGroup(
     trailing: (@Composable () -> Unit)? = null,
     onTerminal: (() -> Unit)? = null,
     terminalLabel: String = "",
+    /** A meaningful [trailing] value, such as a working count, joined to the row's spoken summary; clocks leave it null. */
+    spokenTrailing: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Content under the header fades over the space it takes (iOS ToolGroupView ForEach.unfolding, ToolViews.swift:342,
@@ -222,21 +265,31 @@ fun WorkGroup(
     }
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val spoken = stringResource(R.string.designsystem_with_state, summary,
+    val spoken = stringResource(R.string.designsystem_with_state, listOfNotNull(summary, spokenTrailing).joinToString(" · "),
         stringResource(if (expanded || peek != null) R.string.designsystem_expanded else R.string.designsystem_collapsed))
     val header: @Composable () -> Unit = {
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp.corner)).clickable(role = Role.Button, onClick = onToggle)
-                .semantics { contentDescription = spoken }
-                .padding(horizontal = if (PersonaTheme.style == AppStyle.Brief) 0.dp else 14.dp.dense, vertical = 10.dp.dense),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (running) { JSpinner(Modifier.size(15.dp), stroke = 1.8.dp); Spacer(Modifier.width(8.dp.dense)) }
-            else if (PersonaTheme.style != AppStyle.Brief) { JIcon(PhIcons.Wrench, null, size = 17.dp, tint = palette.ink2, decorative = true); Spacer(Modifier.width(8.dp.dense)) }
-            Text(summary, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = PersonaTheme.style != AppStyle.Brief))
-            trailing?.let { Spacer(Modifier.width(6.dp.dense)); CompositionLocalProvider(LocalContentColor provides palette.ink2, LocalTextStyle provides type.micro) { it() } }
-            Spacer(Modifier.width(4.dp.dense))
-            JIcon(if (expanded) PhIcons.CaretUp else PhIcons.CaretDown, null, size = 14.dp, tint = palette.ink3)
+        val toggleRow: @Composable (Modifier) -> Unit = { rowModifier ->
+            Row(
+                rowModifier.clip(RoundedCornerShape(12.dp.corner)).clickable(role = Role.Button, onClick = onToggle)
+                    .semantics { contentDescription = spoken }
+                    .padding(horizontal = if (PersonaTheme.style == AppStyle.Brief) 0.dp else 14.dp.dense, vertical = 10.dp.dense),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (running) { JSpinner(Modifier.size(15.dp), stroke = 1.8.dp); Spacer(Modifier.width(8.dp.dense)) }
+                else if (PersonaTheme.style != AppStyle.Brief) { JIcon(PhIcons.Wrench, null, size = 17.dp, tint = palette.ink2, decorative = true); Spacer(Modifier.width(8.dp.dense)) }
+                Text(summary, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = PersonaTheme.style != AppStyle.Brief))
+                trailing?.let { Spacer(Modifier.width(6.dp.dense)); CompositionLocalProvider(LocalContentColor provides palette.ink2, LocalTextStyle provides type.micro) { it() } }
+                Spacer(Modifier.width(4.dp.dense))
+                JIcon(if (expanded) PhIcons.CaretUp else PhIcons.CaretDown, null, size = 14.dp, tint = palette.ink3)
+            }
+        }
+        if (onTerminal == null) toggleRow(Modifier.fillMaxWidth())
+        else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            toggleRow(Modifier.weight(1f))
+            Box(Modifier.clickable(role = Role.Button, onClick = onTerminal).semantics { contentDescription = terminalLabel }
+                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s), contentAlignment = Alignment.Center) {
+                JIcon(persona.core.designsystem.icons.PersonaIcons.terminal, null, size = Tokens.Space.l, tint = palette.ink2)
+            }
         }
     }
     // Glass as iOS's plain work line (#4339 C5): no card, the spinner while it runs, the words and the chevron after them.
@@ -385,7 +438,7 @@ fun Modifier.workDetail(otherwise: androidx.compose.ui.unit.Dp = Tokens.Space.fl
     padding(start = if (PersonaTheme.style == AppStyle.Glass) Tokens.Space.m + Tokens.Size.iconXS + Tokens.Space.l else otherwise)
 
 /** [Unknown]: an older step with no recorded result; neither a success nor a failure. */
-enum class WorkState { Done, Running, Failed, Waiting, Unknown }
+enum class WorkState { Done, Running, Failed, Denied, Waiting, Unknown }
 
 /**
  * One step of work: a tool call, a file edit, a thought. [verb] (Read / Edit / Run) is shown on the board;
@@ -418,10 +471,16 @@ fun WorkStep(
         when (state) {
             WorkState.Running -> JSpinner(Modifier.size(14.dp), stroke = 1.8.dp)
             WorkState.Failed -> JIcon(PhIcons.XCircle, stringResource(R.string.designsystem_work_failed), size = 16.dp, tint = palette.danger.dot, selected = true)
+            WorkState.Denied -> JIcon(PhIcons.Prohibit, stringResource(R.string.designsystem_work_denied), size = Tokens.Space.l, tint = palette.cautionText)
             WorkState.Waiting -> JIcon(PhIcons.Hand, stringResource(R.string.designsystem_work_waiting), size = 16.dp, tint = palette.needsYou.dot, selected = true)
             WorkState.Unknown -> JIcon(PhIcons.Question, stringResource(R.string.designsystem_work_unknown), size = 16.dp, tint = palette.ink3)
             WorkState.Done -> Unit
         }
+    }
+    val detailColor = when (state) {
+        WorkState.Waiting -> palette.needsYou.text
+        WorkState.Denied -> palette.cautionText
+        else -> if (PersonaTheme.style == AppStyle.Brief) palette.ink2 else palette.ink3
     }
     val titleStyle = if (mono) type.code else type.callout
     when (PersonaTheme.style) {
@@ -435,7 +494,7 @@ fun WorkStep(
                 Spacer(Modifier.width(Tokens.Space.l))
                 Column(Modifier.weight(1f)) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis)
-                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = detailColor, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 }
                 diff(); Spacer(Modifier.width(6.dp.dense)); mark()
                 if (state == WorkState.Done && added == 0 && removed == 0 && verb != null && verb.startsWith("运行")) JIcon(PhIcons.Check, null, size = 15.dp, tint = palette.done.dot) // i18n-ignore: matches the caller's verb for a command run
@@ -453,12 +512,12 @@ fun WorkStep(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     Spacer(Modifier.weight(1f)); diff()
-                    if (state == WorkState.Failed || state == WorkState.Waiting || state == WorkState.Unknown) { Spacer(Modifier.width(6.dp.dense)); mark() }
+                    if (state == WorkState.Failed || state == WorkState.Denied || state == WorkState.Waiting || state == WorkState.Unknown) { Spacer(Modifier.width(6.dp.dense)); mark() }
                 }
                 detail?.let {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (state == WorkState.Done && verb?.startsWith("运行") == true) { JIcon(PhIcons.Check, null, size = 13.dp, tint = palette.done.dot); Spacer(Modifier.width(4.dp.dense)) } // i18n-ignore: matches the caller's verb for a command run
-                        Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = detailColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -475,7 +534,7 @@ fun WorkStep(
                 verb?.let { Text(it, style = type.caption, color = palette.ink3, maxLines = 1, modifier = Modifier.widthIn(min = 36.dp).padding(end = 6.dp.dense)) }
                 Column(Modifier.weight(1f)) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal, fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal, fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp)), color = detailColor, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 diff()
             }
@@ -499,11 +558,24 @@ fun ComposerFrame(
     expanded: Boolean = false,
     // The compact Agent composer uses the shell's opaque material and a tighter toolbar.
     useShellSurface: Boolean = false,
+    // Optional end-aligned toolbar controls on the expanded second row (used by Brief and Board for the model pill).
+    toolbarEnd: (@Composable RowScope.() -> Unit)? = null,
+    // External keyboard active while software IME is closed: keep the expanded toolbar above the field so floating
+    // candidate bars (WeType) are not pushed into the 3-button navigation bar's downward-flip zone.
+    placeExpandedToolbarAbove: Boolean = isHardwareKeyboardFloatingIme(focused = expanded),
     field: @Composable BoxScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
     val blankTap by rememberUpdatedState(onBlankTap)
-    val keepsKeyboard = Modifier.keepsKeyboardOnTap { blankTap?.invoke() }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val softKeyboardOpen = isSoftKeyboardOpen(
+        WindowInsets.ime.getBottom(density),
+        WindowInsets.navigationBars.getBottom(density),
+        density.density,
+    )
+    val keepsKeyboard = Modifier.keepsKeyboardOnTap { blankTap?.invoke() }.observePhysicalKeyboardKeys(softKeyboardOpen)
+    val toolbarAbove = expanded && placeExpandedToolbarAbove
+    val toolbarBelow = expanded && !placeExpandedToolbarAbove
     // Glass moves the trailing content from the field's row to the second row as the composer grows. Movable, it keeps its
     // state across the move: a swap of send and stop under way ([ComposerActionSlot]) goes on in the other row, instead of
     // being cut off or ending there at once (#4210 T3). Brief and Board draw it in one place and invoke it directly.
@@ -522,12 +594,18 @@ fun ComposerFrame(
             } else Modifier.floatingSurface(shape)
             val fieldHeight = if (home || useShellSurface) Tokens.MinTouch.android else Tokens.MinTouch.ios
             val accessoryPadding = if (home || useShellSurface) Tokens.Space.flush else Tokens.Space.xs
-            val outerPadding = if (useShellSurface) {
-                Modifier.padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
-            } else {
-                Modifier.padding(start = Tokens.Space.m, end = Tokens.Space.m, top = Tokens.Space.xs, bottom = Tokens.Space.sm)
+            val outerPadding = when {
+                useShellSurface && toolbarAbove ->
+                    Modifier.padding(start = Tokens.Space.m, end = Tokens.Space.m, top = Tokens.Space.s, bottom = Tokens.Space.xs)
+                useShellSurface ->
+                    Modifier.padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
+                toolbarAbove ->
+                    Modifier.padding(start = Tokens.Space.m, end = Tokens.Space.m, top = Tokens.Space.xs, bottom = Tokens.Space.xs)
+                else ->
+                    Modifier.padding(start = Tokens.Space.m, end = Tokens.Space.m, top = Tokens.Space.xs, bottom = Tokens.Space.sm)
             }
             val bodyInsets = when {
+                toolbarAbove -> Modifier.padding(start = Tokens.Space.sm, end = Tokens.Space.sm, top = Tokens.Space.xs)
                 !useShellSurface -> Modifier.padding(horizontal = Tokens.Space.sm, vertical = Tokens.Space.xs)
                 expanded -> Modifier.padding(start = Tokens.Space.sm, end = Tokens.Space.sm, bottom = Tokens.Space.xs)
                 else -> Modifier.padding(horizontal = Tokens.Space.xxs)
@@ -538,6 +616,7 @@ fun ComposerFrame(
                 else -> Tokens.Space.s
             }
             val fieldBottom = when {
+                toolbarAbove -> Tokens.Space.flush
                 useShellSurface && expanded -> Tokens.Space.flush
                 useShellSurface -> Tokens.Space.xs
                 expanded -> Tokens.Space.xs
@@ -546,6 +625,7 @@ fun ComposerFrame(
             Column(modifier.fillMaxWidth().then(outerPadding)
                 .then(surface).then(keepsKeyboard).then(bodyInsets)) {
                 accessory?.let { ComposerAccessorySlot(horizontal = Tokens.Space.s, top = accessoryPadding, bottom = accessoryPadding, content = it) }
+                if (toolbarAbove) GlassComposerToolbar(leading, trailing != null, toolbarEnd) { movableTrailing(this) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (!expanded) leading?.invoke(this)
                     Box(Modifier.weight(1f).heightIn(min = fieldHeight)
@@ -553,11 +633,7 @@ fun ComposerFrame(
                         contentAlignment = Alignment.CenterStart, content = field)
                     if (!expanded && trailing != null) movableTrailing(this)
                 }
-                if (expanded) Row(verticalAlignment = Alignment.CenterVertically) {
-                    leading?.invoke(this)
-                    if (!useShellSurface || trailing == null) Spacer(Modifier.weight(1f))
-                    if (trailing != null) movableTrailing(this)
-                }
+                if (toolbarBelow) GlassComposerToolbar(leading, trailing != null, toolbarEnd) { movableTrailing(this) }
             }
         }
         AppStyle.Brief -> Column(
@@ -566,10 +642,15 @@ fun ComposerFrame(
                     start = Tokens.Space.m,
                     end = Tokens.Space.m,
                     top = Tokens.Space.xs,
-                    bottom = if (expanded && leading != null) Tokens.Space.xs else Tokens.Space.sm,
+                    bottom = when {
+                        toolbarAbove -> Tokens.Space.xxs
+                        expanded && (leading != null || toolbarEnd != null) -> Tokens.Space.xs
+                        else -> Tokens.Space.sm
+                    },
                 ),
         ) {
             accessory?.let { ComposerAccessorySlot(horizontal = Tokens.Space.xs, bottom = Tokens.Space.xs, content = it) }
+            if (toolbarAbove && (leading != null || toolbarEnd != null)) ComposerLeadingToolbar(Modifier.padding(bottom = Tokens.Space.xs), leading, toolbarEnd)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (!expanded) leading?.let { it(); Spacer(Modifier.width(Tokens.Space.xs)) }
                 Row(
@@ -577,16 +658,15 @@ fun ComposerFrame(
                         .background(palette.surface).padding(start = Tokens.Space.l, end = Tokens.Space.xs),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.weight(1f).padding(vertical = Tokens.Space.s), contentAlignment = Alignment.CenterStart, content = field)
+                    Box(
+                        Modifier.weight(1f).padding(top = Tokens.Space.s, bottom = if (toolbarAbove) Tokens.Space.xs else Tokens.Space.s),
+                        contentAlignment = Alignment.CenterStart,
+                        content = field,
+                    )
                     trailing?.let { Row { it() } }
                 }
             }
-            if (expanded && leading != null) CompositionLocalProvider(LocalCompactIconHeight provides JChipTokens.height) {
-                Row(Modifier.padding(top = Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                    leading(this)
-                    Spacer(Modifier.weight(1f))
-                }
-            }
+            if (toolbarBelow && (leading != null || toolbarEnd != null)) ComposerLeadingToolbar(Modifier.padding(top = Tokens.Space.xs), leading, toolbarEnd)
         }
         // The board's grey under a rule, the field a white ticket on it: no white plate across the bottom.
         AppStyle.Board -> Column(
@@ -597,25 +677,61 @@ fun ComposerFrame(
                     start = Tokens.Space.s,
                     end = Tokens.Space.s,
                     top = Tokens.Space.xs,
-                    bottom = if (expanded && leading != null) Tokens.Space.xs else Tokens.Space.sm,
+                    bottom = when {
+                        toolbarAbove -> Tokens.Space.xxs
+                        expanded && (leading != null || toolbarEnd != null) -> Tokens.Space.xs
+                        else -> Tokens.Space.sm
+                    },
                 ),
         ) {
             accessory?.let { ComposerAccessorySlot(bottom = Tokens.Space.xs, content = it) }
+            if (toolbarAbove && (leading != null || toolbarEnd != null)) ComposerLeadingToolbar(Modifier.padding(bottom = Tokens.Space.xs), leading, toolbarEnd)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (!expanded) leading?.invoke(this)
                 Box(
                     Modifier.weight(1f).heightIn(min = Tokens.MinTouch.ios).clip(RoundedCornerShape(Tokens.Radius.control)).background(palette.surface)
-                        .border(1.dp, palette.line, RoundedCornerShape(Tokens.Radius.control)).padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
+                        .border(1.dp, palette.line, RoundedCornerShape(Tokens.Radius.control))
+                        .padding(start = Tokens.Space.m, top = Tokens.Space.s, end = Tokens.Space.m, bottom = if (toolbarAbove) Tokens.Space.flush else Tokens.Space.s),
                     contentAlignment = Alignment.CenterStart, content = field,
                 )
                 trailing?.let { Spacer(Modifier.width(Tokens.Space.s)); it() }
             }
-            if (expanded && leading != null) CompositionLocalProvider(LocalCompactIconHeight provides JChipTokens.height) {
-                Row(Modifier.padding(top = Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                    leading(this)
-                    Spacer(Modifier.weight(1f))
-                }
+            if (toolbarBelow && (leading != null || toolbarEnd != null)) ComposerLeadingToolbar(Modifier.padding(top = Tokens.Space.xs), leading, toolbarEnd)
+        }
+    }
+}
+
+@Composable
+private fun GlassComposerToolbar(
+    leading: (@Composable RowScope.() -> Unit)?,
+    hasTrailing: Boolean,
+    toolbarEnd: (@Composable RowScope.() -> Unit)?,
+    trailing: @Composable RowScope.() -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        leading?.invoke(this)
+        if (toolbarEnd != null) {
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                Row(verticalAlignment = Alignment.CenterVertically, content = toolbarEnd)
             }
+        } else Spacer(Modifier.weight(1f))
+        if (hasTrailing) trailing()
+    }
+}
+
+@Composable
+private fun ComposerLeadingToolbar(
+    modifier: Modifier,
+    leading: (@Composable RowScope.() -> Unit)?,
+    toolbarEnd: (@Composable RowScope.() -> Unit)? = null,
+) {
+    CompositionLocalProvider(LocalCompactIconHeight provides JChipTokens.height) {
+        Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            leading?.invoke(this)
+            // Brief and Board place the model pill end-aligned on the expanded toolbar row.
+            if (toolbarEnd != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                Row(verticalAlignment = Alignment.CenterVertically, content = toolbarEnd)
+            } else Spacer(Modifier.weight(1f))
         }
     }
 }
@@ -786,6 +902,10 @@ fun JumpToLatest(count: Int, onClick: () -> Unit, modifier: Modifier = Modifier)
     }
 }
 
+/** Progress ring fraction for [PlanPill]: completed steps over total steps, clamped to `[0, 1]` across every style. */
+internal fun planPillProgressFraction(done: Int, total: Int): Float =
+    if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+
 /**
  * Above the composer while the latest plan card is out of view (web `PlanPill`): a ring with how far along it is and
  * "Step N/M" (a check once all are done); a tap scrolls back to the card. Shaped like [JumpToLatest] in each style.
@@ -816,7 +936,7 @@ fun PlanPill(step: Int, total: Int, done: Int, onClick: () -> Unit, modifier: Mo
         val progressInk = if (style == AppStyle.Glass) palette.positive else ink
         if (allDone) JIcon(PhIcons.Check, null, size = 14.dp, tint = progressInk)
         else {
-            val fraction = if (total > 0) (if (style == AppStyle.Glass) done.toFloat() else step.toFloat()) / total else 0f
+            val fraction = planPillProgressFraction(done, total)
             Box(Modifier.size(16.dp).drawBehind {
                 val stroke = 2.dp.toPx()
                 val arc = androidx.compose.ui.geometry.Size(size.width - stroke, size.height - stroke)
@@ -873,7 +993,7 @@ fun IncomingBubbleFrame(
                 time?.let { Spacer(Modifier.width(6.dp.dense)); Text(it, style = PersonaTheme.type.micro, color = palette.ink3, maxLines = 1) }
             }
             Column(
-                Modifier.fillMaxWidth(0.9f).wrapContentWidth(Alignment.Start).clip(shape)
+                Modifier.fillMaxWidth(0.9f).wrapContentWidth(Alignment.Start).clipDrawing(shape)
                     .then(when (style) {
                         AppStyle.Glass -> Modifier.background(palette.surfaceStrong).border(1.dp, Brush.verticalGradient(listOf(palette.strokeTop.copy(alpha = 0.7f), palette.strokeBottom)), shape)
                         AppStyle.Brief -> Modifier.background(palette.surface)

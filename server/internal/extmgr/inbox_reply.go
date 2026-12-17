@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -67,6 +68,23 @@ func (h *Manager) inboxSendFailure(sendID, source, outcome string, err error) er
 	}
 	refusal := inboxSendRefusal(err) // nothing went out: its record is forgotten, so the same reply may be sent again
 	h.logf("inbox: reply %s through %s not sent: %s (%s)", sendID, source, refusal.Code, inboxSendLogKind(err))
+	var cli *cliwire.Error
+	if errors.As(err, &cli) && cli != nil && cli.Diagnostic != nil {
+		// Re-parse at the public boundary to reject caller-controlled metadata.
+		raw, _ := json.Marshal(map[string]any{"error": cli.Diagnostic})
+		if diagnostic := cliwire.ParseDiagnostic(raw); diagnostic != nil {
+			data := map[string]any{}
+			_ = json.Unmarshal(refusal.Data, &data)
+			if data == nil {
+				data = map[string]any{}
+			}
+			data["source_error"] = diagnostic
+			refusal.Data, _ = json.Marshal(data)
+			if cli.Kind == cliwire.KindOther {
+				refusal.Message = diagnostic.Reason
+			}
+		}
+	}
 	return refusal
 }
 
@@ -107,7 +125,7 @@ func mailReply(lang i18n.Lang, accountID string, orig *mailwire.MailMessage, tex
 	if !strings.HasPrefix(strings.ToLower(subject), "re:") {
 		subject = "Re: " + subject
 	}
-	refs := append(append([]string{}, orig.References...), orig.MessageID)
+	refs := append(append([]string{}, orig.References...), orig.MessageID.String())
 	var quoted []string
 	for i, l := range strings.Split(orig.Text, "\n") {
 		if i >= 40 {
@@ -120,6 +138,6 @@ func mailReply(lang i18n.Lang, accountID string, orig *mailwire.MailMessage, tex
 		from = orig.From.Email
 	}
 	body := text + "\n\n" + i18n.T(lang, "hub-inbox.reply_attribution", i18n.Args{"date": orig.Date, "from": from}) + "\n" + strings.Join(quoted, "\n")
-	return mailwire.SendRequest{AccountID: accountID, To: []mailwire.Address{orig.From}, Subject: subject, Text: body,
-		InReplyTo: orig.MessageID, References: mailwire.MessageIDs(strings.Join(refs, " "))}
+	return mailwire.SendRequest{AccountID: mailwire.MailAccountID(accountID), To: []mailwire.Address{orig.From}, Subject: subject, Text: body,
+		InReplyTo: orig.MessageID.String(), References: mailwire.MessageIDs(strings.Join(refs, " "))}
 }

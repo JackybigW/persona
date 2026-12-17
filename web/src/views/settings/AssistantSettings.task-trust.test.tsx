@@ -8,10 +8,11 @@ vi.mock("../../ui/Markdown", () => ({ Markdown: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (roster: { managers: unknown[] }) => roster.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], refreshAssistant: vi.fn(), onHubEvent: () => () => {} }));
 
 import { initI18n } from "../../i18n";
 import { handleUnauthorized, setToken } from "../../lib/api";
@@ -55,7 +56,7 @@ beforeEach(async () => {
     });
     if (path === "/assistant") return Promise.resolve(json({ manager: new Headers(init.headers).get("X-Persona-Manager"), notes: "" }));
     if (path === "/assistant/tasks") return Promise.resolve(json({ tasks: [] }));
-    if (path === "/assistant/memory") return Promise.resolve(json({ files: [] }));
+    if (path === "/assistant/memory?view=cards") return Promise.resolve(json({ files: [] }));
     throw new Error(`Unexpected path: ${path}`);
   }));
 });

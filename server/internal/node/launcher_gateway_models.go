@@ -33,12 +33,19 @@ const gatewayDiscoveryVar = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
 // gatewayModelsTimeout bounds the node's own /v1/models request; it runs beside the CLI's start, which takes longer.
 var gatewayModelsTimeout = 10 * time.Second
 
-// gatewayModelKept: the ids Claude Code keeps from a gateway's list (the others are not Claude models to it).
-var gatewayModelKept = lazyre.New(`(?i)(claude|anthropic)`)
+// gatewayNonChatModel matches obvious non-chat / non-text-generation models (embeddings, TTS/ASR, image/video
+// generation, moderation, rerankers, legacy base completions) that multi-model Anthropic Messages gateways may list
+// alongside chat models on /v1/models.
+var gatewayNonChatModel = lazyre.New(`(?i)(?:^|[-_/.:])(?:text-embedding|embeddings?|embed|tts|whisper|transcribe|transcription|speech|audio|realtime|dall-?e|imagen|image|image-?gen|midjourney|flux|sdxl|stable-?diffusion|sora|veo|video|moderation|rerank(?:er)?|babbage|davinci)(?:$|[-_/.:])`)
 
-// gatewayEnv is the environment a managed provider's claude reads its discovery switch, credential, headers and proxy
-// from, lowest first: the node's environment, the user's settings env (Claude Code applies it over the environment) and
-// the provider's own (Persona's --settings pins it over the user's; a "" value there sets the variable empty).
+// gatewayChatModelID reports whether id from an Anthropic Messages gateway's /v1/models list is a usable chat model ID.
+func gatewayChatModelID(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && proto.ValidModelID(id) && !gatewayNonChatModel.MatchString(id)
+}
+
+// gatewayEnv reads discovery settings from the node's environment, the user's settings env, and then the launcher's
+// own env. A custom gateway using the default Claude profile takes custom headers only from its launcher.
 func (n *Node) gatewayEnv(l proto.ManagedLauncher) map[string]string {
 	ours := providerEnv(l, "", "", false)
 	env := map[string]string{}
@@ -51,6 +58,10 @@ func (n *Node) gatewayEnv(l proto.ManagedLauncher) map[string]string {
 		if s, ok := settingsEnvString(v); ok {
 			env[k] = s
 		}
+	}
+	if managedClaudeUsesDefaultGatewayProfile(l) {
+		// Inherited headers can include credentials for another gateway or replace this launcher's credentials.
+		delete(env, "ANTHROPIC_CUSTOM_HEADERS")
 	}
 	for k, v := range ours {
 		env[k] = v
@@ -87,17 +98,19 @@ func envOn(v string) bool {
 // gatewayModels is what l's gateway lists for Claude Code's /model menu, nil when its discovery is off, it has no
 // gateway or credential, or the gateway does not answer with a list (the CLI's own answer then stands alone).
 func (n *Node) gatewayModels(ctx context.Context, l proto.ManagedLauncher) []proto.AgentModel {
-	if l.AgentType() != "claude" || !l.MessagesBase() || l.BaseURL == "" {
+	if l.AgentType() != "claude" || !l.MessagesBase() {
+		return nil
+	}
+	base := strings.TrimRight(managedBaseURL(l), "/")
+	if base == "" || firstPartyHost(base) {
 		return nil
 	}
 	env := n.gatewayEnv(l)
-	base := strings.TrimRight(env["ANTHROPIC_BASE_URL"], "/")
-	if !envOn(env[gatewayDiscoveryVar]) || base == "" || firstPartyHost(base) {
+	if !envOn(env[gatewayDiscoveryVar]) {
 		return nil
 	}
-	// Only the provider's own credential (its key, or one its env sets): before a withheld provider's pull it has
-	// none, and the one the user's settings or the shell carry belongs to another gateway, which a launch never sends
-	// here (it pins the provider's key over it).
+	// Discovery requires the provider's own credential (its key or one its env sets). A withheld provider has none
+	// until its settings are pulled.
 	ours := providerEnv(l, "", "", false)
 	token, key := ours["ANTHROPIC_AUTH_TOKEN"], ours["ANTHROPIC_API_KEY"]
 	if token == "" && key == "" {
@@ -145,10 +158,11 @@ func (n *Node) gatewayModels(ctx context.Context, l proto.ManagedLauncher) []pro
 	}
 	var out []proto.AgentModel
 	for _, m := range body.Data {
-		if m.ID == "" || !gatewayModelKept.MatchString(m.ID) {
+		id := strings.TrimSpace(m.ID)
+		if !gatewayChatModelID(id) {
 			continue
 		}
-		out = append(out, proto.AgentModel{ID: m.ID, Name: cmp.Or(strings.TrimSpace(m.DisplayName), m.ID),
+		out = append(out, proto.AgentModel{ID: id, Name: cmp.Or(strings.TrimSpace(m.DisplayName), id),
 			Description: cmp.Or(strings.TrimSpace(m.Description), "From gateway")})
 	}
 	return out

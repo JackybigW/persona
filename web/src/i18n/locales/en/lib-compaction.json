@@ -4,7 +4,9 @@
   "trigger_manual": "Manual",
   "trigger_auto": "Auto",
   "trigger_idle": "While idle",
-  "tokens_wan": "{n} × 10,000",
   "compacted_above": "Context above compacted",
-  "tokens_before": "{tokens} tokens before"
+  "tokens_before": "{tokens} tokens before",
+  "note_compacted": "Context compacted",
+  "note_continued": "Continued from compacted context",
+  "note_command": "Compact context"
 }

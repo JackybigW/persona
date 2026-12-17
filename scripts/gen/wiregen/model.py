@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .names import camel, go_field, lower_camel
@@ -35,6 +35,21 @@ class Field:
     doc: str = ""
     pointer: bool = False  # x-go-pointer: a Go scalar whose absence means something
     literal: object = None  # const fields retain literal types in TypeScript
+    nullable: bool = False  # a property accepting an explicit null
+    legacy_type: str = ""  # x-legacy-type: preserve legacy Go/Swift/Kotlin field type while schema accepts Bindable*
+    go_field_name: str = ""  # x-go-field: disambiguate colliding JSON property names in Go's flat union struct
+    side: str = ""  # Optional properties used only by the plugin protocol.
+    go_name: str = ""  # x-go-name: the Go field's name where the property's would read as a weak one; JSON keeps it
+
+
+def legacy_type_ref(legacy: str) -> TypeRef:
+    if legacy == "string":
+        return TypeRef("string")
+    if legacy == "number":
+        return TypeRef("number")
+    if legacy == "map:string":
+        return TypeRef("map", of=TypeRef("string"))
+    raise SchemaError(f"unsupported x-legacy-type {legacy!r}")
 
 
 @dataclass
@@ -63,12 +78,15 @@ class Def:
     strict: bool = False  # x-decode "strict": decoding throws on a missing or mistyped field instead of defaulting
     reason: str = ""  # x-opaque: why this JSON stays open
     keyed: str = ""  # a struct made from an enum-keyed map: the closed enum its fields are the values of
-    external: str = ""  # an x-id definition of a shared file (ids.schema.json) a property names: used, never emitted
+    external: str = ""  # a definition from a sibling wire schema: referenced, never emitted again
+    embedded: str = ""  # x-embed: a flat object whose fields precede this object's own
 
 
 # The opt-in keywords and the values they take.
 ENUM_MODES = ("closed",)
 UNKNOWN_MODES = ("count",)
+# x-go-name: an exported Go identifier.
+GO_NAME = re.compile(r"[A-Z][A-Za-z0-9]*")
 DECODE_MODES = ("strict",)
 # The keywords that make types of what is otherwise a string or a map. A target a schema lists in x-typed-except is
 # generated with them taken out, as if the schema had none of them (see load's typed).
@@ -93,13 +111,13 @@ def is_scalar(s: dict) -> bool:
 
 
 def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] = (), typed: bool = True) -> dict[str, Def]:
-    """The definitions of schema_files. shared names files in schema_dir (ids.schema.json) whose x-id definitions a
-    property's x-id may name when schema_files define no such name: such a definition is returned with external set to
-    its file, for the generators to refer to and never write. typed=False reads every file without the typed keywords
+    """The definitions of schema_files. shared names sibling wire schemas whose objects and IDs a property may
+    reference. A shared definition is returned with external set to its file, for the generators to refer to and
+    never write. typed=False reads every file without the typed keywords
     (TYPED_KEYWORDS), as if the schemas had none: closed enums are open ones, IDs and enum-keyed structs strings and
     maps."""
     raw: dict[str, tuple[str, dict]] = {}
-    shared_raw: dict[str, tuple[str, dict]] = {}
+    shared_docs: dict[str, dict] = {}
     externals: dict[str, Def] = {}
     sides: dict[str, str] = {}
     decode: dict[str, str] = {}  # a file's x-decode: the default of its objects
@@ -107,11 +125,9 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
     for f in shared:
         if f in schema_files or not (schema_dir / f).exists():
             continue
-        for name, s in json.loads((schema_dir / f).read_text()).get("$defs", {}).items():
-            if s.get("x-id") == name:
-                shared_raw[name] = (f, s)
+        shared_docs[f] = json.loads((schema_dir / f).read_text(encoding="utf-8")).get("$defs", {})
     for f in schema_files:
-        doc = json.loads((schema_dir / f).read_text())
+        doc = json.loads((schema_dir / f).read_text(encoding="utf-8"))
         if not typed:
             doc = untyped(doc)
         sides[f] = doc.get("x-side", "")
@@ -126,19 +142,32 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             raw[name] = (f, s)
 
     def resolve(ref: str, here: str) -> str:
-        m = re.fullmatch(r"(?:([a-z.]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
+        m = re.fullmatch(r"(?:([a-z0-9._-]+\.json))?#/\$defs/([A-Za-z0-9]+)", ref)
         if not m:
             raise SchemaError(f"{here}: $ref {ref!r}: only #/$defs/X and <file>.json#/$defs/X")
         f, name = m.group(1) or raw.get(here, (None,))[0], m.group(2)
-        if name not in raw:
+        if name not in raw and name not in shared_docs.get(f, {}):
             raise SchemaError(f"$ref {ref!r}: no definition {name}")
-        if m.group(1) and raw[name][0] != m.group(1):
+        if name in raw and raw[name][0] != f:
             raise SchemaError(f"$ref {ref!r}: {name} is in {raw[name][0]}")
         return name
 
     def typeof(s: dict, at: str, aliases: tuple[str, ...] = ()) -> TypeRef:
         if "$ref" in s:
             name = resolve(s["$ref"], at.split(".")[0])
+            if name not in raw:
+                f = s["$ref"].split("#", 1)[0]
+                target = shared_docs[f][name]
+                if target.get("x-id") == name:
+                    kind = "id"
+                elif target.get("type") == "object" and "properties" in target:
+                    kind = "struct"
+                else:
+                    raise SchemaError(f"{at}: a sibling wire reference needs an object or ID")
+                if name in externals and externals[name].external != f:
+                    raise SchemaError(f"{at}: {name} is referenced from two wire schemas")
+                externals[name] = Def(name, kind, external=f)
+                return TypeRef("ref", ref=name)
             target = raw[name][1]
             if "$ref" in target:
                 if name in aliases:
@@ -162,8 +191,9 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             # A property may name its ID, label or three-state type in place of a $ref: the definition with that
             # keyword, in these files, or (an ID) in a shared file (ids.schema.json).
             name = s[key]
-            if key == "x-id" and t == json_type and name not in raw and name in shared_raw:
-                f, target = shared_raw[name]
+            f = "ids.schema.json"
+            target = shared_docs.get(f, {}).get(name, {})
+            if key == "x-id" and t == json_type and name not in raw and target.get(key) == name:
                 externals[name] = Def(name, "id", target.get("description", ""), external=f)
                 return TypeRef("ref", ref=name)
             if t != json_type or name not in raw or raw[name][1].get(key) != name:
@@ -269,11 +299,27 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             fields = []
             req = set(s.get("required", []))
             for fname, fs in s.get("properties", {}).items():
-                fields.append(Field(fname, typeof(fs, f"{name}.{fname}"), fname in req, fs.get("description", ""),
-                                    bool(fs.get("x-go-pointer")), fs.get("const")))
-                if fields[-1].type.kind == "bool" and fields[-1].type.ref and (fields[-1].required or fields[-1].pointer):
-                    raise SchemaError(f"{name}.{fname}: an x-tristate field is optional (its absence is the third "
-                                      "value) and takes no x-go-pointer")
+                options = fs.get("anyOf", [])
+                nullable = len(options) == 2 and options[1] == {"type": "null"}
+                field_type = typeof(options[0] if nullable else fs, f"{name}.{fname}")
+                if nullable and fname in req and field_type.kind != "bool":
+                    raise SchemaError(f"{name}.{fname}: required nullable fields support booleans")
+                field = Field(fname, field_type, fname in req, fs.get("description", ""),
+                              bool(fs.get("x-go-pointer")), fs.get("const"), nullable,
+                              fs.get("x-legacy-type", ""), fs.get("x-go-field", ""), fs.get("x-side", ""),
+                              fs.get("x-go-name", ""))
+                if field.go_name and (not isinstance(field.go_name, str) or not GO_NAME.fullmatch(field.go_name)
+                                      or field.go_field_name):
+                    raise SchemaError(f"{name}.{fname}: x-go-name is an exported Go identifier, and not with x-go-field")
+                if field.side and (field.side not in SIDES or field.required):
+                    raise SchemaError(f"{name}.{fname}: x-side must be plugin and the field must be optional")
+                if field_type.kind == "bool" and field_type.ref and (field.pointer or (field.required and not nullable)):
+                    raise SchemaError(f"{name}.{fname}: an x-tristate field is optional or explicitly nullable "
+                                      "and takes no x-go-pointer")
+                fields.append(field)
+            for renamed in (fd for fd in fields if fd.go_name):
+                if sum((g.go_name or go_field(g.name)) == renamed.go_name for g in fields) > 1:
+                    raise SchemaError(f"{name}.{renamed.name}: x-go-name {renamed.go_name} is another field's Go name")
             exclusive = []
             for option in s.get("oneOf", []):
                 if set(option) != {"required"} or len(option["required"]) != 1:
@@ -289,6 +335,11 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
                 raise SchemaError(f"{name}: additionalProperties is reserved for the extra-key map")
             defs[name] = Def(name, "struct", doc, fields=fields, since=s.get("x-since", 0), extra=keep_extra,
                              exclusive=exclusive)
+            if s.get("x-embed"):
+                bases = s.get("allOf", [])
+                if len(bases) != 1 or set(bases[0]) != {"$ref"} or not bases[0]["$ref"].startswith("#/"):
+                    raise SchemaError(f"{name}: x-embed needs one local object reference in allOf")
+                defs[name].embedded = resolve(bases[0]["$ref"], name)
         else:
             raise SchemaError(f"{name}: not a struct, string enum, discriminated union or x-untagged")
         if name not in defs:
@@ -310,6 +361,15 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
         d.side, d.strict = sides[f], decode[f] == "strict"
         defs[name] = d
     defs.update(externals)
+
+    for d in defs.values():
+        if d.embedded:
+            base = defs[d.embedded]
+            if base.kind != "struct" or base.embedded or base.extra or base.exclusive:
+                raise SchemaError(f"{d.name}: x-embed needs a plain object")
+            if {f.name for f in d.fields} & {f.name for f in base.fields}:
+                raise SchemaError(f"{d.name}: x-embed fields overlap with {base.name}")
+            d.fields = base.fields + d.fields
 
     for u in [d for d in defs.values() if d.kind == "union"]:
         for v in u.variants:
@@ -365,7 +425,7 @@ def load_calls(defs: dict[str, Def], schema_dir: Path, schema_files: list[str]) 
     """The calls and events of the schema files' x-methods / x-events: what the generated tables say each one holds."""
     calls: dict[str, Call] = {}
     for f in schema_files:
-        doc = json.loads((schema_dir / f).read_text())
+        doc = json.loads((schema_dir / f).read_text(encoding="utf-8"))
         for key, event in (("x-methods", False), ("x-events", True)):
             for name, spec in doc.get(key, {}).items():
                 if name in calls:
@@ -374,7 +434,7 @@ def load_calls(defs: dict[str, Def], schema_dir: Path, schema_files: list[str]) 
                 if unknown or spec.get("from") not in ("hub", "program") or (event and "result" in spec):
                     raise SchemaError(f"{f}: {key} {name}: from (hub | program), params, result (calls only), description")
                 for ref in (spec.get("params"), spec.get("result")):
-                    if ref is not None and (ref not in defs or defs[ref].kind not in ("struct", "any")):
+                    if ref is not None and (ref not in defs or defs[ref].kind not in ("struct", "union", "any")):
                         raise SchemaError(f"{f}: {key} {name}: {ref!r} is not an object definition")
                 calls[name] = Call(name, spec["from"], spec["params"], spec.get("result", ""), event)
     return list(calls.values())
@@ -385,11 +445,18 @@ def flat_fields(defs: dict[str, Def], u: Def) -> list[Field]:
     out: dict[str, Field] = {}
     for v in u.variants:
         for f in defs[v].fields:
-            if f.name in out:
-                if not same_type(flat(defs, out[f.name].type), flat(defs, f.type)) or out[f.name].pointer != f.pointer:
+            key = f.go_field_name or f.name
+            ft = legacy_type_ref(f.legacy_type) if f.legacy_type else f.type
+            if key in out:
+                ot = legacy_type_ref(out[key].legacy_type) if out[key].legacy_type else out[key].type
+                if not same_type(flat(defs, ot), flat(defs, ft)) or out[key].pointer != f.pointer:
                     raise SchemaError(f"{u.name}: field {f.name} has different types in its variants")
+                if f.legacy_type and not out[key].legacy_type:
+                    out[key] = Field(out[key].name, out[key].type, out[key].required, out[key].doc,
+                                     out[key].pointer, out[key].literal, out[key].nullable,
+                                     f.legacy_type, out[key].go_field_name)
                 continue
-            out[f.name] = f
+            out[key] = f
     return list(out.values())
 
 
@@ -419,16 +486,20 @@ def reserved_keys(defs: dict[str, Def], d: Def) -> list[str]:
 
 def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
     """The definitions the apps read: none of a plugin-side file's, which the apps' own may not refer to."""
-    apps = {n: d for n, d in defs.items() if not d.side}
+    apps = {n: replace(d, fields=[f for f in d.fields if not f.side]) for n, d in defs.items() if not d.side}
 
     def refs(t: TypeRef):
         while t is not None:
-            if t.kind == "ref":
+            if t.ref:
                 yield t.ref
             t = t.of
 
     for d in apps.values():
         used = [r for t in [*(f.type for f in d.fields), *d.json_types] for r in refs(t)] + d.variants
+        if d.keyed:
+            used.append(d.keyed)
+        if d.union:
+            used.append(d.union)
         for r in used:
             if defs[r].side:
                 raise SchemaError(f"{d.name} refers to {r}, which is {defs[r].side}-side: the apps do not have it")

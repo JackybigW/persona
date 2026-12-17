@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, hostsOf, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions } from "./agent-groups";
+import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, hostsOf, isWaiting, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions, todoSessionOrder } from "./agent-groups";
 import { byAttention } from "./format";
 import type { AgentState, Machine, Session } from "./types";
 
@@ -28,13 +28,13 @@ describe("By status", () => {
     const all = [session("idle", "idle"), session("working", "working"), session("unread", "unread"), session("needs", "needs_you"),
       session("waiting", "unknown", { loop: { kind: "cron" } }), session("unknown", "unknown"), session("muted-working", "working")];
     const groups = buildAgentGroups(all, machines, "state", mutes);
-    expect(groups.map((g) => g.state)).toEqual(["needs_you", "working", "done", "idle"]);
+    expect(groups.map((g) => g.state)).toEqual(["needs_you", "done", "working", "idle"]);
     expect(ids(groups[3].sessions)).toEqual(["idle", "unknown", "waiting"]);
     expect(groups[3].folded).toBe(true);
     expect(groups.slice(0, 3).every((g) => !g.folded)).toBe(true);
   });
 
-  it("按时间降序，同时间按 ID，工作中使用启动时间且可回退更新时间", () => {
+  it("按时间降序，同时间按 ID，进行中使用启动时间且可回退更新时间", () => {
     const all = [session("a", "working", { state_since: date(2), updated_at: date(8) }), session("b", "working", { state_since: date(3), updated_at: date(4) }),
       session("c", "working", { updated_at: date(3) }), session("old", "working", { updated_at: undefined })];
     expect(ids(buildAgentGroups(all, machines, "state")[0].sessions)).toEqual(["b", "c", "a", "old"]);
@@ -44,7 +44,7 @@ describe("By status", () => {
 
   it("只显示非空状态组", () => {
     expect(buildAgentGroups([], machines, "state")).toEqual([]);
-    expect(buildAgentGroups([session("working", "working")], machines, "state").map((g) => g.name)).toEqual(["工作中"]);
+    expect(buildAgentGroups([session("working", "working")], machines, "state").map((g) => g.name)).toEqual(["进行中"]);
   });
 });
 
@@ -106,7 +106,7 @@ describe("待你回复（#5096）", () => {
     const all = [session("idle", "idle"), asking("reply"), session("working", "working"), session("unread", "unread"), session("needs", "needs_you")];
     const groups = buildAgentGroups(all, machines, "state");
     expect(ids(groups.find((g) => g.state === "done")!.sessions)).toEqual(["unread", "reply"]);
-    expect(ids(all.sort(byAttention))).toEqual(["needs", "working", "unread", "reply", "idle"]);
+    expect(ids(all.sort(byAttention))).toEqual(["needs", "unread", "reply", "working", "idle"]);
   });
 
   it("问的那句：分诊说在等你（blocked·user）时用它的 line，否则用 asks", () => {
@@ -139,13 +139,21 @@ describe("Just finished (#9751)", () => {
     expect(groups.map((g) => g.key)).toEqual(["state:done"]);
   });
 
-  it("ranks after Working and before the seen ones (byAttention)", () => {
+  it("ranks after the unseen ones and before Working and the seen ones (byAttention)", () => {
     const all = [session("idle", "idle", { updated_at: date(9) }), finished("done"), session("working", "working"), session("unread", "unread")];
-    expect(ids(all.sort(byAttention))).toEqual(["working", "unread", "done", "idle"]);
+    expect(ids(all.sort(byAttention))).toEqual(["unread", "done", "working", "idle"]);
   });
 });
 
 describe("waiting in the background (#6045)", () => {
+  it("leaves a finished session with only a daemon out of waiting", () => {
+    const daemon = session("preview", "idle", { background: [{ id: "serve", kind: "shell", daemon: true }] });
+    const finite = session("report", "idle", { background: [{ id: "build", kind: "shell" }] });
+    const idle = session("idle", "idle", { updated_at: date(2) });
+    expect(isWaiting(daemon)).toBe(false);
+    expect(ids([daemon, idle, finite].sort(todoSessionOrder(mutes)))).toEqual(["report", "idle", "preview"]);
+  });
+
   it("keeps background waits under Working after active turns", () => {
     const all = [session("busy", "working"), session("sleeping", "working", { background_waiting: true }), session("woken", "idle", { loop: { prompt: "check" } as Session["loop"] })];
     const groups = buildAgentGroups(all, machines, "state", { spaces: [], sessions: [] });

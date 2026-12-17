@@ -8,6 +8,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import persona.core.hub.ProtocolCompatibilityMockServer as MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -17,9 +18,14 @@ import org.junit.Test
 class HttpTasksApiTest {
     private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
-        return HttpTasksApi({ path, method, body ->
+        // Use the 4-arg requestWithOptions constructor so the test double forwards
+        // TasksRequestOptions.headers (e.g. X-Persona-Features from feed reads, #23057); the
+        // legacy 3-arg bridge drops options and made the feed header assertions fail (#24404).
+        return HttpTasksApi({ path, method, body, options ->
             val rb = body?.toString()?.toRequestBody("application/json".toMediaType())
-            http.newCall(Request.Builder().url(server.url(path)).method(method, rb).build()).execute()
+            val builder = Request.Builder().url(server.url(path)).method(method, rb)
+            options.headers.forEach { (name, value) -> builder.header(name, value) }
+            http.newCall(builder.build()).execute()
         }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
     }
 
@@ -59,6 +65,29 @@ class HttpTasksApiTest {
         MockWebServer().use { server ->
             assertNull(api(server).taskAgent(persona.core.contracts.SessionKey("box", "original")))
             assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun compactHandoffPreviewAndConfirmationKeepTheSameOperationAndReadRefusedReceipt() = runBlocking {
+        MockWebServer().use { server ->
+            val api = api(server)
+            server.enqueue(MockResponse().setBody("""{"handoffs":[{"id":"saved","summary":"Prior handoff"}]}"""))
+            assertEquals("saved", api.todoHandoffs("todo/one").single().id)
+            assertEquals("/api/v1/todos/todo%2Fone/handoffs", server.takeRequest().path)
+            val rerun = persona.core.contracts.api.TodoHandoffRequest("same-operation", tier = "review", rerun = true)
+            server.enqueue(MockResponse().setBody("""{"handoff":{"id":"preview","summary":"Check the notes"}}"""))
+            assertEquals("Check the notes", api.requestTodoHandoff("todo/one", rerun.copy(preview = true)).summary)
+            val preview = server.takeRequest()
+            assertEquals("POST", preview.method)
+            assertEquals("/api/v1/todos/todo%2Fone/handoff", preview.path)
+            assertEquals("""{"operation_id":"same-operation","tier":"review","rerun":true,"preview":true}""", preview.body.readUtf8())
+            server.enqueue(MockResponse().setResponseCode(409).setBody(
+                """{"error":"Refused","handoff":{"id":"saved","delivery_status":"rejected","delivery_error":"Computer offline"}}""",
+            ))
+            val refused = api.requestTodoHandoff("todo/one", rerun)
+            assertEquals(persona.core.contracts.api.HandoffDeliveryStatus.Rejected, refused.deliveryStatus)
+            assertEquals("Computer offline", refused.deliveryError)
+            assertEquals("""{"operation_id":"same-operation","tier":"review","rerun":true}""", server.takeRequest().body.readUtf8())
         }
     }
 
@@ -339,15 +368,20 @@ class HttpTasksApiTest {
                 assertEquals("1", first.requestUrl?.queryParameter("paginate"))
                 assertEquals(since, first.requestUrl?.queryParameter("since"))
                 assertNull(first.requestUrl?.queryParameter("cursor"))
+                assertNull(first.requestUrl?.queryParameter("snapshot"))
                 assertEquals(persona.core.contracts.pushManager(owner), first.requestUrl?.queryParameter("manager"))
+                // The app clips the feed itself, so it declares it and a cold read stays a full one (#23048).
+                assertEquals(FeedFullFeature, first.getHeader("X-Persona-Features"))
                 choice.choose(null, "third-assistant", "different-default")
                 server.enqueue(MockResponse().setBody("""{"items":[],"next_cursor":""}"""))
                 assertEquals("", reader.read(since, cursor).nextCursor)
                 val next = server.takeRequest()
                 assertEquals(cursor, next.requestUrl?.queryParameter("cursor"))
+                assertEquals("0", next.requestUrl?.queryParameter("snapshot"))
                 assertNull(next.requestUrl?.queryParameter("since"))
                 assertNull(next.requestUrl?.queryParameter("paginate"))
                 assertEquals(persona.core.contracts.pushManager(owner), next.requestUrl?.queryParameter("manager"))
+                assertEquals(FeedFullFeature, next.getHeader("X-Persona-Features"))
             }
         } finally { choice.reset(); choice.forgetItems() }
     }
@@ -400,14 +434,48 @@ class HttpTasksApiTest {
 
     @Test fun startingAnEditedPlanSendsItsTasks() = runBlocking {
         MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[
+                {"title":"Original","prompt":"Check the result","machine":"box","cwd":"/w/app",
+                    "resolved":{"preset":"review","agent":"codex"},"dispatch":{"tier":"review","launcher":"default"}}
+            ]}}"""))
             server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[]}}"""))
-            server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[]}}"""))
-            api(server).startPlan("p", false)
+            val task = api(server).startPlan("p", false).tasks.single()
+            assertEquals("codex", task.resolved?.agent)
+            assertEquals("review", task.resolved?.preset)
+            assertEquals("default", task.dispatch?.launcher)
             assertEquals("""{"remember":false}""", (server.takeRequest().body.readUtf8()).zhAny())
-            api(server).startPlan("p", true, listOf(persona.core.contracts.PlanTask(title = "改标题", prompt = "先看看", machine = "mac", cwd = "/w/app")))
-            val body = server.takeRequest().body.readUtf8()
-            assertTrue(body, body.contains("\"tasks\":[{\"title\":\"改标题\",\"prompt\":\"先看看\",\"machine\":\"mac\",\"cwd\":\"/w/app\"}]"))
-            assertTrue(body, body.contains("\"remember\":true"))
+            api(server).startPlan("p", true, listOf(task.copy(title = "Edited title")))
+            assertEquals(
+                """{"tasks":[{"title":"Edited title","prompt":"Check the result","machine":"box","cwd":"/w/app"}],"remember":true}""",
+                server.takeRequest().body.readUtf8(),
+            )
+        }
+    }
+
+    @Test fun feedCarriesPlanAndDirectStartMetadataBeforeTheSessionsExist() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"items":[
+                {"id":"f-plan","kind":"plan","ref":"p","body":{"plan":{"id":"p","state":"started","tasks":[
+                    {"title":"Inspect the result","resolved":{"preset":"inspect","agent":"claude","channel":"launcher"}}
+                ]}}},
+                {"id":"f","kind":"task","ref":"todo","at":"2026-11-03T10:00:00Z","body":
+                    {"preset":"review","preset_display_name":"Review","agent":"codex","runtime":"codex",
+                     "launcher":"gateway"}}
+            ]}"""))
+            val items = api(server).feed("conversation", null).items
+            val resolved = items[0].plan?.tasks?.single()?.resolved
+            assertEquals("inspect", resolved?.preset)
+            assertEquals("claude", resolved?.agent)
+
+            val item = items[1]
+            assertEquals("task", item.kind)
+            assertEquals("todo", item.ref)
+            assertEquals("2026-11-03T10:00:00Z", item.at)
+            assertEquals("review", item.field("preset"))
+            assertEquals("Review", item.field("preset_display_name"))
+            assertEquals("codex", item.field("agent"))
+            assertEquals("codex", item.field("runtime"))
+            assertEquals("gateway", item.field("launcher"))
         }
     }
 
@@ -577,6 +645,46 @@ class HttpTasksApiTest {
         }
     }
 
+    @Test fun progressCardSortAndUndoHandleOkPageAndServerErrors(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            server.enqueue(MockResponse().setResponseCode(503).setBody(
+                """{"error":"The items could not be handed to the main chat; try again in a moment.","code":"hand_off_failed"}"""))
+            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            server.enqueue(MockResponse().setResponseCode(409).setBody(
+                """{"error":"Someone has started on this task, so it stays open: change it in the task.","code":"task_started"}"""))
+
+            val tasksApi = api(server)
+            val sortInput = persona.core.contracts.generated.ExtensionViewActionInput(
+                action = "sort", clientMsgId = "m-sort", expectedVersion = 1)
+            assertEquals(persona.core.contracts.api.AssistantViewAnswer.Handled,
+                tasksApi.viewAction("c1", "view_progress_r1", sortInput))
+            val sortReq = server.takeRequest()
+            assertEquals("/api/v1/assistant/conversations/c1/views/view_progress_r1/actions", sortReq.path)
+            assertEquals("""{"action":"sort","client_msg_id":"m-sort","expected_version":1}""", sortReq.body.readUtf8())
+
+            val handOff = runCatching { tasksApi.viewAction("c1", "view_progress_r1", sortInput) }.exceptionOrNull() as HubFailure
+            assertEquals(503, handOff.status)
+            assertEquals("hand_off_failed", handOff.code)
+            assertEquals("The items could not be handed to the main chat; try again in a moment.", handOff.message)
+            server.takeRequest()
+
+            val undoInput = persona.core.contracts.generated.ExtensionViewActionInput(
+                action = "undo:r1", page = "sort_record", clientMsgId = "m-undo", confirmed = true, expectedVersion = 2)
+            assertEquals(persona.core.contracts.api.AssistantViewAnswer.Handled,
+                tasksApi.viewAction("c1", "view_progress_r1", undoInput))
+            val undoReq = server.takeRequest()
+            assertEquals("""{"action":"undo:r1","page":"sort_record","client_msg_id":"m-undo","confirmed":true,"expected_version":2}""",
+                undoReq.body.readUtf8())
+
+            val started = runCatching { tasksApi.viewAction("c1", "view_progress_r1", undoInput) }.exceptionOrNull() as HubFailure
+            assertEquals(409, started.status)
+            assertEquals("task_started", started.code)
+            assertEquals("Someone has started on this task, so it stays open: change it in the task.", started.message)
+            server.takeRequest()
+        }
+    }
+
     // A card refused for this device (read-only role, cards switched off) is that request's refusal, not the pairing's
     // end, and so is a credential not usable from this source (#4692); only a 401 ends it.
     @Test fun aRefusedCardKeepsThePairing() = runBlocking {
@@ -603,6 +711,271 @@ class HttpTasksApiTest {
             assertEquals("""{"kind":"open","component_key":"guide","expected_version":4,"url":"https://example.com/a","client_msg_id":"m2","confirmed":true}""",
                 req.body.readUtf8())
             assertEquals(persona.core.contracts.api.AssistantViewAnswer.Open("https://example.com/a", 4), answer)
+        }
+    }
+
+    @Test fun todoRepositoryBindingsStrictNonNullJsonAndOlderHubFallback() = runBlocking {
+        MockWebServer().use { server ->
+            val tasksApi = api(server)
+
+            // 404 without task_repositories_not_found falls back to null (older hub).
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
+            assertNull(tasksApi.todoRepositories("todo_1"))
+            server.takeRequest()
+
+            // 404 WITH code task_repositories_not_found rethrows as HubFailure.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"code":"task_repositories_not_found","error":"no such todo"}"""))
+            val missing = runCatching { tasksApi.todoRepositories("todo_gone") }.exceptionOrNull() as HubFailure
+            assertEquals("task_repositories_not_found", missing.code)
+            server.takeRequest()
+
+            // 200 GET decodes full TaskRepositorySet including requested_ref, snapshot, links, and link_kinds.
+            server.enqueue(MockResponse().setBody("""{
+                "schema_version":1,
+                "manager":"work",
+                "todo_id":"todo_1",
+                "revision":3,
+                "repositories":[{
+                    "repo_id":"repo_1",
+                    "directory_alias":"app",
+                    "requested_ref":{"kind":"branch","value":"main"},
+                    "source_snapshot":{
+                        "identity":{"provider":"github","instance_url":"https://github.com","path":"acme/app","canonical_url":"https://github.com/acme/app"},
+                        "clone_url":"https://github.com/acme/app.git",
+                        "transport_origin":"https://github.com/acme/app.git",
+                        "catalog_revision":7
+                    },
+                    "links":[{"kind":"pull_request","number":"12","canonical_url":"https://github.com/acme/app/pull/12","title":"Fix bug","role":"delivery"}],
+                    "catalog_state":"present",
+                    "provider_state":"available"
+                }]
+            }"""))
+            val set = tasksApi.todoRepositories("todo_1")!!
+            assertEquals(3L, set.revision)
+            assertEquals("app", set.repositories.single().directoryAlias)
+            assertEquals("branch", set.repositories.single().requestedRef.kind)
+            assertEquals("Fix bug", set.repositories.single().links.single().title)
+            server.takeRequest()
+
+            // PUT /repositories emits strictly non-null JSON with dual CAS and exclusive url vs kind+number.
+            server.enqueue(MockResponse().setBody("""{"schema_version":1,"manager":"work","todo_id":"todo_1","revision":4,"repositories":[]}"""))
+            val updated = tasksApi.setTodoRepositories(
+                todoId = "todo_1",
+                expectedRevision = 3,
+                expectedCatalogRevision = 7,
+                repositories = listOf(
+                    persona.core.contracts.api.TaskRepositoryInput(
+                        repoId = "repo_1",
+                        directoryAlias = null,
+                        requestedRef = persona.core.contracts.api.RequestedRef(kind = "default", value = "ignored"),
+                        links = listOf(
+                            persona.core.contracts.api.RepositoryLinkInput(url = "https://github.com/acme/app/pull/12", kind = "pull_request", number = "12", role = "delivery"),
+                            persona.core.contracts.api.RepositoryLinkInput(kind = "issue", number = "99", role = "reference"),
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(4L, updated.revision)
+            val putReq = server.takeRequest()
+            assertEquals("PUT", putReq.method)
+            assertEquals("/api/v1/todos/todo_1/repositories", putReq.path)
+            val putRaw = putReq.body.readUtf8()
+            assertFalse("Payload must never contain JSON null: $putRaw", putRaw.contains("null"))
+            val putObj = persona.core.contracts.JsonCodec.parseToJsonElement(putRaw) as kotlinx.serialization.json.JsonObject
+            assertEquals("3", putObj["expected_revision"].toString())
+            assertEquals("7", putObj["expected_catalog_revision"].toString())
+            val repo0 = (putObj["repositories"] as kotlinx.serialization.json.JsonArray)[0] as kotlinx.serialization.json.JsonObject
+            assertFalse(repo0.containsKey("directory_alias"))
+            val refObj = repo0["requested_ref"] as kotlinx.serialization.json.JsonObject
+            assertFalse(refObj.containsKey("value"))
+            val links = repo0["links"] as kotlinx.serialization.json.JsonArray
+            val link0 = links[0] as kotlinx.serialization.json.JsonObject
+            assertTrue(link0.containsKey("url"))
+            assertFalse(link0.containsKey("kind"))
+            assertFalse(link0.containsKey("number"))
+            val link1 = links[1] as kotlinx.serialization.json.JsonObject
+            assertFalse(link1.containsKey("url"))
+            assertEquals("\"issue\"", link1["kind"].toString())
+            assertEquals("\"99\"", link1["number"].toString())
+
+            // PUT /repositories/{repoId}/links sends expected_revision + non-null links.
+            server.enqueue(MockResponse().setBody("""{"schema_version":1,"manager":"work","todo_id":"todo_1","revision":5,"repositories":[]}"""))
+            assertEquals(5L, tasksApi.setTodoRepositoryLinks("todo_1", "repo_1", 4, listOf(
+                persona.core.contracts.api.RepositoryLinkInput(kind = "pull_request", number = "12", role = "delivery"),
+            )).revision)
+            val linksReq = server.takeRequest()
+            assertEquals("PUT", linksReq.method)
+            assertEquals("/api/v1/todos/todo_1/repositories/repo_1/links", linksReq.path)
+            assertFalse(linksReq.body.readUtf8().contains("null"))
+
+            // TodoPRStatus decodes title alongside existing status fields.
+            val pr = persona.core.contracts.JsonCodec.decodeFromString(
+                persona.core.contracts.TodoPRStatus.serializer(),
+                """{"url":"https://github.com/acme/app/pull/12","state":"open","draft":true,"conflicts":true,"title":"Add parity"}""",
+            )
+            assertEquals("Add parity", pr.title)
+            assertTrue(pr.draft)
+            assertTrue(pr.conflicts)
+        }
+    }
+
+    @Test fun taskWatchCheckAndStopEchoParkAtAccept202And204AndPreserveServerRefusals() = runBlocking {
+        MockWebServer().use { server ->
+            val tasksApi = api(server)
+            val parkAt = "2026-12-13T10:15:30.123456Z"
+
+            // checkTaskWatch sends POST /api/v1/todos/{id}/watch/check with {"park_at":...} and accepts empty 202.
+            server.enqueue(MockResponse().setResponseCode(202))
+            tasksApi.checkTaskWatch("todo/one", parkAt)
+            val checkReq = server.takeRequest()
+            assertEquals("POST", checkReq.method)
+            assertEquals("/api/v1/todos/todo%2Fone/watch/check", checkReq.path)
+            assertEquals("""{"park_at":"$parkAt"}""", checkReq.body.readUtf8())
+
+            // stopTaskWatch sends POST /api/v1/todos/{id}/watch/stop with {"park_at":...} and accepts empty 204.
+            server.enqueue(MockResponse().setResponseCode(204))
+            tasksApi.stopTaskWatch("todo/one", parkAt)
+            val stopReq = server.takeRequest()
+            assertEquals("POST", stopReq.method)
+            assertEquals("/api/v1/todos/todo%2Fone/watch/stop", stopReq.path)
+            assertEquals("""{"park_at":"$parkAt"}""", stopReq.body.readUtf8())
+
+            // 403 policy approval refusal (#31139) is preserved as HubError.Server with its localized server message.
+            server.enqueue(
+                MockResponse().setResponseCode(403).setBody(
+                    """{"error":"This watch command requires approval under the current policy.","code":"forbidden","retryable":false,"delivered":"none"}""",
+                ),
+            )
+            try {
+                tasksApi.checkTaskWatch("todo/one", parkAt)
+                fail("403 policy refusal should throw HubFailure")
+            } catch (failure: HubFailure) {
+                assertEquals(HubError.Server, failure.kind)
+                assertEquals(403, failure.status)
+                assertEquals("forbidden", failure.code)
+                assertEquals("This watch command requires approval under the current policy.", failure.message)
+            }
+            server.takeRequest()
+
+            // 409 inactive watch refusal preserves server message.
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":"This watch has expired or stopped.","code":"conflict"}""",
+                ),
+            )
+            try {
+                tasksApi.stopTaskWatch("todo/one", parkAt)
+                fail("409 conflict should throw HubFailure")
+            } catch (failure: HubFailure) {
+                assertEquals(409, failure.status)
+                assertEquals("conflict", failure.code)
+                assertEquals("This watch has expired or stopped.", failure.message)
+            }
+            server.takeRequest()
+
+            // 503 storage unavailable preserves server message.
+            server.enqueue(
+                MockResponse().setResponseCode(503).setBody(
+                    """{"error":"Watch storage is unavailable. Try again later.","code":"internal"}""",
+                ),
+            )
+            try {
+                tasksApi.checkTaskWatch("todo/one", parkAt)
+                fail("503 unavailable should throw HubFailure")
+            } catch (failure: HubFailure) {
+                assertEquals(503, failure.status)
+                assertEquals("Watch storage is unavailable. Try again later.", failure.message)
+            }
+            server.takeRequest()
+
+            // Older hubs without the watch control routes (404 / 405 / 501) map to TaskWatchUnsupportedException.
+            for (status in listOf(404, 405, 501)) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody("""{"error":"not found"}"""))
+                try {
+                    tasksApi.checkTaskWatch("todo/one", parkAt)
+                    fail("HTTP $status should throw TaskWatchUnsupportedException")
+                } catch (_: persona.core.contracts.api.TaskWatchUnsupportedException) {
+                    // expected
+                }
+                server.takeRequest()
+            }
+        }
+    }
+
+    @Test fun acceptVerificationsPostsPayloadAndMapsOlderHubFallback(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val tasksApi = api(server)
+            val round = "2026-12-03T13:00:00.123Z"
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "results": [
+                        {"todo_id": "t1", "result": "accepted"},
+                        {"todo_id": "t2", "result": "skipped", "code": "active_work"}
+                      ],
+                      "accepted": 1,
+                      "handled": 0,
+                      "skipped": 1,
+                      "failed": 0,
+                      "unknown_future": true
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val reply = tasksApi.acceptVerifications(
+                conversation = "main",
+                items = listOf(
+                    persona.core.contracts.api.AcceptVerificationItem("t1", round),
+                    persona.core.contracts.api.AcceptVerificationItem("t2", null),
+                ),
+            )
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v1/todos/accept-verifications", request.path)
+            assertEquals(
+                """{"conversation":"main","items":[{"todo_id":"t1","asked_at":"$round"},{"todo_id":"t2"}]}""",
+                request.body.readUtf8(),
+            )
+            assertEquals(1, reply.accepted)
+            assertEquals(0, reply.handled)
+            assertEquals(1, reply.skipped)
+            assertEquals(0, reply.failed)
+            assertEquals(1, reply.activeWorkSkippedCount)
+            assertEquals(2, reply.results.size)
+
+            // Older hubs without /api/v1/todos/accept-verifications map 404 / 405 / 501 to unsupported exception.
+            for (status in listOf(404, 405, 501)) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody("""{"error":"not found"}"""))
+                try {
+                    tasksApi.acceptVerifications(
+                        "main",
+                        listOf(persona.core.contracts.api.AcceptVerificationItem("t1", round)),
+                    )
+                    fail("HTTP $status should throw AcceptVerificationsUnsupportedException")
+                } catch (_: persona.core.contracts.api.AcceptVerificationsUnsupportedException) {
+                    // expected
+                }
+                server.takeRequest()
+            }
+
+            // Non-main conversation rejection (403) preserves HubFailure code and status.
+            server.enqueue(
+                MockResponse().setResponseCode(403).setBody(
+                    """{"error":"accept all is only for the main conversation","code":"not_main_conversation"}""",
+                ),
+            )
+            try {
+                tasksApi.acceptVerifications(
+                    "side",
+                    listOf(persona.core.contracts.api.AcceptVerificationItem("t1", round)),
+                )
+                fail("HTTP 403 should throw HubFailure")
+            } catch (failure: HubFailure) {
+                assertEquals(403, failure.status)
+                assertEquals("not_main_conversation", failure.code)
+            }
+            server.takeRequest()
         }
     }
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -287,7 +289,7 @@ func TestAcceptanceRetryRoundGuards(t *testing.T) {
 		dropped(t, s, lark, id)
 		// The next deploy is a round of its own, with its own card.
 		agentTurn(s, f, proto.StatusWorking, "", 0)
-		agentTurn(s, f, proto.StatusDone, deployedReply, 0)
+		turnWithRecordedDeployment(t, s, f)
 		waitFor(t, "the next round's card", func() bool { a := askOf(s, id); return a != nil && a.MessageID != "" })
 		if cards, keys := lark.sent(); len(cards) != 1 || len(keys) != 2 || keys[0] == keys[1] {
 			t.Fatalf("cards %d, keys %q: the new round needs its own card and key", len(cards), keys)
@@ -320,7 +322,7 @@ func TestAcceptanceRetryRoundGuards(t *testing.T) {
 		closeAndReopen(t, s, id)
 		lark.then(acceptSend{err: errLarkDown})
 		agentTurn(s, f, proto.StatusWorking, "", 0)
-		agentTurn(s, f, proto.StatusDone, deployedReply, 0)
+		turnWithRecordedDeployment(t, s, f)
 		waitFor(t, "the second round's ask", func() bool { a := askOf(s, id); return a != nil && a.MessageID == "" && !a.AskedAt.IsZero() })
 		if a := askOf(s, id); len(a.Earlier) != 1 || a.Earlier[0] != first {
 			t.Fatalf("the failed send's ask lost the earlier round's card: %+v", a)
@@ -426,9 +428,7 @@ func TestAcceptanceReloadedAsks(t *testing.T) {
 	if err := st.PutSetting(ctx, acceptanceKey, stored); err != nil {
 		t.Fatal(err)
 	}
-	st.mu.Lock()
-	raw := st.vals[acceptanceKey]
-	st.mu.Unlock()
+	raw, _ := st.Raw(acceptanceKey)
 	if !strings.Contains(string(raw), `"todo_nil":null`) {
 		t.Fatalf("the null entry was not stored: %s", raw)
 	}

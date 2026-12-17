@@ -178,7 +178,7 @@ nonisolated extension ShareTargets {
     static let readOnlyKeychain = KeychainAccess(read: { Keychain.read(account: $0) }, write: { _, _ in false }, delete: { _ in })
 
     /// A client for the default group (the app opens that one first), else the first group, on the hub of it that
-    /// answers first (`HubRoute.pick`, the center when it does).
+    /// wins the verified route selection (`HubRoute.pick`).
     static func client(_ kc: KeychainAccess = readOnlyKeychain, pick: ([HubRoute.Candidate]) async -> HubRoute.Candidate? = { await HubRoute.pick($0) }) async throws -> APIClient {
         guard case .registry(let registry) = HubStore.read(kc) else { throw HubStore.NotPaired() }
         let group = registry.primary("") != nil ? "" : (registry.groups.first ?? "")
@@ -193,6 +193,7 @@ nonisolated extension ShareTargets {
         if let e = error as? CloudflareAccessError, let s = e.errorDescription { return s }
         if let e = error as? APIError {
             if e.status == 401 || e.status == 403 { return String(localized: "The pairing no longer works: pair again in Persona") }
+            if e.userMessage != nil { return e.localizedDescription }
             if (400..<500).contains(e.status), !e.message.isEmpty { return e.message }
         }
         return String(localized: "Can't reach the hub. Try again later.")

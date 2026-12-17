@@ -25,22 +25,29 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
         var verdict: String?
         var outcome: String?
         var recommend: String?
+        /// accept: the round's deliverable URL; `link` on the same row is the card/to-do destination, not evidence.
+        var evidenceLink: String?
+        var links: [TodoCardLink]?
         /// waiting, later: the chat it came from (#2320). A hub from before leaves them out.
         var machineID: String?
         var sessionID: String?
         /// A to-do's own decision (`TodoAsk.row`), never a briefing's row: it is held for the next briefing and nothing
         /// was pushed for it (#5803), and the standing rule the hub suggests on it (#5802).
         var forBriefing = false
-        var suggestion: RuleSuggestion?
+        var suggestion: TodoDecisionRuleSuggestion?
 
         enum CodingKeys: String, CodingKey {
-            case id, title, detail, from, nudged, verdict, outcome, recommend
+            case id, title, detail, from, nudged, verdict, outcome, recommend, links
+            case evidenceLink = "evidence_link"
             case waitedS = "waited_s", askedAt = "asked_at", machineID = "machine_id", sessionID = "session_id"
         }
 
         init(id: String, title: String, detail: String? = nil, from: String? = nil, waitedS: Int = 0, nudged: Bool = false,
              askedAt: String? = nil, verdict: String? = nil, outcome: String? = nil, recommend: String? = nil,
-             machineID: String? = nil, sessionID: String? = nil, forBriefing: Bool = false, suggestion: RuleSuggestion? = nil) {
+             machineID: String? = nil, sessionID: String? = nil, forBriefing: Bool = false,
+             suggestion: TodoDecisionRuleSuggestion? = nil, evidenceLink: String? = nil, links: [TodoCardLink]? = nil) {
+            self.evidenceLink = evidenceLink
+            self.links = links
             self.id = id
             self.title = title
             self.detail = detail
@@ -70,6 +77,8 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
             verdict = c.text(.verdict)
             outcome = c.text(.outcome)
             recommend = c.text(.recommend)
+            evidenceLink = c.text(.evidenceLink)
+            links = try? c.decodeIfPresent([TodoCardLink].self, forKey: .links)
             machineID = c.text(.machineID)
             sessionID = c.text(.sessionID)
         }
@@ -179,6 +188,8 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
 
     /// The routine's name.
     var title: String
+    /// When the run started, the card's own time (its head says it, S16); nil from a hub that left it out.
+    var at: Date?
     var hours: Int
     /// The cards waiting were not read yet (the hub had just started): `waiting` is empty for want of knowing.
     var waitingUnknown: Bool
@@ -198,15 +209,16 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
     var setup: [Setup]
 
     enum CodingKeys: String, CodingKey {
-        case title, hours, waiting, failed, done, accept, later, progress, setup
+        case title, at, hours, waiting, failed, done, accept, later, progress, setup
         case waitingUnknown = "waiting_unknown", failedTotal = "failed_total", doneTotal = "done_total",
              laterTotal = "later_total", progressTotal = "progress_total"
     }
 
-    init(title: String = "", hours: Int = 12, waitingUnknown: Bool = false, waiting: [Row] = [], failed: [TodayBody.Failed] = [],
+    init(title: String = "", at: Date? = nil, hours: Int = 12, waitingUnknown: Bool = false, waiting: [Row] = [], failed: [TodayBody.Failed] = [],
          failedTotal: Int? = nil, done: [Done] = [], doneTotal: Int? = nil, accept: [Row] = [], later: [Row] = [],
          laterTotal: Int? = nil, progress: [Progress] = [], progressTotal: Int? = nil, setup: [Setup] = []) {
         self.title = title
+        self.at = at
         self.hours = hours
         self.waitingUnknown = waitingUnknown
         self.waiting = waiting
@@ -233,7 +245,7 @@ nonisolated struct BriefBody: Decodable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(title: c.text(.title) ?? "", hours: c.whole(.hours) ?? 12,
+        self.init(title: c.text(.title) ?? "", at: c.text(.at).flatMap(JSON.parseDate), hours: c.whole(.hours) ?? 12,
                   waitingUnknown: (try? c.decodeIfPresent(Bool.self, forKey: .waitingUnknown)) == true,
                   waiting: c.rows(.waiting), failed: c.rows(.failed), failedTotal: c.whole(.failedTotal),
                   done: c.rows(.done), doneTotal: c.whole(.doneTotal), accept: c.rows(.accept),

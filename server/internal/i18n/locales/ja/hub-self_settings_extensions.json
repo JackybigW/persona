@@ -1,7 +1,17 @@
 {
   "title": "{name}の設定",
+  "enabled_title": "{name}の有効状態",
+  "enabled_on": "有効",
+  "enabled_off": "無効",
+  "enabled_cascade_off": "依存する拡張機能も無効化：{names}",
+  "enabled_pack_off": "パックのメンバーも無効化：{names}",
+  "enabled_pack_on": "パックのメンバーも再び有効化：{names}",
   "default": "{value}（デフォルト）",
   "on": "オン",
   "off": "オフ",
-  "list_separator": "、"
+  "list_separator": "、",
+  "list_default": "デフォルト（{count} 件）",
+  "list_empty": "空のリスト（0 件）",
+  "list_count": "{count} 件",
+  "list_more": "…ほか {count} 件の変更"
 }

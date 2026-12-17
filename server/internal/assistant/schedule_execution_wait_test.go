@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -14,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,15 +26,15 @@ import (
 // taskExecutionUpgradeHub models the node's pre-write capability gate. An upgrade makes strict calls acceptable;
 // an attested inherited ordinary task can use the old protocol until then.
 type taskExecutionUpgradeHub struct {
-	*fakeHub
+	Hub        Hub
 	compatible atomic.Bool
 	mu         sync.Mutex
 	strict     []DeviceCall
 }
 
-func (h *taskExecutionUpgradeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h *taskExecutionUpgradeHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	if call.Method != DeviceAssistantSend && call.Method != assistantwire.DeviceAssistantDirectory {
-		return h.fakeHub.DeviceCall(ctx, call)
+		return h.Hub.DeviceCall(ctx, call)
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(call.Params, &fields); err != nil {
@@ -66,7 +69,7 @@ func (h *taskExecutionUpgradeHub) DeviceCall(ctx context.Context, call DeviceCal
 		delete(fields, devicewire.LegacyTaskExecution)
 		call.Params, _ = json.Marshal(fields)
 	}
-	return h.fakeHub.DeviceCall(ctx, call)
+	return h.Hub.DeviceCall(ctx, call)
 }
 
 func (h *taskExecutionUpgradeHub) strictCalls() []DeviceCall {
@@ -75,41 +78,21 @@ func (h *taskExecutionUpgradeHub) strictCalls() []DeviceCall {
 	return append([]DeviceCall(nil), h.strict...)
 }
 
-func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfig string) *Service {
-	t.Helper()
-	if assistantConfig != "" {
-		file := filepath.Join(t.TempDir(), ManagerFile)
-		raw := `{"assistant":` + assistantConfig + `}`
-		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		c, err := readOwnConfig(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.mu.Lock()
-		f.hello = c.over(f.hello)
-		f.mu.Unlock()
-	}
-	st := &memStore{}
-	return withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
-}
-
 type taskExecutionWaitFixture struct {
 	s    *Service
 	f    *fakeHub
 	h    *taskExecutionUpgradeHub
-	task Task
+	task schedule.Task
 	want map[string]any
 }
 
 func newTaskExecutionWaitFixture(t *testing.T, path, assistantConfig string) *taskExecutionWaitFixture {
 	t.Helper()
 	f := readyHub()
-	h := &taskExecutionUpgradeHub{fakeHub: f}
+	h := &taskExecutionUpgradeHub{Hub: f}
 	h.compatible.Store(true)
-	s := newTaskExecutionWaitService(t, f, h, assistantConfig)
-	task := Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: repeatOnce, At: time.Now().Add(-time.Minute), Enabled: true}
+	s := newTaskExecutionWaitService(t, f, &hubOver{Hub: f, deviceCall: h.deviceCall}, assistantConfig)
+	task := schedule.Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute), Enabled: true}
 	want := map[string]any{"task_execution": true}
 	switch path {
 	case "source":
@@ -140,7 +123,7 @@ func newTaskExecutionWaitFixture(t *testing.T, path, assistantConfig string) *ta
 		if path == "resume" {
 			task.RunMachineID, task.RunSessionID, task.RunLauncher = "server", "own", "claude"
 			setTasks(s, task)
-			ex, err := s.taskExecution(t.Context(), task, true)
+			ex, err := s.schedule().TaskExecution(t.Context(), task, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -178,11 +161,11 @@ type taskExecutionResult struct {
 	err     error
 }
 
-func taskExecutionRunResult(t *testing.T, s *Service, task Task) <-chan taskExecutionResult {
+func taskExecutionRunResult(t *testing.T, s *Service, task schedule.Task) <-chan taskExecutionResult {
 	t.Helper()
 	done := make(chan taskExecutionResult, 1)
 	go func() {
-		session, err := s.runTask(task, task.At, time.Now(), false, false)
+		session, err := s.schedule().RunTask(task, task.At, time.Now(), false, false)
 		done <- taskExecutionResult{session: session, err: err}
 	}()
 	return done
@@ -194,8 +177,8 @@ func settleTaskExecutionBubble(t *testing.T, fx *taskExecutionWaitFixture, resul
 	if result.session.SessionID != "" {
 		fx.f.setSessions("server", proto.Session{SessionID: result.session.SessionID, Assistant: true, State: proto.StateNeedsYou})
 	}
-	<-time.After(2 * turnPollInterval)
-	<-time.After(2 * runRetryDelay)
+	<-time.After(2 * schedule.TurnPollInterval)
+	<-time.After(2 * schedule.RunRetryDelay)
 	synctest.Wait()
 }
 
@@ -245,15 +228,15 @@ func TestTaskExecutionCompatibilityWaitDispatchesOnce(t *testing.T) {
 					}
 				}
 				runs := taskExecutionRuns(fx.s)
-				if len(runs) != 1 || runs[0].Status != runOK || runs[0].DeliveryUnknown || runs[0].SessionID != result.session.SessionID {
+				if len(runs) != 1 || runs[0].Status != schedule.RunOK || runs[0].DeliveryUnknown || runs[0].SessionID != result.session.SessionID {
 					t.Fatalf("compatible dispatch history: %+v", runs)
 				}
 
 				// End the synthetic turn, then cross the ordinary retry boundary to prove there is no duplicate execution.
 				fx.f.setSessions("server", proto.Session{SessionID: result.session.SessionID, Assistant: true, State: proto.StateNeedsYou})
-				<-time.After(2 * turnPollInterval)
+				<-time.After(2 * schedule.TurnPollInterval)
 				synctest.Wait()
-				<-time.After(2 * runRetryDelay)
+				<-time.After(2 * schedule.RunRetryDelay)
 				synctest.Wait()
 				if fx.f.sent() != 1 || len(taskExecutionRuns(fx.s)) != 1 {
 					t.Fatalf("successful wait dispatched again: sends=%d runs=%+v", fx.f.sent(), taskExecutionRuns(fx.s))
@@ -305,14 +288,14 @@ func runTaskExecutionTimeout(t *testing.T, fx *taskExecutionWaitFixture, wait ti
 			t.Fatalf("deadline produced a model turn: session=%+v sends=%d", result.session, fx.f.sent())
 		}
 		runs := taskExecutionRuns(fx.s)
-		if len(runs) != 1 || runs[0].Status != runFailed || runs[0].DeliveryUnknown ||
+		if len(runs) != 1 || runs[0].Status != schedule.RunFailed || runs[0].DeliveryUnknown ||
 			!strings.Contains(runs[0].Error, "task_execution_wait_timeout") {
 			t.Fatalf("timeout history does not prove definite non-delivery: %+v", runs)
 		}
 
 		before := len(fx.h.strictCalls())
 		fx.h.compatible.Store(true)
-		<-time.After(2 * runRetryDelay)
+		<-time.After(2 * schedule.RunRetryDelay)
 		synctest.Wait()
 		if after := len(fx.h.strictCalls()); after != before || fx.f.sent() != 0 || len(taskExecutionRuns(fx.s)) != 1 {
 			t.Fatalf("timed-out attempt ran late: strict calls %d→%d sends=%d runs=%+v", before, after, fx.f.sent(), taskExecutionRuns(fx.s))
@@ -394,14 +377,14 @@ func TestTaskExecutionCompatibilityWaitPreservesUncertainDelivery(t *testing.T) 
 				return nil, rpc.ErrClosed
 			})
 			synctest.Test(t, func(t *testing.T) {
-				if _, err := fx.s.runTask(fx.task, fx.task.At, time.Now(), false, false); err == nil {
+				if _, err := fx.s.schedule().RunTask(fx.task, fx.task.At, time.Now(), false, false); err == nil {
 					t.Fatal("uncertain send reported success")
 				}
 				runs := taskExecutionRuns(fx.s)
-				if len(runs) != 1 || runs[0].Status != runFailed || !runs[0].DeliveryUnknown {
+				if len(runs) != 1 || runs[0].Status != schedule.RunFailed || !runs[0].DeliveryUnknown {
 					t.Fatalf("uncertain delivery was reclassified: %+v", runs)
 				}
-				<-time.After(2 * runRetryDelay)
+				<-time.After(2 * schedule.RunRetryDelay)
 				synctest.Wait()
 				if attempts.Load() != 1 || fx.f.sent() != 0 || len(taskExecutionRuns(fx.s)) != 1 {
 					t.Fatalf("uncertain delivery waited or replayed: attempts=%d sends=%d runs=%+v", attempts.Load(), fx.f.sent(), taskExecutionRuns(fx.s))
@@ -419,10 +402,10 @@ func TestTaskExecutionActualLegacyFallbackRunHistory(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := readyHub()
-			h := &taskExecutionUpgradeHub{fakeHub: f}
+			h := &taskExecutionUpgradeHub{Hub: f}
 			h.compatible.Store(resumed)
-			s := newTaskExecutionWaitService(t, f, h, "")
-			setTasks(s, Task{ID: "job", Title: "Default task", Prompt: "Check files", Repeat: repeatOnce, At: time.Now(), Enabled: true})
+			s := newTaskExecutionWaitService(t, f, &hubOver{Hub: f, deviceCall: h.deviceCall}, "")
+			setTasks(s, schedule.Task{ID: "job", Title: "Default task", Prompt: "Check files", Repeat: schedule.RepeatOnce, At: time.Now(), Enabled: true})
 			if resumed {
 				first, err := runNow(t, s, "job")
 				if err != nil || first.SessionID == "" || f.lastSend(t)["task_execution"] != true {
@@ -476,7 +459,7 @@ func TestTaskExecutionCompatibilityManagerConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := json.Marshal(c.over(Hello{}).Assistant)
+		encoded, err := json.Marshal(c.Over(Hello{}).Assistant)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -532,13 +515,10 @@ func TestNodeUpdateHandoffManagerConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := nodeUpdateHandoffGraceOf(c.over(Hello{})); got != tc.want {
-				t.Fatalf("handoff grace = %s, want %s", got, tc.want)
+			if got := c.Over(Hello{}).Assistant.NodeUpdateHandoffGraceSeconds; got == nil || time.Duration(*got)*time.Second != tc.want {
+				t.Fatalf("node_update_handoff_grace_seconds %s did not reach the hello as %s", tc.value, tc.want) // bounds, default: nodeupdate's test
 			}
 		})
-	}
-	if got := nodeUpdateHandoffGraceOf(Hello{}); got != time.Minute {
-		t.Fatalf("default handoff grace = %s, want one minute", got)
 	}
 	for _, value := range []string{"-1", "86401", "1.5", `"45"`} {
 		t.Run("invalid grace "+value, func(t *testing.T) {
@@ -554,7 +534,7 @@ func TestNodeUpdateHandoffManagerConfig(t *testing.T) {
 	}
 }
 
-func taskExecutionRuns(s *Service) []ScheduleRun {
+func taskExecutionRuns(s *Service) []schedule.ScheduleRun {
 	_, runs := scheduleState(s)
 	return runs
 }
@@ -567,10 +547,14 @@ func taskExecutionRunHistory(t *testing.T, s *Service) []map[string]any {
 		t.Fatalf("run history: %d %s", r.Code, r.Body.String())
 	}
 	var body struct {
-		Runs []map[string]any `json:"runs"`
+		Runs   []map[string]any `json:"runs"`
+		States []map[string]any `json:"run_states"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
+	}
+	if body.States != nil {
+		return body.States
 	}
 	return body.Runs
 }

@@ -75,6 +75,14 @@ mod binding {
         to_json(&persona_core::sort::project(&from_json(&input)?))
     }
 
+    // The old-hub AgentView fallback for one manager's snapshot (`persona_core::state::legacy_views`): the input is
+    // `spec/fixtures/agent-view`'s `{sessions, interactions, mutes, quiet}`, the result `{views: [{id, view}]}`.
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_views(input: String) -> Result<String> {
+        let fleet: persona_core::state::LegacyFleet = from_json(&input)?;
+        to_json(&serde_json::json!({"views": persona_core::state::legacy_views(&fleet)}))
+    }
+
     #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
@@ -122,5 +130,10 @@ mod binding {
     #[napi(catch_unwind)]
     pub fn core_project_turns(input: String) -> Result<String> {
         to_json(&persona_core::turns::project(&from_json(&input)?))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_markdown(input: String) -> Result<String> {
+        to_json(&persona_core::markdown::project(&from_json(&input)?))
     }
 }

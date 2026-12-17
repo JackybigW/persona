@@ -4,21 +4,22 @@ import { describe, expect, it } from "vitest";
 import { fieldValues, readView, seriesColors, UI_VERSION, uiContext } from "./extension-ui";
 import {
   arcPath, aspectRatio, candleColors, candleExtent, candleOf, colorOf, controlText, controlValue, hue, imageSrc, isImagePath, multilineRows, multiText, multiValues,
-  readControl, readRowActions, readSpark, shareText, sliderStep, slices, snap, sparkPoints, areaBands,
+  shareText, sliderStep, slices, snap, sparkPoints, areaBands,
 } from "./extension-ui-v6";
+import { readControl, readRowActions, readSpark } from "./extension-ui-v6-read";
 
 const PATH = "/api/v1/extensions/home/-/image/eyJhIjoxfQ.c2ln";
 
 describe("UI 6：版本", () => {
-  it("asks for version 12, which has all of 6", () => {
-    expect(UI_VERSION).toBe(12);
-    expect(uiContext().ui_version).toBe(12);
+  it("asks for version 13, which has all of 6", () => {
+    expect(UI_VERSION).toBe(18);
+    expect(uiContext().ui_version).toBe(18);
   });
 });
 
 describe("UI 6：图片的地址", () => {
-  it("loads the hub's path with the device token, under the page's base", () => {
-    expect(imageSrc({ ref: "cam", path: PATH }, "tok")).toBe(`${PATH}?token=tok`);
+  it("loads the hub's path without embedding a device token, under the page's base", () => {
+    expect(imageSrc({ ref: "cam", path: PATH }, "tok")).toBe(PATH);
   });
 
   it("loads an https url as it is, without any token", () => {

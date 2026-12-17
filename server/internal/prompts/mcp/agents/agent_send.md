@@ -1,18 +1,34 @@
-Send what the user asked for to an Agent. A busy Agent may queue it. A stopped Agent needs resume and resume_why when its context is needed. Any stop but the user's allows resume, an unknown one too. User or exit stops need the user's Resume. It must be supervised (give task unless on an open task of yours). A nearly full Agent is compacted first. For unrelated work use agent_start. Unsure: ask_user. An unstarted branch starts on its first message. Only /exit or /quit stops a running Agent and keeps the tab. The owner's controls close another conversation's Agent.
-
-For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
-
-Give task to supervise new work, including done_when in text. More on your existing task keeps its title and updates its criteria. A different title, the user's own to-do or another conversation's task is refused. A failed send creates no task. Omit task for a reply, nudge or decision.
-
-Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement starts its wait for the receiving Agent's result. A stopped Agent resumes onto its own open to-do with `todo_id` (never with `task`).
-
-`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
+{{if .Sota}}Send a message or user attachment to an existing Agent. Resume it with `resume` and `resume_why`; discover `agent_send_advanced` for new work, handoffs, approvals, or waits.
 
 ```json
 {
   "type": "object",
   "required": ["machine", "session_id", "text"],
   "properties": {
+    "machine": {"type": "string"},
+    "session_id": {"type": "string"},
+    "text": {"type": "string"},
+    "resume": {"type": "boolean"},
+    "resume_why": {"type": "string", "description": "Reason shown to the user."},
+    "attachments": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "Absolute paths of attachments from this conversation."}
+  },
+  "additionalProperties": false
+}
+```{{else}}Send the request; busy Agents may queue it. Give task with done_when for new work, or again to an Agent already on your open task. Your task keeps its title and updates criteria. For part_of or after use task_plan. Omit task for replies; same-feature follow-ups use this Agent. Failed sends create no task. /exit or /quit stops and keeps the tab.
+
+dialog_open: retry with dismiss_notice only when Enter alone closes it; permissions/pickers: tell the user or use interaction_answer.
+
+Resume stopped Agents with resume and resume_why (owner/exit stops need the owner). For `handoff`, give a commit `head` or, for a non-code stage, an `artifact_ref`; one is required and the receiver confirms it. A node ack starts the result wait. Give `todo_id` with resume to return a stopped Agent to its own to-do.
+
+`wait_seconds` observes ≤50s after dispatch, inline: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session ids. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).{{template "shared/mcp_language" .}}
+
+```json
+{
+  "type": "object",
+  "required": ["machine", "session_id", "text"],
+  "properties": {
+    "communication_scope": {"type":"object","description":"Main-only approval request; no dispatch"},
+    "communication_authorization_id": {"type":"string"},
     "wait_seconds": {
       "type": "integer",
       "minimum": 0,
@@ -27,9 +43,13 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
     "text": {
       "type": "string"
     },
+    "inbox_item": {
+      "type": "string",
+      "description": "Inbox ID to link to the task"
+    },
     "resume": {
       "type": "boolean",
-      "description": "resume this stopped agent with its context, text as its first message"
+      "description": "resume with its context; text is its first message"
     },
     "resume_why": {
       "type": "string",
@@ -37,26 +57,31 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
     },
     "todo_id": {
       "type": "string",
-      "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
+      "description": "with resume: the stopped Agent's open unassigned or done to-do to re-link (done reopens after owner confirmation); omit for task adoption"
     },
     "dismiss_notice": {
       "type": "boolean",
-      "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
+      "description": "Press Enter first to close an \"Enter to continue\" notice; other dialogs still refuse the send"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "absolute paths of the user's pictures/files from this conversation; copied to the agent and appended to its message; others refused"
     },
     "handoff": {
       "type": "object",
-      "required": ["todo_id", "receiving_todo_id", "head", "check", "until"],
+      "required": ["todo_id", "receiving_todo_id", "check", "until"],
       "additionalProperties": false,
       "properties": {
         "todo_id": { "type": "string" },
         "receiving_todo_id": { "type": "string" },
         "head": { "type": "string", "description": "Full candidate commit ID" },
+        "artifact_ref": { "type": "string", "description": "URL or path of the verified artifact; non-code stages, instead of head" },
+        "stage": { "type": "string", "description": "research, proposal, docs, review, configuration, ..." },
+        "summary": { "type": "string", "description": "what the gate covers, briefly" },
+        "deliverables": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+        "open_risks": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "check": { "type": "string" },
         "until": { "type": "string", "description": "Duration or RFC 3339 deadline" }
       }
@@ -74,14 +99,14 @@ Use `handoff` for an already-stopped to-do you supervise. A node acknowledgement
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
+          "description": "checkable results (a merged PR, a sheet's link, the live system's answer)"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "how long it should take from now; longer without progress counts as stuck"
+          "description": "minutes from now; longer without progress counts as stuck"
         }
       }
     }
   }
 }
-```
+```{{end}}

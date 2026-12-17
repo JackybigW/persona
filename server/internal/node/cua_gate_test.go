@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 )
@@ -71,6 +72,30 @@ func TestCuaCalls(t *testing.T) {
 		// What cannot be followed is refused only when it looks like a call.
 		{"cat <<EOF | cua-driver call click\n{}\nEOF", ``, false},
 		{"cat <<EOF\nabout cua-driver\nEOF", ``, true},
+		// Quote/escape/line-continuation splitting, command substitutions, control keywords, wrapper args, and shell -c variants.
+		{`cua''-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`cua\-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{"cua-\\\ndriver call click '{\"pid\": 70}'", `click:{"pid": 70}`, true},
+		{`echo $(cua-driver call click '{"pid": 70}')`, `click:{"pid": 70}`, true},
+		{"echo `cua-driver call click '{\"pid\": 70}'`", `click:{"pid": 70}`, true},
+		{`echo > $(cua-driver call click '{"pid": 70}')`, `click:{"pid": 70}`, true},
+		{`if true; then cua-driver call click '{"pid": 70}'; fi`, `click:{"pid": 70}`, true},
+		{`! cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`env -u FOO cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`env -S "cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`env --split-string="cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`nice -n 5 cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`sudo -u alice cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`exec -a helper cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`timeout 10 cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`stdbuf -o L cua-driver call click '{"pid": 70}'`, `click:{"pid": 70}`, true},
+		{`sh -cu "cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`sh -c -u "cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`sh -c -- "cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`bash -o errexit -c "cua-driver call click '{\"pid\": 70}'"`, `click:{"pid": 70}`, true},
+		{`bash script.sh -c "cua-driver call click '{\"pid\": 70}'"`, ``, true},
+		{`(cua''-driver call click '{"pid": 70}')`, ``, false},
+		{"cat <<EOF | cua''-driver call click\n{}\nEOF", ``, false},
 	} {
 		calls, ok := cuaCalls(c.cmd)
 		var got []string
@@ -171,6 +196,17 @@ func TestCuaBashVerdict(t *testing.T) {
 	if v := cuaBashVerdict(ctx, "cat <<EOF | cua-driver call click\n{}\nEOF"); !strings.Contains(v, "could not follow") {
 		t.Errorf("a call that cannot be followed: %q", v)
 	}
+	for _, bypass := range []string{
+		`cua''-driver call launch_app '{"bundle_id": "com.apple.systempreferences"}'`,
+		`echo $(cua-driver call launch_app '{"bundle_id": "com.apple.systempreferences"}')`,
+		`if true; then cua-driver call launch_app '{"bundle_id": "com.apple.systempreferences"}'; fi`,
+		`env -u FOO cua-driver call launch_app '{"bundle_id": "com.apple.systempreferences"}'`,
+		`sh -cu "cua-driver call launch_app '{\"bundle_id\": \"com.apple.systempreferences\"}'"`,
+	} {
+		if v := cuaBashVerdict(ctx, bypass); !strings.Contains(v, "Refused on this Mac") {
+			t.Errorf("bypass %q must be refused: %q", bypass, v)
+		}
+	}
 }
 
 // The hook itself: a Cua Driver MCP tool and a Bash cua-driver call of an Agent's session are denied with the reason;
@@ -183,7 +219,7 @@ func TestCuaGateHook(t *testing.T) {
 	hook := func(tool, input string) string {
 		t.Helper()
 		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: agent, ToolName: tool, ToolUseID: "toolu_1",
-			ToolInput: json.RawMessage(input)})
+			ToolInput: hookwire.Payload(input)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})

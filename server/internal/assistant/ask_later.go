@@ -1,16 +1,18 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ask_user without holding the turn (#4928, docs/assistant/assistant.md "Asking without holding the turn"). With
@@ -27,57 +29,38 @@ import (
 // all the same, so that they wrote is kept (askLaterSpoke), and a card that then runs out unanswered makes no to-do
 // and takes no default: the conversation is told and asks again if it still needs the answer.
 
-const (
-	askLaterKey = "assistant.ask_later"
-	// askLaterMax is how many questions asked without waiting may be out at once; one more is refused.
-	askLaterMax = 20
-)
+// The book's names, kept in the root so its code and tests read as before (the component owns them now).
+const askLaterKey = askround.AskLaterKey
+const askLaterMax = askround.AskLaterMax
 
-// askLaterKeep is how long after its card's time is up a question whose end could not be told is still tried; past
-// it the record is dropped. A variable for the tests.
-var askLaterKeep = 24 * time.Hour
+var askLaterKeep = askround.AskLaterKeep
 
-// askLater is the record of a question asked without waiting, until its conversation was told how it ended.
-type askLater struct {
-	Interaction proto.Interaction `json:"interaction"`
-	// Message is what the conversation is told, set once the card ended; EndedAt is when.
-	Message string    `json:"message,omitempty"`
-	EndedAt time.Time `json:"ended_at,omitzero"`
-	// SpokeAt is when the owner first wrote in the asking conversation while the card was up (askLaterSpoke).
-	SpokeAt time.Time `json:"spoke_at,omitzero"`
-}
-
-type askLaterBook struct {
-	mu sync.Mutex
-	// loaded: list was read from the settings. restored: the questions a manager before this one left were put back
-	// among the questions out (loadAskLater); reading the list for a new question does not do that.
-	loaded, restored bool
-	list             []askLater
-}
+type askLater = askround.AskLater
 
 // askLaterStart puts ix up without waiting for its answer: its record first (a card whose answer could reach nobody
 // after a restart is not raised), then the card. It returns what the tool says.
 func (s *Service) askLaterStart(ctx context.Context, ix proto.Interaction) (string, error) {
+	// Decision rights live in ToolInput; publication and restart use the same source classifier.
 	ix.Resumable = true // it outlives a manager restart and its node's connection: no call waits on it
 	ix = s.ownCard(ctx, ix)
 	s.loadAskLater(ctx) // the ones a manager before this one left go back first: this read must not stand in for theirs
 	b := &s.askLaters
-	b.mu.Lock()
+	b.Lock()
 	if !s.loadAskLaterLocked(ctx) {
-		b.mu.Unlock()
+		b.Unlock()
 		return "", errors.New("the question could not be kept, so it was not asked; ask again, or without wait false")
 	}
-	if len(b.list) >= askLaterMax {
-		b.mu.Unlock()
-		return "", fmt.Errorf("not asked: %d questions asked with wait false still wait for the user (at most %d)", len(b.list), askLaterMax)
+	full, err := askround.Add(ctx, s, b, askround.AskLater{Interaction: ix})
+	if full {
+		n := len(b.List())
+		b.Unlock()
+		return "", fmt.Errorf("not asked: %d questions asked with wait false still wait for the user (at most %d)", n, askround.AskLaterMax)
 	}
-	b.list = append(b.list, askLater{Interaction: ix})
-	if err := s.saveAskLaterLocked(ctx); err != nil {
-		b.list = slices.DeleteFunc(b.list, func(a askLater) bool { return a.Interaction.ID == ix.ID })
-		b.mu.Unlock()
+	if err != nil {
+		b.Unlock()
 		return "", fmt.Errorf("the question could not be kept (%v), so it was not asked; ask again, or without wait false", err)
 	}
-	b.mu.Unlock()
+	b.Unlock()
 	s.questions.mu.Lock()
 	if s.questions.m == nil {
 		s.questions.m = map[string]*question{}
@@ -95,15 +78,15 @@ func (s *Service) askLaterStart(ctx context.Context, ix proto.Interaction) (stri
 // (waitOwnedQuestion), or the end they came to meanwhile is replayed from the history.
 func (s *Service) loadAskLater(ctx context.Context) {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.restored || !s.loadAskLaterLocked(ctx) {
+	b.Lock()
+	defer b.Unlock()
+	if b.Restored() || !s.loadAskLaterLocked(ctx) {
 		return
 	}
-	b.restored = true
+	b.MarkRestored()
 	s.questions.mu.Lock()
 	defer s.questions.mu.Unlock()
-	for _, a := range b.list {
+	for _, a := range b.List() {
 		if s.questions.m == nil {
 			s.questions.m = map[string]*question{}
 		}
@@ -113,34 +96,14 @@ func (s *Service) loadAskLater(ctx context.Context) {
 	}
 }
 
-// loadAskLaterLocked reads the records once; s.askLaters.mu is held. A failed read leaves them unloaded.
+// loadAskLaterLocked reads the records once (askround.Load); s.askLaters's lock is held.
 func (s *Service) loadAskLaterLocked(ctx context.Context) bool {
-	b := &s.askLaters
-	if b.loaded {
-		return true
-	}
-	var list []askLater
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, askLaterKey, &list); err != nil {
-			s.logf("ask_user without waiting: load: %v", err)
-			return false
-		}
-	}
-	b.list, b.loaded = list, true
-	return true
+	return askround.Load(ctx, s, &s.askLaters)
 }
 
-// saveAskLaterLocked writes the records; s.askLaters.mu is held.
+// saveAskLaterLocked writes the records (askround.Save); s.askLaters's lock is held.
 func (s *Service) saveAskLaterLocked(ctx context.Context) error {
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	list := s.askLaters.list
-	if list == nil {
-		list = []askLater{}
-	}
-	return st.PutSetting(ctx, askLaterKey, list)
+	return askround.Save(ctx, s, &s.askLaters)
 }
 
 // askLaterSpoke notes that the owner wrote in session while its questions asked without waiting were up (UserSpoke).
@@ -151,18 +114,12 @@ func (s *Service) askLaterSpoke(ctx context.Context, session string) {
 		return
 	}
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	if !s.loadAskLaterLocked(ctx) {
 		return
 	}
-	marked := false
-	for i := range b.list {
-		if a := &b.list[i]; a.Interaction.SessionID == session && a.SpokeAt.IsZero() && a.Message == "" {
-			a.SpokeAt, marked = time.Now().UTC(), true
-		}
-	}
-	if !marked {
+	if !askround.Spoke(b, session, time.Now().UTC()) {
 		return
 	}
 	if err := s.saveAskLaterLocked(context.WithoutCancel(ctx)); err != nil {
@@ -174,9 +131,9 @@ func (s *Service) askLaterSpoke(ctx context.Context, session string) {
 // was up.
 func (s *Service) askLaterSpokeOf(id string) bool {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.ContainsFunc(b.list, func(a askLater) bool { return a.Interaction.ID == id && !a.SpokeAt.IsZero() })
+	b.Lock()
+	defer b.Unlock()
+	return askround.SpokeOf(b, id)
 }
 
 // askLaterEnded takes r, the end of q's card (a question asked without waiting), and tells the conversation that
@@ -209,29 +166,33 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 		}
 	}()
 	ctx = context.WithoutCancel(ctx)
+	if err := s.recordParkWatchPermission(ctx, ix, r); err != nil {
+		return err
+	}
 	text, ok := s.askLaterMessage(ctx, ix, r)
 	if !ok {
 		return errors.New("the question's record can't be read or written")
 	}
-	a := askTodo{TodoID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID}
+	a := askTodo{TodoID: wireids.TodoID(ix.ID), MachineID: wireids.MachineID(ix.MachineID), SessionID: wireids.SessionID(ix.SessionID)}
 	title := "提问「" + clip(oneLine(questionLine(ix)), 40) + "」" // i18n-ignore: a label of the relay queue, as a task notice's
 	// The owner's answer goes in though they are talking in the conversation (relayMsg.Owner); a card that closed or
-	// ran out is the system's to tell and waits for them as any late answer does (relay_presence.go).
-	answered := !r.Cancel && !r.Dismiss && len(r.Answers) > 0
-	if err := s.relayToAsker(ctx, a, title, text, answered); err != nil {
-		if time.Since(ix.ExpiresAt) < askLaterKeep {
+	// ran out is the system's to tell and waits for them as any late answer does (relay_drain.go).
+	answered := len(r.Answers) > 0 && r.Outcome() == proto.OutcomeAnswered
+	msg := relayMsg{From: ix.ID, FromTitle: title, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
+	if answered {
+		msg.CardQuestion, msg.CardAnswer = askAnswerSummary(ix, r)
+	}
+	if err := s.relayToAskerMsg(ctx, a, msg); err != nil {
+		if time.Since(ix.ExpiresAt) < askround.AskLaterKeep {
 			return err
 		}
 		s.logf("ask_user %s: how it ended goes nowhere (%v) and its card's time is long up: dropped", ix.ID, err)
 	}
 	told = true
 	b := &s.askLaters
-	b.mu.Lock()
-	b.list = slices.DeleteFunc(b.list, func(a askLater) bool { return a.Interaction.ID == ix.ID })
-	if err := s.saveAskLaterLocked(ctx); err != nil {
-		s.logf("ask_user %s: forget its record: %v", ix.ID, err) // a later manager finds the card ended and tells it again
-	}
-	b.mu.Unlock()
+	b.Lock()
+	_, _ = askround.Forget(ctx, s, b, ix.ID) // a later manager finds the card ended and tells it again if this write failed
+	b.Unlock()
 	return nil
 }
 
@@ -240,29 +201,29 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 func (s *Service) askLaterMessage(ctx context.Context, ix proto.Interaction, r proto.Resolution) (string, bool) {
 	b := &s.askLaters
 	find := func() int {
-		return slices.IndexFunc(b.list, func(a askLater) bool { return a.Interaction.ID == ix.ID })
+		return slices.IndexFunc(b.List(), func(a askround.AskLater) bool { return a.Interaction.ID == ix.ID })
 	}
-	b.mu.Lock()
+	b.Lock()
 	if !s.loadAskLaterLocked(ctx) {
-		b.mu.Unlock()
+		b.Unlock()
 		return "", false
 	}
-	if i := find(); i >= 0 && b.list[i].Message != "" {
-		defer b.mu.Unlock()
-		return b.list[i].Message, true
+	if i := find(); i >= 0 && b.List()[i].Message != "" {
+		defer b.Unlock()
+		return b.List()[i].Message, true
 	}
-	b.mu.Unlock()
+	b.Unlock()
 	text := s.renderAskLater(ctx, ix, r)
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	i := find()
 	if i < 0 { // a manager without its record (no store): told from memory
 		return text, true
 	}
-	b.list[i].Message, b.list[i].EndedAt = text, time.Now().UTC()
+	b.List()[i].Message, b.List()[i].EndedAt = text, time.Now().UTC()
 	if err := s.saveAskLaterLocked(ctx); err != nil {
 		s.logf("ask_user %s: keep how it ended: %v", ix.ID, err)
-		b.list[i].Message, b.list[i].EndedAt = "", time.Time{}
+		b.List()[i].Message, b.List()[i].EndedAt = "", time.Time{}
 		return "", false
 	}
 	return text, true
@@ -270,19 +231,42 @@ func (s *Service) askLaterMessage(ctx context.Context, ix proto.Interaction, r p
 
 // renderAskLater writes the message for r, the end of ix's card.
 func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r proto.Resolution) string {
-	m := prompts.AskLater{When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
+	m := prompts.AskLater{Internal: questionOwnerSource(ix) == "", When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
+	if ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission {
+		m.Questions = []string{ix.Summary}
+		switch {
+		case r.UserAllowed() || r.UserDenied():
+			m.Internal = false // the owner decided it, whoever saw it first
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: r.Outcome()}}
+		case r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && !r.Late && !r.Dismiss && !r.Cancel:
+			// The internal reviewer's own decision (park_watch_route.go), never the owner's.
+			choice := proto.OutcomeDeclined
+			if *r.Allow {
+				choice = proto.OutcomeAllowed
+			}
+			if why := clip(oneLine(cmp.Or(r.Message, r.Reason)), 200); why != "" {
+				choice += " — " + why
+			}
+			m.Internal = true
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: choice}}
+		}
+		return prompts.RenderAskLater(m)
+	}
 	for _, q := range ix.Questions {
 		m.Questions = append(m.Questions, contextText(q.Question))
 	}
 	switch {
 	case r.Cancel:
-	case !r.Dismiss && len(r.Answers) > 0:
+	case !r.Dismiss && !r.Late && len(r.Answers) > 0:
+		m.Internal = r.Outcome() != proto.OutcomeAnswered
 		for _, q := range ix.Questions {
 			if ans, ok := r.Answers[q.Question]; ok {
 				m.Answers = append(m.Answers, prompts.AskTodoChoice{Question: contextText(q.Question), Choice: contextText(ans)})
 			}
 		}
 		m.Missing = len(m.Answers) < len(ix.Questions)
+	case s.askLaterExpired(ix, r) && questionOwnerSource(ix) == "":
+		// An internal timeout cannot manufacture an owner decision or take a default.
 	case s.askLaterExpired(ix, r) && s.askLaterSpokeOf(ix.ID):
 		// The owner wrote in the conversation while the card was up, which may have been their answer (a waiting
 		// question is taken back at that point): no to-do, and no default taken at a deadline.

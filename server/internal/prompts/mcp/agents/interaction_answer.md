@@ -1,4 +1,4 @@
-Answer another agent's card for the user when they said what to answer or told you to decide: each question by its own wording with an option label it offers (multi-select: an array); no free text (use agent_send). A card a 督办 message handed you is yours: answer a question or terminal dialog (an option's label or number), or allow/deny a permission, plan or dialog's Yes/No with allow, giving reason; kept as the task's decision, not the user's. You may always deny permissions/plans. Forms, secrets, allowing a message/reply as the user, spending or deletion, and folder-trust/Bypass Permissions dialogs are the user's: ask_escalate. Never other approvals or assistant questions.{{template "shared/mcp_language" .}}
+{{if .Sota}}Routed cards only. Answer with exact text and labels, or allow/deny with reason. The owner handles secrets, outward messages, spending, irreversible actions, and trust/Bypass.{{else}}Answer a routed card as supervisor/internal reviewer (including routed internal assistant cards; never your own or a non-routed assistant card). Use wake-up IDs; maintenance session_id may be empty. Prefer answer_items (not with legacy answers). Each exact question takes options: one offered label (single-choice), several (multi-select), one terminal label/number, or one free-text answer if optionless. Permissions/plans use allow and reason. Answers become task decisions. Secrets/forms, outward messages, spending, irreversible and trust/Bypass approvals need the owner (ask_escalate for tasks).{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -7,33 +7,43 @@ Answer another agent's card for the user when they said what to answer or told y
   "properties": {
     "machine": {
       "type": "string",
-      "description": "the machine's id or name, as agents_list shows it"
+      "description": "{{if .Sota}}From agents_list.{{else}}id/name from agents_list{{end}}"
     },
     "session_id": {
       "type": "string",
-      "description": "the agent's session id, or its first 8 characters"
+      "description": "{{if .Sota}}ID or 8-char prefix.{{else}}session id or 8-char prefix{{end}}"
     },
     "interaction_id": {
       "type": "string",
-      "description": "the waiting interaction's id, from agents_list"
+      "description": "{{if .Sota}}Card ID.{{else}}waiting id from agents_list{{end}}"
+    },
+    "answer_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["question", "options"],
+        "additionalProperties": false,
+        "properties": {
+          "question": { "type": "string" },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          }
+        }
+      }
     },
     "answers": {
       "type": "object",
-      "description": "each question's own wording → the option label to pick; a multi-select gives an array of labels",
-      "additionalProperties": {
-        "oneOf": [
-          { "type": "string" },
-          { "type": "array", "items": { "type": "string" } }
-        ]
-      }
+      "description": "{{if .Sota}}Legacy; exclusive with answer_items.{{else}}legacy question→label(s) or free text; never with answer_items{{end}}"
     },
     "allow": {
       "type": "boolean",
-      "description": "a permission or plan card: true allows (approves), false denies"
+      "description": "{{if .Sota}}Allow or deny permission/plan.{{else}}permission/plan: true allows, false denies{{end}}"
     },
     "reason": {
       "type": "string",
-      "description": "in a sentence, why this answer (kept with the task's decision)"
+      "description": "{{if .Sota}}Saved as task decision.{{else}}why; saved as task decision{{end}}"
     }
   }
 }

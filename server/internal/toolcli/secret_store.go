@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,12 +31,13 @@ type storeFileManifest struct {
 	Fields    []storeFileField `json:"fields"`
 }
 
-// readPrivateFile refuses links, devices and group/world-readable files before reading, and verifies that
-// the opened file is the one inspected. Errors are deliberately constant (no file contents or OS messages).
+// readPrivateFile refuses links, devices and group/world-readable files (where the mode says so: osproc.PosixFileMode)
+// before reading, and verifies that the opened file is the one inspected. Errors are deliberately constant (no file
+// contents or OS messages).
 func readPrivateFile(path string, most int) ([]byte, error) {
 	bad := errors.New("could not read a private regular source file (0600 required)")
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+	if err != nil || !st.Mode().IsRegular() || osproc.PosixFileMode && st.Mode().Perm()&0077 != 0 {
 		return nil, bad
 	}
 	f, err := os.Open(path)
@@ -44,7 +46,7 @@ func readPrivateFile(path string, most int) ([]byte, error) {
 	}
 	defer f.Close()
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(st, actual) || !actual.Mode().IsRegular() || actual.Mode().Perm()&0077 != 0 {
+	if err != nil || !os.SameFile(st, actual) || !actual.Mode().IsRegular() || osproc.PosixFileMode && actual.Mode().Perm()&0077 != 0 {
 		return nil, bad
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(most+1)))
@@ -85,7 +87,27 @@ func storeManifest(raw []byte) (storeFileManifest, wire.SecretStoreTarget, error
 	}
 	return m, t, t.Validate()
 }
+
+const secretStoreUsage = `personad tool secret_store --from-file <private metadata manifest | ->
+Create or edit a 1Password item through the configured resident 1Password computer after phone approval.
+Manifest and every field file must be private regular files (0600, no symlinks). Values are read only after approval and HPKE-encrypted to the resident computer.
+
+Create example:
+  {"operation":"create","vault":"Personal","title":"Service key","category":"API_CREDENTIAL","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Edit example:
+  {"operation":"edit","vault":"<vault-id>","item":"<item-id>","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Read-only metadata tools (never prompt or return secret values):
+  personad tool onepassword_vaults '{}'
+  personad tool onepassword_search '{"vault":"<vault-id>","query":"<title>"}'
+  personad tool onepassword_item '{"vault":"<vault-id>","item":"<item-id>"}'`
+
 func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprintln(stdout, secretStoreUsage)
+		return exitOK
+	}
 	fail := failer{name: "personad tool secret_store", stderr: stderr}
 	var raw []byte
 	var err error
@@ -125,7 +147,8 @@ func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return fail.fail(code, firstText(res), retry)
 	}
 	var key wire.SecretStoreResult
-	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" || key.Target.Validate() != nil {
+	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" ||
+		key.Target.Operation != target.Operation || key.Target.Validate() != nil {
 		return fail.fail(exitFailed, "invalid secret storage preparation", 0)
 	}
 	// Only the metadata may have been canonicalized; fields must be exactly those whose files were named.

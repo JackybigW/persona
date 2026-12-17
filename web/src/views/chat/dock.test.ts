@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Interaction } from "../../lib/types";
-import { AWAIT_MS, awaitingTurn, cardFold, cardLine, DOCK_MAX, INPUT_MAX, nextWaiting, pickupStateForWait, PLAN_MAX, turnStart, visibleShare, showsAnswered } from "./dock";
+import { AWAIT_MS, awaitingTurn, cardFold, cardLine, COMMAND_DOCK_MAX, DESKTOP_CARD_DOCK_MAX, DOCK_MAX, dockMaxHeight, INPUT_MAX, isTaskNoticeStep, nextWaiting, pickupStateForWait, turnStart, visibleShare, showsAnswered } from "./dock";
 
 describe("visibleShare", () => {
   it("is a share of the visible height, capped when asked", () => {
@@ -10,8 +10,24 @@ describe("visibleShare", () => {
 
   it("keeps the dock to about half, the text box to 240px or a third of what is visible", () => {
     expect(DOCK_MAX).toBe("calc(var(--kb-h) * 0.55)");
+    expect(COMMAND_DOCK_MAX).toBe("calc(var(--kb-h) * 0.72)");
+    expect(DESKTOP_CARD_DOCK_MAX).toBe("calc(var(--kb-h) * 0.78)");
     expect(INPUT_MAX).toBe("min(240px, calc(var(--kb-h) * 0.35))");
-    expect(PLAN_MAX).toBe("calc(var(--kb-h) * 0.4)");
+  });
+});
+
+describe("dockMaxHeight", () => {
+  it("relaxes to DESKTOP_CARD_DOCK_MAX on wide screens only when a waiting card is open", () => {
+    expect(dockMaxHeight({ compact: false, commandInSlot: false, waitingCardOpen: true })).toBe(DESKTOP_CARD_DOCK_MAX);
+    expect(dockMaxHeight({ compact: false, commandInSlot: true, waitingCardOpen: true })).toBe(DESKTOP_CARD_DOCK_MAX);
+    expect(dockMaxHeight({ compact: false, commandInSlot: false, waitingCardOpen: false })).toBe(DOCK_MAX);
+  });
+
+  it("keeps DOCK_MAX on compact screens and preserves COMMAND_DOCK_MAX when revealing a command input", () => {
+    expect(dockMaxHeight({ compact: true, commandInSlot: false, waitingCardOpen: true })).toBe(DOCK_MAX);
+    expect(dockMaxHeight({ compact: true, commandInSlot: false, waitingCardOpen: false })).toBe(DOCK_MAX);
+    expect(dockMaxHeight({ compact: true, commandInSlot: true, waitingCardOpen: true })).toBe(COMMAND_DOCK_MAX);
+    expect(dockMaxHeight({ compact: true, commandInSlot: true, waitingCardOpen: false })).toBe(COMMAND_DOCK_MAX);
   });
 });
 
@@ -54,8 +70,8 @@ describe("cardLine", () => {
   it("says what each card asks, else what it waits for", () => {
     expect(cardLine(ix({ questions: [{ question: "用哪个框架？", options: [] }] as Interaction["questions"] }))).toBe("用哪个框架？");
     expect(cardLine(ix({ kind: "permission", tool_name: "Bash", tool_input: { description: "跑测试" } }))).toBe("跑测试");
-    expect(cardLine(ix({ kind: "plan" }))).toBe("计划等你审批");
-    expect(cardLine(ix({ kind: "screen" }))).toBe("终端等你处理");
+    expect(cardLine(ix({ kind: "plan" }))).toBe("计划等待你审批");
+    expect(cardLine(ix({ kind: "screen" }))).toBe("终端等待你处理");
   });
 });
 
@@ -67,6 +83,12 @@ describe("nextWaiting (#4091)", () => {
   });
   it("tells the same session id on another computer apart", () => {
     expect(nextWaiting([ix("a", "n", "s")], "m", "s")?.ix.id).toBe("a");
+  });
+  it("counts and opens only the authoritative request when a display copy exists", () => {
+    const original = ix("original", "m", "side");
+    const mirror = { ...ix("display", "m", "main"), mirror_of: original.id };
+    expect(nextWaiting([original, mirror], "m", "third")).toEqual({ ix: original, count: 1 });
+    expect(nextWaiting([original, mirror], "m", "side")).toBeNull();
   });
   it("is nothing when only this chat has cards, or none does", () => {
     expect(nextWaiting([ix("a", "m", "s")], "m", "s")).toBeNull();
@@ -115,6 +137,31 @@ describe("awaitingTurn (#3654)", () => {
       expect(awaitingTurn(turn, "idle", at + 500, undefined, true)).toBe(false);
       expect(awaitingTurn(turn, "offline", at + 500)).toBe(false);
     }
+  });
+  it("keeps waiting when only a background task notice has landed after the user message", () => {
+    const taskNotice = {
+      kind: "notice",
+      id: "n1",
+      item: {
+        id: "n1",
+        seq: 2,
+        role: "system",
+        kind: "notice",
+        text: "task-1",
+        task: { kind: "task", status: "stopped", title: "task-1" },
+      },
+    } as const;
+    const localNotice = {
+      kind: "notice",
+      id: "n2",
+      item: { id: "n2", seq: 2, role: "system", kind: "notice", text: "Compacted" },
+    } as const;
+    expect(isTaskNoticeStep(taskNotice as never)).toBe(true);
+    expect(isTaskNoticeStep(localNotice as never)).toBe(false);
+    expect(awaitingTurn(seg({ steps: [taskNotice] }), "idle", at + 500)).toBe(true);
+    expect(awaitingTurn(seg({ steps: [taskNotice] }), "idle", at + 500, undefined, true)).toBe(false);
+    expect(awaitingTurn(seg({ steps: [taskNotice] }), "idle", at + AWAIT_MS)).toBe(false);
+    expect(awaitingTurn(seg({ steps: [localNotice] }), "idle", at + 500)).toBe(false);
   });
   it("is off when the turn failed after the message, before writing anything (#3935)", () => {
     expect(awaitingTurn(seg(), "idle", at + 2_000, { since: "2026-11-05T10:00:01Z" })).toBe(false);

@@ -77,6 +77,15 @@ type Inbox interface {
 	Reply(ctx context.Context, r InboxReply) error
 }
 
+// RefInbox is an Inbox that can also return the message ref of the reply it sent
+// (for example a Lark message_id), so callers that record the send in the
+// sent-as-user ledger can store it for recall. Like RefActions, it is not a
+// manifest capability; callers find it by type assertion.
+type RefInbox interface {
+	Inbox
+	ReplyRef(ctx context.Context, r InboxReply) (string, error)
+}
+
 // ErrCannotReply is a Reply refused before anything was sent because the thing has no way to be answered through the
 // connector (a read-only document, a thread with no chat to post to). Wrap it (fmt.Errorf("%w: …")) without the
 // thread or other identifiers: the apps get only its kind (inbox_cannot_reply, #9125).
@@ -110,8 +119,8 @@ type (
 // ReadJSON is optional for a connector whose catalog comes from its ReadTools (docs/extensions/subscriptions.md
 // "Existing connectors"). CallCatalog calls CallJSON first: a read tool answers subscriptions with JSON, a list of
 // items with stable ids that they can follow item by item, while the models keep the text Call gives them. ok is
-// false for a tool without a JSON answer, and CallCatalog calls Call instead. It is not a capability: nothing else
-// asks for it.
+// false for a tool without a JSON answer, and CallCatalog calls Call instead. A connector can also opt into a versioned
+// host read by returning ok for its exact name without adding a tool to the model catalog.
 type ReadJSON interface {
 	CallJSON(ctx context.Context, name string, args json.RawMessage) (out json.RawMessage, ok bool, err error)
 }

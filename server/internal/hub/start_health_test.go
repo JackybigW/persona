@@ -43,19 +43,30 @@ func startMachine(t *testing.T, h *Hub, answer func(p map[string]any) (any, erro
 func TestAppStartThatTheTerminalCannotRunCountsForLauncherHealth(t *testing.T) {
 	h := newTestHub(t)
 	h.store = newMemStore()
+	astStore := &modelTestStore{values: map[string]json.RawMessage{}}
+	if err := astStore.PutSetting(context.Background(), "execution.discovered_opt_in", map[string]any{
+		"version":     1,
+		"initialized": true,
+		"enabled": []map[string]any{
+			{"machine": "box", "launcher": "work", "enabled": true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	fail := true
 	startMachine(t, h, func(p map[string]any) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if !fail {
-			return map[string]any{"session": proto.Session{SessionID: "new-1", Cwd: "/code"}}, nil
+			// The resolver excludes blocked entries. The engine can still pick work as the actual same-kind replacement.
+			return map[string]any{"session": proto.Session{SessionID: "new-1", Cwd: "/code", Launcher: "work"}, "instead": proto.StartInstead{Launcher: "claude"}}, nil
 		}
 		data, _ := json.Marshal(map[string]string{"delivered": "none", "launcher": "work", "missing": "work", "kind": "not_found",
 			"where": "terminal", "pane_shell": "bash", "launcher_shell": "zsh", "rc_file": "~/.zshrc", "line": "bash: work: command not found"})
 		return nil, &rpc.Error{Code: proto.CodeLauncherMissing, Message: `the new tab's shell (bash) has no command work: it printed "bash: work: command not found"`, Data: data}
 	})
-	connectAssistant(t, h)
+	connectAssistant(t, h, astStore)
 	mux := h.routes()
 	code, out := call(t, mux, "POST", "/api/v1/sessions", h.cfg.Token, `{"machine_id":"box","cwd":"/code","launcher":"work","prompt":"x"}`)
 	text, _ := out["error"].(string)
@@ -81,7 +92,7 @@ func TestAppStartThatTheTerminalCannotRunCountsForLauncherHealth(t *testing.T) {
 	mu.Lock()
 	fail = false
 	mu.Unlock()
-	if code, out := call(t, mux, "POST", "/api/v1/sessions", h.cfg.Token, `{"machine_id":"box","cwd":"/code","launcher":"work","prompt":"x"}`); code != 200 {
+	if code, out := call(t, mux, "POST", "/api/v1/sessions", h.cfg.Token, `{"machine_id":"box","cwd":"/code","launcher":"claude","prompt":"x"}`); code != 200 {
 		t.Fatalf("start again: %d %v", code, out)
 	}
 	eventually(t, 10*time.Second, "the start that worked clears it", func() bool { r := health(); return r != nil && r["state"] == "ok" })
@@ -104,11 +115,11 @@ func TestRowKeepsTheUsageLimitReset(t *testing.T) {
 	reset := time.Date(2026, 9, 25, 8, 20, 0, 0, time.UTC)
 	row := runtimeSummary(proto.Session{TurnError: "You've hit your session limit", TurnErrorKind: proto.TurnErrorUsageLimit,
 		TurnErrorResetsAt: &reset, TurnErrorResumes: true,
-		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &reset}})
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: reset}})
 	if row.TurnErrorResetsAt == nil || !row.TurnErrorResetsAt.Equal(reset) || !row.TurnErrorResumes {
 		t.Errorf("turn error: %+v %v", row.TurnErrorResetsAt, row.TurnErrorResumes)
 	}
-	if row.Work == nil || row.Work.ResetsAt == nil || !row.Work.ResetsAt.Equal(reset) {
+	if row.Work == nil || row.Work.ResetsAt.IsZero() || !row.Work.ResetsAt.Equal(reset) {
 		t.Errorf("work: %+v", row.Work)
 	}
 }

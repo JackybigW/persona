@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,9 +24,10 @@ import (
 
 // fakeExt is the manager's extensions as a hub test sets them up.
 type fakeExt struct {
-	h      *Hub
-	mu     sync.Mutex
-	tokens map[string]extwire.Authorized // token hash → whose
+	installations *extmgr.Manager
+	h             *Hub
+	mu            sync.Mutex
+	tokens        map[string]extwire.Authorized // token hash → whose
 	// calls answer extensions.hub_call by method (nil: {}).
 	calls map[string]func(json.RawMessage) (any, error)
 	// emitted are the events the hub told the extensions (extensions.emit).
@@ -37,6 +39,16 @@ type fakeExt struct {
 	served []string
 	// authorizing, when set, runs as the hub asks whose the token of a hash is, before the answer.
 	authorizing func(hash string)
+	// openAll: the manager says every token it knows opens every route (a manager that granted too much), so a test
+	// sees what the hub itself still refuses.
+	openAll bool
+}
+
+func (f *fakeExt) BuiltinInstallation(ctx context.Context, id string) (extmgr.Installation, error) {
+	if f.installations == nil {
+		return extmgr.Installation{}, extension.ErrIdentity
+	}
+	return f.installations.BuiltinInstallation(ctx, id)
 }
 
 var fakeExts sync.Map // *Hub → *fakeExt
@@ -95,6 +107,11 @@ func (f *fakeExt) Request(_ context.Context, method string, params json.RawMessa
 			return extwire.Authorized{}, true, nil
 		}
 		out.OK, out.Scope = fakeScopeOpens(out.Scopes, a.Pattern, a.Method, a.Path)
+		f.mu.Lock()
+		if f.openAll {
+			out.OK, out.Scope = true, ""
+		}
+		f.mu.Unlock()
 		return out, true, nil
 	case extwire.MethodHubCall:
 		var c extwire.HubCall

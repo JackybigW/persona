@@ -293,6 +293,27 @@ func TestFoldLeavesSubagentCallsOnThePage(t *testing.T) {
 	}
 }
 
+func TestFoldKeepsRoleDispatchPairsOutsideOrdinaryWork(t *testing.T) {
+	for _, tc := range []struct{ tool, input string }{
+		{"task_spawn", `{"tier":"@review"}`},
+		{"mcp__persona__agent_start", `{"tier":"review"}`},
+		{"task_plan", `{"tasks":[{"tier":"review"}]}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			items := []proto.Item{
+				{ID: "read", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "files"},
+				{ID: "files", Kind: proto.KindToolResult, ToolUseID: "files", Text: strings.Repeat("file contents\n", 500)},
+				{ID: "dispatch", Kind: proto.KindToolUse, ToolName: tc.tool, ToolUseID: "role", ToolInput: json.RawMessage(tc.input)},
+				{ID: "receipt", Kind: proto.KindToolResult, ToolUseID: "role", Text: "started"},
+			}
+			got := FoldWork(items)
+			if len(got) != 3 || got[0].Kind != proto.KindFold || got[1].ID != "dispatch" || got[2].ID != "receipt" {
+				t.Fatalf("folded role dispatch or lost ordinary work fold: %+v", got)
+			}
+		})
+	}
+}
+
 // A fold counts its run's failed tool results and names its tools, each once in the order first called and at most
 // proto.FoldToolNamesMax, so a reader tells the run that went wrong without opening it. A run without tools says so
 // with an empty list, never an absent one (absent: an older node, which says neither).
@@ -334,5 +355,31 @@ func TestFoldCountsErrorsAndNamesTools(t *testing.T) {
 	b, _ := json.Marshal(out[0].Fold)
 	if out[0].Fold.Errors != 0 || !strings.Contains(string(b), `"errors":0`) || !strings.Contains(string(b), `"tool_names":[]`) {
 		t.Fatalf("a run of thoughts: %s", b)
+	}
+}
+
+func TestRangeSpanReportsHistoryAndBounds(t *testing.T) {
+	path := longCodexRollout(t, 4, 2, 1)
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, endSpan := f.Page(0, 1)
+	if endSpan.History == "" {
+		t.Fatal("expected non-empty file history")
+	}
+	// Paginated range (limit 2) advances from/to contiguously and keeps history.
+	first, more, sp1 := f.RangeSpan(2, endSpan.To, 2)
+	if !more || len(first) == 0 || sp1.History != endSpan.History || sp1.From != 1 || sp1.To != first[len(first)-1].Seq {
+		t.Fatalf("first page: len=%d more=%v span=%+v", len(first), more, sp1)
+	}
+	rest, more2, sp2 := f.RangeSpan(sp1.To+1, endSpan.To, 1000)
+	if more2 || len(rest) == 0 || sp2.History != endSpan.History || sp2.From != sp1.To || sp2.To != endSpan.To {
+		t.Fatalf("rest page: len=%d more=%v span=%+v", len(rest), more2, sp2)
+	}
+	// Inverted / past-end ranges return an empty bounded span with history preserved.
+	empty, moreEmpty, spEmpty := f.RangeSpan(endSpan.To+5, endSpan.To+10, 100)
+	if moreEmpty || len(empty) != 0 || spEmpty.History != endSpan.History || spEmpty.From != endSpan.To || spEmpty.To != endSpan.To {
+		t.Fatalf("past-end range: len=%d more=%v span=%+v", len(empty), moreEmpty, spEmpty)
 	}
 }

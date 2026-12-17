@@ -47,9 +47,7 @@ func prepareRuntimeAssistantEnvironment(t *testing.T, n *Node, proxied bool) str
 		g.Env["EXAMPLE_BASE"] = "https://upstream.example.test"
 		g.Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
 	}
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour)
-	n.mu.Unlock()
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
 	return cwd
 }
 
@@ -85,8 +83,12 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 		t.Fatalf("start and send environments differ:\nstart %q\nsend  %q", env, got)
 	}
 	bin := n.assistantBin(cwd)
-	if path := env["PATH"]; path != bin+string(os.PathListSeparator)+os.Getenv("PATH") {
-		t.Fatalf("PATH %q does not begin with the generated command directory %q", path, bin)
+	wantPath := bin + string(os.PathListSeparator) + os.Getenv("PATH")
+	if opGuardActive(n.dir) {
+		wantPath = bin + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), opGuardBinDir(n.dir))
+	}
+	if path := env["PATH"]; path != wantPath {
+		t.Fatalf("PATH %q does not match expected %q", path, wantPath)
 	}
 	for name, want := range map[string]string{
 		"PERSONA_ASSISTANT_BIN": bin,
@@ -119,7 +121,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
-	n.larkCfg.Gates[0].Env["EXAMPLE_BASE"] = api.URL
+	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_BASE"] = api.URL })
 	n.mu.Unlock()
 	hello := assistantRuntimeHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true
@@ -258,9 +260,7 @@ func TestRuntimeAssistantEnvironmentRelaySocketEnvProxy(t *testing.T) {
 	}
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{g}}
 	relayGates(&cfg)
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
-	n.mu.Unlock()
+	n.setPolicy(cfg, time.Now().Add(time.Hour))
 
 	hello := assistantRuntimeHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true
@@ -359,9 +359,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 		Title:   "Plain",
 		Env:     map[string]string{"PLAIN_VALUE": "direct-value"},
 	}
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{g1, g2, g3}}, time.Now().Add(time.Hour)
-	n.mu.Unlock()
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g1, g2, g3}}, time.Now().Add(time.Hour))
 
 	hello := assistantRuntimeHello()
 	hello["instance"] = "inst-stable"
@@ -592,9 +590,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	}
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{g1, gRelay}}
 	relayGates(&cfg)
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
-	n.mu.Unlock()
+	n.setPolicy(cfg, time.Now().Add(time.Hour))
 
 	const sid = "agy-persistent-1"
 	const inst1 = "agy-inst-1"
@@ -813,6 +809,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	hello3 := assistantRuntimeHello()
 	hello3["runtime"], hello3["agent"], hello3["launcher"] = agyRuntimeID, agyRuntimeID, agyRuntimeID
 	hello3["instance"] = "agy-inst-external"
+	hello3["companion_hash"] = builtinAgyPackageHash() // Exercise live handoff with a current external companion.
 	hello3["caps"].(map[string]any)["assistant_environment"] = true
 	host4 := dialRuntime(t, n, hello3)
 	bindWorker(host4)
@@ -850,12 +847,12 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	shared := NewRuntimeHost("test", filepath.Join(sockDir, "rt.sock"))
+	shared := testRuntimeHost(t, "test", filepath.Join(sockDir, "rt.sock"))
 	shared.logger = log.New(io.Discard, "", 0)
 	shared.leaseDisconnectGrace = 40 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := shared.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, shared); err != nil {
 		t.Fatal(err)
 	}
 
@@ -865,7 +862,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
-	n.larkCfg.Gates[0].Env["EXAMPLE_BASE"] = api.URL
+	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_BASE"] = api.URL })
 	n.mu.Unlock()
 
 	hello := assistantRuntimeHello()
@@ -882,7 +879,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 	}
 
 	// Detach simulates the gap between two hub connections on a resident node.
-	shared.detach(n)
+	detachTestHub(shared, n)
 	_ = host.conn.Close()
 	waitFor(t, "keeper leases released while hub detached", func() bool {
 		gp := keeper.gp
@@ -923,9 +920,7 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	healthCwd := prepareAssistantForTest(t, n, filepath.Join(".persona", identity.SpaceHealth), nil, nil)
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, sendAllowed)}}, time.Now().Add(time.Hour)
-	n.mu.Unlock()
+	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, sendAllowed)}}, time.Now().Add(time.Hour))
 
 	hello := assistantRuntimeHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true

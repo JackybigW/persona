@@ -1,14 +1,16 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +19,7 @@ func configureQuotaFixture(s *Service, f *fakeHub, d *resourceDevs) *atomic.Bool
 	busyHealthy(d)
 	f.launcherList = []proto.Launcher{{Name: "work", Agent: "claude"}}
 	group := testPool
-	group.QuotaPool = &GatewayQuotaPool{Source: "fixture-pool", Provider: "claude"}
+	group.QuotaPool = &models.GatewayQuotaPool{Source: "fixture-pool", Provider: "claude"}
 	withLauncherGroups(s, group)
 	full := new(atomic.Bool)
 	full.Store(true)
@@ -398,31 +400,6 @@ func TestGatewayQuotaWaitChecksPeerCancellationAndLink(t *testing.T) {
 					}
 				}
 			})
-		}
-	}
-}
-
-func TestGatewayQuotaPoolSettingValidation(t *testing.T) {
-	valid := GatewayQuotaPool{Source: "test.gateway_1", Provider: "claude"}
-	for _, item := range []struct {
-		binding GatewayQuotaPool
-		ok      bool
-	}{
-		{valid, true}, {GatewayQuotaPool{Source: valid.Source}, false},
-		{GatewayQuotaPool{Source: "https://gateway.example.test", Provider: "claude"}, false},
-		{GatewayQuotaPool{Source: valid.Source, Provider: "unknown"}, false},
-	} {
-		group := testPool
-		group.QuotaPool = &item.binding
-		cfg := AdmissionSettings{LauncherGroups: []LauncherGroup{group}}
-		if err := cfg.validate(); (err == nil) != item.ok {
-			t.Fatalf("binding %+v validity = %v", item.binding, err)
-		}
-		if item.ok {
-			raw, err := json.Marshal(cfg)
-			if err != nil || !strings.Contains(string(raw), "\"quota_pool\"") {
-				t.Fatalf("the explicit binding needs to be saved: %s, %v", raw, err)
-			}
 		}
 	}
 }

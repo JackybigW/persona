@@ -10,11 +10,48 @@ nonisolated struct ModelBinding: Codable, Hashable, Sendable {
     var runtime: String? = nil
     /// A launcher's saved permission override; nil follows the purpose's ordinary inheritance, except the Inbox's safe default.
     var permissionMode: String? = nil
+    var orchestrator: OrchestratorConfig? = nil
 
-    var isEmpty: Bool { provider == nil && model == nil && effort == nil && runtime == nil && permissionMode == nil }
+    var isEmpty: Bool {
+        provider == nil && model == nil && effort == nil && (orchestrator?.isEmpty ?? true)
+            && runtime == nil && permissionMode == nil
+    }
     enum CodingKeys: String, CodingKey {
-        case provider, model, effort, runtime
+        case provider, model, effort, orchestrator, runtime
         case permissionMode = "permission_mode"
+    }
+}
+
+/// Concrete resolved provider, model, thinking effort, origin, and local config notice from the hub.
+nonisolated struct ResolvedBinding: Codable, Hashable, Sendable {
+    var provider: String?
+    var providerName: String?
+    var model: String?
+    var modelName: String?
+    var effort: String?
+    var orchestrator: OrchestratorConfig? = nil
+    var originKind: String?
+    var originLabel: String?
+    var originFile: String?
+    var jumpTarget: String?
+    var warning: String?
+    var warningTarget: String?
+    var ignoredModel: String?
+    var suggestedModel: String?
+    var modelEfforts: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case provider, model, effort, orchestrator, warning
+        case providerName = "provider_name"
+        case modelName = "model_name"
+        case originKind = "origin_kind"
+        case originLabel = "origin_label"
+        case originFile = "origin_file"
+        case jumpTarget = "jump_target"
+        case warningTarget = "warning_target"
+        case ignoredModel = "ignored_model"
+        case suggestedModel = "suggested_model"
+        case modelEfforts = "model_efforts"
     }
 }
 
@@ -33,6 +70,7 @@ nonisolated struct ModelPurpose: Codable, Hashable, Identifiable, Sendable {
     var machineID: String?
     var override: ModelBinding
     var effective: ModelBinding
+    var effectiveResolved: ResolvedBinding? = nil
     var revision: Int
     var inheritedFrom: String?
     var status: String?
@@ -54,6 +92,7 @@ nonisolated struct ModelPurpose: Codable, Hashable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, name, group, kind, parent, override, effective, revision, status, limit, fields, uses, runtimes, description, candidates
         case categoryID = "category_id"
+        case effectiveResolved = "effective_resolved"
         case machineID = "machine_id", inheritedFrom = "inherited_from", providerIDs = "provider_ids"
     }
 
@@ -67,7 +106,7 @@ nonisolated struct ModelPurpose: Codable, Hashable, Identifiable, Sendable {
 
     /// Explicit capabilities allow a child to own a binding without pretending to be a category.
     var hasWritableFields: Bool {
-        fields?.contains(where: { ["provider", "model", "effort", "runtime", "permission_mode"].contains($0) }) == true
+        fields?.contains(where: { ["provider", "model", "effort", "orchestrator", "runtime", "permission_mode"].contains($0) }) == true
     }
 }
 
@@ -158,9 +197,10 @@ nonisolated struct ModelProvider: Codable, Hashable, Identifiable, Sendable {
     /// The runtime behind a launcher provider, and its explicit non-standard permission-mode list when it has one.
     var agent: String? = nil
     var permissionModes: [String]? = nil
+    var source: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, api, model, machines, hidden, models, agent
+        case id, name, kind, api, model, machines, hidden, models, agent, source
         case hasKey = "has_key"
         case permissionModes = "permission_modes"
     }
@@ -169,6 +209,16 @@ nonisolated struct ModelProvider: Codable, Hashable, Identifiable, Sendable {
 nonisolated struct ModelConfiguration: Decodable, Sendable {
     var purposes: [ModelPurpose]
     var providers: [ModelProvider]
+    /// Present when requested with `?view=inheritance` from a Manager that supports inheritance/switch-all metadata.
+    var overridesRevision: String? = nil
+    /// Present and true when the Hub and selected Manager support Switch all models (`model-switch-all`).
+    var switchAll: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case purposes, providers
+        case overridesRevision = "overrides_revision"
+        case switchAll = "switch_all"
+    }
 }
 
 nonisolated struct ModelPurposeDetail: Decodable, Sendable {
@@ -183,7 +233,8 @@ nonisolated struct ModelConfigurationPatch: Encodable, Sendable {
     var fields: [String]
 
     var candidates: ModelCandidateSelection? = nil
-    enum CodingKeys: String, CodingKey { case revision, provider, model, effort, runtime, candidates
+    var includeOrchestrator: Bool = false
+    enum CodingKeys: String, CodingKey { case revision, provider, model, effort, orchestrator, runtime, candidates
         case permissionMode = "permission_mode"
     }
 
@@ -199,6 +250,11 @@ nonisolated struct ModelConfigurationPatch: Encodable, Sendable {
                                     ("runtime", binding.runtime, CodingKeys.runtime),
                                     ("permission_mode", binding.permissionMode, CodingKeys.permissionMode)] where fields.contains(field) {
             if let value { try c.encode(value, forKey: key) } else { try c.encodeNil(forKey: key) }
+        }
+        if let normalized = binding.orchestrator?.normalized() {
+            try c.encode(normalized, forKey: .orchestrator)
+        } else if includeOrchestrator {
+            try c.encodeNil(forKey: .orchestrator)
         }
     }
 }
@@ -225,7 +281,12 @@ nonisolated enum AssistantRuntime {
 }
 
 extension APIClient {
-    func modelConfiguration() async throws -> ModelConfiguration { try await get("/api/v1/model-config") }
+    func modelConfiguration(view: String? = nil) async throws -> ModelConfiguration {
+        if let view, !view.isEmpty {
+            return try await get("/api/v1/model-config", query: ["view": view])
+        }
+        return try await get("/api/v1/model-config")
+    }
 
     func modelPurpose(_ id: String) async throws -> ModelPurposeDetail {
         try await get(Self.modelPurposePath(id))
@@ -236,8 +297,54 @@ extension APIClient {
         return try JSON.decoder.decode(ModelPurposeDetail.self, from: data)
     }
 
+    func modelSwitchSources() async throws -> ModelSwitchSources {
+        try await get("/api/v1/model-config/switch-sources")
+    }
+
+    func switchAllModels(_ body: ModelSwitchAllRequest) async throws -> ModelSwitchAllResult {
+        try await post("/api/v1/model-config/switch-all", body: body)
+    }
+
+    func restoreModelOverrides(_ receipt: ModelOverrideUndoReceipt) async throws -> ModelOverrideRestoreResult {
+        try await post("/api/v1/model-config/overrides/restore", body: ModelOverrideRestoreRequest(undoReceipt: receipt))
+    }
+
+    func modelDirectionPins() async throws -> ModelDirectionPins {
+        try await get("/api/v1/model-config/direction-pins")
+    }
+
+    func putModelDirectionPin(_ direction: String, body: ModelDirectionPinRequest) async throws -> ModelDirectionPin {
+        let data = try await request("PUT", Self.modelDirectionPinPath(direction), body: body)
+        return try JSON.decoder.decode(ModelDirectionPin.self, from: data)
+    }
+
+    func deleteModelDirectionPin(_ direction: String) async throws {
+        try await delete(Self.modelDirectionPinPath(direction))
+    }
+
+    func modelConversationPicks() async throws -> ModelConversationPicks {
+        try await get("/api/v1/model-config/conversation-picks")
+    }
+
+    /// Reads `/api/v1/assistant/segments` to know whether cross-agent handoffs can take effect.
+    /// An unreadable or older-hub answer defaults to `true` so no false warning is shown.
+    func assistantSegmentsEnabled() async -> Bool {
+        struct Reply: Decodable { var enabled: Bool? }
+        do {
+            let reply: Reply = try await get("/api/v1/assistant/segments")
+            return reply.enabled != false
+        } catch {
+            return true
+        }
+    }
+
     private static func modelPurposePath(_ id: String) -> String {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? id
         return "/api/v1/model-config/purposes/\(encoded)"
+    }
+
+    private static func modelDirectionPinPath(_ direction: String) -> String {
+        let encoded = direction.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? direction
+        return "/api/v1/model-config/direction-pins/\(encoded)"
     }
 }

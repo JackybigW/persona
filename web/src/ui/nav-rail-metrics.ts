@@ -1,12 +1,13 @@
-// Shared geometry and timing for the chat's left-gutter user-input navigator.
+// Shared geometry and timing for the chat's gutter user-input navigator. It shows only where the gutter beside the
+// centered transcript holds edgeGap + width + contentGap; narrower panes hide it (#26432).
 export const NAV_RAIL_METRICS = {
   padding: 24,
   activeOffset: 40,
   width: 44,
   edgeGap: 16,
   contentGap: 12,
-  tickPitch: 8,
-  minTickPitch: 7,
+  tickPitch: 12,
+  minTickPitch: 10,
   overscan: 4,
   tickWidth: 6,
   tickHeight: 1,
@@ -22,13 +23,9 @@ export const NAV_RAIL_METRICS = {
   currentHoverHeight: 3,
   tickInset: 8,
   minHeight: 36,
-  compactMinWidth: 320,
-  compactMaxWidth: 480,
-  compactMinTicks: 16,
-  compactEdge: 4,
   wheelHoldMs: 160,
   previewWidth: 360,
-  previewGap: 8,
+  previewGap: 12,
   previewPadding: 16,
   // Question states (#13021): a follow-up's tick against a question's, a not-started tick's opacity against the plain
   // tick's, the least opacity of one in progress or unread, and the unread dot's diameter.

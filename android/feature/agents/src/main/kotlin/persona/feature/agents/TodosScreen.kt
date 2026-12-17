@@ -2,6 +2,9 @@ package persona.feature.agents
 
 import persona.feature.chat.SessionModes
 import persona.feature.chat.TodoRestores
+import persona.core.moduleapi.SecondaryAction.CalendarDeviceEvents
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.domain.tasks.orphanedLine
 import persona.core.domain.tasks.HoldStep
 import persona.core.domain.tasks.HoldUnblock
@@ -13,12 +16,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import persona.core.domain.tasks.Triage
+import persona.core.domain.tasks.TriageResult
 import persona.core.domain.tasks.TriageRule
 import persona.core.domain.tasks.TodoRestStatus
 import persona.core.domain.tasks.TriageSection
@@ -30,6 +35,13 @@ import persona.core.domain.tasks.waitsForOwner
 import persona.core.domain.tasks.checksAsOpen
 import persona.core.domain.tasks.seenCanFile
 import persona.core.domain.tasks.supersededFailedStarts
+import persona.core.domain.tasks.indexPendingCards
+import persona.core.domain.tasks.isSupervisorHandling
+import persona.core.domain.tasks.ownerPendingCards
+import persona.core.domain.tasks.todoAgentState
+import persona.core.contracts.hasActiveStepView
+import persona.core.domain.tasks.activeSubtaskStatus
+import persona.core.domain.tasks.triageStatus
 import persona.core.domain.tasks.triageTodos
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
@@ -51,6 +63,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
+import persona.core.contracts.generated.TodoBoardDue
+import persona.core.contracts.generated.TodoBoardProjection
+import persona.core.contracts.generated.TodoWaitKind
+import persona.core.domain.tasks.hasKnownDueBuckets
+import persona.core.domain.tasks.resolveUnmetTodoPrerequisites
 import persona.core.domain.tasks.moveTo
 import persona.core.domain.tasks.TodoListFilter
 import persona.core.domain.tasks.TodoListSort
@@ -63,7 +80,6 @@ import persona.core.domain.tasks.listed
 import persona.core.domain.tasks.matches
 import persona.core.domain.tasks.sortedRows
 import persona.core.domain.tasks.weekStart
-import persona.core.domain.tasks.CalendarMode
 import persona.core.contracts.*
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
@@ -89,7 +105,14 @@ data class TodoMostUrgent(
     val isFailed: Boolean,
 )
 
-fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMostUrgent? {
+fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMostUrgent? =
+    mostUrgentAgent(todo, emptyMap(), sessionLookup)
+
+fun mostUrgentAgent(
+    todo: Todo,
+    pendingCards: Map<SessionKey, List<Interaction>>,
+    sessionLookup: (SessionKey) -> Session?,
+): TodoMostUrgent? {
     val active = todo.currentAgents
     if (active.isEmpty()) return null
 
@@ -107,7 +130,7 @@ fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMo
     for (a in active) {
         val isFailed = !a.startError.isNullOrBlank()
         val s = sessionLookup(a.key)
-        val st = if (isFailed) AgentState.Offline else (s?.agentState ?: AgentState.Offline)
+        val st = if (isFailed) AgentState.Offline else todoAgentState(a.key, s, pendingCards)
         val sc = score(st, isFailed)
         if (sc > bestScore || best == null) {
             bestScore = sc
@@ -117,7 +140,7 @@ fun mostUrgentAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): TodoMo
     return best
 }
 
-private fun taskLeadAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): Session? {
+internal fun taskLeadAgent(todo: Todo, sessionLookup: (SessionKey) -> Session?): Session? {
     fun movedAt(session: Session) = listOfNotNull(parseTime(session.updatedAt), parseTime(session.stateSince)).maxOrNull() ?: Instant.EPOCH
     var lead: Session? = null
     for (agent in todo.currentAgents) {
@@ -153,26 +176,25 @@ fun TodosScreen(
     directions: DirectionTree? = null,
     /** Computer display names for the task's lead-Agent metadata (#10904). */
     machines: List<Machine> = emptyList(),
+    /** Optional server-owned board projection (used by tests/previews without a [TasksStore]); null reads from [tasks]. */
+    board: TodoBoardProjection? = null,
+    /** Opens a blocked decision's agent terminal from the Decision Queue sheet (#25571). */
+    onOpenTerminal: ((SessionKey) -> Unit)? = null,
 ) {
-    val cards = remember(pending) { pending.firstBySession() }
+    val (pendingCards, cards) = remember(pending) { indexPendingCards(pending) to pending.ownerPendingCards().firstBySession() }
     var query by rememberSaveable { mutableStateOf("") }
     var creating by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(newTodoRequests) {
         val requests = newTodoRequests ?: return@LaunchedEffect
         requests.requests.collect { at -> if (at != null && requests.take(at)) creating = true }
     }
-    var newTitle by remember { mutableStateOf("") }
-    var newNotes by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val res = agentResources()
     val context = LocalContext.current
-    // List | Calendar and the calendar's "Show done" (#2046), kept on this device.
-    val calendarPrefs = remember(context) { TodoCalendarPrefs(context) }
-    var view by remember(calendarPrefs) { mutableStateOf(calendarPrefs.view) }
-    var showDone by remember(calendarPrefs) { mutableStateOf(calendarPrefs.showDone) }
-    // Day | Week | Month (#4200), kept on this device; the day the calendar shows, today when the page opens.
-    var calendarMode by remember(calendarPrefs) { mutableStateOf(calendarPrefs.mode) }
-    val setCalendarMode = { m: CalendarMode -> calendarMode = m; calendarPrefs.mode = m }
+    // Calendar preferences (view, level, day layout, month style, hour zoom, show done) kept per device (#19237).
+    val calendarState = rememberTodoCalendarState(context)
+    val view = calendarState.view
+    val showDone = calendarState.showDone
     var calendarAnchor by rememberSaveable { mutableStateOf(now.atZone(ZoneId.systemDefault()).toLocalDate().toString()) }
     // A new to-do being made on the calendar, due where it was tapped (CalendarSlot.saved).
     var adding by rememberSaveable { mutableStateOf<String?>(null) }
@@ -182,10 +204,36 @@ fun TodosScreen(
     var listSort by remember(listPrefs) { mutableStateOf(listPrefs.sort) }
     val setFilter = { f: TodoListFilter -> listFilter = f; listPrefs.filter = f }
     val setSort = { o: TodoListSort -> listSort = o; listPrefs.sort = o }
-    // Status | Direction (#4352), kept on this device; by direction only while the hub has the tree.
+    // Status | Due date | Direction (#4352, #23786), kept on this device without overwriting when a hub lacks a capability.
+    val todoMetadata = tasks?.todoListMetadata?.collectAsState()?.value
+    val activeBoard = board ?: resolveTodoBoardProjection(
+        board = todoMetadata?.board,
+        boardsByManager = todoMetadata?.boardsByManager,
+        shownManagerId = assistant?.id,
+    )
+    val boardDue = activeBoard?.due?.takeIf(::hasKnownDueBuckets)
+    val hasDirections = directions != null
+    val hasDue = boardDue != null
+    val offeredGroupings = remember(hasDirections, hasDue) {
+        TodoListGrouping.offered(hasDirections = hasDirections, hasDue = hasDue)
+    }
     var listGrouping by remember(listPrefs) { mutableStateOf(listPrefs.grouping) }
     val setGrouping = { g: TodoListGrouping -> listGrouping = g; listPrefs.grouping = g }
-    val grouping = if (directions == null) TodoListGrouping.Status else listGrouping
+    val grouping = TodoListGrouping.resolve(listGrouping, hasDirections = hasDirections, hasDue = hasDue)
+    TodoDueBoundaryRefreshEffect(
+        active = view == TodosView.List && grouping == TodoListGrouping.DueDate && boardDue != null,
+        boundary = boardDue?.nextBoundary,
+        tasks = tasks,
+    )
+    val history = todoHistoryControls(tasks, assistant)
+    val boardController = rememberTodoBoardController(
+        context = context,
+        view = view,
+        tasks = tasks,
+        todoWindow = tasks?.todoWindow?.collectAsState()?.value ?: todos,
+        requestManager = assistant?.choice?.manager,
+        shownManagerId = assistant?.id,
+    )
     val zone = ZoneId.systemDefault()
     // The week is the calendar's ([weekStart], the region of the app's language).
     val appLocale = LocalConfiguration.current.locales[0]
@@ -194,8 +242,7 @@ fun TodosScreen(
     val sessionMap = remember(sessions) { sessions.associateBy { it.key } }
     val sessionLookup: (SessionKey) -> Session? = remember(sessionMap) { { key: SessionKey -> sessionMap[key] } }
     val machineMap = remember(machines) { machines.associateBy { it.id } }
-    val hubFeatures = tasks?.features?.collectAsState()
-    val seenOn = hubFeatures?.value?.contains("todo_seen") == true
+
 
     val searched = remember(todos, query) {
         if (query.isBlank()) todos
@@ -208,37 +255,75 @@ fun TodosScreen(
     val filtered = remember(searched, listFilter, now, firstDay) { searched.filter { it.matches(listFilter, now, zone, firstDay) } }
     // what each filter would show, under it in the menu
     val counts = remember(searched, now, firstDay) { filterCounts(searched, now, zone, firstDay) }
+    val calendarOptions = rememberSecondaryPlacement(SecondaryPlacementRegion.TodoCalendar)
+    val toggleDeviceEvents = if (calendarOptions.shown(CalendarDeviceEvents)) rememberDeviceEventsToggle(calendarState) else null
     val viewBar: @Composable (Modifier) -> Unit = { modifier ->
         TodosViewBar(
             view = view,
-            onView = { view = it; calendarPrefs.view = it },
+            onView = calendarState::selectView,
             showDone = showDone,
-            onShowDone = { showDone = it; calendarPrefs.showDone = it },
+            onShowDone = calendarState::selectShowDone,
             modifier = modifier,
-            mode = calendarMode,
-            onMode = setCalendarMode,
-            listControls = { TodoListControls(listFilter, listSort, counts, setFilter, setSort,
-                grouping = grouping, onGrouping = setGrouping.takeIf { directions != null }) },
+            level = calendarState.level,
+            onLevel = calendarState::selectLevel,
+            monthStyle = calendarState.monthStyle,
+            onMonthStyle = calendarState::selectMonthStyle,
+            showDeviceEvents = calendarState.showDeviceEvents,
+            onShowDeviceEvents = toggleDeviceEvents,
+            listControls = {
+                TodoListControls(
+                    filter = listFilter,
+                    sort = listSort,
+                    counts = counts,
+                    onFilter = setFilter,
+                    onSort = setSort,
+                    grouping = grouping,
+                    onGrouping = setGrouping.takeIf { offeredGroupings.size > 1 },
+                    availableGroupings = offeredGroupings,
+                )
+            },
         )
     }
 
     // Status sections (#3206, docs/assistant/todo-status-sop.md), the web's rules: related to-dos share a row.
     val restores = remember(context) { TodoRestores(context) }
     var restored by remember(restores) { mutableStateOf(restores.read()) }
-    val nowMs = now.toEpochMilli()
-    // Whether a failed start was superseded by finished work (#3713) is decided on every to-do: a search or a filter that
-    // leaves the finished one out must not put it back in Needs you.
-    val superseded = remember(todos) { supersededFailedStarts(todos) }
-    val triaged = remember(filtered, sessionMap, restored, nowMs, superseded) {
-        triageTodos(filtered, sessionLookup, nowMs, restored, known = superseded)
-    }
-    // With a filter, Needs you is filtered too: the line over the list says how many it leaves out.
-    val hidden = remember(searched, filtered, sessionMap, restored, nowMs, listFilter, superseded) {
-        if (listFilter == TodoListFilter.All) 0 else hiddenWaiting(searched, filtered, sessionLookup, nowMs, restored, superseded = superseded)
-    }
-    // Which sections the user folded or unfolded: Shelved and Done start folded, the rest open (#5707).
+    // Server-authoritative todo_view projection (#18023, #10226) with lossless fallback to legacy triageTodos.
+    val projected = rememberTodoScreenProjection(
+        todos = todos,
+        searched = searched,
+        filtered = filtered,
+        sessionMap = sessionMap,
+        sessionLookup = sessionLookup,
+        pendingCards = pendingCards,
+        restored = restored,
+        listFilter = listFilter,
+        tasks = tasks,
+        now = now,
+        zone = zone,
+    )
+    val projection = projected.projection
+    val showsWholeList = assistant == null || assistant.roster?.installed?.singleOrNull()?.id == assistant.id
+    // Aggregate counts are only meaningful when the list has no manager, search, or date filtering.
+    val unfilteredDoneCount = if (projection.useView && showsWholeList && query.isBlank() && listFilter == TodoListFilter.All) {
+        tasks?.todoListMetadata?.collectAsState()?.value?.counts?.sections?.done
+    } else null
+    val triaged = projection.legacy
+    val activeParentIds = projected.activeParentIds
+    val hidden = projected.hiddenWaiting
+    val seenOn = projected.seenOn
+    val effectiveNow = projected.effectiveNow
+    val b1 = rememberTodoScreenB1Controllers(
+        tasks = tasks,
+        todos = todos,
+        filtered = filtered,
+        view = view,
+        directions = directions,
+        projection = projection,
+    )
+    val listHistory = history.takeUnless { b1.bulk.selecting }
+    // On the legacy list, Shelved, Done and Cancelled start folded (#5707, #5732).
     var toggled by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    fun isFolded(section: TriageSection): Boolean = section.folded != (section.name in toggled)
     var expanded by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val setDone: (Todo, Boolean) -> Unit = { todo, done ->
         scope.launch {
@@ -258,10 +343,10 @@ fun TodosScreen(
     fun seenFailed(e: Exception) {
         if (feedback?.failure(e) != true) onError(res.getString(R.string.agents_todo_seen_failed, e.message.orEmpty()))
     }
-    val gotIt: (Todo, Long) -> Unit = gotIt@{ todo, after ->
+    val gotIt: (Todo, Long, Boolean) -> Unit = gotIt@{ todo, after, byView ->
         val store = tasks ?: return@gotIt
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            // The local move finishes before the click returns; the hub write does not hold Undo (#5707, principle 7).
+            // Local feedback and Undo are available before the hub answers (#5707, principle 7).
             val undo = FeedbackAction(res.getString(R.string.agents_todo_seen_undo)) {
                 scope.launch {
                     try { store.setTodoSeen(todo.id, false) }
@@ -269,8 +354,13 @@ fun TodosScreen(
                     catch (e: Exception) { seenFailed(e) }
                 }
             }
-            val moved = if (todo.kind == "concern" && !todo.isDone) R.string.agents_todo_seen_moved_open else R.string.agents_todo_seen_moved
-            feedback?.notice(res.getString(moved), undo)
+            val message = when {
+                // A row drawn from the hub follows its Just finished window.
+                byView -> R.string.agents_todo_seen_acknowledged
+                todo.kind == "concern" && !todo.isDone -> R.string.agents_todo_seen_moved_open
+                else -> R.string.agents_todo_seen_moved
+            }
+            feedback?.notice(res.getString(message), undo)
             try { store.setTodoSeen(todo.id, true, after) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { seenFailed(e) }
@@ -303,80 +393,29 @@ fun TodosScreen(
             }
         }
     }
-    val delete: (Todo) -> Unit = { todo ->
-        scope.launch {
-            try {
-                tasks?.deleteTodo(todo.id)
-            } catch (e: Exception) {
-                onError(res.getString(R.string.agents_todo_delete_failed, e.message.orEmpty()))
-            }
+    // A row swiped Done or Reopen (#18014): never a permanent delete (that is the detail's Delete…, which confirms). The
+    // row moves at once with an Undo toast; Undo waits for the write, then puts the to-do back as it was.
+    val swipeDone: (Todo, Boolean) -> Unit = swipe@{ todo, done ->
+        val store = tasks ?: return@swipe
+        store.setTodoDoneWithUndo(todo, done, onError = { e, to ->
+            if (feedback?.failure(e) != true) onError(res.getString(if (to) R.string.agents_todo_done_failed else R.string.agents_todo_reopen_failed, e.message.orEmpty()))
+        }) { undo ->
+            feedback?.notice(res.getString(if (done) R.string.agents_todo_swiped_done else R.string.agents_todo_swiped_reopened),
+                FeedbackAction(res.getString(R.string.agents_todo_done_undo), undo))
         }
     }
 
-    if (creating) {
-        JSheet(
-            onDismiss = {
-                creating = false
-                newTitle = ""
-                newNotes = ""
-            },
-            title = stringResource(R.string.agents_todo_new)
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.s),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)
-            ) {
-                JTextField(
-                    newTitle,
-                    { newTitle = it },
-                    label = stringResource(R.string.agents_todo_title_label),
-                    placeholder = stringResource(R.string.agents_todo_title_placeholder),
-                    singleLine = true
-                )
-                JTextField(
-                    newNotes,
-                    { newNotes = it },
-                    label = stringResource(R.string.agents_todo_notes_optional),
-                    placeholder = stringResource(R.string.agents_todo_notes_placeholder),
-                    minLines = 3,
-                    maxLines = 6
-                )
-                Spacer(Modifier.height(Tokens.Space.s))
-                JButton(
-                    text = stringResource(R.string.agents_todo_create),
-                    onClick = {
-                        val title = newTitle.trim()
-                        val notes = newNotes.trim()
-                        if (title.isNotBlank()) {
-                            creating = false
-                            newTitle = ""
-                            newNotes = ""
-                            scope.launch {
-                                try {
-                                    tasks?.createTodo(title, notes)
-                                } catch (e: Exception) {
-                                    onError(res.getString(R.string.agents_todo_create_failed, e.message.orEmpty()))
-                                }
-                            }
-                        }
-                    },
-                    enabled = newTitle.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-    }
-
-    adding?.let { CalendarSlot.parse(it) }?.let { slot ->
-        TodoQuickAddSheet(
-            slot = slot,
-            onAdd = { title, due -> tasks?.createTodo(title, "", due) },
-            onFailed = { e -> if (feedback?.failure(e) != true) onError(res.getString(R.string.agents_todo_create_failed, e.message.orEmpty())) },
-            onDismiss = { adding = null },
-        )
-    }
+    TodosSheetsHost(
+        creating = creating,
+        adding = adding,
+        tasks = tasks,
+        b1 = b1,
+        onDismissCreate = { creating = false },
+        onDismissAdd = { adding = null },
+        onOpenTodo = onOpenTodo,
+        onOpenTerminal = onOpenTerminal,
+        onError = onError,
+    )
 
     val listState = rememberLazyListState()
     // The view toggles stay put below the bar, inside the reach of its blurred edge: show the edge only while the
@@ -387,35 +426,69 @@ fun TodosScreen(
         onBack = if (LocalIsSidebarRoot.current) null else onBack,
         underTop = underTop,
         actions = {
-            // on the calendar a new to-do is due on the day it shows, all day (iOS TodosView)
-            JIconButton(PhIcons.Plus, stringResource(R.string.agents_todo_new), {
-                if (view == TodosView.Calendar && tasks != null) adding = CalendarSlot(LocalDate.parse(calendarAnchor), null).saved()
-                else creating = true
-            })
-        },
-        bottomBar = if (view == TodosView.Calendar) ({
-            TodoCalendarUndatedBar(todos, onShowList = { view = TodosView.List; calendarPrefs.view = TodosView.List })
-        }) else null,
-    ) { padding ->
-        if (view == TodosView.Calendar) {
-            Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding() + Tokens.Space.s)) {
-                viewBar(Modifier.padding(horizontal = Tokens.Space.l))
-                TodoCalendar(
-                    mode = calendarMode,
-                    onMode = setCalendarMode,
-                    anchor = LocalDate.parse(calendarAnchor),
-                    onAnchor = { calendarAnchor = it.toString() },
-                    todos = todos,
-                    sessionLookup = sessionLookup,
-                    showDone = showDone,
-                    now = now,
-                    onOpenTodo = onOpenTodo,
-                    bottomPadding = padding.calculateBottomPadding(),
-                    modifier = Modifier.weight(1f),
-                    onMove = if (tasks != null) moveTodo else null,
-                    onAdd = if (tasks != null) { slot -> adding = slot.saved() } else null,
+            if (view == TodosView.List && b1.bulk.enabled) {
+                JTextButton(
+                    text = stringResource(if (b1.bulk.selecting) R.string.agents_todo_bulk_exit else R.string.agents_todo_bulk_select),
+                    onClick = { if (b1.bulk.selecting) b1.bulk.exit() else b1.bulk.enter() },
+                    enabled = !b1.bulk.busy,
+                    modifier = Modifier.testTag("todos-bulk-toggle"),
                 )
             }
+            if (!b1.bulk.selecting) {
+                // on the calendar a new to-do is due on the day it shows, all day (iOS TodosView)
+                JIconButton(PhIcons.Plus, stringResource(R.string.agents_todo_new), {
+                    if (view == TodosView.Calendar && tasks != null) adding = CalendarSlot(LocalDate.parse(calendarAnchor), null).saved()
+                    else creating = true
+                })
+            }
+        },
+        bottomBar = when {
+            view == TodosView.Calendar -> ({
+                TodoCalendarUndatedBar(todos, onShowList = { calendarState.selectView(TodosView.List) })
+            })
+            b1.bulk.selecting -> ({
+                TodoBulkBar(
+                    bulk = b1.bulk,
+                    todos = todos,
+                    visibleIds = b1.visibleIds,
+                    isOpen = b1.isTodoOpen,
+                    now = effectiveNow,
+                    zone = zone,
+                    firstDayOfWeek = firstDay,
+                    onError = onError,
+                )
+            })
+            else -> null
+        },
+    ) { padding ->
+        if (view == TodosView.Calendar) {
+            TodosCalendarPane(
+                calendarState = calendarState,
+                anchor = LocalDate.parse(calendarAnchor),
+                onAnchor = { calendarAnchor = it.toString() },
+                todos = todos,
+                sessionLookup = sessionLookup,
+                now = now,
+                padding = padding,
+                viewBar = viewBar,
+                history = history,
+                onOpenTodo = onOpenTodo,
+                onToggleDone = if (tasks != null) swipeDone else null,
+                onMove = if (tasks != null) moveTodo else null,
+                onAdd = if (tasks != null) { slot -> adding = slot.saved() } else null,
+            )
+            return@JPage
+        }
+        if (view == TodosView.Board) {
+            TodoBoardScreenPane(
+                controller = boardController, todos = todos, searched = searched,
+                projection = projection, directions = directions, sessionMap = sessionMap,
+                sessionLookup = sessionLookup, effectiveNow = effectiveNow, zone = zone,
+                seenOn = seenOn, canWrite = tasks != null, query = query, onQuery = { query = it },
+                assistant = assistant, b1 = b1, listState = listState, padding = padding,
+                viewBar = viewBar, onOpenTodo = onOpenTodo, onDone = setDone, onSeen = gotIt,
+                history = history,
+            )
             return@JPage
         }
         LazyColumn(
@@ -433,6 +506,14 @@ fun TodosScreen(
             item(key = "search") {
                 JSearchField(query, { query = it }, placeholder = stringResource(R.string.agents_todos_search))
             }
+            if (b1.decisionQueue.enabled && b1.pendingDecisions.isNotEmpty() && !b1.bulk.selecting) {
+                item(key = "decision-queue-trigger") {
+                    TodoDecisionQueueTrigger(
+                        count = b1.pendingDecisions.size,
+                        onOpen = { b1.decisionQueue.openQueue() },
+                    )
+                }
+            }
 
             if (hidden > 0) {
                 item(key = "hidden-waiting") {
@@ -447,132 +528,336 @@ fun TodosScreen(
                     )
                 }
             }
-            if (filtered.isEmpty() && searched.isNotEmpty() && listFilter != TodoListFilter.All) {
-                item(key = "empty-filter") {
-                    JEmptyState(
-                        title = listFilter.emptyTitle,
-                        description = stringResource(R.string.agents_todos_filter_empty_hint),
-                        icon = PhIcons.FunnelSimple,
-                        action = { JButton(stringResource(R.string.agents_todos_filter_show_all), { setFilter(TodoListFilter.All) }) },
-                    )
-                }
-            } else if (filtered.isEmpty()) {
-                // The hub's list leaves out an assistant that is offline: its to-dos are out of reach, not none (a search that
-                // finds nothing among kept ones is "no match").
-                if (assistant?.offline != null && todos.isEmpty()) item(key = "offline") { JAssistantOffline(assistant) }
-                else item(key = "empty") {
-                    JEmptyState(
-                        title = stringResource(if (query.isBlank()) R.string.agents_todos_empty else R.string.agents_todos_no_match),
-                        description = stringResource(if (query.isBlank()) R.string.agents_todos_empty_hint else R.string.agents_todos_no_match_hint),
-                        icon = PhIcons.ListChecks,
-                        action = if (query.isBlank()) ({
-                            JButton(stringResource(R.string.agents_todo_new), { creating = true }, icon = PhIcons.Plus)
-                        }) else null,
-                    )
-                }
+            if (listHistory == null && filtered.isEmpty()) {
+                todosEmptyItems(
+                    searchedNotEmpty = searched.isNotEmpty(),
+                    listFilter = listFilter,
+                    query = query,
+                    assistant = assistant,
+                    todosEmpty = todos.isEmpty(),
+                    onShowAll = { setFilter(TodoListFilter.All) },
+                    onCreate = { creating = true },
+                )
+            } else if (projection.useView) {
+                val activeDue = boardDue.takeIf { grouping == TodoListGrouping.DueDate }
+                val narrowed = query.isNotBlank() || listFilter != TodoListFilter.All
+                todoViewListSections(
+                    projection = projection,
+                    tree = directions?.takeIf { grouping == TodoListGrouping.Direction },
+                    boardDue = activeDue,
+                    narrowed = narrowed,
+                    listSort = listSort,
+                    zone = zone,
+                    forceOpenSections = query.isNotBlank(),
+                    toggled = toggled,
+                    onToggleSection = { key -> toggled = if (key in toggled) toggled - key else toggled + key },
+                    expanded = expanded,
+                    onToggleRelated = { key -> expanded = if (key in expanded) expanded - key else expanded + key },
+                    sessionLookup = sessionLookup,
+                    machines = machineMap,
+                    cards = cards,
+                    pendingCards = pendingCards,
+                    activeParentIds = activeParentIds,
+                    now = effectiveNow,
+                    seenOn = seenOn,
+                    onOpenTodo = onOpenTodo,
+                    onDone = setDone,
+                    onSwipeDone = swipeDone,
+                    onRestore = { id -> restored = restores.restore(id, System.currentTimeMillis()) },
+                    onSeen = gotIt,
+                    bulk = b1.bulk,
+                    history = listHistory,
+                    unfilteredDoneCount = unfilteredDoneCount,
+                    todosById = projected.todosById,
+                )
             } else {
-                // By direction (#4352): one section per direction of the hub's tree, in its order, with its two counts; the
-                // rows are the tree's to-dos in its order (those the search and filter leave); the rest keep their status sections.
-                val tree = directions?.takeIf { grouping == TodoListGrouping.Direction }
-                val directionRows = if (tree == null) emptyList() else {
-                    val placed = triaged.sections.values.flatten()
-                        .flatMap { group -> group.members.map { member -> member.id to (member to group.triage.getValue(member.id)) } }.toMap()
-                    tree.todoRows(placed) { (_, triage) -> triage.section == TriageSection.Done || triage.section == TriageSection.Cancelled }
-                }
-                if (tree != null) {
-                    for ((direction, rows) in directionRows) {
-                        val foldKey = directionFoldKey(direction.id)
-                        val folded = foldKey in toggled
-                        item(key = "direction:${direction.id}") {
-                            JSectionHeader(
-                                direction.localizedTitle,
-                                onClick = { toggled = if (folded) toggled - foldKey else toggled + foldKey },
-                                open = !folded,
-                                action = {
-                                    JDirectionCounts(direction)
-                                    Spacer(Modifier.width(Tokens.Space.s))
-                                    JIcon(if (folded) PersonaIcons.expand else PersonaIcons.collapse, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
-                                },
-                            )
+                val activeDue = boardDue.takeIf { grouping == TodoListGrouping.DueDate }
+                val narrowed = query.isNotBlank() || listFilter != TodoListFilter.All
+                todoLegacyListSections(
+                    triaged = triaged,
+                    tree = directions?.takeIf { grouping == TodoListGrouping.Direction },
+                    boardDue = activeDue,
+                    narrowed = narrowed,
+                    forceOpenSections = query.isNotBlank(),
+                    listSort = listSort,
+                    zone = zone,
+                    toggled = toggled,
+                    onToggleSection = { key -> toggled = if (key in toggled) toggled - key else toggled + key },
+                    expanded = expanded,
+                    onToggleRelated = { key -> expanded = if (key in expanded) expanded - key else expanded + key },
+                    sessionLookup = sessionLookup,
+                    machines = machineMap,
+                    cards = cards,
+                    pendingCards = pendingCards,
+                    activeParentIds = activeParentIds,
+                    now = now,
+                    seenOn = seenOn,
+                    onOpenTodo = onOpenTodo,
+                    onDone = setDone,
+                    onSwipeDone = swipeDone,
+                    onRestore = { id -> restored = restores.restore(id, System.currentTimeMillis()) },
+                    onSeen = { todo, after -> gotIt(todo, after, false) },
+                    bulk = b1.bulk,
+                    history = listHistory,
+                    todosById = projected.todosById,
+                )
+            }
+        }
+    }
+}
+
+/** Modal sheets hosted by [TodosScreen], extracted to keep its Compose budget within the ART limit. */
+@Composable
+private fun TodosSheetsHost(
+    creating: Boolean,
+    adding: String?,
+    tasks: TasksStore?,
+    b1: TodoScreenB1Controllers,
+    onDismissCreate: () -> Unit,
+    onDismissAdd: () -> Unit,
+    onOpenTodo: (String) -> Unit,
+    onOpenTerminal: ((SessionKey) -> Unit)?,
+    onError: (String) -> Unit,
+) {
+    val feedback = LocalAppFeedback.current
+    val res = agentResources()
+    if (creating) {
+        NewTodoSheet(tasks = tasks, onDismiss = onDismissCreate, onError = onError)
+    }
+    adding?.let { CalendarSlot.parse(it) }?.let { slot ->
+        TodoQuickAddSheet(
+            slot = slot,
+            onAdd = { title, due -> tasks?.createTodo(title, "", due) },
+            onFailed = { e -> if (feedback?.failure(e) != true) onError(res.getString(R.string.agents_todo_create_failed, e.message.orEmpty())) },
+            onDismiss = onDismissAdd,
+        )
+    }
+    DecisionQueueSheet(b1.decisionQueue, b1.pendingDecisions, onOpenTodo, onOpenTerminal)
+}
+
+private fun LazyListScope.todosEmptyItems(
+    searchedNotEmpty: Boolean,
+    listFilter: TodoListFilter,
+    query: String,
+    assistant: persona.core.contracts.api.CurrentAssistant?,
+    todosEmpty: Boolean,
+    onShowAll: () -> Unit,
+    onCreate: () -> Unit,
+) {
+    if (searchedNotEmpty && listFilter != TodoListFilter.All) {
+        item(key = "empty-filter") {
+            JEmptyState(
+                title = listFilter.emptyTitle,
+                description = stringResource(R.string.agents_todos_filter_empty_hint),
+                icon = PersonaIcons.filter,
+                action = { JButton(stringResource(R.string.agents_todos_filter_show_all), onShowAll) },
+            )
+        }
+    } else if (assistant?.offline != null && todosEmpty) {
+        item(key = "offline") { JAssistantOffline(assistant) }
+    } else {
+        item(key = "empty") {
+            JEmptyState(
+                title = stringResource(if (query.isBlank()) R.string.agents_todos_empty else R.string.agents_todos_no_match),
+                description = stringResource(if (query.isBlank()) R.string.agents_todos_empty_hint else R.string.agents_todos_no_match_hint),
+                icon = PersonaIcons.todo,
+                action = if (query.isBlank()) ({
+                    JButton(stringResource(R.string.agents_todo_new), onCreate, icon = PersonaIcons.add)
+                }) else null,
+            )
+        }
+    }
+}
+
+/** Legacy client-side status and direction sections used when `todo_view` is absent or unavailable. */
+private fun LazyListScope.todoLegacyListSections(
+    triaged: TriageResult,
+    tree: DirectionTree?,
+    boardDue: TodoBoardDue? = null,
+    narrowed: Boolean = false,
+    forceOpenSections: Boolean = false,
+    listSort: TodoListSort,
+    zone: ZoneId,
+    toggled: List<String>,
+    onToggleSection: (String) -> Unit,
+    expanded: List<String>,
+    onToggleRelated: (String) -> Unit,
+    sessionLookup: (SessionKey) -> Session?,
+    machines: Map<String, Machine>,
+    cards: Map<SessionKey, Interaction>,
+    pendingCards: Map<SessionKey, List<Interaction>>,
+    activeParentIds: Set<String>,
+    now: Instant,
+    seenOn: Boolean,
+    onOpenTodo: (String) -> Unit,
+    onDone: (Todo, Boolean) -> Unit,
+    onSwipeDone: (Todo, Boolean) -> Unit,
+    onRestore: (String) -> Unit,
+    onSeen: (Todo, Long) -> Unit,
+    bulk: TodoBulkState? = null,
+    history: TodoHistoryControls? = null,
+    todosById: Map<String, Todo> = emptyMap(),
+) {
+    val drawnDueIds = if (boardDue != null) {
+        val needsYouEntries = sortedRows(triaged.rows(TriageSection.Waiting), listSort, zone)
+            .flatMap { it.members }
+            .map { todo ->
+                val (subtitle, danger) = dueNeedsYouSubtitle(todo)
+                TodoDueNeedsYouEntry(todo = todo, subtitle = subtitle, isDanger = danger)
+            }
+        todoDueNeedsYouSection(needsYouEntries, onOpenTodo = onOpenTodo)
+        todoLegacyDueSections(
+            due = boardDue,
+            triaged = triaged,
+            narrowed = narrowed,
+            forceOpenSections = forceOpenSections,
+            toggled = toggled,
+            onToggleSection = onToggleSection,
+            sessionLookup = sessionLookup,
+            machines = machines,
+            cards = cards,
+            pendingCards = pendingCards,
+            activeParentIds = activeParentIds,
+            now = now,
+            seenOn = seenOn,
+            onOpenTodo = onOpenTodo,
+            onDone = onDone,
+            onSwipeDone = onSwipeDone,
+            onRestore = onRestore,
+            onSeen = onSeen,
+            bulk = bulk,
+            todosById = todosById,
+        )
+    } else emptySet()
+    val directionRows = if (boardDue != null || tree == null) emptyList() else {
+        val placed = triaged.sections.values.flatten()
+            .flatMap { group -> group.members.map { member -> member.id to (member to group.triage.getValue(member.id)) } }.toMap()
+        tree.todoRows(placed) { (_, triage) -> triage.section == TriageSection.Done || triage.section == TriageSection.Cancelled }
+    }
+    if (boardDue == null && tree != null) {
+        for ((direction, rows) in directionRows) {
+            val foldKey = directionFoldKey(direction.id)
+            val folded = foldKey in toggled
+            val sectionIds = rows.map { it.first.id }
+            item(key = "direction:${direction.id}") {
+                val title = direction.localizedTitle
+                JSectionHeader(
+                    title,
+                    onClick = { onToggleSection(foldKey) },
+                    open = !folded,
+                    action = {
+                        if (bulk != null && bulk.selecting) {
+                            TodoBulkSectionToggle("direction-${direction.id}", title, sectionIds, bulk)
+                        } else {
+                            JDirectionCounts(direction)
                         }
-                        if (folded) continue
-                        items(rows, key = { "direction-row:${direction.id}/${it.first.id}" }) { (todo, triage) ->
-                            TodoTriageRow(
-                                todo = todo,
-                                triage = triage,
-                                related = 0,
-                                relatedOpen = false,
-                                onToggleRelated = {},
-                                sessionLookup = sessionLookup,
-                                machines = machineMap,
-                                cards = cards,
-                                now = now,
-                                onOpen = { onOpenTodo(todo.id) },
-                                onDone = setDone,
-                                onDelete = delete,
-                                onRestore = { restored = restores.restore(todo.id, System.currentTimeMillis()) },
-                                onSeen = if (seenOn && triage.section == TriageSection.JustDone && todo.seenCanFile) ({
-                                    gotIt(todo, triage.last)
-                                }) else null,
-                            )
-                        }
+                        Spacer(Modifier.width(Tokens.Space.s))
+                        JIcon(if (folded) PersonaIcons.expand else PersonaIcons.collapse, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
+                    },
+                )
+            }
+            if (folded) continue
+            items(rows, key = { "direction-row:${direction.id}/${it.first.id}" }) { (todo, triage) ->
+                TodoTriageRow(
+                    todo = todo,
+                    triage = triage,
+                    related = 0,
+                    relatedOpen = false,
+                    onToggleRelated = {},
+                    sessionLookup = sessionLookup,
+                    machines = machines,
+                    cards = cards,
+                    pendingCards = pendingCards,
+                    hasActiveSubtasks = todo.id in activeParentIds,
+                    now = now,
+                    onOpen = { onOpenTodo(todo.id) },
+                    onDone = onDone,
+                    onSwipeDone = onSwipeDone,
+                    onRestore = { onRestore(todo.id) },
+                    onSeen = if (seenOn && triage.section == TriageSection.JustDone && todo.seenCanFile) ({
+                        onSeen(todo, triage.last)
+                    }) else null,
+                    bulk = bulk,
+                    todosById = todosById,
+                )
+            }
+        }
+    }
+    // The to-dos the tree does not list (shelved ones, Completed, any other the hub leaves out) keep their
+    // status sections after the directions, so grouping by direction hides none of them.
+    val omittedIds = if (boardDue != null) drawnDueIds else directionRows.flatMap { (_, rows) -> rows.map { it.first.id } }.toSet()
+    val rest = triaged.without(omittedIds)
+    val sectionsToDraw = if (boardDue != null) {
+        // Keep closed-unseen Just done rows (not in board.due) visible below the buckets; open rows already drawn in
+        // due buckets were removed via drawnDueIds. Someday, Done, and Cancelled keep their usual order (#23786).
+        listOf(TriageSection.JustDone, TriageSection.Shelved, TriageSection.Done, TriageSection.Cancelled)
+    } else TriageSection.entries
+    // No "N open · N shelved · N done" line: each section title carries its count (#3712).
+    for (section in sectionsToDraw) {
+        val rows = sortedRows(rest.rows(section), listSort, zone)
+        val closedHistory = history.takeIf { section == TriageSection.Done || section == TriageSection.Cancelled }
+        if (rows.isEmpty() && closedHistory == null) continue
+        val folded = !forceOpenSections && (section.folded != (section.name in toggled))
+        val awaitingOnly = section == TriageSection.JustDone && rows.all { row ->
+            row.members.all { row.triage.getValue(it.id).rule == TriageRule.FinishedUnseen }
+        }
+        val sectionIds = rows.map { it.lead.id }
+        item(key = "section:${section.name}") {
+            val sectionTitle = section.label(awaitingOnly)
+            JSectionHeader(
+                sectionTitle,
+                Modifier.testTag("todos-legacy-section-${section.name}"),
+                count = rest.listed(section),
+                status = section.status,
+                countTone = section.status ?: Status.Idle,
+                onClick = {
+                    onToggleSection(section.name)
+                    if (folded) closedHistory?.loadOnOpen()
+                },
+                sub = false,
+                open = !folded,
+                action = {
+                    if (bulk != null && bulk.selecting) {
+                        TodoBulkSectionToggle(section.name.lowercase(), sectionTitle, sectionIds, bulk)
                     }
-                }
-                // The to-dos the tree does not list (shelved ones, Completed, any other the hub leaves out) keep their
-                // status sections after the directions, so grouping by direction hides none of them.
-                val rest = triaged.without(directionRows.flatMap { (_, rows) -> rows.map { it.first.id } }.toSet())
-                // No "N open · N shelved · N done" line: each section title carries its count (#3712).
-                for (section in TriageSection.entries) {
-                    val rows = sortedRows(rest.rows(section), listSort, zone)
-                    if (rows.isEmpty()) continue
-                    val folded = isFolded(section)
-                    val awaitingOnly = section == TriageSection.JustDone && rows.all { row ->
-                        row.members.all { row.triage.getValue(it.id).rule == TriageRule.FinishedUnseen }
-                    }
-                    item(key = "section:${section.name}") {
-                        JSectionHeader(
-                            section.label(awaitingOnly),
-                            count = rest.listed(section),
-                            status = section.status,
-                            countTone = section.status ?: Status.Idle,
-                            onClick = { toggled = if (section.name in toggled) toggled - section.name else toggled + section.name },
-                            sub = false,
-                            open = !folded,
-                            action = { JIcon(if (folded) PhIcons.CaretDown else PhIcons.CaretUp, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3) },
-                        )
-                    }
-                    if (folded) continue
-                    items(rows, key = { "row:${it.key}" }) { group ->
-                        val open = group.key in expanded
-                        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                            TodoTriageRow(
-                                todo = group.lead,
-                                triage = group.triage.getValue(group.lead.id),
-                                related = group.members.size - 1,
-                                relatedOpen = open,
-                                onToggleRelated = { expanded = if (open) expanded - group.key else expanded + group.key },
-                                sessionLookup = sessionLookup,
-                                machines = machineMap,
-                                cards = cards,
-                                now = now,
-                                onOpen = { onOpenTodo(group.lead.id) },
-                                onDone = setDone,
-                                onDelete = delete,
-                                onRestore = { restored = restores.restore(group.lead.id, System.currentTimeMillis()) },
-                                onSeen = if (seenOn && section == TriageSection.JustDone && group.lead.seenCanFile) ({
-                                    gotIt(group.lead, group.triage.getValue(group.lead.id).last)
-                                }) else null,
-                            )
-                            if (open) {
-                                for (m in group.members.drop(1)) {
-                                    TodoRelatedLine(m, group.triage.getValue(m.id), Modifier.padding(start = Tokens.Space.xxl)) { onOpenTodo(m.id) }
-                                }
-                            }
-                        }
+                    JIcon(if (folded) PhIcons.CaretDown else PhIcons.CaretUp, null, size = Tokens.Space.l, tint = PersonaTheme.palette.ink3)
+                },
+            )
+        }
+        if (folded) continue
+        items(rows, key = { "row:${it.key}" }) { group ->
+            val open = group.key in expanded
+            Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                TodoTriageRow(
+                    todo = group.lead,
+                    triage = group.triage.getValue(group.lead.id),
+                    related = group.members.size - 1,
+                    relatedOpen = open,
+                    onToggleRelated = { onToggleRelated(group.key) },
+                    sessionLookup = sessionLookup,
+                    machines = machines,
+                    cards = cards,
+                    pendingCards = pendingCards,
+                    hasActiveSubtasks = group.lead.id in activeParentIds,
+                    now = now,
+                    onOpen = { onOpenTodo(group.lead.id) },
+                    onDone = onDone,
+                    onSwipeDone = onSwipeDone,
+                    onRestore = { onRestore(group.lead.id) },
+                    onSeen = if (seenOn && section == TriageSection.JustDone && group.lead.seenCanFile) ({
+                        onSeen(group.lead, group.triage.getValue(group.lead.id).last)
+                    }) else null,
+                    bulk = bulk,
+                    todosById = todosById,
+                )
+                if (open) {
+                    for (m in group.members.drop(1)) {
+                        TodoRelatedLine(m, group.triage.getValue(m.id), Modifier.padding(start = Tokens.Space.xxl)) { onOpenTodo(m.id) }
                     }
                 }
             }
         }
+        todoHistoryFooter(section.name, closedHistory)
     }
 }
 
@@ -583,6 +868,7 @@ private val TriageSection.label: String @Composable get() = stringResource(when 
     TriageSection.JustDone -> R.string.agents_todos_section_just_done
     TriageSection.Pr -> R.string.agents_todos_section_pr
     TriageSection.Other -> R.string.agents_todos_section_other
+    TriageSection.Check -> R.string.agents_todos_section_check
     TriageSection.Shelved -> R.string.agents_todos_section_shelved
     TriageSection.Done -> R.string.agents_todos_done
     TriageSection.Cancelled -> R.string.agents_todo_cancelled
@@ -598,12 +884,13 @@ private val TriageSection.status: Status? get() = when (this) {
     TriageSection.Waiting -> Status.NeedsYou
     TriageSection.Working -> Status.Working
     TriageSection.JustDone -> Status.Unread
-    else -> null
+    TriageSection.Pr, TriageSection.Other, TriageSection.Check, TriageSection.Shelved,
+    TriageSection.Done, TriageSection.Cancelled -> null
 }
 
 /** "PR #9" from a pull request's address; "PR" when it ends in no number. */
 @Composable
-private fun prLabel(url: String): String {
+internal fun prLabel(url: String): String {
     val n = url.trim().trimEnd('/').substringAfterLast('/').takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
     val pr = stringResource(R.string.agents_todo_pr)
     return if (n != null) "$pr #$n" else pr
@@ -611,7 +898,7 @@ private fun prLabel(url: String): String {
 
 /** A related to-do under its row's lead (#3206): its title and section, a tap opens it. */
 @Composable
-private fun TodoRelatedLine(todo: Todo, triage: Triage, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+internal fun TodoRelatedLine(todo: Todo, triage: Triage, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     if (todo.kind == "concern") {
         Column(
             modifier.fillMaxWidth().clip(PersonaTheme.shapes.controlShape).clickable(onClick = onOpen).padding(vertical = Tokens.Space.xs),
@@ -646,7 +933,7 @@ private fun TodoRelatedLine(todo: Todo, triage: Triage, modifier: Modifier = Mod
  * plan), or a finished one's; PR to merge rows carry the PR and how long since it moved, Shelved rows a Restore.
  */
 @Composable
-private fun TodoTriageRow(
+internal fun TodoTriageRow(
     todo: Todo,
     triage: Triage,
     related: Int,
@@ -655,20 +942,33 @@ private fun TodoTriageRow(
     sessionLookup: (SessionKey) -> Session?,
     machines: Map<String, Machine>,
     cards: Map<SessionKey, Interaction>,
+    pendingCards: Map<SessionKey, List<Interaction>> = emptyMap(),
+    hasActiveSubtasks: Boolean = false,
     now: Instant,
     onOpen: () -> Unit,
     onDone: (Todo, Boolean) -> Unit,
-    onDelete: (Todo) -> Unit,
+    /** The swipe's Done / Reopen, which says so with Undo; the tick is [onDone]. */
+    onSwipeDone: (Todo, Boolean) -> Unit,
     onRestore: () -> Unit,
     onSeen: (() -> Unit)?,
+    bulk: TodoBulkState? = null,
+    todosById: Map<String, Todo> = emptyMap(),
 ) {
     val res = agentResources()
+    val haptics = rememberHaptics()
+    val selecting = bulk?.selecting == true
+    val bulkSelected = selecting && bulk?.isSelected(todo.id) == true
+    val bulkError = if (selecting) bulk?.rowError(todo.id) else null
     // a failed start waiting on the owner reads open, says why in red, and its checkbox closes it (#3713)
     val finished = !todo.checksAsOpen(triage)
-    val state = todo.shownState(sessionLookup)
-    val restStatus = todo.restStatus(sessionLookup, now.toEpochMilli())
-    val accepted = triage.rule == TriageRule.Accepted || todo.acceptedAtRest(sessionLookup)
-    val urgent = mostUrgentAgent(todo, sessionLookup)
+    val nowMs = now.toEpochMilli()
+    val rawState = todo.shownState(sessionLookup, nowMs, pendingCards)
+    val state = if (rawState == TodoState.NotStarted && hasActiveSubtasks) TodoState.Working else rawState
+    val triageSt = todo.triageStatus(sessionLookup, nowMs, pendingCards)
+    val supervisorHandling = todo.isSupervisorHandling(triageSt, pendingCards)
+    val restStatus = todo.restStatus(sessionLookup, nowMs, pendingCards)
+    val accepted = triage.rule == TriageRule.Accepted || todo.acceptedAtRest(sessionLookup, nowMs, pendingCards)
+    val urgent = mostUrgentAgent(todo, pendingCards, sessionLookup)
     val lead = remember(todo, sessionLookup) { taskLeadAgent(todo, sessionLookup) }
     val leadEffort = SessionModes.effortLabel(lead?.effort, res)?.takeIf(String::isNotEmpty)
     val agentMetadata = remember(lead, machines, leadEffort) {
@@ -681,33 +981,52 @@ private fun TodoTriageRow(
         }
     }
     val lastMoved = if (triage.last > 0) Instant.ofEpochMilli(triage.last) else todo.updated ?: todo.created
+    // Only a reversible swipe (#18014): deleting is the detail's Delete…, behind its confirmation.
     JSwipeActions(
-        start = if (finished) SwipeAction(stringResource(R.string.agents_todo_reopen), PhIcons.ArrowUUpLeft, Status.Working, { onDone(todo, false) })
-        else SwipeAction(stringResource(R.string.agents_todo_done_action), PhIcons.Check, Status.Working, { onDone(todo, true) }),
-        end = SwipeAction(stringResource(R.string.agents_todo_delete_action), PhIcons.Trash, Status.NeedsYou, { onDelete(todo) }, destructive = true),
+        start = if (selecting) null else if (finished) SwipeAction(stringResource(R.string.agents_todo_reopen), PhIcons.ArrowUUpLeft, Status.Working, { onSwipeDone(todo, false) })
+        else SwipeAction(stringResource(R.string.agents_todo_done_action), PhIcons.Check, Status.Working, { onSwipeDone(todo, true) }),
     ) {
-        JCard(modifier = Modifier.fillMaxWidth(), onClick = onOpen) {
+        JCard(
+            modifier = Modifier.fillMaxWidth().swipeActionSemantics().testTag("todo-triage-row-${todo.id}"),
+            onClick = if (selecting) ({ bulk?.toggle(todo.id); Unit }) else onOpen,
+            onLongClick = when {
+                selecting -> ({ bulk?.toggle(todo.id); Unit })
+                bulk?.enabled == true -> ({
+                    haptics(Haptic.Selection)
+                    bulk.enter(listOf(todo.id))
+                })
+                else -> null
+            },
+        ) {
             Column(Modifier.padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-                    // TalkBack reads the tick as a "Done" checkbox whose checked state says whether it is done, and the
-                    // double-tap hint says what a tap does: Done or Reopen (#4077)
-                    val tickName = stringResource(R.string.agents_todo_done_action)
-                    val tickLabel = stringResource(if (finished) R.string.agents_todo_reopen else R.string.agents_todo_done_action)
-                    Box(
-                        Modifier.size(Tokens.Space.Standard.xl).clip(CircleShape)
-                            .clickable(onClickLabel = tickLabel, role = Role.Checkbox) { onDone(todo, !finished) }
-                            .semantics {
-                                contentDescription = tickName
-                                toggleableState = ToggleableState(finished)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (todo.isCancelled) {
-                            JIcon(PersonaIcons.end, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.ink3)
-                        } else if (finished) {
-                            JIcon(PhIcons.CheckCircle, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.done.dot)
-                        } else {
-                            Box(Modifier.size(ContentTokens.statusIcon).border(ContentTokens.optionOutline, PersonaTheme.palette.ink3, CircleShape))
+                    if (selecting) {
+                        TodoBulkCheckBox(
+                            selected = bulkSelected,
+                            failed = bulkError != null,
+                            onToggle = { bulk?.toggle(todo.id) },
+                        )
+                    } else {
+                        // TalkBack reads the tick as a "Done" checkbox whose checked state says whether it is done, and the
+                        // double-tap hint says what a tap does: Done or Reopen (#4077)
+                        val tickName = stringResource(R.string.agents_todo_done_action)
+                        val tickLabel = stringResource(if (finished) R.string.agents_todo_reopen else R.string.agents_todo_done_action)
+                        Box(
+                            Modifier.size(Tokens.Space.Standard.xl).clip(CircleShape)
+                                .clickable(onClickLabel = tickLabel, role = Role.Checkbox) { onDone(todo, !finished) }
+                                .semantics {
+                                    contentDescription = tickName
+                                    toggleableState = ToggleableState(finished)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (todo.isCancelled) {
+                                JIcon(PersonaIcons.end, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.ink3)
+                            } else if (finished) {
+                                JIcon(PhIcons.CheckCircle, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.done.dot)
+                            } else {
+                                Box(Modifier.size(ContentTokens.statusIcon).border(ContentTokens.optionOutline, PersonaTheme.palette.ink3, CircleShape))
+                            }
                         }
                     }
                     Text(
@@ -724,15 +1043,19 @@ private fun TodoTriageRow(
                         accepted && state != TodoState.Working && state != TodoState.NeedsYou ->
                             JTag(stringResource(R.string.agents_todo_state_accepted), Tone.Positive)
                         todo.waitsForOwner() -> JTag(stringResource(R.string.agents_todos_section_waiting), status = Status.NeedsYou)
-                        todo.deliveredAwaitingReview(sessionLookup) -> JTag(stringResource(R.string.agents_todos_section_awaiting_review), status = Status.Unread)
+                        todo.deliveredAwaitingReview(sessionLookup, nowMs, pendingCards) -> JTag(stringResource(R.string.agents_todos_section_awaiting_review), status = Status.Unread)
                         todo.isCancelled -> JTag(stringResource(R.string.agents_todo_cancelled))
                         finished && todo.doneBy == "auto" -> JTag(stringResource(R.string.agents_todo_auto_done))
                         finished -> {}
                         // the hub closed it, yet it waits on the owner: not Done (#3713)
                         !todo.startError.isNullOrEmpty() -> JTag(stringResource(R.string.agents_todo_state_didnt_start), Tone.Danger)
+                        supervisorHandling -> JTag(stringResource(R.string.agents_todo_state_supervisor_handling))
                         restStatus != null -> TodoRestStatusTag(restStatus)
                         else -> JTag(state.label)
                     }
+                }
+                if (bulkError != null) {
+                    TodoBulkErrorLine(todo.id, bulkError)
                 }
                 if (todo.kind == "concern") {
                     val label = stringResource(R.string.agents_todo_concern)
@@ -751,12 +1074,19 @@ private fun TodoTriageRow(
                 } else {
                     // One line of what is going on (iOS TodoRow): why it finished on its own, the most urgent
                     // agent's latest (red while it waits for you), the notes, or that no agent has it yet.
-                    TodoActivityLine(todo, urgent, urgent?.let { cards[it.agent.key] }, startFailed = todo.startError?.takeIf { it.isNotEmpty() }, suppressNotHanded = restStatus != null)
+                    TodoActivityLine(todo, urgent, urgent?.let { cards[it.agent.key] }, startFailed = todo.startError?.takeIf { it.isNotEmpty() }, suppressNotHanded = restStatus != null || hasActiveSubtasks)
                     // Done as asked but not live yet (#3306): where it is held, while its agents are not at it again.
                     todo.hold?.takeIf { state != TodoState.Working && state != TodoState.NeedsYou }?.let {
                         TodoHoldLine(it, Modifier.padding(start = Tokens.Space.xxl))
                     }
-                    todo.wait?.let { TodoWaitLine(it, now) }
+                    todo.wait?.let { TodoWaitLine(it, now, todosById = todosById) }
+                    val unmetBlockers = resolveUnmetTodoPrerequisites(todo, todosById)
+                    val handoffDuplicatesSingle = todo.wait?.kind == TodoWaitKind.TodoHandoff &&
+                        unmetBlockers.size == 1 &&
+                        unmetBlockers.first().id == todo.wait?.handoffTodoId?.raw
+                    if (unmetBlockers.isNotEmpty() && !handoffDuplicatesSingle) {
+                        TodoBlockedByRowLine(unmetBlockers)
+                    }
                     TodoPlanLine(todo, Modifier.padding(start = Tokens.Space.xxl))
                     // A decision held for the next briefing (#4930): nothing was pushed for it, and the row says so.
                     if (todo.ask?.forBriefing == true) Text(stringResource(R.string.agents_todo_for_briefing),
@@ -925,7 +1255,7 @@ internal fun mostUrgentSummary(urgent: TodoMostUrgent?, card: Interaction? = nul
 
 /** The open row's line under the title: the auto-done reason, the most urgent agent, the notes, or "Not handed to an agent yet". */
 @Composable
-private fun TodoActivityLine(todo: Todo, urgent: TodoMostUrgent?, card: Interaction?, startFailed: String? = null, suppressNotHanded: Boolean = false) {
+internal fun TodoActivityLine(todo: Todo, urgent: TodoMostUrgent?, card: Interaction?, startFailed: String? = null, suppressNotHanded: Boolean = false) {
     val palette = PersonaTheme.palette
     val reason = todo.autoDoneReason
     // a failed start waiting on the owner: why it did not start, in red (DESIGN_SYSTEM 5.6)

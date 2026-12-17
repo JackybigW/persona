@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Codex's options the app may change ("Settings › Codex Settings"), in ~/.codex/config.toml. Only these top-level keys are read
@@ -33,6 +35,23 @@ func (n *Node) codexConfigPath() string {
 	return p
 }
 
+func (n *Node) codexModelOptions() []string {
+	home := n.codexHome()
+	models := readCodexHomeModels(home)
+	if len(models) == 0 {
+		return nil
+	}
+	opts := make([]string, 0, len(models))
+	seen := make(map[string]bool, len(models))
+	for _, m := range models {
+		if m.ID != "" && proto.ValidModelID(m.ID) && !seen[m.ID] {
+			seen[m.ID] = true
+			opts = append(opts, m.ID)
+		}
+	}
+	return opts
+}
+
 func (n *Node) getCodexSettings() ([]ClaudeSetting, error) {
 	b, err := os.ReadFile(n.codexConfigPath())
 	if err != nil && !os.IsNotExist(err) {
@@ -41,10 +60,32 @@ func (n *Node) getCodexSettings() ([]ClaudeSetting, error) {
 	vals := tomlTopLevel(string(b))
 	out := make([]ClaudeSetting, len(codexSettings))
 	for i, s := range codexSettings {
+		if s.Key == "model" {
+			if opts := n.codexModelOptions(); len(opts) > 0 {
+				s.Type = "enum"
+				s.Options = opts
+				s.Default = nil
+			}
+		}
 		if v, ok := vals[s.Key]; ok {
 			// Both spellings occur in native configurations.
 			if s.Key == "service_tier" && v == "priority" {
 				v = "fast"
+			}
+			if s.Key == "model" {
+				if raw, isStr := v.(string); isStr && raw != "" {
+					if !proto.ValidModelID(raw) {
+						// Reading must not rewrite config.toml or present an invalid model slug as applied.
+						s.Value = nil
+						s.IgnoredValue = raw
+						s.Detail, _ = codexInvalidModelDetail(n.codexHome(), raw)
+						out[i] = s
+						continue
+					}
+					if s.Type == "enum" && !slices.Contains(s.Options, raw) {
+						s.Options = append([]string{raw}, s.Options...)
+					}
+				}
 			}
 			s.Value = v
 		}
@@ -63,7 +104,20 @@ func (n *Node) setCodexSetting(key string, value any) error {
 	if def == nil {
 		return fmt.Errorf("setting %q is not editable from the app", key)
 	}
-	if err := checkSettingValue(*def, value); err != nil {
+	if key == "model" {
+		if value != nil {
+			s, ok := value.(string)
+			if !ok {
+				return fmt.Errorf("%s must be a string", def.Key)
+			}
+			if s != "" && !proto.ValidModelID(s) {
+				if sug := suggestCodexModelSlug(n.codexHome(), s); sug != "" {
+					return fmt.Errorf("invalid model ID %q (use %q): must %s", s, sug, proto.ModelIDRule)
+				}
+				return fmt.Errorf("invalid model ID %q: must %s", s, proto.ModelIDRule)
+			}
+		}
+	} else if err := checkSettingValue(*def, value); err != nil {
 		return err
 	}
 	path := n.codexConfigPath()
@@ -113,16 +167,16 @@ var (
 // tomlTopLevel reads the top-level `key = value` lines (before the first table) whose value is a string or a bool.
 func tomlTopLevel(text string) map[string]any {
 	out := map[string]any{}
-	for _, line := range strings.Split(text, "\n") {
-		if tomlTable.MatchString(line) {
+	lines := strings.Split(text, "\n")
+	for _, l := range tomlScan(lines) {
+		if l.header {
 			break
 		}
-		m := tomlKV.FindStringSubmatch(line)
-		if m == nil {
+		if l.inner || l.key == "" || strings.Contains(l.key, ".") {
 			continue
 		}
-		if v, ok := tomlScalar(m[2]); ok {
-			out[m[1]] = v
+		if v, ok := tomlScalar(l.value); ok {
+			out[l.key] = v
 		}
 	}
 	return out
@@ -133,6 +187,9 @@ func tomlScalar(raw string) (any, bool) {
 	raw = strings.TrimSpace(raw)
 	switch {
 	case strings.HasPrefix(raw, `"`):
+		if strings.HasPrefix(raw, `"""`) {
+			return nil, false
+		}
 		var b strings.Builder
 		for i := 1; i < len(raw); i++ {
 			c := raw[i]
@@ -155,6 +212,9 @@ func tomlScalar(raw string) (any, bool) {
 		}
 		return nil, false
 	case strings.HasPrefix(raw, `'`):
+		if strings.HasPrefix(raw, `'''`) {
+			return nil, false
+		}
 		if j := strings.Index(raw[1:], `'`); j >= 0 {
 			return raw[1 : 1+j], true
 		}
@@ -182,28 +242,34 @@ func tomlValue(v any) string {
 // after the last top-level line, before the first table.
 func tomlSet(text, key string, value any) string {
 	lines := strings.Split(text, "\n")
+	scan := tomlScan(lines)
 	end := len(lines) // first table header
-	for i, l := range lines {
-		if tomlTable.MatchString(l) {
+	for i, l := range scan {
+		if l.header {
 			end = i
 			break
 		}
 	}
 	remove := value == nil || value == ""
 	for i := 0; i < end; i++ {
-		if m := tomlKV.FindStringSubmatch(lines[i]); m != nil && m[1] == key {
-			if remove {
-				return strings.Join(append(lines[:i:i], lines[i+1:]...), "\n")
-			}
-			lines[i] = key + " = " + tomlValue(value)
-			return strings.Join(lines, "\n")
+		if scan[i].inner || scan[i].key != key {
+			continue
 		}
+		valEnd := i + 1
+		for valEnd < len(lines) && scan[valEnd].inner {
+			valEnd++
+		}
+		if remove {
+			return strings.Join(append(lines[:i:i], lines[valEnd:]...), "\n")
+		}
+		out := append(append(append([]string{}, lines[:i]...), key+" = "+tomlValue(value)), lines[valEnd:]...)
+		return strings.Join(out, "\n")
 	}
 	if remove {
 		return text
 	}
 	at := end // after the last non-blank top-level line, so a blank line before the first table stays
-	for at > 0 && strings.TrimSpace(lines[at-1]) == "" {
+	for at > 0 && strings.TrimSpace(lines[at-1]) == "" && !scan[at-1].inner {
 		at--
 	}
 	line := key + " = " + tomlValue(value)

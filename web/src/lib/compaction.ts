@@ -1,13 +1,15 @@
 // Compacting the assistant's context and starting a new main conversation (#1727), and how a compaction reads in the
 // chat: the transcript's notices of one compaction fold into one divider.
-import { currentLanguage, formatDate, formatNumber, t } from "../i18n";
+import { formatDate, t } from "../i18n";
 import { enc } from "./api";
+import { formatTokens } from "./token-count";
 import type { Compaction, Item } from "./types";
 
 // ── the actions ─────────────────────────────────────────
 
 export const COMPACT_FEATURE = "assistant_compact";
 export const NEW_MAIN_FEATURE = "assistant_main_new";
+export const COMPACT_REQUESTED_EVENT = "persona:compact-requested";
 
 /** POST …/compact: where it goes. */
 export function compactPath(sid: string): string {
@@ -79,6 +81,11 @@ function isNotice(it: Item, text: string): boolean {
   return it.kind === "notice" && !it.task && !it.wake && (it.text ?? "").trim() === text;
 }
 
+/** The /compact command's notice, before it is folded into a completed compaction. */
+export function isCompactionCommand(it: Item): boolean {
+  return isNotice(it, COMMAND_TEXT);
+}
+
 /** Claude Code's note after compacting ("Compacted while idle…", "Compacted. …"): joins the divider before it. */
 function isCompactedNote(it: Item): boolean {
   return it.kind === "notice" && !it.task && !it.wake && (it.text ?? "").startsWith("Compacted");
@@ -93,6 +100,14 @@ function isBoundary(it: Item): boolean {
 /** A notice that stands for a compaction (after `foldCompactions`): one divider. */
 export function isCompaction(it: Item): boolean {
   return it.kind === "notice" && Boolean(it.compact);
+}
+
+/** A compaction started on its own (/compact command, manual or idle trigger), not mid-turn auto-compaction. */
+export function isStandaloneCompaction(it: Item): boolean {
+  if (!isCompaction(it)) return false;
+  const trigger = it.compact?.trigger;
+  if (trigger === "manual" || trigger === "idle") return true;
+  return Boolean(it.compact?.notes?.some((n) => n.trim() === COMMAND_TEXT));
 }
 
 /**
@@ -110,7 +125,7 @@ export function foldCompactions(items: Item[]): Item[] {
     command = undefined;
   };
   for (const it of items) {
-    if (isNotice(it, COMMAND_TEXT)) {
+    if (isCompactionCommand(it)) {
       // claude -p writes a /compact's command after its boundary and summary (#1865): it joins that divider.
       const d = open >= 0 ? out[open] : undefined;
       if (d?.compact) {
@@ -152,21 +167,31 @@ export function foldCompactions(items: Item[]): Item[] {
   return out;
 }
 
-const TRIGGERS: Record<string, string> = { manual: t("lib-compaction.trigger_manual"), auto: t("lib-compaction.trigger_auto"), idle: t("lib-compaction.trigger_idle") };
+const TRIGGER_KEYS: Record<string, string> = {
+  manual: "lib-compaction.trigger_manual",
+  auto: "lib-compaction.trigger_auto",
+  idle: "lib-compaction.trigger_idle",
+};
 
-/** 18.1 with the Chinese ten-thousand unit, 8,500 */
-export function formatTokens(n: number): string {
-  // Chinese keeps its ten-thousand unit with a space (Intl's compact zh output has none); other languages use Intl's compact form
-  if (currentLanguage() !== "zh-Hans") return formatNumber(n, n >= 10_000 ? { notation: "compact", maximumFractionDigits: 1 } : {});
-  if (n >= 10_000) return t("lib-compaction.tokens_wan", { n: (n / 10_000).toFixed(1).replace(/\.0$/, "") });
-  return n.toLocaleString("en-US");
+/** Localizes known hub compaction notice strings for display without altering transcript parsing. */
+export function compactionNoteText(note: string): string {
+  switch (note.trim()) {
+    case COMPACTED_TEXT:
+      return t("lib-compaction.note_compacted");
+    case CONTINUED_TEXT:
+      return t("lib-compaction.note_continued");
+    case COMMAND_TEXT:
+      return t("lib-compaction.note_command");
+    default:
+      return note;
+  }
 }
 
 /** The divider's words: "the above was compacted · manual · 181K tokens before" (the parts that are known). */
 export function compactionLabel(c: Item["compact"]): string {
   const parts = [t("lib-compaction.compacted_above")];
-  const trigger = c?.trigger ? TRIGGERS[c.trigger] : undefined;
-  if (trigger) parts.push(trigger);
+  const triggerKey = c?.trigger ? TRIGGER_KEYS[c.trigger] : undefined;
+  if (triggerKey) parts.push(t(triggerKey));
   if (c?.pre_tokens && c.pre_tokens > 0) parts.push(t("lib-compaction.tokens_before", { tokens: formatTokens(c.pre_tokens) }));
   return parts.join(" · ");
 }

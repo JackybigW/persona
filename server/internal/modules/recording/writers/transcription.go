@@ -59,11 +59,28 @@ func (e *engine) HubRecordings() ([]string, error) {
 		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
 			return c
 		}
-		return strings.Compare(a.ID, b.ID)
+		return strings.Compare(string(a.ID), string(b.ID))
 	})
 	out := make([]string, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, r.ID)
+		out = append(out, string(r.ID))
 	}
 	return out, nil
+}
+
+// personaSpokenSpans returns Persona's authoritative spoken utterances recorded in m's timeline with
+// non-empty text, kept in transcription.go so echo rules remain centralized.
+func personaSpokenSpans(m *Meeting) []SpokenSpan {
+	if m == nil || m.Transcription == nil || m.Transcription.Timeline == nil {
+		return nil
+	}
+	var out []SpokenSpan
+	for _, sp := range m.Transcription.Timeline.Speaking {
+		if text := strings.Join(strings.Fields(sp.Text), " "); text != "" {
+			cp := sp
+			cp.Text = text
+			out = append(out, cp)
+		}
+	}
+	return out
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -12,8 +13,10 @@ registerHooks({
       return { url: 'persona-todo:repository', shortCircuit: true };
     if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
       return { url: 'persona-todo:transport', shortCircuit: true };
+    if (specifier === '../core/ModelSpeed')
+      return { url: new URL('../core/ModelSpeed.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+      return resolveArkTSImport(specifier, context.parentURL);
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -110,6 +113,25 @@ test('main conversation combines manual and handed-out tasks, plans, draft repli
   assert.equal(rows.find(r=>r.id==='manual').status,'needs_you');assert.equal(rows.find(r=>r.id==='card').status,'working');
   assert.deepEqual(assistantTrayRows(todos,sessions,[],{},[],'owner','group','other','main',now).map(r=>r.id),['held','recent']);
 });
+
+test('a deferred turn error leaves the task out of Needs You in its conversation tray', () => {
+  const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/triage/triage.json', import.meta.url), 'utf8'));
+  const { input } = cases.find(({ name }) => name === 'deferred_work_card_after_turn_error');
+  const [stopped] = input.sessions;
+  const now = Date.parse(input.now);
+  const project = (fields = {}) => {
+    const row = session(stopped.session_id, stopped.state, { ...stopped, ...fields });
+    return assistantTrayRows([input.todo], [row], [], {}, [], 'owner', 'group', input.todo.origin, 'main', now)
+      .map(({ bucket, status }) => [bucket, status]);
+  };
+
+  assert.deepEqual(project(), [['progress', 'followup']]);
+  assert.deepEqual(project({ work: { ...stopped.work, phase: 'done', on: 'external' } }), [['progress', 'followup']]);
+  assert.deepEqual(project({ state: 'unread', work: { ...stopped.work, on: 'external' } }), [['progress', 'unread']]);
+  assert.deepEqual(project({ work: { ...stopped.work, deferred: false } }), [['needs', 'interrupted']]);
+  assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), [['progress', 'usage_limit']]);
+});
+
 test('Main lists normal open plans and direct user decisions while routing delegated questions, ordinary permissions, failed starts and supervisor reviews', async()=>{
   const {directUserRequest}=await import('../entry/src/main/ets/models/InteractionDecision.ets');
   const decision=(kind,raw={})=>directUserRequest({kind,raw:JSON.stringify({interaction:raw})});
@@ -197,7 +219,7 @@ function owner() {
 }
 test('focused composer reads live model, offers server models, queues explicit effort and leaves the draft and message endpoint untouched',async()=>{
   const {client,trace,calls,model}=owner();await model.load(client);
-  assert.equal(composerModelName('claude-opus-5-5'),'Opus 5.5');assert.equal(composerModelName('other/any'),'other/any');
+  assert.equal(composerModelName('claude-opus-5-5'),'Opus 5.5');assert.equal(composerModelName('other/any'),'Any');
   assert.equal(model.modelName(client),'Opus 5.5');assert.equal(model.chosenModel(client),'opus');assert.equal(model.currentEffort(client),'high');
   assert.equal(await model.change(client,'model','opus',()=>true),false);
   assert.equal(await model.change(client,'model','unknown',()=>true),false);
@@ -515,4 +537,74 @@ test('the two-line recovery headline uses the native first break and preserves t
  const question=readFileSync(new URL('../entry/src/main/ets/components/TaskStartupQuestionCard.ets',import.meta.url),'utf8');
  assert.match(question,/@Param secondaryText:ResourceColor=Colors\.secondary/);
  assert.match(source,/question:this\.recovery\.question!,secondaryText:this\.sheetSecondary/);
+});
+
+test('SessionComposerModes prefers Hub userMessage over generic failed/result_unknown on mode change errors', async () => {
+  const row=session('s-mode-um','idle',{permission_mode:'default',bypass_available:true});
+  let failure=null;
+  const repo={
+    mutations:{blocked:()=>[]},
+    async call(path,verb='GET') {
+      if (verb==='GET') return {models:[]};
+      throw failure;
+    },
+  };
+  const client={
+    connected:true,
+    decision:null,
+    profile:{id:'group',manager:'owner'},
+    selected:{kind:'session',manager:'owner',group:'group',machine:'machine',session:'s-mode-um',id:'s-mode-um'},
+    sessions:[row],
+    canCompose:()=>true,
+    scope:()=>'owner',
+    connectionGeneration:()=>1,
+    target:()=>'machine:s-mode-um',
+    repo:()=>repo,
+    operationBlocked:()=>false,
+    refresh:async()=>{},
+  };
+  const modes=new SessionComposerModes();
+  await modes.load(client,false,false);
+  failure=Object.assign(new Error('internal'),{status:502,code:'internal',resultUnknown:true,userMessage:'Studio couldn’t complete this request. (HTTP 502, 84907326)'});
+  assert.equal(await modes.change(client,'permission_mode','bypassPermissions',()=>true),false);
+  assert.equal(modes.error,'Studio couldn’t complete this request. (HTTP 502, 84907326)');
+  failure=Object.assign(new Error('internal'),{status:502,code:'internal',resultUnknown:true,userMessage:''});
+  assert.equal(await modes.change(client,'permission_mode','bypassPermissions',()=>true),false);
+  assert.equal(modes.error,'result_unknown');
+});
+
+test('the Persona composer never relabels a requested or default selection with the answer',async()=>{
+  const {client,row,model}=owner();
+  client.mainId='chat';client.features=['assistant_model_pick'];
+  const change = fields=>{row.raw=JSON.stringify({agent:'claude',launcher:'claude',model:'gateway/echo',...fields})};
+  change({requested_model:'seed-lite'});
+  assert.equal(model.modelName(client),'Seed Lite');
+  change({requested_model:'seed-lite',model_pick:{launcher:'claude',model:'vendor/gpt-5.5',effort:'auto'}});
+  assert.equal(model.modelName(client),'GPT-5.5');
+  assert.equal(model.currentEffort(client),'');
+  for(const fields of [{requested_model:''},{model_pick:{launcher:'claude'},requested_model:'old'},{}]){
+    change(fields);assert.equal(model.modelName(client),'');
+  }
+});
+
+test('a running Agent restores effort only after a confirmed reset on the selected model and connection',async()=>{
+  for (const outcome of ['reset','retained','different','switched','pending','moved','unsupported']) {
+    const {client,row,model,calls,trace}=owner();
+    await model.load(client);
+    model.catalog.find(x=>x.id==='sonnet').efforts=outcome==='unsupported'?['low']:['low','high'];
+    assert.equal(model.unsupportedEffort(client,'sonnet'),outcome==='unsupported'?'high':'');
+    client.refresh=async()=>{
+      const data=JSON.parse(row.raw);
+      data.requested_model=outcome==='switched'?'other':'sonnet';
+      data.effort=outcome==='retained'?'high':outcome==='different'?'medium':'auto';
+      if(outcome==='pending')data.pending_effort='low';
+      if(outcome==='moved')trace.generation++;
+      row.raw=JSON.stringify(data);
+    };
+    await model.change(client,'model','sonnet',()=>true);
+    const writes=calls.filter(x=>x.method==='POST');
+    assert.equal(writes.length,outcome==='reset'?2:1,outcome);
+    assert.deepEqual(writes[0].body,{model:'sonnet'});
+    if(outcome==='reset')assert.deepEqual(writes[1].body,{effort:'high',queue_effort:true});
+  }
 });

@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
-// Pictures put in the box and never sent free their object URLs when the box goes away or shows another
-// conversation (#2378), including ones still being read or a send that fails after the box moved on.
+// Pictures stay with their conversation. Their object URLs are freed when the pictures are discarded or sent.
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setPairedToken } from "../../lib/api";
+import { clearConversationDeletions, rememberConversationDeleted } from "../../lib/conversation-deleted";
+import { applyAssistantDictationConfig } from "../../lib/dictation-config";
 import { loadPages } from "../../lib/lazy-page";
 import { addQuote, getQuotes, parseQuotes, sendDraft, setQuotes, splitQuotes, storedQuotes } from "../../lib/drafts";
+import { addContext, newContext, removeContext } from "../../lib/links";
+import { addComposerPasted, getComposerPasted, removeComposerPasted } from "../../lib/composer-pasted";
 import { toast } from "../../ui/atoms";
 import { Composer, type Outgoing } from "./Composer";
+import { CollapsibleComposer } from "./CollapsibleComposer";
 import { onPermissionPicker } from "../../lib/permissions-command";
 import { t } from "../../i18n";
 import { setPublishedImageLimits } from "../../lib/image-limits";
@@ -26,7 +31,9 @@ vi.mock("../../lib/image-scale", () => ({
 }));
 /** Settles the `i`th read once it has started (the scaling module is imported first). */
 const settle = async (i: number, p: { mime: string; data: string } | null = { mime: "image/png", data: btoa("png") }) => {
-  for (let n = 0; n < 200 && !reads[i]; n++) await act(async () => void (await new Promise((ok) => setTimeout(ok, 2))));
+  const deadline = Date.now() + 5_000;
+  while (!reads[i] && Date.now() < deadline) await act(async () => void (await new Promise((ok) => setTimeout(ok, 2))));
+  expect(reads[i], `image scaling read ${i} starts`).toBeDefined();
   await act(async () => reads[i](p));
 };
 vi.mock("../../lib/file-ops", () => ({
@@ -36,6 +43,8 @@ vi.mock("../../lib/file-ops", () => ({
       failures.push(reject);
     }),
 }));
+
+vi.mock("./DictationWave", () => ({ DictationWave: () => null }));
 
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 
@@ -68,6 +77,8 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  setPairedToken("");
+  clearConversationDeletions();
   host.remove();
 });
 
@@ -88,6 +99,21 @@ const pickFile = (file: File) =>
   });
 
 const trayImages = () => host.querySelectorAll("img").length;
+
+it("puts the queue on a matching surface above the input without an inset or overlap", () => {
+  act(() => root.render(
+    <CollapsibleComposer draftKey="queue-frame" isEmptyWelcome={false} top={<span>Queued messages</span>}>
+      {({ top }) => <Composer draftKey="queue-frame" placeholder="" top={top} />}
+    </CollapsibleComposer>,
+  ));
+  const queue = host.querySelector<HTMLElement>("[data-composer-top]")!;
+  const surface = host.querySelector('[data-composer-surface="true"]');
+  expect(queue.nextElementSibling).toBe(surface);
+  expect(queue.style.marginInline).toBe("");
+  expect(queue.classList.contains("mb-2")).toBe(true);
+  expect(queue.classList.contains("rounded-card")).toBe(true);
+  expect(surface?.classList.contains("rounded-card")).toBe(true);
+});
 
 describe("inline selection comment images", () => {
   const key = "selection-comment";
@@ -225,6 +251,7 @@ describe("inline selection comment images", () => {
     await send();
     expect(onSend).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith(t("chat-comments.preparing_images"));
+    await until(() => expect(reads).toHaveLength(1));
     press("Escape");
     await settle(0);
     expect(getQuotes(key).list).toHaveLength(0);
@@ -267,7 +294,7 @@ describe("inline selection comment images", () => {
     await comment();
     paste([screenshot()]);
     expect(reads).toHaveLength(0);
-    expect(toast).toHaveBeenCalledWith(t("chat-composer.too_many_images", { max: 1 }), "error");
+    await until(() => expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 1 }), "error"));
     const composerRemove = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-attachmenttray.remove", { name: "a.png" })}"]`)!;
     act(() => composerRemove.click());
     paste([screenshot()]);
@@ -276,6 +303,24 @@ describe("inline selection comment images", () => {
     await act(async () => {});
     expect(trayImages()).toBe(0);
     expect(bar().querySelector("img")?.alt).toBe("detail.png");
+  });
+
+  it("returns mixed text and whole-image comments to the composer on refusal, then sends the same batch once", async () => {
+    const onSend = vi.fn<(message: Outgoing) => Promise<boolean>>().mockResolvedValueOnce(false).mockResolvedValue(true);
+    renderChat(onSend);
+    await comment();
+    save();
+    const image = { item: "reply-2", src: "revised/chart.png" };
+    act(() => { addQuote(key, { text: image.src, comment: { body: "Update the legend", image } }, false); });
+    const original = getQuotes(key).list;
+    await send();
+    expect(onSend.mock.calls[0][0].restoreCommentDraft).toBe(true);
+    expect(getQuotes(key).list).toEqual(original);
+    await send();
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend.mock.calls[1][0]).toEqual(onSend.mock.calls[0][0]);
+    expect(splitQuotes(onSend.mock.calls[1][0].text)?.quotes).toHaveLength(2);
+    expect(getQuotes(key).list).toEqual([]);
   });
 
   it("restores a refused send's images alongside a newer draft and can retry", async () => {
@@ -306,7 +351,8 @@ describe("inline selection comment images", () => {
 
 /** Waits inside act until `check` passes: the "/" palette is a lazy chunk. */
 const until = async (check: () => void) => {
-  for (let i = 0; i < 200; i++) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
     await act(async () => {
       await new Promise((ok) => setTimeout(ok, 5));
     });
@@ -420,34 +466,64 @@ describe("double Esc recalls the last message", () => {
 });
 
 describe("Composer image object URLs", () => {
-  it("are freed when the box unmounts", () => {
+  it("survive unmounting and are reused when the conversation is opened again", () => {
     render("a");
     putImage("a");
     expect(create).toHaveBeenCalledTimes(1);
     expect(revoke).not.toHaveBeenCalled();
-    act(() => root.unmount());
-    expect(revoke).toHaveBeenCalledWith("blob:test/1");
-    root = createRoot(host); // afterEach unmounts again
+    act(() => root.render(null));
+    render("a");
+    expect(revoke).not.toHaveBeenCalled();
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
   });
 
-  it("are freed when the box switches to another conversation", () => {
+  it("belong to their conversation when the same box switches keys", () => {
     render("a");
     putImage("a");
     render("b");
-    expect(revoke).toHaveBeenCalledWith("blob:test/1");
+    expect(trayImages()).toBe(0);
+    render("a");
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+    expect(revoke).not.toHaveBeenCalled();
+  });
+
+  it("moves images when the main chat learns its current address", () => {
+    const at = (draftKey: string) => act(() => root.render(<Composer draftKey={draftKey} placeholder="" carryDraft />));
+    at("cached/main");
+    putImage("cached/main");
+    at("current/main");
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+    expect(revoke).not.toHaveBeenCalled();
+    render("cached/main");
     expect(trayImages()).toBe(0);
   });
 
-  it("are freed, not put back into the other conversation, when a send fails after the switch", async () => {
+  it("keeps the scheduled prompt editor separate from chat image drafts", () => {
+    render("a");
+    putImage("a");
+    const editor = { text: "Scheduled prompt", refs: [], onChange: vi.fn(), label: "Prompt" };
+    act(() => root.render(<Composer draftKey="a" placeholder="" editor={editor} />));
+    expect(trayImages()).toBe(0);
+    expect(sendDraft("a", { type: "image", image: { name: "b.png", mime: "image/png", data: btoa("other") } })).toBe(false);
+    render("a");
+    expect(trayImages()).toBe(1);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+    expect(revoke).not.toHaveBeenCalled();
+  });
+
+  it("are restored to the original draft when a send fails after unmount", async () => {
     let finish!: (ok: boolean) => void;
     render("a", () => new Promise<boolean>((resolve) => (finish = resolve)));
     putImage("a");
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+    act(() => root.render(null));
     render("b", async () => true);
-    expect(revoke).not.toHaveBeenCalled(); // the picture is in flight, not in the box
+    putImage("b");
     await act(async () => finish(false));
-    expect(revoke).toHaveBeenCalledWith("blob:test/1");
-    expect(trayImages()).toBe(0);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/2");
+    render("a");
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+    expect(revoke).not.toHaveBeenCalled();
   });
 
   it("are put back when a send fails in the same conversation", async () => {
@@ -458,23 +534,61 @@ describe("Composer image object URLs", () => {
     expect(trayImages()).toBe(1);
   });
 
-  it("are freed for a picked file whose read finishes after the switch", async () => {
+  it("are kept under their original conversation when a picked read finishes after switching chats", async () => {
     render("a");
     await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
     render("b");
     await settle(0);
     expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+    expect(trayImages()).toBe(0);
+    render("a");
+    expect(trayImages()).toBe(1);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+  });
+
+  it("are kept under their original conversation when a picked read finishes after unmount", async () => {
+    render("a");
+    await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
+    act(() => root.unmount());
+    await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+    root = createRoot(host);
+    render("a");
+    expect(trayImages()).toBe(1);
+    expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:test/1");
+  });
+
+  it("are freed for an in-flight picked read when the conversation is deleted before it settles", async () => {
+    render("m1/s1");
+    await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
+    act(() => root.unmount());
+    rememberConversationDeleted("m1", "s1");
+    await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
     expect(revoke).toHaveBeenCalledWith("blob:test/1");
+    root = createRoot(host);
+    render("m1/s1");
     expect(trayImages()).toBe(0);
   });
 
-  it("are freed for a picked file whose read finishes after the box unmounted", async () => {
+  it("are freed for an in-flight picked read when credentials change before it settles", async () => {
+    setPairedToken("tok-a");
     render("a");
     await pickFile(new File(["png"], "b.png", { type: "image/png" }));
+    await until(() => expect(reads).toHaveLength(1));
     act(() => root.unmount());
+    setPairedToken("tok-b");
     await settle(0);
+    expect(create).toHaveBeenCalledTimes(1);
     expect(revoke).toHaveBeenCalledWith("blob:test/1");
     root = createRoot(host);
+    render("a");
+    expect(trayImages()).toBe(0);
   });
 });
 
@@ -519,6 +633,158 @@ describe("Composer files", () => {
     expect(strip()?.firstElementChild).toBe(tiles()[0]);
     forget();
     expect(strip()).toBeNull();
+  });
+
+  it("stages pictures and files first, then the quote, then the comments, each on a row of its own (#29430)", async () => {
+    const draftKey = "a";
+    const area = () => host.querySelector<HTMLElement>("[data-composer-staged-area]")!;
+    const strip = () => host.querySelector("[data-composer-attachments]")!;
+    const comments = () => host.querySelector<HTMLButtonElement>("[data-comment-chip]")!;
+    const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const comment = { id: "note", text: "Selected words", comment: { body: "Add this detail" } };
+    renderOn(draftKey);
+    try {
+      act(() => setQuotes(draftKey, [comment]));
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      await until(() => expect(comments()).not.toBeNull());
+
+      // the attachments are the area's first row; the references come after it and never share it
+      expect(area().firstElementChild?.firstElementChild).toBe(strip());
+      expect(strip().contains(comments())).toBe(false);
+      expect(before(strip(), comments())).toBe(true);
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+      expect(tiles()[0].parentElement).toBe(strip());
+      // one comment: the list is the bar's heading, not a line of its own
+      expect(comments().closest("[data-comment-chip-row]")?.querySelector("[data-reference-heading]")?.contains(comments())).toBe(true);
+
+      act(() => comments().click());
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => void addQuote(draftKey, { text: "A message quote that needs its own row" }));
+      const quoteBar = () => host.querySelector("[data-quote-bar]");
+      expect(quoteBar()).not.toBeNull();
+      expect(before(strip(), quoteBar()!)).toBe(true);
+      expect(before(quoteBar()!, comments())).toBe(true);
+      expect(comments().getAttribute("aria-expanded")).toBe("true");
+      act(() => area().querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-quote.remove")}"]`)!.click());
+      expect(quoteBar()).toBeNull();
+      expect(document.activeElement).toBe(box());
+      expect(strip().querySelector('img[alt="a.png"]')).not.toBeNull();
+
+      act(() => strip().querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-attachmenttray.remove", { name: "a.png" })}"]`)!.click());
+      forget();
+      expect(host.querySelector("[data-composer-attachments]")).toBeNull();
+      expect(comments().closest("[data-quotes]")).not.toBeNull();
+    } finally {
+      act(() => setQuotes(draftKey, []));
+    }
+  });
+
+  it("keeps one order with every kind staged: attachments, chips, forwards, the quote, comments, pasted text (#29430)", async () => {
+    const draftKey = "a";
+    const comments = Array.from({ length: 4 }, (_, i) => ({ id: `note-${i}`, text: `Words ${i}`, comment: { body: `Note ${i}` } }));
+    const context = newContext("context", "A reply", "", "Context words");
+    const forward = { ...newContext("forward", "Claude", "", "Forwarded words"), attrs: { author: "Claude" } };
+    renderOn(draftKey);
+    try {
+      act(() => {
+        setQuotes(draftKey, comments);
+        addContext(draftKey, context);
+        addContext(draftKey, forward);
+        addComposerPasted(draftKey, "pasted ".repeat(400));
+      });
+      act(() => void addQuote(draftKey, { text: "The message quote" }));
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      const marks = ["[data-composer-attachments]", "[data-context-chips]", "[data-forward-bar]", "[data-quote-bar]", "[data-comment-chip-row]", "[data-pasted-chip]"];
+      await until(() => marks.forEach((m) => expect(host.querySelector(m), m).not.toBeNull()));
+      const shown = marks.map((m) => host.querySelector(m)!);
+      shown.slice(1).forEach((el, i) => expect(shown[i].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING, marks[i + 1]).toBeTruthy());
+      // all of it sits above the field, inside the area that scrolls past its cap
+      const area = host.querySelector("[data-composer-staged-area]")!;
+      shown.forEach((el) => expect(area.contains(el)).toBe(true));
+      expect(area.compareDocumentPosition(box()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // past three comments the bar's heading says how many more the list holds
+      expect(host.querySelector("[data-comment-chip]")!.textContent).toContain(t("chat-comments.more", { count: 1 }));
+      expect(host.querySelectorAll("[data-comment-preview]")).toHaveLength(3);
+    } finally {
+      act(() => {
+        setQuotes(draftKey, []);
+        removeContext(draftKey, context.id);
+        removeContext(draftKey, forward.id);
+        for (const b of getComposerPasted(draftKey)) removeComposerPasted(draftKey, b.id);
+      });
+    }
+  });
+
+  describe("one kind at a time takes one row and no stray gap (#29430)", () => {
+    const area = () => host.querySelector<HTMLElement>("[data-composer-staged-area]");
+    const rowsOf = () => area()!.firstElementChild!.children;
+    const cases: [string, string, (key: string) => Promise<void> | void, (key: string) => void][] = [
+      ["a picture", "[data-composer-attachments]", (key) => putImage(key), () => act(() => host.querySelector<HTMLButtonElement>('button[aria-label="移除 a.png"]')!.click())],
+      ["a file", "[data-composer-attachments]", async () => { await pickNotes(); await until(() => expect(tiles()).toHaveLength(1)); }, () => forget()],
+      ["a context chip", "[data-context-chips]", (key) => act(() => addContext(key, { ...newContext("context", "A reply", "", "Words"), id: "ctx" })), (key) => act(() => removeContext(key, "ctx"))],
+      ["a forward", "[data-forwards]", (key) => act(() => addContext(key, { ...newContext("forward", "Claude", "", "Forwarded"), id: "fwd", attrs: { author: "Claude" } })), (key) => act(() => removeContext(key, "fwd"))],
+      ["a quote", "[data-quotes]", (key) => act(() => void addQuote(key, { text: "Quoted" })), (key) => act(() => setQuotes(key, []))],
+      ["a comment", "[data-quotes]", (key) => act(() => setQuotes(key, [{ id: "c", text: "Words", comment: { body: "Note" } }])), (key) => act(() => setQuotes(key, []))],
+      ["pasted text", "[data-composer-staged]", (key) => act(() => void addComposerPasted(key, "x".repeat(5000))), (key) => act(() => getComposerPasted(key).forEach((b) => removeComposerPasted(key, b.id)))],
+    ];
+    for (const [what, mark, add, drop] of cases) {
+      it(what, async () => {
+        renderOn("a");
+        expect(area()).toBeNull();
+        try {
+          await add("a");
+          await until(() => expect(host.querySelector(mark)).not.toBeNull());
+          expect(rowsOf()).toHaveLength(1);
+          expect(rowsOf()[0].matches(mark) || rowsOf()[0].querySelector(mark) !== null).toBe(true);
+        } finally {
+          drop("a");
+        }
+        expect(area()).toBeNull();
+      });
+    }
+  });
+
+  it("holds several of each kind in its own row, in the order added (#29430)", async () => {
+    const draftKey = "a";
+    const comments = Array.from({ length: 5 }, (_, i) => ({ id: `n${i}`, text: `Words ${i}`, comment: { body: `Note ${i}` } }));
+    const refs = [
+      { ...newContext("context", "First", "", "First words"), id: "ctx-1" },
+      { ...newContext("context", "Second", "", "Second words"), id: "ctx-2" },
+      { ...newContext("forward", "Claude", "", "One chat"), id: "fwd-1", attrs: { author: "Claude" } },
+      { ...newContext("forward", "Codex", "", "Another chat"), id: "fwd-2", attrs: { author: "Codex" } },
+    ];
+    renderOn(draftKey);
+    try {
+      act(() => {
+        setQuotes(draftKey, comments);
+        refs.forEach((r) => addContext(draftKey, r));
+        addComposerPasted(draftKey, "first ".repeat(800));
+        addComposerPasted(draftKey, "second ".repeat(800));
+      });
+      putImage(draftKey);
+      putImage(draftKey);
+      await pickNotes();
+      await until(() => expect(tiles()).toHaveLength(1));
+      await until(() => expect(host.querySelectorAll("[data-pasted-chip]")).toHaveLength(2));
+      await until(() => expect(host.querySelectorAll("[data-forward-bar]")).toHaveLength(2));
+      const strip = host.querySelector("[data-composer-attachments]")!;
+      // pictures first, then the file, in one strip
+      expect([...strip.children].map((el) => (el.hasAttribute("data-state") ? "file" : "picture"))).toEqual(["picture", "picture", "file"]);
+      expect([...host.querySelectorAll("[data-context-chips] > *")].map((el) => el.textContent)).toEqual([expect.stringContaining("First words"), expect.stringContaining("Second words")]);
+      expect([...host.querySelectorAll("[data-forward-bar]")].map((el) => el.getAttribute("aria-label"))).toEqual([expect.stringContaining("Claude"), expect.stringContaining("Codex")]);
+      expect([...host.querySelectorAll("[data-comment-preview]")].map((el) => el.textContent)).toEqual(["Words 0Note 0", "Words 1Note 1", "Words 2Note 2"]);
+      expect(host.querySelector("[data-comment-chip]")!.textContent).toContain(t("chat-comments.more", { count: 2 }));
+    } finally {
+      act(() => {
+        setQuotes(draftKey, []);
+        refs.forEach((r) => removeContext(draftKey, r.id));
+        getComposerPasted(draftKey).forEach((b) => removeComposerPasted(draftKey, b.id));
+      });
+    }
   });
 
   it("puts nothing in the words and sends the file as a tag after them", async () => {
@@ -595,7 +861,7 @@ describe("Composer image limits", () => {
     for (let i = 0; i < 5; i++) putImage("a");
     await act(async () => {}); // the word comes once the tick's pictures are in
     expect(trayImages()).toBe(4);
-    expect(toast).toHaveBeenCalledWith(t("chat-composer.too_many_images", { max: 4 }), "error");
+    await until(() => expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.too_many_images", { max: 4 }), "error"));
   });
 
   it("sends a picture past the hub's count to the session's computer as a file", async () => {
@@ -605,7 +871,7 @@ describe("Composer image limits", () => {
     await until(() => expect(uploads).toHaveLength(2));
     expect(tiles()).toHaveLength(2);
     expect(toast).toHaveBeenCalledTimes(1); // one word for the two of the same tick
-    expect(toast).toHaveBeenCalledWith(t("chat-composer.images_as_files", { max: 4, count: 2 }));
+    expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.images_as_files", { max: 4, count: 2 }));
   });
 
   it("holds 20 pictures with a hub that publishes none", () => {
@@ -621,7 +887,7 @@ describe("Composer image limits", () => {
     for (let i = 0; i < 3; i++) putImage("a"); // 4 characters each
     expect(trayImages()).toBe(2);
     await until(() => expect(uploads).toHaveLength(1));
-    expect(toast).toHaveBeenCalledWith(t("chat-composer.images_bytes_as_files", { count: 1 }));
+    expect(toast).toHaveBeenCalledWith(t("chat-composeroverlays.images_bytes_as_files", { count: 1 }));
   });
 
   it("sends a picked picture the page cannot read as a file", async () => {
@@ -719,6 +985,34 @@ describe("Composer suggestion", () => {
     act(() => pill()!.querySelector("button")!.click());
     expect(host.querySelector("textarea")!.value).toBe("push to main");
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("is not offered while a card waits, and sending still goes at once (#23226)", async () => {
+    const onSend = vi.fn(async () => true);
+    const render = (hidden: boolean) =>
+      act(() => root.render(<Composer draftKey="s" placeholder="" suggestion="跑一下测试" suggestionHidden={hidden} onSend={onSend} />));
+    render(true);
+    expect(pill()).toBeNull();
+    const box = host.querySelector("textarea")!;
+    act(() => void box.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
+    expect(box.value).toBe(""); // Tab does not fill in a suggestion that is not shown
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, "也改一下文档");
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+    expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "也改一下文档" }));
+    render(false); // the card is answered: the suggestion is spent by that message until the agent has worked
+    expect(pill()).toBeNull();
+  });
+
+  it("comes back once the card is answered", () => {
+    const render = (hidden: boolean) =>
+      act(() => root.render(<Composer draftKey="s" placeholder="" suggestion="跑一下测试" suggestionHidden={hidden} onSend={async () => true} />));
+    render(true);
+    expect(pill()).toBeNull();
+    render(false);
+    expect(pill()).not.toBeNull();
   });
 
   it("is not there while the agent works or something is in the box", () => {
@@ -1025,7 +1319,7 @@ describe("sending while another send is in flight", () => {
 describe("the trailing slot", () => {
   it("draws what it is given right before voice and send, inside the composer container", () => {
     localStorage.setItem("draft:trailing", "hello"); // a draft: voice is the small icon, send stays
-    act(() => root.render(<Composer draftKey="trailing" placeholder="" onSend={async () => true} footer={<span data-footer />} trailing={<span data-pill />} action={{ icon: "voice", name: "Voice", label: "voice", primary: false, onClick: () => {}, attributes: { "data-testid": "composer-voice" } }} />));
+    act(() => root.render(<Composer draftKey="trailing" placeholder="" onSend={async () => true} footer={<span data-footer />} trailing={<span data-pill />} action={{ placementId: "module/voice/call", icon: "voice", name: "Voice", label: "voice", primary: false, onClick: () => {}, attributes: { "data-testid": "composer-voice" } }} />));
     const pill = host.querySelector("[data-pill]")!;
     const row = pill.parentElement!;
     const order = [...row.children].map((c) => (c.matches("[data-pill]") ? "pill" : c.querySelector("[data-footer]") ? "footer" : c.getAttribute("data-testid") ?? c.getAttribute("aria-label") ?? c.tagName));
@@ -1235,4 +1529,259 @@ describe("Composer suggestion chunk", () => {
       vi.doUnmock("./ComposerOverlays");
     }
   }, 20_000);
+});
+
+async function waitForDictation(ready: () => boolean) {
+  // A fixed count of macrotask flushes has no wall-clock budget: on a loaded CI
+  // runner the dictation start chain can need more than 100 queued setTimeout(0)
+  // flushes, which made the dictation cases fail with "expected false to be true"
+  // at this helper across several full chains (issue #22227). Poll inside act and
+  // bound the wait by real time instead.
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(ready()).toBe(true);
+  }, { timeout: 10_000, interval: 50 });
+}
+
+it("reveals the microphone when hub dictation becomes ready without browser speech", () => {
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", undefined);
+  vi.stubGlobal("webkitSpeechRecognition", undefined);
+  vi.stubGlobal("navigator", { ...navigator, mediaDevices: { getUserMedia: vi.fn() } });
+  try {
+    act(() => applyAssistantDictationConfig({}));
+    render("hub-dictation-available");
+    expect(host.querySelector(`[aria-label="${t("chat-composer.dictate")}"]`)).toBeNull();
+    act(() => applyAssistantDictationConfig({ dictation_transcription_mode: "auto", dictation_transcription_ready: true }));
+    expect(host.querySelector(`[aria-label="${t("chat-composer.dictate")}"]`)).not.toBeNull();
+  } finally { act(() => applyAssistantDictationConfig({})); vi.unstubAllGlobals(); }
+});
+
+it("keeps dictation in the draft until the edited text is sent", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    onend!: () => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {
+      this.onresult({ results: [{ 0: { transcript: "spoken words" }, isFinal: false }] });
+      this.onend();
+    }
+    abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    const send = vi.fn(async () => true);
+    render("dictate", send);
+    act(() => void sendDraft("dictate", { type: "replace", text: "Draft: " }));
+    const mic = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!;
+    await act(async () => { mic.click(); });
+    await waitForDictation(() => Boolean(recognition));
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.disabled).toBe(true);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-dictation.stop")}"]`)!.click());
+    expect(host.querySelector("textarea")!.value).toBe("Draft: spoken words");
+    expect(send).not.toHaveBeenCalled();
+    act(() => void sendDraft("dictate", { type: "replace", text: "Edited words" }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
+    expect(send.mock.calls[0]).toEqual([expect.objectContaining({ text: "Edited words" })]);
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it("streams at the selection and Escape restores the original draft", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-cancel");
+    act(() => void sendDraft("dictate-cancel", { type: "replace", text: "hello world" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.focus(); input.setSelectionRange(6, 11); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
+    expect(input.value).toBe("hello there");
+    expect(input.readOnly).toBe(true);
+    const calls = vi.mocked(toast).mock.calls.length;
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(input.value).toBe("hello world");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([6, 11]);
+    expect(vi.mocked(toast).mock.calls.length).toBe(calls);
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it("keeps recognized words in the original draft when the conversation changes", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-before-switch");
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "kept words" }, isFinal: false }] }));
+    render("dictate-after-switch");
+    expect(host.querySelector("textarea")!.readOnly).toBe(false);
+    render("dictate-before-switch");
+    expect(host.querySelector("textarea")!.value).toBe("kept words");
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it("appends to an unfocused draft and shows a working cancel icon", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-unfocused");
+    act(() => void sendDraft("dictate-unfocused", { type: "replace", text: "existing" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.setSelectionRange(0, 0); input.blur(); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    const cancel = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-dictation.cancel")}"]`)!;
+    expect(cancel.querySelector("svg path")?.getAttribute("d")).toBeTruthy();
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "words" }, isFinal: false }] }));
+    expect(input.value).toBe("existing words");
+    const calls = vi.mocked(toast).mock.calls.length;
+    await act(async () => { cancel.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(input.value).toBe("existing");
+    expect(vi.mocked(toast).mock.calls.length).toBe(calls);
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it.each([
+  ["not-allowed", "permission"],
+  ["speech-denied", "speech_permission"],
+  ["audio-capture", "no_mic"],
+])("shows the specific message for dictation error %s", async (code, key) => {
+  type Event = import("../../../../spec/desktop-bridge").DesktopDictationEvent;
+  let emit!: (event: Event) => void;
+  vi.stubGlobal("personaDesktop", {
+    dictationSupported: () => true,
+    startDictation: async () => ({ ok: true }), cancelDictation: vi.fn(),
+    onDictationEvent: (callback: (event: Event) => void) => { emit = callback; return vi.fn(); },
+  });
+  try {
+    render(`dictate-error-${code}`);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(emit));
+    act(() => emit({ type: "ready" }));
+    await act(async () => {
+      emit({ type: "error", code: code as "not-allowed" | "speech-denied" | "audio-capture" });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(toast).toHaveBeenLastCalledWith(t(`chat-dictation.${key}`), "error");
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it("shows the browser speech-service message for a network error", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onerror!: (event: { error: string }) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-network");
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    await act(async () => { recognition.onerror({ error: "network" }); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(toast).toHaveBeenLastCalledWith(t("chat-dictation.network"), "error");
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+it("inserts at a focused caret inside the draft", async () => {
+  let recognition!: MockRecognition;
+  class MockRecognition {
+    onstart!: () => void;
+    onresult!: (event: unknown) => void;
+    start() { recognition = this; this.onstart(); }
+    stop() {} abort() {}
+  }
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  try {
+    render("dictate-caret");
+    act(() => void sendDraft("dictate-caret", { type: "replace", text: "hello world" }));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    const input = host.querySelector("textarea")!;
+    act(() => { input.focus(); input.setSelectionRange(5, 5); });
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.dictate")}"]`)!.click());
+    await waitForDictation(() => Boolean(recognition));
+    act(() => recognition.onresult({ results: [{ 0: { transcript: "there" }, isFinal: false }] }));
+    expect(input.value).toBe("hello there world");
+  } finally { vi.unstubAllGlobals(); }
+}, 20_000);
+
+describe("Backspace in an empty box takes the last comment off (2026-12-02)", () => {
+  const key = "backspace-comments";
+  const comment = (text: string, body: string) => addQuote(key, { text, comment: { body } }, false);
+  const backspace = (extra: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true, ...extra });
+    act(() => void host.querySelector("textarea")!.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+  const bodies = () => getQuotes(key).list.map((q) => q.comment?.body ?? `quote:${q.text}`);
+  beforeEach(() => {
+    setQuotes(key, []);
+    vi.mocked(toast).mockClear();
+  });
+
+  it("removes the last comment, one per press, and Undo puts it back in its place", () => {
+    act(() => { addQuote(key, { text: "A quoted reply" }); comment("First words", "first note"); comment("Second words", "second note"); });
+    render(key);
+    expect(backspace()).toBe(true);
+    expect(bodies()).toEqual(["quote:A quoted reply", "first note"]);
+    expect(vi.mocked(toast)).toHaveBeenLastCalledWith(t("chat-composer.comment_removed", { n: 2 }), "ok", expect.objectContaining({ label: t("chat-composer.undo") }));
+    const undo = vi.mocked(toast).mock.calls.at(-1)![2] as { run: () => void };
+    act(() => comment("Third words", "third note"));
+    act(() => undo.run());
+    expect(bodies()).toEqual(["quote:A quoted reply", "first note", "second note", "third note"]);
+    act(() => undo.run()); // a second Undo adds nothing twice
+    expect(bodies()).toHaveLength(4);
+  });
+
+  it("leaves comments alone while there are words, on a held key's repeats, with a modifier, and keeps a plain quote", () => {
+    act(() => { addQuote(key, { text: "A quoted reply" }); comment("Words", "a note"); });
+    render(key);
+    const type = (text: string) => act(() => {
+      const box = host.querySelector("textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, text);
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    type("typed");
+    expect(backspace()).toBe(false);
+    type("");
+    expect(backspace({ repeat: true })).toBe(false);
+    expect(backspace({ altKey: true })).toBe(false);
+    expect(backspace({ metaKey: true })).toBe(false);
+    expect(bodies()).toEqual(["quote:A quoted reply", "a note"]);
+    expect(backspace()).toBe(true);
+    expect(backspace()).toBe(false); // no comment left: the message quote stays (its × removes it)
+    expect(bodies()).toEqual(["quote:A quoted reply"]);
+  });
 });

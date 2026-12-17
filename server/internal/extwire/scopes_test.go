@@ -67,3 +67,30 @@ func TestAddRouteScopesPanicsOnADuplicate(t *testing.T) {
 	}()
 	addRouteScopes(map[string]string{route: ScopeInboxWrite, "GET /api/v1/never-added": ScopeKBRead})
 }
+
+// A scope that says it reads opens only routes that read: GET routes, plus the explicitly reviewed placement
+// recommendation POST whose typed body keeps cwd and other task constraints out of the URL. Its integration tests prove
+// that it creates no plan, placement or Agent. Every other scope named *.read remains GET-only (#17851).
+func TestReadScopesOnlyReadRoutes(t *testing.T) {
+	t.Parallel()
+	for route, scope := range RouteScopes {
+		if !strings.HasSuffix(scope, ".read") {
+			continue
+		}
+		if route == "POST /api/v1/assistant/placement/recommend" {
+			if scope != ScopeMachinesRead {
+				t.Errorf("read-only placement recommendation has scope %q, want %q", scope, ScopeMachinesRead)
+			}
+			continue
+		}
+		if method, _, ok := strings.Cut(route, " "); !ok || method != "GET" {
+			t.Errorf("%q is opened by %s, a read scope: only GET routes are; give it a scope that says what it does", route, scope)
+		}
+	}
+	if RouteScopes["GET /api/v1/agents/triage"] != ScopeAgentsRead {
+		t.Errorf("GET /api/v1/agents/triage needs %q, want %s (agents_scopes.go)", RouteScopes["GET /api/v1/agents/triage"], ScopeAgentsRead)
+	}
+	if scope, ok := RouteScopes["PUT /api/v1/agents/triage"]; ok {
+		t.Errorf("PUT /api/v1/agents/triage is opened by %s: changing the triage's switches is for full credentials only", scope)
+	}
+}

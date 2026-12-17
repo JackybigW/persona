@@ -10,6 +10,11 @@
       "main" : 1
     }
   },
+  "apple/Modules/ScreenShare/ScreenCredentials.swift" : {
+    "keychain-read" : {
+      "main" : 1
+    }
+  },
   "apple/Packages/PersonaWire/Sources/PersonaWire/Keychain.swift" : {
     "keychain-read" : {
       "main" : 2
@@ -88,11 +93,6 @@
       "main" : 1
     }
   },
-  "apple/Persona/Views/Chat/PasteImageChip.swift" : {
-    "image-decode" : {
-      "unknown" : 1
-    }
-  },
   "apple/Persona/Views/Chat/PhotoAttach.swift" : {
     "image-decode" : {
       "main" : 1
@@ -118,16 +118,6 @@
   },
   "apple/Persona/Views/Machines/BrowserLoginsSection.swift" : {
     "file-read" : {
-      "main" : 1
-    }
-  },
-  "apple/Modules/ScreenShare/ScreenCredentials.swift" : {
-    "keychain-read" : {
-      "main" : 1
-    }
-  },
-  "apple/Persona/Views/Session/CompareView.swift" : {
-    "image-decode" : {
       "main" : 1
     }
   },
@@ -168,9 +158,6 @@
     }
   },
   "apple/Shared/ChatStore.swift" : {
-    "directory-listing" : {
-      "main" : 1
-    },
     "file-read" : {
       "main" : 1
     }

@@ -94,7 +94,7 @@ enum DirectionPageLogic {
         case .notKnownYet: String(localized: "Not known yet [Filed Session]")
         case .added(let at): String(localized: "Added \(at.formatted(.relative(presentation: .named))) [Filed Session]")
         case .computerRemoved: String(localized: "Computer removed [Filed Session]")
-        case .offline(let since): String(localized: "Offline · \(Fmt.relative(since))")
+        case .offline(let since): String(localized: "Offline · \(WhenText.text(of: since))")
         }
     }
 
@@ -386,12 +386,11 @@ private struct DirectionAddedSection: View {
                     Button {
                         withAnimation(Theme.Motion.standard) { page.showsAll.toggle() }
                     } label: {
-                        Text(page.showsAll ? String(localized: "Show First \(DirectionPageLogic.firstCount) [Direction Page]")
-                                           : String(localized: "Show All \(rows.count)"))
-                            .font(Theme.Font.secondaryMedium)
-                            .lineLimit(1)
+                        // Show All N / Show Less (3.10.1 `.all`, #23900).
+                        DisclosureLabel(kind: .all(rows.count), open: page.showsAll)
                     }
                     .themedRow()
+                    .accessibilityValue(page.showsAll ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
                     .accessibilityIdentifier("direction-page-more")
                 }
             } header: { header(rows.count, fold: true) }
@@ -552,7 +551,10 @@ struct MoveToMenu: View {
 
 /// The submenu itself, for a menu that already holds its choices (the Agent menus' facts).
 struct MoveToChoices: View {
+    static let agentTitle: LocalizedStringResource = "Move To"
+    static let onItsOwn: LocalizedStringResource = "On Its Own [Move To]"
     let choices: [DirectionFilings.Choice]
+    var title: LocalizedStringResource = "Move To… [Move To]"
     let pick: (DirectionFilings.Choice?) -> Void
 
     var body: some View {
@@ -561,10 +563,10 @@ struct MoveToChoices: View {
                 Button { pick(c) } label: { Text(c.name).lineLimit(1) }
             }
             Divider()
-            Button { pick(nil) } label: { Text("On Its Own [Move To]").lineLimit(1) }
+            Button { pick(nil) } label: { Text(Self.onItsOwn).lineLimit(1) }
                 .accessibilityIdentifier("move-to-own")
         } label: {
-            Label(String(localized: "Move To… [Move To]"), systemImage: Theme.Icon.moveTo).lineLimit(1)
+            Label(String(localized: title), systemImage: Theme.Icon.moveTo).lineLimit(1)
         }
         .accessibilityIdentifier("move-to")
     }
@@ -591,9 +593,9 @@ struct DirectionPageMenuItem: View {
     }
 }
 
-/// The Unpin confirmation's words (#6214's), and while the hub files sessions one more sentence of its own: what was
-/// added to the direction stays, and comes back if the same chat is pinned again (#11516,
-/// docs/assistant/unified-entry.md "The direction tree"). #11394's sentence about its open tasks is left as it is.
+/// The End Direction confirmation's words (#6214, #31269): expresses ending a direction (whether returning to Recent
+/// or converting to an ordinary pin). While the hub files sessions, adds one sentence saying what was filed under the
+/// direction stays.
 enum UnpinWords {
     @MainActor static func message(_ base: String, model: AppModel) -> String {
         guard DirectionFilings.shared.shows(model) else { return base }

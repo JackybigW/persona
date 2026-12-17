@@ -1,8 +1,11 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -63,14 +66,14 @@ func stillWaiting(t *testing.T, s *Service, f *fakeHub, id string, sent int, whe
 	}
 }
 
-// workerSends are the texts sent to Agents other than the owner's own kept messages (which carry their client_msg_id):
-// what the worker was told.
+// workerSends are the texts sent anywhere but the supervisor conversation, where the owner's own kept messages go: what
+// the worker was told. Told apart by recipient, never by a client_msg_id: a decision relay carries one too (#23303).
 func workerSends(f *fakeHub) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, a := range f.agentSent {
-		if id, _ := a["client_msg_id"].(string); id != "" {
+		if sid, _ := a["session_id"].(string); sid == supervisorRef().SessionID {
 			continue
 		}
 		text, _ := a["text"].(string)
@@ -177,7 +180,7 @@ func TestSupervisorChoiceKeptThenSentSettles(t *testing.T) {
 	s.sweepDecisionDeadlines(time.Now())
 	stillWaiting(t, s, f, todo.ID, sent, "the deadline passing while the message is kept")
 	s.undeliveredSend(context.Background(), "conv1")
-	if got := ownerSends(f); len(got) != 1 || got[0] != "msg-kept" {
+	if got := sendsTo(f, supervisorRef().MachineID, supervisorRef().SessionID); len(got) != 1 || got[0] != want {
 		t.Fatalf("the kept message was not sent once: %q", got)
 	}
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
@@ -217,11 +220,9 @@ func TestSupervisorChoiceKeptInDoubtFoundSettles(t *testing.T) {
 	sentNotice(s, supervisorRef(), "msg-in-doubt", assistantwire.ConversationUnknown)
 	keepUnknown(t, s, "msg-in-doubt", want, started)
 	stillWaiting(t, s, f, todo.ID, sent, "while the in-doubt message is looked for")
-	f.mu.Lock()
-	f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: want, ClientMsgID: "msg-in-doubt", TS: time.Now()}}
-	f.mu.Unlock()
+	f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: want, ClientMsgID: "msg-in-doubt", TS: time.Now()}}...)
 	s.undeliveredPass(context.Background(), time.Now().Add(time.Hour))
-	if got := ownerSends(f); len(got) != 0 {
+	if got := sendsTo(f, supervisorRef().MachineID, supervisorRef().SessionID); len(got) != 0 {
 		t.Fatalf("an in-doubt message was sent again: %q", got)
 	}
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
@@ -506,7 +507,7 @@ func TestSupervisorChoiceWaitsForADefaultUnderWay(t *testing.T) {
 	want := a.Options[1].Label
 	pastDeadline(t, s, todo.ID)
 	actions := &s.reviewDismissals.actions
-	actions.acquire(todo.ID) // the default, as acceptDefault takes it
+	actions.acquire(todo.ID) // the default, as handleTaskDeadline takes it
 	spoke := make(chan struct{})
 	go func() {
 		defer close(spoke)
@@ -564,7 +565,7 @@ func TestSupervisorChoiceToldAgainKeepsItsKeptState(t *testing.T) {
 	s.sweepDecisionDeadlines(time.Now())
 	stillWaiting(t, s, f, todo.ID, sent, "the deadline passing after a retry of the kept message")
 	s.undeliveredSend(context.Background(), "conv1")
-	if got := ownerSends(f); len(got) != 1 || got[0] != "msg-retried" {
+	if got := sendsTo(f, supervisorRef().MachineID, supervisorRef().SessionID); len(got) != 1 || got[0] != want {
 		t.Fatalf("the kept message was not sent once: %q", got)
 	}
 	settledTo(t, s, f, todo.ID, want, sent)
@@ -760,9 +761,7 @@ func TestSupervisorChoiceOfAKeptMessageBeingSettledBeatsTheDefault(t *testing.T)
 				spokeOnBus(t, s, supervisorRef(), want, "msg-kept")
 				sentNotice(s, supervisorRef(), "msg-kept", assistantwire.ConversationUnknown)
 				keepUnknown(t, s, "msg-kept", want, time.Now().Add(-time.Minute))
-				f.mu.Lock()
-				f.items = []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: want, ClientMsgID: "msg-kept", TS: time.Now()}}
-				f.mu.Unlock()
+				f.setItems([]proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: want, ClientMsgID: "msg-kept", TS: time.Now()}}...)
 			},
 			in: func(s *Service) { s.undeliveredPass(context.Background(), time.Now().Add(time.Hour)) },
 		},
@@ -852,7 +851,7 @@ func TestSupervisorChoiceBeingSettledIsNotDroppedOrSettledTwice(t *testing.T) {
 // The entry ends with its settlement whatever the outcome, so it never keeps holding a default it can no longer
 // settle. Answered on the card while the settlement waited: the card's answer stands and nothing more is relayed. Not
 // taken by the Agent: the card keeps waiting, and the owner's own option has already marked the deadline answered, so
-// no default follows.
+// no default follows. An Agent that cannot take it now (#17431): the choice is recorded and the round ends.
 func TestSupervisorChoiceBeingSettledEndsWhateverTheOutcome(t *testing.T) {
 	t.Run("answered on the card meanwhile", func(t *testing.T) {
 		s, f, todo := decisionAgentReplyService(t)
@@ -884,7 +883,7 @@ func TestSupervisorChoiceBeingSettledEndsWhateverTheOutcome(t *testing.T) {
 		s, f, todo := decisionAgentReplyService(t)
 		want := askOf(s, todo.ID).Options[1].Label
 		spokeOnBus(t, s, supervisorRef(), want, "msg-refused")
-		failSends(f, &rpc.Error{Code: "internal", Message: "the node is restarting"})
+		failSends(f, errors.New("the link dropped"))
 		sent := len(workerSends(f))
 		sentNotice(s, supervisorRef(), "msg-refused", assistantwire.ConversationDelivered)
 		failSends(f, nil)
@@ -898,6 +897,34 @@ func TestSupervisorChoiceBeingSettledEndsWhateverTheOutcome(t *testing.T) {
 		pastDeadline(t, s, todo.ID)
 		s.sweepDecisionDeadlines(time.Now())
 		stillWaiting(t, s, f, todo.ID, sent, "the deadline after the owner's own answer failed to reach the Agent")
+	})
+	// A send that failed before anything was typed (the node restarting, #17431): the owner's choice is recorded and
+	// handed to the supervisor to pass on, the round ends, and nothing follows at the deadline.
+	t.Run("the Agent cannot take it now", func(t *testing.T) {
+		s, f, todo := decisionAgentReplyService(t)
+		want := askOf(s, todo.ID).Options[1].Label
+		spokeOnBus(t, s, supervisorRef(), want, "msg-restarting")
+		failSends(f, &rpc.Error{Code: "internal", Message: "the node is restarting"})
+		sent := len(workerSends(f))
+		sentNotice(s, supervisorRef(), "msg-restarting", assistantwire.ConversationDelivered)
+		failSends(f, nil)
+		if n := bookSize(s); n != 0 || s.supervisorSettlePending(todo.ID, time.Now()) {
+			t.Fatalf("%d entries left in the book after a recorded settlement", n)
+		}
+		if got := askOf(s, todo.ID); got != nil && got.AcceptedAt.IsZero() {
+			t.Fatalf("the owner's choice was not recorded: %+v", got)
+		}
+		if listedAsk(t, s, todo.ID) != nil {
+			t.Fatal("the recorded choice still waits")
+		}
+		if askOf(s, todo.ID) != nil {
+			pastDeadline(t, s, todo.ID)
+		}
+		s.sweepDecisionDeadlines(time.Now())
+		if got := workerSends(f)[sent:]; len(got) != 0 {
+			t.Fatalf("the hub sent it after all: %q", got)
+		}
+		s.waitWorkEvents()
 	})
 }
 

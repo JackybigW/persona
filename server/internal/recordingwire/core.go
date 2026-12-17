@@ -21,15 +21,50 @@ type Core interface {
 	Writer
 }
 
+// UploadStore binds an upload and its transcription to the same open store.
+// RecordingCore supplies the existing writers' storage port, including for read-only requests.
+type UploadStore interface {
+	RecordingCore() Core
+	RecordingProvider() Provider
+	HubTranscript(rawID string) (HubTranscript, error)
+}
+
+// SyncStore adds retention, deletion and day recaps for authorized recording sync requests.
+// The host owns deletion, including tombstones for uploads that arrive late.
+type SyncStore interface {
+	UploadStore
+	AudioDays() int
+	RecordingDays() int
+	DeleteRecording(rawID string, now time.Time) (bool, error)
+	ReadDayRecap(rawID string) (*DayRecap, error)
+}
+
+// MeetingStore supplies the material for a meeting, including when the store is read-only.
+type MeetingStore interface {
+	UploadStore
+	RecordingSegments(id ID) []kbwire.RecordingSegment
+	PhotoTexts(rawID string) []PhotoText
+	PhotoImage(rawID string, n int) (string, []byte, error)
+	ArtifactImage(rawID string, n int) (string, []byte, error)
+	SpeakerDetail(rawID string) (*DetailSpeakers, error)
+	FilterMeetingDocument(content string, urls ...string) (filtered string, sensitive bool)
+}
+
+// RecordingLookup reads one committed recording and its deletion marker, even without a provider.
+type RecordingLookup interface {
+	Recording(id ID) (*Recording, bool)
+	Tombstoned(id ID) bool
+}
+
 // Reader is the read group: what the writers read of the knowledge base. Every method is a reader the knowledge base
 // has with or without the module; none of them writes.
 type Reader interface {
+	RecordingLookup
 	// ReadOnly: the knowledge base was opened read-only; nothing is written.
 	ReadOnly() bool
 	// Zone is the knowledge base's zone (the user's).
 	Zone() *time.Location
-	// Recording is recording id as committed; Recordings every recording.
-	Recording(id ID) (*Recording, bool)
+	// Recordings lists every recording.
 	Recordings() []*Recording
 	// RecordingName is r's name in lists as it stands now (a day recording's from the day).
 	RecordingName(r *Recording) string
@@ -41,12 +76,12 @@ type Reader interface {
 	ReadMinutes(id ID) (*Minutes, error)
 	ReadRecap(id ID) (*DayRecap, error)
 	// PhotoWords is one photo's words as a line has them; PhotoBook recording id's photos as stored (photos.json;
-	// an empty book without one).
+	// an empty book without one). ArtifactWords and ArtifactBook are the same for shared online-meeting artifacts.
 	PhotoWords(p PhotoText, clipped bool) string
 	PhotoBook(id ID) (PhotoBook, error)
-	// Tombstoned: recording id was deleted (its tombstone is there). Deleted is every recording deleted on purpose
-	// (the phone is told of them and drops its copies).
-	Tombstoned(id ID) bool
+	ArtifactWords(a ArtifactText, clipped bool) string
+	ArtifactBook(id ID) (ArtifactBook, error)
+	// Deleted lists recordings deleted on purpose so the phone can drop its copies.
 	Deleted() []ID
 	// RecordingFile is file f of recording id as committed (read through a pending undo journal, like every read);
 	// nil when it has none. A day's append reads the stored segments with it, not the whole snapshot.
@@ -63,8 +98,17 @@ type Reader interface {
 	// knowledge base has none.
 	Project(slug ProjectSlug) (EarlierProject, bool)
 	// HubTranscriptLocked is recording id's hub_segments.json (an empty one when there is none); the caller holds
-	// Locks().Files. RenderTranscript is transcript.md of r with segs its transcript of record.
+	// Locks().Files. SpeakerTurnsLocked is recording id's speaker_turns.json (nil when there is none); the caller
+	// holds Locks().Files. RenderTranscript is transcript.md of r with segs its transcript of record.
 	HubTranscriptLocked(id ID) (HubTranscript, error)
+	SpeakerTurnsLocked(id ID) (*SpeakerTurnsFile, error)
+	// Pure speaker rules delegated through Core so the recording module never imports the domain adapter directly.
+	ImportSpeakerTimeline(in SpeakerImportInput) (SpeakerImportOutput, error)
+	RecomputeSpeakerStats(in SpeakerRecomputeInput) (SpeakerRecomputeOutput, error)
+	ApplySpeakerEdit(in SpeakerEditInput) (SpeakerEditOutput, error)
+	AlignTranscriptSpeakers(in SpeakerAlignInput) (SpeakerAlignOutput, error)
+	AttributeDebateSpeakers(in SpeakerDebatesAttrInput) (SpeakerDebatesAttrOutput, error)
+	ResolveDebateDisplays(in SpeakerDisplayInput) []SpeakerDisplayLabel
 	RenderTranscript(r *Recording, segs []kbwire.RecordingSegment) string
 	// CalendarItems is the calendar entries of kind a recording is matched to.
 	CalendarItems(kind CalendarKind) []CalendarItem
@@ -87,6 +131,10 @@ type Writer interface {
 	// Locks().Files or its read side.
 	WriteFile(path string, data []byte) error
 	WriteDurable(path string, data []byte) error
+	// Day audio has a fixed deadline from the first upload. Zero means never staged.
+	// Hold the recording files lock and serialize uploads by recording.
+	DayAudioDeadlineLocked(id ID) (time.Time, error)
+	CloseDayAudioLocked(id ID) error
 	// CommitRecording writes upload r with its segments segs (meta.json, segments.json, transcript.md) under the undo
 	// journal, so that a reader sees the old upload or the new one and a crash between leaves either; the caller holds
 	// Locks().Recordings. It takes Locks().Files and Locks().Meta itself.
@@ -96,12 +144,15 @@ type Writer interface {
 	PutMeta(r *Recording) error
 	PutSummary(id ID, text string) error
 	// BumpPhotosRev moves recording id's photos revision; the caller holds Locks().Recordings.
+	// BumpArtifactsRev does the same for shared artifacts.
 	BumpPhotosRev(id ID, start time.Time) error
+	BumpArtifactsRev(id ID, start time.Time) error
 	// PutPhotoBook writes recording id's photos.json and photos.md from b (start and zone place the photos' clock
-	// times); PutPhotoText only makes photos.md what b lists, changed when it was not so. The caller holds
-	// Locks().Files and checked that the recording is there.
+	// times); PutPhotoText only makes photos.md what b lists, changed when it was not so. PutArtifactBook writes
+	// artifacts.json and artifacts.md from b. The caller holds Locks().Files and checked that the recording is there.
 	PutPhotoBook(id ID, b *PhotoBook, start time.Time, zone *time.Location) error
 	PutPhotoText(id ID, b *PhotoBook, start time.Time, zone *time.Location) (changed bool, err error)
+	PutArtifactBook(id ID, b *ArtifactBook, start time.Time, zone *time.Location) error
 	// UpdateMeetingLocked changes recording id's meeting.json with fn (given it and the stored upload) and writes
 	// the result unless fn fails or changed nothing; the parts whose revision moved. The caller holds
 	// Locks().Meeting and tells MeetingChanged of the parts once it let go.
@@ -158,7 +209,8 @@ const (
 	FileRecapNotes      File = RecapNotesFile
 	FileTranscript      File = "transcript.md"
 	FileHubSegments     File = "hub_segments.json"
-	// FileMeeting is meeting.json (the room, the private mark, the follow-up, the transcription); FileLive the live
+	FileSpeakerTurns    File = "speaker_turns.json"
+	// FileMeeting is meeting.json (the room, the private mark, the follow-up, the transcription, the speakers); FileLive the live
 	// log of a meeting Persona attends or the hub transcribes.
 	FileMeeting File = "meeting.json"
 	FileLive    File = "live.json"
@@ -171,7 +223,7 @@ const (
 func (f File) Known() bool {
 	switch f {
 	case FileMeta, FileSegments, FileSummary, FileMinutes, FileMinutesMarkdown, FileRecap, FileRecapMarkdown, FileRecapNotes,
-		FileTranscript, FileHubSegments, FileMeeting, FileLive, DirAttachments:
+		FileTranscript, FileHubSegments, FileSpeakerTurns, FileMeeting, FileLive, DirAttachments:
 		return true
 	}
 	return false
@@ -199,6 +251,7 @@ type MeetingPart string
 // meeting.json may move.
 const (
 	MeetingPartPhotos        MeetingPart = PartPhotos
+	MeetingPartArtifacts     MeetingPart = PartArtifacts
 	MeetingPartRoom          MeetingPart = PartRoom
 	MeetingPartAsks          MeetingPart = PartAsks
 	MeetingPartPrivate       MeetingPart = PartPrivate
@@ -208,13 +261,14 @@ const (
 	MeetingPartHighlights    MeetingPart = PartHighlights
 	MeetingPartTranscription MeetingPart = PartTranscription
 	MeetingPartInterim       MeetingPart = PartInterim
+	MeetingPartSpeakers      MeetingPart = PartSpeakers
 )
 
 // Known: p is one of the parts above.
 func (p MeetingPart) Known() bool {
 	switch p {
-	case MeetingPartPhotos, MeetingPartRoom, MeetingPartAsks, MeetingPartPrivate, MeetingPartFollowup, MeetingPartLines,
-		MeetingPartTopics, MeetingPartHighlights, MeetingPartTranscription, MeetingPartInterim:
+	case MeetingPartPhotos, MeetingPartArtifacts, MeetingPartRoom, MeetingPartAsks, MeetingPartPrivate, MeetingPartFollowup, MeetingPartLines,
+		MeetingPartTopics, MeetingPartHighlights, MeetingPartTranscription, MeetingPartInterim, MeetingPartSpeakers:
 		return true
 	}
 	return false
@@ -240,12 +294,15 @@ type ProjectSlug string
 // ItemID is a calendar entry's id in the knowledge base.
 type ItemID string
 
-// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it.
+// CalendarItem is a calendar entry of the knowledge base as a recording is matched to it. Folded: an imported meeting's
+// other join entry, which the knowledge base shows as a recording's row (#28748): matched as any other, left out where
+// the day's meetings are listed.
 type CalendarItem struct {
-	Kind  CalendarKind
-	ID    ItemID
-	Title string
-	At    time.Time
+	Kind   CalendarKind
+	ID     ItemID
+	Title  string
+	At     time.Time
+	Folded bool
 }
 
 // IndexEntry is a recording as the entry index lists it.

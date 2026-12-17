@@ -1,10 +1,10 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/screenport"
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/screenport"
 )
 
 // hubModules is the run-time module switch as this computer's hub announced it (node.configure's hub_features, by the
@@ -33,6 +33,31 @@ func setHubModules(features []string) {
 	hubModules.Store(&s)
 }
 
+// applyHubModules installs the feature snapshot and updates the extra hosts in one turn with engine.use.
+// Lock order is eng.use, eng.mu, then n.mu. RPC notifications and session refreshes follow after unlock.
+func (n *Node) applyHubModules(features []string) {
+	n.eng.use.Lock()
+	_, wasOn := extraEngines()
+	setHubModules(features)
+	_, on := extraEngines()
+	changed, terms := n.syncExtraEngineHostsLocked(on)
+	n.eng.use.Unlock()
+
+	if !screenport.On(nodeModules()) {
+		n.endScreenLinks()
+	}
+	if wasOn != on {
+		select {
+		case n.engRep.extraKick <- struct{}{}:
+		default:
+		}
+	}
+	n.finishTermStreams(terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
+	if changed && !n.sessionListingPending.Load() {
+		n.publishSessionsSoon()
+	}
+}
+
 // screenLinks are the screen-share module's sessions (screenport), nil when this build has none or the hub switched
 // the module off: a live screen is then the plain relayed stream, as in a build without it.
 func (n *Node) screenLinks() screenport.Links {
@@ -40,4 +65,19 @@ func (n *Node) screenLinks() screenport.Links {
 		return nil
 	}
 	return n.links
+}
+
+func (n *Node) screenSession(pair string) screenport.Session {
+	if links := n.screenLinks(); links != nil {
+		return links.Get(pair)
+	}
+	return nil
+}
+
+func (n *Node) endScreenLinks() {
+	n.linksMu.Lock()
+	defer n.linksMu.Unlock()
+	if n.links != nil {
+		n.links.EndAll()
+	}
 }

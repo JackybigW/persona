@@ -11,16 +11,21 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A work agent (pi, the Cursor CLI, the Antigravity CLI) starts in a herdr pane with the model the start names, and
 // herdr is told which agent it is. The first message is not an argument of the command. pi also gets --approve: nobody is
 // at the pane to answer its project Trust prompt (#9462).
 func TestWorkAgentStartTypesTheModel(t *testing.T) {
+	testkit.Slow(t, "waits out the 1 s abandoned-start wait in each case")
 	for _, tc := range []struct{ kind, program, model, mode, want string }{
 		{piAgent, "pi", "ag-chat/cursor/grok-4.7", "", "HERDR_AGENT=pi pi --model ag-chat/cursor/grok-4.7 --approve"},
-		{cursorAgent, "cursor-agent", "cursor/grok-4.7", "", "HERDR_AGENT=cursor cursor-agent --model cursor/grok-4.7"},
-		{cursorAgent, "cursor-agent", "", proto.ModeBypass, "HERDR_AGENT=cursor cursor-agent"}, // cursor takes no mode
+		// cursor runs in Allow all (--force) unless the start names another mode, and always trusts the folder.
+		{cursorAgent, "cursor-agent", "cursor/grok-4.7", "", "HERDR_AGENT=cursor cursor-agent --model cursor/grok-4.7 --trust --force"},
+		{cursorAgent, "cursor-agent", "", proto.ModeBypass, "HERDR_AGENT=cursor cursor-agent --trust --force"},
+		{cursorAgent, "cursor-agent", "", proto.ModePlan, "HERDR_AGENT=cursor cursor-agent --trust --mode plan"},
+		{cursorAgent, "cursor-agent", "", "default", "HERDR_AGENT=cursor cursor-agent --trust"},
 		// agy runs in Allow all unless the start names another mode, in agy's own flags.
 		{agyAgent, "agy", "", "", "HERDR_AGENT=agy agy --dangerously-skip-permissions"},
 		{agyAgent, "agy", "", proto.ModeBypass, "HERDR_AGENT=agy agy --dangerously-skip-permissions"},
@@ -63,7 +68,7 @@ func TestWorkAgentCommandApprovesPiProjectFiles(t *testing.T) {
 		{"pi", "pi", "", "pi --approve"},
 		{"pi", "pi", "ag-chat/cursor/grok-4.7", "pi --model ag-chat/cursor/grok-4.7 --approve"},
 		{"my-pi", "pi", "", "my-pi --approve"},
-		{"cursor", "cursor-agent", "cursor/grok-4.7", "cursor-agent --model cursor/grok-4.7"},
+		{"cursor", "cursor-agent", "cursor/grok-4.7", "cursor-agent --model cursor/grok-4.7 --trust"},
 		{"agy", "agy", "", "agy"},
 	} {
 		if got := workAgentCommand(tc.launcher, tc.program, tc.model, "", ""); got != tc.want {
@@ -222,7 +227,7 @@ func TestWorkAgentStartHoldsPaneLockThroughCleanup(t *testing.T) {
 	}
 	lockTaken := make(chan struct{})
 	go func() {
-		unlock := n.typing.lock(workAgentPaneLockPrefix + "w1:p2")
+		unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + "w1:p2")
 		close(lockTaken)
 		unlock()
 	}()
@@ -491,7 +496,7 @@ func TestSessionStartPiUsesTheWorkAgent(t *testing.T) {
 }
 
 // The hub decides what to do with a permission mode or effort by proto.WorkAgentTypes and proto.NoModeAgentTypes
-// (assistant/launcher_modes.go, #7559): it drops them for the agents a start goes through without (work agents) and
+// (assistant/models/launcher_modes.go, #7559): it drops them for the agents a start goes through without (work agents) and
 // refuses unsupported choices. TRAE CLI keeps an effort even though it takes no Persona permission mode.
 func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 	kinds := []string{piAgent, cursorAgent, agyAgent, traexAgent, ompAgent}

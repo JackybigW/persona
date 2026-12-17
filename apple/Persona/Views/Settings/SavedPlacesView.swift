@@ -36,7 +36,8 @@ struct SavedPlacesView: View {
         .pageTitle(String(localized: "Saved Places"))
         .pageToolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { creating = APIClient.SavedPlace() } label: { ThemedIcon(Theme.Icon.add) }
+                Button { creating = APIClient.SavedPlace() } label: { ToolbarIcon(Theme.Icon.add) }
+                    .tint(.primary)
                     .accessibilityLabel("New Place")
                     .accessibilityIdentifier("saved-places-add")
             }
@@ -411,7 +412,7 @@ struct SavedPlaceEditor: View {
         findError = nil
         switch await LocationAccess.request() {
         case .granted, .limited, .notNeeded: break
-        case .denied, .notDetermined:
+        case .denied, .notDetermined, .unavailable:
             findError = String(localized: "Allow Persona to use your location in Settings › Privacy & Security › Location Services, or search for the address.")
             return
         }

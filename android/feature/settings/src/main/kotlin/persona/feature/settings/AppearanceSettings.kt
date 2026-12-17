@@ -63,8 +63,6 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
     val glass by store.glass.collectAsState()
     val palette = PersonaTheme.palette
     Column(modifier.fillMaxWidth()) {
-        SidebarOptions(store)
-        Spacer(Modifier.height(Tokens.Space.l))
         Text(stringResource(R.string.settings_style_intro), style = PersonaTheme.type.callout, color = palette.ink2)
         Spacer(Modifier.height(Tokens.Space.l))
         AppStyle.entries.forEach { style ->
@@ -74,11 +72,13 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         ThemeColorOptions(store)
         ExtensionThemeOptions()
         SchemeOptions(store)
+        ToneOptions(store)
         DensityOptions(store)
+        TextSizeOptions(store)
         if (current == AppStyle.Glass) {
             JSectionHeader(stringResource(R.string.settings_style_transparency))
             JSegmented(GlassPreference.entries.map { JSegment(it.label) }, GlassPreference.entries.indexOf(glass), { store.setGlass(GlassPreference.entries[it]) })
-            Spacer(Modifier.height(10.dp.dense))
+            Spacer(Modifier.height(Tokens.Space.s))
             Text(
                 stringResource(when (glass) {
                     GlassPreference.Auto -> R.string.settings_style_glass_auto
@@ -87,9 +87,53 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
                 style = PersonaTheme.type.caption, color = palette.ink3,
             )
         }
-        // Glass draws the Agents list in the chosen row style (#4338 A9); Brief and Board keep Compact and Detailed (decision 8).
-        if (current == AppStyle.Glass && agentsDisplay != null) AgentsListLayout(agentsDisplay)
+        AgentIconOptions(store)
+        TurnLoadingOptions(store)
+        // Every style supports all four Agents list layouts (#4338 A9).
+        if (agentsDisplay != null) AgentsListLayout(agentsDisplay)
+        JSectionHeader(stringResource(R.string.settings_icons_and_navigation))
+        SidebarOptions(store)
+        SidebarIconOptions(store)
+        SidebarDirectionsOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        SidebarConversationTreeOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        NeedsYouAutoOpenOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        ReturnKeySendsOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        AssistantTokenSpeedOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        ScreenshotBannerOption(store)
         if (agentsDisplay != null) SeenAgentsOptions(agentsDisplay)
+    }
+}
+
+@Composable
+private fun AgentIconOptions(store: AppStyleStore) {
+    val backdrop by store.agentIconBackdrop.collectAsState()
+    val showEngineBadge by store.agentEngineBadge.collectAsState()
+    JSectionHeader(stringResource(R.string.settings_agent_icons))
+    JSegmented(
+        listOf(
+            JSegment(stringResource(R.string.settings_agent_icon_backdrop_bare)),
+            JSegment(stringResource(R.string.settings_agent_icon_backdrop_circle)),
+        ),
+        AgentIconBackdrop.entries.indexOf(backdrop),
+        { store.setAgentIconBackdrop(AgentIconBackdrop.entries[it]) },
+        modifier = Modifier.testTag("settings-agent-icon-backdrop"),
+    )
+    Spacer(Modifier.height(Tokens.Space.s))
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_agent_engine_badge),
+            checked = showEngineBadge,
+            onCheckedChange = store::setAgentEngineBadge,
+            modifier = Modifier.testTag("settings-agent-engine-badge"),
+            subtitle = stringResource(R.string.settings_agent_engine_badge_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
     }
 }
 
@@ -118,8 +162,9 @@ private fun SeenAgentsOptions(settings: AgentListDisplaySettings) {
 
 @Composable
 private fun SidebarOptions(store: AppStyleStore) {
-    val current by store.sidebar.collectAsState()
-    JSectionHeader(stringResource(R.string.settings_sidebar))
+    val picked by store.sidebarChoice.collectAsState()
+    val current = SidebarLayout.effective(picked, LocalWindowLayout.current.regular)
+    JSectionHeader(stringResource(R.string.settings_sidebar), sub = true)
     JSegmented(
         listOf(
             JSegment(stringResource(R.string.settings_sidebar_separate)),
@@ -129,6 +174,104 @@ private fun SidebarOptions(store: AppStyleStore) {
         { store.setSidebar(SidebarLayout.entries[it]) },
         modifier = Modifier.testTag("settings-sidebar-layout"),
     )
+    if (picked == null) {
+        Spacer(Modifier.height(Tokens.Space.s))
+        Text(
+            stringResource(R.string.settings_sidebar_auto_hint),
+            style = PersonaTheme.type.caption,
+            color = PersonaTheme.palette.ink3,
+            modifier = Modifier.testTag("settings-sidebar-auto-hint"),
+        )
+    }
+}
+
+@Composable
+private fun SidebarIconOptions(store: AppStyleStore) {
+    val mode by store.sidebarIconMode.collectAsState()
+    JSectionHeader(stringResource(R.string.settings_sidebar_icons), sub = true)
+    JSegmented(
+        listOf(
+            JSegment(stringResource(R.string.settings_sidebar_icons_monochrome)),
+            JSegment(stringResource(R.string.settings_sidebar_icons_colored)),
+        ),
+        SidebarIconMode.entries.indexOf(mode),
+        { store.setSidebarIconMode(SidebarIconMode.entries[it]) },
+        modifier = Modifier.testTag("settings-sidebar-icons"),
+    )
+    Spacer(Modifier.height(Tokens.Space.s))
+    SettingsCaption(stringResource(R.string.settings_sidebar_icons_hint))
+}
+
+@Composable
+private fun NeedsYouAutoOpenOption(store: AppStyleStore) {
+    val autoOpen by store.needsYouAutoOpen.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_needs_you_auto_open),
+            checked = autoOpen,
+            onCheckedChange = store::setNeedsYouAutoOpen,
+            modifier = Modifier.testTag("settings-needs-you-auto-open"),
+            subtitle = stringResource(R.string.settings_needs_you_auto_open_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+private fun ReturnKeySendsOption(store: AppStyleStore) {
+    val returnKeySends by store.returnKeySends.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_return_key_sends),
+            checked = returnKeySends,
+            onCheckedChange = store::setReturnKeySends,
+            modifier = Modifier.testTag("settings-return-key-sends"),
+            subtitle = stringResource(R.string.settings_return_key_sends_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+private fun AssistantTokenSpeedOption(store: AppStyleStore) {
+    val showTokenSpeed by store.assistantTokenSpeed.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_assistant_token_speed),
+            checked = showTokenSpeed,
+            onCheckedChange = store::setAssistantTokenSpeed,
+            modifier = Modifier.testTag("settings-assistant-token-speed"),
+            subtitle = stringResource(R.string.settings_assistant_token_speed_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+internal fun ScreenshotBannerOption(
+    store: AppStyleStore,
+    supported: Boolean = isScreenshotBannerSupported(),
+) {
+    val enabled by store.screenshotBannerEnabled.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_screenshot_banner),
+            checked = enabled && supported,
+            onCheckedChange = store::setScreenshotBannerEnabled,
+            modifier = Modifier.testTag("settings-screenshot-banner"),
+            subtitle = if (supported) {
+                stringResource(R.string.settings_screenshot_banner_hint, PersonaBrandLockup.REPOSITORY)
+            } else {
+                stringResource(R.string.settings_screenshot_banner_unsupported_hint)
+            },
+            enabled = supported,
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
 }
 
 /**
@@ -139,6 +282,7 @@ private fun SidebarOptions(store: AppStyleStore) {
 private fun AgentsListLayout(settings: AgentListDisplaySettings) {
     val chosen by settings.display.collectAsState(AgentListDisplay.Default)
     val scope = rememberCoroutineScope()
+    androidx.compose.runtime.LaunchedEffect(settings) { settings.refreshHerdrTabName() }
     JSectionHeader(stringResource(R.string.settings_agents_layout))
     AgentListDisplay.entries.forEach { display ->
         LayoutOption(display, selected = display == chosen) {
@@ -471,7 +615,7 @@ internal fun PersonaOption(
 
 /**
  * "Theme color": "Match style" (the default), "Match avatar" (only while the chosen package brings colors, or while it is chosen), then
- * the five fixed accents, each with its swatch in this appearance. Choosing one drops an extension's role theme, which
+ * the eight fixed accents, each with its swatch in this appearance. Choosing one drops an extension's role theme, which
  * would otherwise go over it.
  */
 @Composable
@@ -525,7 +669,8 @@ private fun ColorSwatch(color: androidx.compose.ui.graphics.Color?) {
 private fun DensityOptions(store: AppStyleStore) {
     val density by store.density.collectAsState()
     JSectionHeader(stringResource(R.string.settings_density))
-    JSegmented(LayoutDensity.entries.map { JSegment(it.label) }, LayoutDensity.entries.indexOf(density), { store.setDensity(LayoutDensity.entries[it]) })
+    JSegmented(LayoutDensity.entries.map { JSegment(it.label) }, LayoutDensity.entries.indexOf(density), { store.setDensity(LayoutDensity.entries[it]) },
+        Modifier.testTag("settings-layout-density"))
     Spacer(Modifier.height(Tokens.Space.s))
     SettingsCaption(stringResource(R.string.settings_density_note))
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,8 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,16 +22,6 @@ func launcherRetryDBHub(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	_, f := launcherRetryHub(t)
 	return newServiceOn(t, f, todoTestDB(t)), f
-}
-
-// retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
-func retryMoves(s *Service, conversation, todo, from, to string) bool {
-	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
-		var b startRemedyBody
-		_ = json.Unmarshal(it.Body, &b)
-		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
-	})
 }
 
 // A task whose tier or start-defaults policy chose launcher work names no launcher itself. "Use claude instead"
@@ -50,11 +42,9 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 		t.Run(c.name, func(t *testing.T) {
 			s, f := launcherRetryDBHub(t)
 			ctx := context.Background()
-			// task_plans and assistant_feed are not truncated between tests, and the history reads a conversation's
-			// first page (feedPage items): a shared name such as conv1 can fill it with earlier tests' items.
 			conv := "retry_" + randomHex(6)
 			setSettings(t, s, func(v *Settings) { v.Main = conv; v.MachineID = "server" })
-			saveTier(t, s, "fast", ModelTier{Launcher: "work"})
+			saveTier(t, s, "fast", models.ModelTier{Launcher: "work"})
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {
@@ -64,21 +54,15 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			} else {
 				task["tier"] = "fast"
 			}
-			f.mu.Lock()
-			f.failStart = c.failure
-			f.mu.Unlock()
+			f.setFailStart(c.failure)
 			args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
-			res, err := s.toolTaskPlan(ctx, conv, args)
+			res, err := s.toolTaskPlan(outsideDataTurn(ctx), conv, args)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.startPlan(ctx, planID(t, res), nil, false); err != nil {
-				t.Fatal(err)
-			}
+			startOrAssertAuditedPlan(t, s, res)
 			waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-			f.mu.Lock()
-			f.failStart = nil
-			f.mu.Unlock()
+			f.setFailStart(nil)
 			todo := onlyTodo(s)
 			_, p, i, err := s.remedyOf(ctx, todo.ID)
 			if err != nil {
@@ -132,9 +116,7 @@ func TestRetryOnAnotherLauncherOfTheSameAgentKeepsThePermissionMode(t *testing.T
 		t.Fatal(err)
 	}
 	waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	todo := onlyTodo(s)
 	if first := startsOf(f)[0]; first["launcher"] != "cx" || first["permission_mode"] != "plan" {
 		t.Fatalf("first start %v", first)

@@ -44,6 +44,12 @@ Canonical English wording is listed below; each client localizes it through its 
 - Save applies only configuration; toggling Enabled or Auto-upgrade must not submit a dirty configuration form.
 - Never return a stored secret to the client. Show its saved state, provide an empty replacement input and preserve it when left unchanged. Configuration validation and authentication errors stay inside this section.
 - An extension entry list (#9504) draws one card per entry, using its `name` or first nonempty text field as the title. **Add entry** stops at the declared maximum. Removal asks first and explains that the entry and its saved secret are deleted when the configuration is saved. Each saved entry's **Secret** button opens the existing write-only dialog, titled with both entry and secret; an unsaved entry says to save first instead. Dynamic entry secrets do not appear again in the fixed Secrets group. A network-bound address explains that saving a changed address clears that entry's secret. Entry IDs and browser-only draft keys are never editable fields or secret inputs.
+- A plain object list (#26266) draws one card per item without per-entry secrets or deletion confirmation for sealed credentials. When a list has non-empty defaults, clearing all rows saves an explicit `[]` and offers **Restore defaults** to return to the schema defaults.
+- In Assistant, read the current list before replacing it with `persona_settings`. Each replacement requires approval.
+  The card shows added and removed rows, changed fields and order changes. Review the details before approving.
+  Send `[]` to keep a list empty or `null` to restore its default. To undo an edit, submit the previous list and approve it.
+  Secret-backed lists and lists with sensitive names remain available only in the extension editor.
+- Linked **model** (`format: model`) and **reasoning effort** (`format: effort`) fields (#26266) load models from the sibling launcher (and optional machine) field. Each model shows its display name and ID alongside **Use launcher default**; `fixed` channels restrict selection to listed models while `passthrough` channels allow custom ID entry with suggestions. Reasoning effort offers only the levels supported by the selected model. Interactive launcher or model switches clear fields that no longer apply, while already-saved unlisted models, missing launchers, or unsupported efforts remain intact with an inline warning. Clients that do not implement these formats render a plain text box.
 - A configuration check or sign-in action is distinct from **Check for updates**.
 
 ### Information
@@ -93,7 +99,12 @@ Keep the host's existing contribution switches, isolation status, declared permi
 
 ## Web implementation and API boundary
 
-`web/src/views/settings/ExtensionSettingsPage.tsx` owns the five standard sections and lifecycle controls. Every extension-detail route in `web/src/views/settings/Extensions.tsx` renders it; authentication, schema fields, secrets and custom-page links are passed only into its configuration area. Host-rendered contribution, isolation and permission details follow the identity summary. The Web page maps the hub's contribution-category `kind` to **Extension type** and shows **Runtime** as **Not provided**, rather than presenting an internal category key as a runtime. Network permissions lead with plain words and say that the listed hosts are the services the extension declared; the personal agent-runtime permission explains what it reaches without exposing `runtime.sock`. The market's package-preview page is an installation/consent workflow, not another extension settings page; connector and channel settings retain their separate business switches.
+In **Settings › Integrations & Extensions**, `web/src/views/settings/IntegrationDetail.tsx` places configuration,
+connection and maintenance in the shared detail sections. `web/src/views/settings/ExtensionSettingsPage.tsx` supplies
+About, Updates and lifecycle copy. `web/src/views/settings/integrations/ExtensionConfiguration.tsx` renders fields and
+write-only secret dialogs. The exposure summary calls the hub's contribution category **Extension type**. Permission
+descriptions explain the declared hosts and the agent-runtime connection in user terms. The market's package preview
+is opened separately for installation consent.
 
 No new server fields are needed for this web implementation: the established `source`, `origin`, `read_only`, `attached`, `auto_upgrade`, `auto_upgrade_paused`, `upgrade` and `previous_version` responses already distinguish the supported full-rights market operations. `origin` is manager-owned installation metadata, not a manifest setting. Web does not offer owner-only local/attached management actions or infer privileges from an arbitrary source URL. Global automatic-upgrade state and manual catalog refresh explicitly target the same manager as the extension. Actual authorization remains enforced by the existing manager endpoints.
 
@@ -103,7 +114,7 @@ non-entry-list fields from that object onto its draft; the saved configuration r
 only write. The hub bounds and validates the object before the link reaches Web. Apple and Android do not apply this
 prefill slice yet.
 
-Entry-list editing (#9504) is an explicit later addition to this boundary. Web, Android and Apple send `entry_lists=1` on the initial detail read and every detail-returning configuration, secret, lifecycle or contribution write. Without that query the hub leaves raw configuration intact but filters the entry-list form and dynamic secret rows; non-opted configuration writes preserve the saved entry arrays, including when an old draft omitted them or held a stale copy. An immediate fixed-field save from a capable page (the machine switches) adds `preserve_entries=1` alongside `entry_lists=1`, selecting the same preserving write without losing the opted-in response. A stale immediate save therefore cannot delete entries or secrets added elsewhere. Entry-list editing is never a hidden raw-JSON fallback.
+Entry-list editing (#9504) is an explicit later addition to this boundary. Web, Android and Apple send `entry_lists=1` on the initial detail read and every detail-returning configuration, secret, lifecycle or contribution write. Plain object-list editing (#26266) adds `object_lists=1` alongside `entry_lists=1` (Web and the Apple extension page send both; the Apple Integrations editor sends only `entry_lists=1` and leaves object lists to that page). Without the matching query flag the hub leaves raw configuration intact but filters the corresponding list fields (and dynamic secret rows); non-opted configuration writes preserve the saved arrays, including when an old draft omitted them or held a stale copy. An immediate fixed-field save from a capable page (the machine switches) adds `preserve_entries=1` alongside the opt-in flags, selecting the same preserving write without losing the opted-in response. A stale immediate save therefore cannot delete entries, plain list rows, or secrets added elsewhere. Entry-list and object-list editing are never a hidden raw-JSON fallback.
 
 ## Apple implementation and API boundary
 
@@ -130,6 +141,67 @@ Version, provenance, builtin/configured/attached classification, available updat
 Clients talking to older managers must fail closed for lifecycle actions whose capability is unknown: show them disabled with **This manager does not provide this action.** Do not invent a request from a displayed source URL. The host may derive support from the established installed/builtin/market metadata when that contract is explicit, but an extension cannot grant itself uninstall or upgrade authority.
 
 Offline managers retain their last-known information. Show the offline explanation and disable lifecycle writes and connection-dependent checks, not the entire page. Do not wipe or present an empty settings form as authoritative if settings could not be read. Retry uses the same manager-bound read operation.
+
+The Web catalog waits for the owning assistant's projection capability before choosing its read path. A confirmed
+older assistant uses legacy reads. A temporary outage uses the existing Settings alert and Retry for that assistant.
+The catalog reports availability for all projection sources. A detail reports availability for the sources used to
+resolve and render that integration. A legacy address that resolves to an owner returns the owner's detail.
+
+### Configuration revision
+
+`GET /api/v1/extensions/{id}/-/` pairs an editable extension's saved `config` with an opaque `revision`.
+Send that value as `expected_revision` alongside `config` in `PUT /api/v1/extensions/{id}/-/config` to save from
+that read. The registry verifies the revision at commit. A mismatch returns HTTP 409 with `code: "settings_moved"`
+and the latest `current: {config, revision}`. That response includes the configuration visible in the detail
+and excludes secret values. Older managers omit `revision`. Omitting `expected_revision` keeps the legacy save
+behavior, including entry-list preservation for clients that do not opt in to editing lists.
+
+The Web editor keeps its draft on a conflict, rebases it on the returned configuration and asks the user to
+review and save again. It refreshes the extension detail when the conflict response lacks the current configuration.
+
+The revision covers the registry's saved settings. For a versioned Volcengine update, the Assistant's separate
+meeting transcription choice is applied after the registry accepts the configuration. A choice-only save leaves
+the registry revision in place. If the Assistant becomes unavailable at that step, re-read the detail before
+retrying the choice.
+
+### Information access revision
+
+`GET /api/v1/assistant/extension-trust` gives each stored item an opaque `revision` alongside its `extension`,
+`trust`, and `categories`. The response's `default_revision` advertises revision support and is the baseline
+for any unlisted extension. Such an extension is treated as `third_party` with no grants.
+
+Send the item or default revision from the same Assistant as `expected_revision` alongside `trust` and
+`categories` in `PUT /api/v1/assistant/extension-trust/{id}`. The database transaction checks the revision
+before replacing the trust and grants. It returns the saved item on success. HTTP 409 with
+`code: "extension_trust_moved"` includes the latest item in `current`, with its revision. Omitting the
+expectation keeps the legacy unconditional replacement.
+
+The Web information-access card draws the current grants after a conflict and waits for a new choice. Each choice
+starts from the grants on screen, so a rejected change cannot restore a grant that another device revoked.
+
+### Connected work summary
+
+`GET /api/v1/assistant/external-source-bindings/summary` reports `target_status` as `open`, `completed`, or
+`cancelled` for a live to-do. A failed start awaiting retry is open. Current and legacy review cancellations
+are cancelled. Both closed statuses still carry `target_done: true`. Directions, bindings without a live to-do,
+and routing lookup responses omit `target_status`.
+
+The standard list follows the existing [external source binding contract](../protocol/protocol.md#external-source-bindings).
+Closed rows are hidden by default, and `include_done=true` or `1` includes them after the open rows. To load the
+closed list independently, send `done_only=true` or `1`. It takes precedence over `include_done` and keeps
+provider and channel filtering, deduplication, and the closed rows' order. Omitting `done_only` or sending
+`false` or `0` preserves the standard list. A repeated or invalid value returns HTTP 400 with
+`code: "invalid_done_only"`.
+
+`total_count` counts the returned rows, and `omitted_done_count` counts the closed rows excluded from the default
+view. Zero counts are omitted and an empty result still has a `bindings` array. Every summary advertises the
+independent list with `done_only_supported: true`. Older managers omit this capability and `target_status`.
+Their clients can keep using the `include_done` view and the legacy `target_done` indication.
+
+In Web Settings, **Show finished work** fetches the independent summary on supported managers and keeps the active
+rows and controls available during loading and retry. Finished work has its own first five visible rows so active
+work cannot exhaust their space. The existing expansion control reveals more rows in either part. Completed and
+cancelled use separate labels when the manager reports their status.
 
 ## Inventory before the web unification
 

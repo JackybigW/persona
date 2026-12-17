@@ -1,10 +1,10 @@
 // The inline <head> script vite.config.ts's startup-preload plugin writes into index.html, the brotli copies it
 // writes of the files that script and the page load, and its checks of the startup namespaces and the first screen's
-// size. It lives here, with no imports of the client code, so the config
-// can load it and a test can check it against src/i18n/index.ts: the languages it has catalogs for (LANGS) and how it
+// size. The config can load it without pulling in the client runtime. A test checks it against src/i18n/index.ts:
+// the languages it has catalogs for (LANGS) and how it
 // picks one (preferredLanguage) must stay the same as the client's.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -13,6 +13,7 @@ import { brotliCompress, constants, gzip as gzipCompress } from "node:zlib";
 import { startupMatcher } from "./i18n/startup-keys";
 import { MODULE_SWITCH_KEY } from "./core/module-switch";
 import { MODULE_HUB_KEY_PREFIX } from "./core/module-hub-storage";
+import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
 
 /** The languages under `dir` (src/i18n/locales): code → the language subtags its _meta.json matches. Build time only. */
 export function localeDirs(dir: string): Record<string, string[]> {
@@ -52,8 +53,73 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
-/** The script: it adds a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
-export function preloadScript(files: PreloadFiles): string {
+/** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
+export function preloadAfterBase(html: string, script: string): string {
+  const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
+  if (!base) throw new Error("startup-preload: index.html is missing a <base> tag");
+  const end = base.index + base[0].length;
+  return `${html.slice(0, end)}\n    <script>${script}</script>${html.slice(end)}`;
+}
+
+/** Start the main conversation's read while the document is still being parsed. The module checks the inputs again. */
+export function earlyAssistantScript(): string {
+  const client = JSON.stringify(CLIENT_PLATFORM + "/" + CLIENT_VERSION);
+  const clients = CLIENT_HEADERS.map((header) => JSON.stringify(header) + ": " + client).join(", ");
+  return `(function () {
+    if (own) return;
+    var apiBase = base.replace(/\\/+$/, "");
+    var pathname = location.pathname;
+    if (apiBase && (pathname === apiBase || pathname.indexOf(apiBase + "/") === 0)) {
+      pathname = pathname.slice(apiBase.length) || "/";
+    }
+    if (apiBase.indexOf("//") === 0 || !/^\\/(?:persona\\/?)?$/.test(pathname) ||
+        /^#\\/?authorize-browser(?:\\?|$)/.test(location.hash) ||
+        new URLSearchParams(location.search).has("token") ||
+        new URLSearchParams(location.hash.slice(1)).has("token")) return;
+    try {
+      var token = localStorage.getItem("persona.token");
+      if (!token || localStorage.getItem(${JSON.stringify(DEV_MODE_KEY)}) !== null) return;
+      var manager = localStorage.getItem(${JSON.stringify(MANAGER_CHOICE_KEY)} + (apiBase ? ":" + apiBase : "")) || "";
+      var instance = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2);
+      var headers = {
+        "Authorization": "Bearer " + token,
+        "Accept-Language": lang,
+        ${clients},
+        ${JSON.stringify(CLIENT_HEADERS[0] + "-Instance")}: instance,
+        ${JSON.stringify(CLIENT_PROTOCOL_HEADER)}: ${JSON.stringify(String(CLIENT_PROTOCOL))},
+        ${JSON.stringify(MIN_HUB_PROTOCOL_HEADER)}: ${JSON.stringify(String(MIN_HUB_PROTOCOL))},
+        "X-Persona-Features": ${JSON.stringify(CLIENT_FEATURES.join(","))}
+      };
+      if (manager) headers[${JSON.stringify(MANAGER_HEADER)}] = manager;
+      var url = apiBase + "/api/v1/assistant";
+      var controller = new AbortController();
+      var abort = function () { controller.abort(); };
+      var at = Date.now();
+      var timer = setTimeout(abort, ${READ_TIMEOUT_MS});
+      var answer = (async function () {
+        try {
+          var res = await fetch(url, { headers: headers, redirect: "manual", cache: "no-store", signal: controller.signal });
+          var text = await res.text();
+          return {
+            status: res.status, type: res.type, redirected: res.redirected,
+            contentType: res.headers.get("Content-Type") || "", etag: res.headers.get("ETag"), text: text
+          };
+        } catch (e) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      window.__personaEarlyReads = {
+        v: 1, instance: instance, token: token, lang: lang, manager: manager, base: apiBase,
+        assistant: { url: url, at: at, answer: answer, abort: abort }
+      };
+    } catch (e) {}
+  })();`;
+}
+
+/** Add a modulepreload (or style preload) link for the preferred language's catalog and the page's files. */
+export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = {}): string {
   return `(function () {
   var files = ${JSON.stringify(files)};
   function add(href) {
@@ -90,6 +156,7 @@ export function preloadScript(files: PreloadFiles): string {
       if (valid && kept.indexOf("module." + own.module) < 0) own = null;
     } catch (e) {}
   }
+  ${earlyAssistant ? earlyAssistantScript() : ""}
   [files.catalogs[lang]].concat(files.shared, own ? own.files : files.app).forEach(add);
 })();`;
 }
@@ -145,6 +212,19 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
     out.after += br.length;
   }));
   return out;
+}
+
+// The largest early catalog is about 12.8 KB br. 14.7 KB leaves about 15% room for first-screen copy and
+// translation growth while keeping most of the catalog off the main conversation's critical path.
+export const EARLY_CATALOG_BUDGET = 14_700;
+
+/** The actual transfer size of each early catalog, using the Brotli copy when the build wrote one. */
+export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Promise<[string, number][]> {
+  return Promise.all(catalogs.map(async ([lang, file]) => {
+    const path = join(dir, file);
+    const compressed = `${path}.br`;
+    return [lang, (await stat(existsSync(compressed) ? compressed : path)).size];
+  }));
 }
 
 /**
@@ -624,7 +704,63 @@ export async function brotliCopies(dir: string, files: string[]): Promise<{ file
 // #15511: an explicitly promoted main relay keeps its incoming source collapsed until opened, including its deferred
 // placeholder. This change on base 4bab19c283 measures en 483,782 B, ja 486,399 B, zh-Hans 484,384 B. Raise the budget
 // to the measured ja size plus 10 B of room.
-export const FIRST_SCREEN_BUDGET = 486_409;
+// #16992: Hub Admin shares the main app's titlebar inset under the desktop's macOS titlebar (the expanded sidebar's rule
+// in styles.css also names the admin sidebar; lib/mac-chrome.ts is now shared with the admin page, and macChromeMode
+// gives both shells their data-mac-chrome). 77 B in every language, measured in one environment on base 4a81814ec7
+// (ja 485,962 B to 486,039 B; en 483,466 B to 483,543 B, zh-Hans 484,115 B to 484,192 B). The budget moves by the
+// same 77 B, keeping the room main had.
+// #17136: align the sidebar glide highlight to each row's own horizontal bounds inside the scroller (no scroll wobble,
+// no active-row overlap) and host the macOS sidebar collapse toggle in MacBayTools beside the traffic lights (+46 B on
+// base 53884840c4: ja 486,430 B to 486,476 B). Merged with origin/main (including #17071, which added +109 B to the
+// first screen), this tree measures en 484,077 B, ja 486,585 B, zh-Hans 485,079 B. Raise the budget to the measured
+// ja size plus 10 B of room.
+// Frosted Glass & macOS bay polish: fade truncated overlay-menu sidebar row text before ⋯ without "..."+"⋯" six dots,
+// apply translucent glass tokens inside [data-sidebar-column] under liquid-glass, and host both Collapse and Search in
+// MacBayTools (+274 B on origin/main 0e974208f9: en 484,357 B, ja 486,859 B, zh-Hans 485,362 B). Raise the budget to
+// the measured ja size plus 10 B of room.
+// Vibrancy focus-churn reduction + 3-track wide-screen sidebar transition + continuous Apple G2 contour morph
+// (lib/sidebar-transition.ts, useMacChromeMode, appleG2ContourAt, MacMainContour live SVG driver, desktop-glass
+// inner backdrop-filter suppression, and animating top-inset preservation): en 485,174 B, ja 487,676 B,
+// zh-Hans 486,179 B. Raise the budget to the measured ja size plus 10 B of room.
+// #17037: the Agents list's "Orca isn't running on <computer>" row (HerdrNotices.tsx, engines.ts orcaStopped, the
+// herdr-notice strings) and the herdr row keyed on the engine set add 41 B to the ja first screen, measured in one
+// environment against main at 83cad7ccd7 (ja 487,986 B to 488,027 B; en 485,511 B to 485,537 B, zh-Hans 486,517 B to
+// 486,541 B). That main already measured over the budget there; the budget moves by these 41 B only.
+// #17697: eliminating wide-screen sidebar expand/collapse flicker (render-phase leaving state + deferred clearStyles
+// in lib/sidebar-transition.ts, active outgoing Sidebar in App.tsx, non-inert CollapseButton handoff in
+// SidebarRail.tsx, preloaded root counts in PagedSessionList.tsx) adds 140 B to the ja first screen, measured in
+// one environment against main at 2443320510 (ja 488,035 B to 488,175 B; en 485,565 B to 485,705 B, zh-Hans
+// 486,567 B to 486,707 B). That main already measured over budget (tracked in #17695); the budget moves by these 140 B only.
+// #18618: the source label on Assistant task rows opened by another conversation (ProgressTaskRow's row-width container,
+// the lazy TaskSourceLabel and lib/task-source.ts's rule) adds 360 B to the ja first screen, measured in one environment
+// against main at b77bee8111 (ja 488,068 B to 488,428 B; en 485,685 B to 486,045 B, zh-Hans 486,728 B to 487,088 B). The
+// label itself and its words load with the trays. That main already measured over the budget there; the budget moves by
+// these 360 B only.
+// #18753–#18756: Model pickers, scheme profiles, local CLI default hints, and Antigravity Orchestrator role pickers live
+// in lazy Settings/NewAgent views (`OrchestratorPickers.tsx`, `orchestrator-models.ts`, `model-id-input.ts`) with zero
+// eager UI or startup i18n strings; origin/main left 15 B under 488,227 B, and the new lazy chunk preload entry in App's
+// `__vite__mapDeps` plus brotli chunk-hash shifts measure en 485,943 B, ja 488,295 B, zh-Hans 486,930 B. Raise the budget
+// by 68 B to the measured ja size plus 10 B of room.
+// On the 2026-12-13 main (ja 488,267 B, 38 B room), the chat reading-width pair adds 232 B of first-screen code
+// and CSS (ja 488,499 B); rebase to 488,528 B with 29 B of room.
+// #31235 follow-up measurement at b37bf869a0 (after #31234 merged): the
+// late-evening Labs/indent-grid ja catalog additions (#31173/#31175) and the
+// three-family balanced-routing wave shift the fullest language again. Two
+// identical local production builds reproduce en 486,539 B, ja 488,573 B
+// (45 B over 488,528), zh-Hans 487,239 B; the earlier e6d7b1ec11 measurement
+// (en 486,367 / ja 488,401 / zh-Hans 487,067) was also reproduced twice and
+// matches the failing cli-web-release run 49122669020. Move the ceiling to
+// measured ja plus the standard 10 B room: 488,528 -> 488,583 (+55).
+// Accounting only; the counting rule/generator are unchanged and #18108
+// still owns first-screen reclamation.
+// 2026-12-17 paired measurement at the same baseline 704dde913 (Node 24.24.0,
+// after the last merge): clean main builds en 487,103 B, ja 489,190 B,
+// zh-Hans 487,858 B, already 607 B over 488,583 from upstream growth; the
+// internal card-review aggregation branch builds en 487,577 B, ja 489,660 B,
+// zh-Hans 488,344 B. Move the ceiling to the branch's measured ja plus the
+// standard 10 B room: 488,583 -> 489,670 (+1,087). Accounting only; the
+// counting rule/generator are unchanged and #18108 still owns reclamation.
+export const FIRST_SCREEN_BUDGET = 489_670;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
@@ -722,12 +858,16 @@ export function placeholderLocalNames(code: string): string {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  let out = code;
-  for (let i = replacements.length - 1; i >= 0; i--) {
-    const r = replacements[i];
-    out = out.slice(0, r.start) + LOCAL_NAME_PLACEHOLDER + out.slice(r.end);
+  // One forward pass (the visit finds them in source order): splicing the whole file once per name took minutes on
+  // one large chunk (#24981).
+  const parts: string[] = [];
+  let at = 0;
+  for (const r of replacements) {
+    parts.push(code.slice(at, r.start), LOCAL_NAME_PLACEHOLDER);
+    at = r.end;
   }
-  return out;
+  parts.push(code.slice(at));
+  return parts.join("");
 }
 
 /** The hashes in the build's file names (`names`); a name without one (sw.js, index.html) has none. */
@@ -768,8 +908,8 @@ export async function firstScreenBytes(dir: string, screens: [string, string[]][
   return Promise.all(screens.map(async ([lang, files]): Promise<[string, number]> => [lang, (await Promise.all(files.map(sized))).reduce((sum, n) => sum + n, 0)]));
 }
 
-/** Room under FIRST_SCREEN_BUDGET below which the build warns (firstScreenRoom): about one page's new strings. */
-export const FIRST_SCREEN_LOW_ROOM = 1_024;
+/** Room under FIRST_SCREEN_BUDGET below which the build prints an early, non-blocking warning (firstScreenRoom). */
+export const FIRST_SCREEN_LOW_ROOM = 3_000;
 
 /**
  * The line the build prints under the budget: each language's first screen (firstScreenBytes) and the room left in
@@ -782,7 +922,7 @@ export function firstScreenRoom(bytes: [string, number][], budget = FIRST_SCREEN
   const n = (v: number) => v.toLocaleString("en-US");
   const all = bytes.map(([lang, v]) => `${lang} ${n(v)} B`).join(", ");
   const low = room < FIRST_SCREEN_LOW_ROOM;
-  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? ", under FIRST_SCREEN_LOW_ROOM: take bytes off the first screen before adding to it" : ""}`, low };
+  return { line: `startup-preload: first screen ${all}; ${n(room)} B left under FIRST_SCREEN_BUDGET (${fullest})${low ? `, under FIRST_SCREEN_LOW_ROOM (${n(FIRST_SCREEN_LOW_ROOM)} B): take bytes off the first screen before adding to it` : ""}`, low };
 }
 
 /** The build's error when any language's first screen (firstScreenBytes) is over `budget`, else undefined. */
@@ -863,7 +1003,32 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And 33 B for Dashboards phase 2 watch rendering (#13020): the idle renderer (ViewBody.tsx) wraps a lone metric's
 // label and detail instead of truncating and caps a row's value at max-w-[45%]. Core-only build on main 9760656350
 // with #13020 sends 46,124 B at idle (23 B over); 10 B of room on top.
-export const IDLE_TIER_BUDGET = 46_134;
+// And 37 B of chunk-hash gzip drift (#18345): no idle-tier source or raw byte size changed (Todos stays intent-loaded;
+// updating lazy locale catalogs changes the modules-standalone chunk hash imported by the 13 idle chunks, measuring
+// 46,135–46,140 B at idle vs 46,134 B). 31 B of room on top of the measured 46,140 B so the next main does not tip it.
+// And +4 B of chunk-hash gzip drift (#18455): adding the connector `starting` state (lazy settings views and locale
+// catalogs only, zero idle-tier source changes) shifted shared chunk hashes to 46,175 B at idle vs 46,171 B; 31 B of
+// room on top of the measured 46,175 B.
+// And +124 B in the core-only build (#18508): zero idle-tier source changes (normal build sends 46,186 B <= 46,206 B),
+// while PERSONA_WEB_MODULES=none splits modules-standalone's shared imports across idle chunks, measuring 46,330 B;
+// 31 B of room on top of the measured 46,330 B.
+// And +54 B normal / +204 B core-only chunk-hash gzip drift (#20483): zero idle-tier source changes (overlap UI and
+// copy live strictly in intent-loaded AssistantPlanCard/PlanEdit and lazy assistant-tasks locales), while lazy chunk
+// updates shifted shared chunk hashes imported by idle chunks, measuring 46,415 B (normal) and 46,565 B (core-only);
+// 31 B of room on top of the measured 46,565 B.
+// And +426 B (#24868), then +43 B (#25001), for what looked like Windows-only gzip drift: the windows-latest desktop
+// release runs measured 46,991 B and 47,034 B where Linux measured about 46,500 B, so the budget went to the Windows
+// figure plus 31 B, 47,022 and then 47,065. It was not drift: vite.config.ts `src()` named the chunk plan's roots with
+// backslashes on Windows, which module ids never match, so manualChunks did not form modules-standalone there (#25293,
+// fixed by #25311). No platform-aware budget is needed.
+// And +155 B (163 B of idle growth) for extension side panel pages (#29519): the idle Palette's Go to lists each `side_panel` page as "<title>
+// in side panel" and opens it beside the current page (panel kind `extension`, lib/panel.ts). Main 8a96db733 sends
+// 47,026 B at idle and the same tree with #29519 47,189 B, in one Linux environment. 31 B of room on top: 47,189 + 31 = 47,220.
+// Then -69 B once a Windows build confirmed #25311 (#25313): main cfde5bee48 sends 47,120 B at idle on Windows 11 and
+// on Linux, both with Node v24.11.1, first screen identical too (main c5fb8c922f: 47,099 B on both, core-only 47,032 /
+// 47,042 B). Since #25311 the windows-desktop-release and Linux release runs on the same commit differ by at most 15 B
+// either way. 31 B of room on top: 47,120 + 31 = 47,151.
+export const IDLE_TIER_BUDGET = 47_151;
 
 const gzip = promisify(gzipCompress);
 
@@ -946,4 +1111,37 @@ export function startupGaps(code: string[], keys: Iterable<string>, startup: rea
   // An entry another one already takes ("ns" over "ns.a", "ns.a" over "ns.ab") is left out.
   const covers = (wider: string, entry: string) => wider !== entry && (wider.includes(".") ? entry.startsWith(wider) : entry.startsWith(`${wider}.`));
   return [...gaps].filter((entry) => ![...gaps].some((wider) => covers(wider, entry))).sort();
+}
+
+/**
+ * The mirror of startupGaps (#23435): the entries of the startup list that hold no key the first screen's chunks
+ * (`code`) could read, by the same rule (a key literal reads every key that begins with it), so that the first screen
+ * carries their words for nothing: the code that reads them runs only after the rest of the catalog is in. A bare
+ * namespace literal ("ns") counts as reading the whole namespace, since code could put a name after it at run time
+ * (client keys begin with a literal namespace, src/i18n/key-literals.test.ts, so nothing else can). An entry whose
+ * namespace has no key among `keys` (a module's, which loads with its code) is not judged. Build time only.
+ */
+export function startupSurplus(code: string[], keys: Iterable<string>, startup: readonly string[]): string[] {
+  const byNamespace = new Map<string, string[]>();
+  for (const key of keys) {
+    const ns = key.slice(0, key.indexOf("."));
+    const list = byNamespace.get(ns);
+    if (list) list.push(key);
+    else byNamespace.set(ns, [key]);
+  }
+  const read = new Set<string>();
+  const whole = new Set<string>();
+  for (const c of code) {
+    for (const [, ns, name] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)\.(\w*)/g)) {
+      for (const key of byNamespace.get(ns) ?? []) if (key.startsWith(`${ns}.${name}`)) read.add(key);
+    }
+    for (const [, ns] of c.matchAll(/["'`]([a-z0-9][a-z0-9-]*)["'`]/g)) if (byNamespace.has(ns)) whole.add(ns);
+  }
+  return startup.filter((entry) => {
+    const ns = entry.includes(".") ? entry.slice(0, entry.indexOf(".")) : entry;
+    const own = byNamespace.get(ns);
+    if (!own || whole.has(ns)) return false;
+    const holds = startupMatcher([entry]);
+    return !own.some((key) => holds(key) && read.has(key));
+  });
 }

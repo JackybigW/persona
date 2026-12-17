@@ -64,6 +64,25 @@ class AndroidBuildPerfTest(unittest.TestCase):
         self.assertEqual(perf.ordered(packages, 1), [["release", "b"], ["debug", "a"]])
         self.assertEqual(perf.ordered(packages, 2), packages)
 
+    def test_invalid_package_specs_leave_report_and_device_untouched(self):
+        cases = ([], ["debug"], ["=test.app"], ["debug="], ["debug=test=app"],
+                 ["debug=test.app", "debug=test.release"])
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory) / "out.json"
+            original = b'{"previous":true}\n'
+            out.write_bytes(original)
+            for specs in cases:
+                with self.subTest(specs=specs):
+                    argv = ["android_build_perf", "synthetic", str(out), *specs]
+                    with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"CHAT": "", "ONLY": "agents"}),
+                          patch.object(subprocess, "run") as adb, patch.object(sys, "stderr", io.StringIO()) as stderr):
+                        with self.assertRaises(SystemExit) as failure:
+                            perf.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn("usage:", stderr.getvalue())
+                    adb.assert_not_called()
+                    self.assertEqual(out.read_bytes(), original)
+
     def test_only_a_cold_start_is_timed(self):
         self.assertEqual(perf.cold_start_ms("LaunchState: COLD\nTotalTime: 557\nWaitTime: 560"), 557)
         self.assertIsNone(perf.cold_start_ms("LaunchState: WARM\nTotalTime: 120"))
@@ -105,10 +124,64 @@ class AndroidBuildPerfTest(unittest.TestCase):
         self.assertEqual(perf.scenarios(None, None), dict(agents="persona://open?tab=agents"))
         both = perf.scenarios("server/s-1", None)
         self.assertEqual(both["chat"], "persona://open?tab=agents&machine=server&session=s-1")
-        self.assertEqual(list(perf.scenarios("server/s-1", ["chat"])), ["chat"])
+        self.assertEqual(list(perf.scenarios("server/s-1", "chat")), ["chat"])
+        self.assertEqual(list(perf.scenarios("server/s-1", " chat, agents ")), ["agents", "chat"])
+
+    def test_unavailable_scenario_names_abort_without_touching_the_device_or_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory) / "out.json"
+            for only in ("agnets", "agents,agnets", "chat", "agents,"):
+                with self.subTest(only=only):
+                    out.write_text("previous report\n")
+                    argv = ["android_build_perf", "fixture", str(out), "release=test.app"]
+                    sample = subprocess.CompletedProcess([], 0, "Physical size: 1080x2400\n" + GFXINFO)
+                    with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"CHAT": "", "ONLY": only}),
+                          patch.object(perf, "RUNS", 1), patch.object(perf, "COLD", 0), patch.object(perf.time, "sleep"),
+                          patch.object(subprocess, "run", return_value=sample) as adb, redirect_stdout(io.StringIO())):
+                        with self.assertRaisesRegex(SystemExit, "ONLY must list available scenarios"):
+                            perf.main()
+                    adb.assert_not_called()
+                    self.assertEqual(out.read_text(), "previous report\n")
+
+    def test_interrupted_report_write_preserves_previous_round(self):
+        def adb(command, **kwargs):
+            args = command[4:]
+            if args == ["wm", "size"]:
+                stdout = "Physical size: 1080x2400"
+            elif args[:2] == ["dumpsys", "gfxinfo"] and args[-1] != "reset":
+                stdout = GFXINFO
+            else:
+                stdout = ""
+            return subprocess.CompletedProcess(command, 0, stdout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory) / "out.json"
+            dump = json.dump
+            completed = []
+
+            def write(report, stream, **kwargs):
+                if not completed:
+                    dump(report, stream, **kwargs)
+                    completed.append(json.dumps(report, **kwargs).encode())
+                else:
+                    stream.write('{"partial":')
+                    raise OSError("synthetic write failure")
+
+            argv = ["android_build_perf", "synthetic", str(out), "debug=test.app"]
+            with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"CHAT": "", "ONLY": "agents"}),
+                  patch.object(perf, "RUNS", 2), patch.object(perf, "COLD", 0), patch.object(perf.time, "sleep"),
+                  patch.object(subprocess, "run", side_effect=adb), patch.object(json, "dump", side_effect=write),
+                  redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(OSError, "synthetic write failure"):
+                    perf.main()
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(out.read_bytes(), completed[0])
+            self.assertEqual(json.loads(out.read_bytes())["debug/agents"]["frames_total"], 10)
+            self.assertEqual(list(out.parent.iterdir()), [out])
 
     def test_failed_or_incomplete_round_preserves_complete_sample(self):
         for failure, expected in (
+                ("launch status", "adb shell am start did not complete"),
                 ("reset", "adb shell dumpsys failed (exit 1)"),
                 ("swipe", "adb shell input failed (exit 1)"),
                 ("read", "adb shell dumpsys failed (exit 1)"),
@@ -125,6 +198,10 @@ class AndroidBuildPerfTest(unittest.TestCase):
                     stage, stdout = None, ""
                     if args == ["wm", "size"]:
                         stdout = "Physical size: 1080x2400"
+                    elif args[:3] == ["am", "start", "-W"]:
+                        stdout = "Status: timeout\n" if reads and failure == "launch status" else "Status: ok\n"
+                    elif reads and failure == "launch status" and args[0] in ("dumpsys", "input"):
+                        self.fail("frame collection started after an unsuccessful launch")
                     elif args[:2] == ["dumpsys", "gfxinfo"] and args[-1] == "reset":
                         stage = "reset"
                     elif args[:2] == ["input", "swipe"]:
@@ -136,7 +213,7 @@ class AndroidBuildPerfTest(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, command)
                         return subprocess.CompletedProcess(command, 1, "")
                     reads += stage == "read"
-                    return subprocess.CompletedProcess(command, 0, stdout)
+                    return subprocess.CompletedProcess(command, 0, stdout if kwargs.get("stdout") == subprocess.PIPE else None)
 
                 argv = ["android_build_perf", "synthetic", str(out), "debug=test.app"]
                 with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"CHAT": "", "ONLY": "agents"}),

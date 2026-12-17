@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -8,19 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestAcceptedReviewDeferredScopeRequiresLedger(t *testing.T) {
-	const scope = "Decide whether to repair existing affected work."
-	if err := deferredScopeLedgerError(false, scope); err == nil || !strings.Contains(err.Error(), "review ledger") {
-		t.Fatalf("deferred scope without a ledger must be refused: %v", err)
-	}
-	if err := deferredScopeLedgerError(true, scope); err != nil {
-		t.Fatalf("recordable deferred scope was refused: %v", err)
-	}
-	if err := deferredScopeLedgerError(false, ""); err != nil {
-		t.Fatalf("ordinary legacy acceptance was refused: %v", err)
-	}
-}
 
 // The one passing check covers the shipped fix. The review's outcome decision
 // leaves another part of the original request for a separate owner decision.
@@ -71,7 +60,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			case "user_check":
 				fields["user_check"] = true
 			case "existing_decide":
-				decision := reviewRaw(t, todo.ID, map[string]any{
+				decision := reviewRaw(t, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 					"verdict": "needs_user", "why_owner": "irreversible",
 					"reason": deferred, "recommend": "Approve",
 					"options": []map[string]string{
@@ -84,16 +73,17 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			reportCleanFindings(t, s, todo)
 			before := todoNow(s, todo.ID)
 			result, err := s.runTool(ctx, "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
 			cur := todoNow(s, todo.ID)
 			ask, hasAsk := s.askCopy(todo.ID)
 			switch route {
-			case "bare", "unlinked", "closed":
+			case "bare", "unlinked", "closed", "user_check":
 				if err == nil {
 					t.Fatalf("accepted with deferred scope and no owner action: %s", result)
 				}
-				for _, want := range []string{"deferred scope", "needs_user", "user_check: true", "linked follow-up to-do"} {
+				for _, want := range []string{"deferred scope", "needs_user", "linked follow-up to-do"} {
 					if !strings.Contains(err.Error(), want) {
 						t.Errorf("refusal omits %q: %v", want, err)
 					}
@@ -108,13 +98,6 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 				review := triageLatestReview(cur.Supervision)
 				if review.DeferredScope != deferred || review.FollowUpTodoID != fields["follow_up_todo_id"] {
 					t.Fatalf("acceptance did not record the hand-off: %+v", review)
-				}
-			case "user_check":
-				if err != nil || cur.DoneAt != nil || cur.Supervision.State != reviewUserCheck || !hasAsk || !ask.AcceptedAt.IsZero() {
-					t.Fatalf("personal verification did not keep the task open with an ask: %s, %v, %+v", result, err, ask)
-				}
-				if ask.How != deferred {
-					t.Fatalf("verification does not show the deferred scope: %+v", ask)
 				}
 			case "existing_decide":
 				if err != nil || cur.Supervision.State != reviewNeedsUser || len(cur.Supervision.Reviews) != len(before.Supervision.Reviews) ||

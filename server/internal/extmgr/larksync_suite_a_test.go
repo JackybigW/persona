@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
-	_ "github.com/nwverse/persona/server/internal/modules/all" // the lark module's real service and readers
 )
 
 // Mock suite A, end to end: dedup, revisions and alignment with the Lark gateway's content.
@@ -134,6 +133,10 @@ func (f *suiteAOpen) serve(w http.ResponseWriter, r *http.Request) {
 		names := map[string]string{"ou_x": "Example Sender", "ou_y": "Another Sender"}
 		suiteAData(w, map[string]any{"user": map[string]any{"name": names[strings.TrimPrefix(p, "/open-apis/contact/v3/users/")]}})
 	case p == "/open-apis/search/v2/message":
+		suiteAData(w, map[string]any{"items": []any{}})
+	case p == "/open-apis/search/v2/doc_wiki/search":
+		suiteAData(w, map[string]any{"res_units": []any{}})
+	case p == "/open-apis/minutes/v1/minutes/search":
 		suiteAData(w, map[string]any{"items": []any{}})
 	case p == "/open-apis/drive/v1/files":
 		files := []any{}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -188,11 +189,11 @@ func TestTodoSendStateFinalStates(t *testing.T) {
 	mux := h.routes()
 	final := func(op string) proto.TodoSendState {
 		t.Helper()
-		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != op {
+		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != proto.ClientOpID(op) {
 			t.Fatalf("processing: %+v", event)
 		}
 		event := nextTodoSendState(t, apps.knows)
-		if event.ClientOpID != op {
+		if event.ClientOpID != proto.ClientOpID(op) {
 			t.Fatalf("another op's state: %+v", event)
 		}
 		return event
@@ -220,7 +221,8 @@ func TestTodoSendStateFinalStates(t *testing.T) {
 		sent           string // the app's request
 		status         int    // the manager's answer
 		body           string
-		want, receipt  string
+		want           proto.MessageSendStatus
+		receipt        string
 	}{
 		{"a send the manager is not sure of", "00000000-0000-4000-8000-0000000c0465", todoRoutePath, todoRouteBody, http.StatusConflict,
 			`{"error":"context deadline exceeded","code":"conflict"}`, proto.MessageSendUnknown, "unknown"},
@@ -289,10 +291,11 @@ func TestTodoSendStateAfterTheReceipt(t *testing.T) {
 		body string
 	}
 	for _, tc := range []struct {
-		op         string
-		fail       bool
-		code       int
-		want, body string
+		op   string
+		fail bool
+		code int
+		want proto.MessageSendStatus
+		body string
 	}{
 		{"00000000-0000-4000-8000-000000120465", false, http.StatusOK, proto.MessageSendDelivered, `"f1"`},
 		{"00000000-0000-4000-8000-000000130465", true, http.StatusServiceUnavailable, proto.MessageSendUnknown, `"state":"unknown"`},
@@ -303,7 +306,7 @@ func TestTodoSendStateAfterTheReceipt(t *testing.T) {
 			code, out := postTodoRoute(t, context.Background(), h, mux, tc.op, todoRouteBody)
 			answered <- reply{code, out}
 		}()
-		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != tc.op {
+		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != proto.ClientOpID(tc.op) {
 			t.Fatalf("processing: %+v", event)
 		}
 		soon(t, store.finishing, "the receipt was never stored")
@@ -312,7 +315,7 @@ func TestTodoSendStateAfterTheReceipt(t *testing.T) {
 		if got := soon(t, answered, "the write never answered"); got.code != tc.code || !strings.Contains(got.body, tc.body) {
 			t.Fatalf("fail=%t: %d %s", tc.fail, got.code, got.body)
 		}
-		if event := nextTodoSendState(t, apps.knows); event.State != tc.want || event.ClientOpID != tc.op {
+		if event := nextTodoSendState(t, apps.knows); event.State != tc.want || event.ClientOpID != proto.ClientOpID(tc.op) {
 			t.Fatalf("fail=%t: %+v", tc.fail, event)
 		}
 	}
@@ -524,9 +527,10 @@ func TestTodoRouteReceiptKindAndOutcome(t *testing.T) {
 		t.Fatalf("the conversation route's receipt kind %q", kind)
 	}
 	for _, tc := range []struct {
-		status        int
-		body          string
-		want, receipt string
+		status  int
+		body    string
+		want    proto.MessageSendStatus
+		receipt string
 	}{
 		{200, `{"item":{"id":"f1"}}`, proto.MessageSendDelivered, "done"},
 		{0, ``, proto.MessageSendDelivered, "done"},
@@ -598,19 +602,33 @@ func TestTodoRelayWaitsPastTheManager(t *testing.T) {
 // answer that says nothing was typed, unknown for words that may be with the Agent or are, delivered for a 2xx; asked
 // again, the same reply and no second state.
 func TestTodoWriteOutcomeFixtures(t *testing.T) {
+	testkit.Slow(t, "each fixture's negative check waits out its timeout (about 6 s)")
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "fixtures", "todo-writes", "outcomes.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc struct {
 		Version int
-		Cases   []struct {
+		// Settlements: an answer the manager answered pending, then its todo.answer_delivery (#25289).
+		Settlements []struct {
+			Name  string
+			Input struct {
+				Delivered string
+				Handed    bool
+			}
+			Expected struct {
+				Receipt string
+				State   proto.MessageSendStatus
+			}
+		}
+		Cases []struct {
 			Name  string
 			Input struct{ Route string }
 			// Expected: the manager's answer (status, code, delivered), and what the hub makes of it.
 			Expected struct {
-				Status                          int
-				Code, Delivered, State, Receipt string
+				Status                   int
+				Code, Delivered, Receipt string
+				State                    proto.MessageSendStatus
 			}
 		}
 	}
@@ -621,7 +639,7 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
 	h.store = store
 	apps := newTodoSendApps(t, h)
-	manager, _ := connectInboxManager(t, h)
+	manager, link := connectInboxManager(t, h)
 	answer := assistantwire.HTTPResponse{}
 	manager.mu.Lock()
 	manager.http = func(context.Context, assistantwire.HTTPRequest) (any, error) {
@@ -641,6 +659,9 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 			if want.Status/100 == 2 {
 				body = map[string]any{"ask": "todo:decision@2026-11-10T09:00:00Z", "outcome": "answered"}
 			}
+			if want.Delivered == "pending" {
+				body["delivery_ref"] = fmt.Sprintf("todo_case%d@2026-11-10T09:00:00Z", i)
+			}
 		case want.Status/100 == 2:
 			body = map[string]any{"item": map[string]string{"id": "f1"}}
 		}
@@ -659,15 +680,47 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 				t.Fatalf("%s: %d %s, want %d %s", c.Name, code, out, want.Status, reply)
 			}
 		}
-		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != op {
+		if event := nextTodoSendState(t, apps.knows); event.State != proto.MessageSendProcessing || event.ClientOpID != proto.ClientOpID(op) {
 			t.Fatalf("%s: processing %+v", c.Name, event)
 		}
-		if event := nextTodoSendState(t, apps.knows); event.State != want.State || event.ClientOpID != op {
+		if event := nextTodoSendState(t, apps.knows); event.State != want.State || event.ClientOpID != proto.ClientOpID(op) {
 			t.Fatalf("%s: %+v, want %s", c.Name, event, want.State)
 		}
 		if got := receiptStates(store)[op]; got != want.Receipt {
 			t.Fatalf("%s: receipt %q, want %q", c.Name, got, want.Receipt)
 		}
 		noTodoSendState(t, apps.knows, c.Name+" asked again")
+	}
+	// A pending answer stays unknown until its manager settles it; told again, nothing more changes.
+	for i, c := range doc.Settlements {
+		ref := fmt.Sprintf("todo_settle%d@2026-11-10T09:00:00Z", i)
+		reply, _ := json.Marshal(map[string]any{"ask": "todo:decision@2026-11-10T09:00:00Z", "outcome": "answered", "delivered": "pending", "delivery_ref": ref})
+		manager.mu.Lock()
+		answer = assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: reply}
+		manager.mu.Unlock()
+		op := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x25289000+i)
+		if code, _ := postTodo(t, context.Background(), h, mux, todoAnswerPath, op, `{"text":"Ryokan Hanami, please"}`); code != http.StatusOK {
+			t.Fatalf("%s: %d", c.Name, code)
+		}
+		for _, want := range []proto.MessageSendStatus{proto.MessageSendProcessing, proto.MessageSendUnknown} {
+			if event := nextTodoSendState(t, apps.knows); event.State != want || event.ClientOpID != proto.ClientOpID(op) {
+				t.Fatalf("%s: %+v, want %s", c.Name, event, want)
+			}
+		}
+		for range 2 {
+			if err := link.peer.Notify(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: ref, Delivered: c.Input.Delivered, Handed: c.Input.Handed}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if event := nextTodoSendState(t, apps.knows); event.State != c.Expected.State || event.ClientOpID != proto.ClientOpID(op) {
+			t.Fatalf("%s: %+v, want %s", c.Name, event, c.Expected.State)
+		}
+		if got := receiptStates(store)[op]; got != c.Expected.Receipt {
+			t.Fatalf("%s: receipt %q, want %q", c.Name, got, c.Expected.Receipt)
+		}
+		noTodoSendState(t, apps.knows, c.Name+" told again")
+	}
+	if len(doc.Settlements) == 0 {
+		t.Fatal("outcomes.json has no settlements")
 	}
 }

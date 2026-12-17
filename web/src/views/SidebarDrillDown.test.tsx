@@ -62,8 +62,11 @@ const show = async () => {
   await flush();
 };
 const agentRow = (sid: string) => host.querySelector<HTMLAnchorElement>(`[data-sidebar-rows] a[href$="/s/mac/${sid}"]`)!;
-const pageRow = (path: string) => [...host.querySelectorAll<HTMLAnchorElement>(`a[href="${path}"]`)];
-const lit = () => [...host.querySelectorAll<HTMLElement>('[aria-current="page"]')].map((el) => el.getAttribute("href"));
+const HEAD = "assistant head";
+/** The page's own row, or the assistant head for a page its menu holds (Knowledge, Routines, Machines, Settings). */
+const pageRow = (path: string) => [...host.querySelectorAll<HTMLElement>(path === HEAD ? "[data-assistant-switcher]" : `a[href="${path}"]`)];
+/** What the sidebar lights: each lit row's address, the assistant head as HEAD. */
+const lit = () => [...host.querySelectorAll<HTMLElement>('[aria-current="page"]')].map((el) => el.hasAttribute("data-assistant-switcher") ? HEAD : el.getAttribute("href"));
 const back = () => act(() => new Promise<void>((done) => {
   addEventListener("popstate", () => setTimeout(done, 0), { once: true });
   history.back();
@@ -72,6 +75,7 @@ const back = () => act(() => new Promise<void>((done) => {
 describe("the sidebar on an Agent's page opened from inside a page (#12055)", () => {
   it.each([
     { from: "/todos?id=t1", row: "/todos", what: "a to-do's Agent row or hand-off" },
+    // the knowledge base is a row in the assistant head's menu: the head is lit for it
     { from: "/kb/projects/p1", row: "/kb", what: "a knowledge project's Agents" },
     { from: "/kb/recordings/r1", row: "/kb", what: "a meeting's hand-off" },
   ])("keeps the page's row lit: $what", async ({ from, row }) => {
@@ -94,7 +98,7 @@ describe("the sidebar on an Agent's page opened from inside a page (#12055)", ()
     history.replaceState({ handoff: { path: "/" } }, "", "/s/mac/s1");
     await show();
     expect(agentRow("s1").getAttribute("aria-current")).toBeNull();
-    expect(lit()).toEqual(["/"]);
+    expect(lit()).toEqual(["/persona"]); // the main chat row links to /persona (a new tab opens it, not the Start page)
   });
 
   it("keeps the first page lit through an Agent opened from that Agent's page", async () => {
@@ -149,18 +153,18 @@ describe("Main Chat in the sidebar, set to Full page (#13164)", () => {
     await show();
     act(() => openAgent("mac", "s1"));
     await flush();
-    expect(lit()).toEqual(["/"]);
+    expect(lit()).toEqual(["/persona"]); // the main chat row links to /persona (a new tab opens it, not the Start page)
     // another place: an Agent picked in the sidebar, a root
     await pick(agentRow("s2"));
     expect(lit()).toEqual(["/s/mac/s2"]);
     await pick(mainRow());
     expect(location.pathname).toBe("/s/mac/s1");
     expect(handoffFrom()).toEqual({ path: "/" });
-    expect(lit()).toEqual(["/"]);
+    expect(lit()).toEqual(["/persona"]); // the main chat row links to /persona (a new tab opens it, not the Start page)
     await back();
     await flush();
     expect(location.pathname).toBe("/");
-    expect(lit()).toEqual(["/"]);
+    expect(lit()).toEqual(["/persona"]); // the main chat row links to /persona (a new tab opens it, not the Start page)
     // Back to the conversation dropped it: from another place Main Chat is the bare conversation
     await pick(agentRow("s2"));
     await pick(mainRow());
@@ -174,7 +178,7 @@ describe("Main Chat in the sidebar, set to Full page (#13164)", () => {
     await flush();
     await pick(mainRow());
     expect(location.pathname).toBe("/");
-    expect(lit()).toEqual(["/"]);
+    expect(lit()).toEqual(["/persona"]); // the main chat row links to /persona (a new tab opens it, not the Start page)
     await pick(agentRow("s2"));
     await pick(mainRow());
     expect(location.pathname).toBe("/");

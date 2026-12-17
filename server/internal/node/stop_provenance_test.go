@@ -168,7 +168,7 @@ func TestUserCloseEntryPointsHoldRecoveryLock(t *testing.T) {
 					return
 				}
 				observed = true
-				if release, free := n.recovery.tryLock(id); free {
+				if release, free := n.execution().Recovery().TryTake(id); free {
 					release()
 					t.Error("user closure did not serialize with guarded recovery")
 				}
@@ -220,6 +220,9 @@ func TestRestartStatusDoesNotAuthorizeUnknownStopCause(t *testing.T) {
 			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1", AppMode: "plan",
 				StartedAt: n.bootAt.Add(-time.Hour), StopCause: cause})
 			rows := []proto.Session{{SessionID: sidA, Agent: "claude", Host: proto.EngineHerdr, Status: proto.StatusOffline}}
+			if err := n.refreshHosts(context.Background()); err != nil { // herdr has answered: the pane is gone (#25955)
+				t.Fatal(err)
+			}
 			n.markInterrupted(rows, map[string]bool{})
 			n.markStopped(&rows[0])
 			if rows[0].Status != proto.StatusInterrupted || rows[0].Capabilities == nil || rows[0].Capabilities.StopCause != cause {
@@ -247,7 +250,7 @@ func TestRunningObservationRevokesOldResumeEligibility(t *testing.T) {
 func TestRunningObservationCannotEraseAnInFlightUserClose(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: "/work/project", StopCause: proto.StopUser})
-	release := n.recovery.lock(sidA)
+	release := n.execution().Recovery().Take(sidA)
 	n.observedRunning(sidA)
 	cause := n.stopCause(sidA)
 	release()
@@ -500,8 +503,8 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 		if c.Method != "pane.send_input" {
 			return
 		}
-		if m := startFileRE.FindStringSubmatch(str(c.Params["text"])); m != nil {
-			b, _ := os.ReadFile(m[1])
+		if path := codexStartFilePath(str(c.Params["text"])); path != "" {
+			b, _ := os.ReadFile(path)
 			mu.Lock()
 			_ = json.Unmarshal(b, &file)
 			mu.Unlock()
@@ -516,11 +519,29 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	mu.Lock()
 	args := strings.Join(file.Argv, " ")
 	mu.Unlock()
-	if !strings.Contains(args, "--sandbox read-only") || strings.Contains(args, "--dangerously-bypass") ||
+	if !strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
 		!strings.Contains(args, "--model gpt-7") || !strings.Contains(args, "resume "+startThread) {
 		t.Fatalf("guarded resume changed the original constraints: %s", args)
 	}
 	if st, _ := n.state.get(startThread); st.AppMode != "plan" || st.Launcher != "cx" {
 		t.Fatalf("stored permissions changed: %+v", st)
 	}
+}
+
+func TestA2AWakeOnlyResumesTheStoppedSession(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	provenanceHerdr(n)
+	n.claudeStart, n.claudeReady = 20*time.Millisecond, 20*time.Millisecond
+	n.state.stopped(sidA, proto.StopIdle)
+	// An ordinary start with these overrides would fail the automatic resume guard.
+	_, err := request(t, n, "session.a2a.wake", map[string]any{
+		"session_id": sidA, "text": "Continue", "launcher": "other", "permission_mode": "other",
+		"resume_session_id": "different", "idempotency_key": "new", "future": true,
+	})
+	for _, call := range f.calls() {
+		if call.Method == "pane.send_input" && strings.Contains(str(call.Params["text"]), "--resume "+sidA) {
+			return
+		}
+	}
+	t.Fatalf("wake did not reach the original session's resume command: %v", err)
 }

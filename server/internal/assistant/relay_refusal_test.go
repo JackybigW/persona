@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -5,8 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"regexp"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"slices"
 	"strings"
 	"testing"
@@ -16,133 +17,21 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// One classification of a failed relay send (#11393): every code the issue names, the ones the node and the
-// manager's devices layer were found to answer on assistant.send as well, the bus's shapes of the hub's codes, the
-// manager's own errors and an unknown code.
-func TestRelayFailureClassification(t *testing.T) {
-	coded := func(code string) error { return &rpc.Error{Code: code, Message: "refused: " + code} }
-	type row struct {
-		name string
-		err  error
-		want relayFailure
-	}
-	cases := []row{
-		{"link dropped while it went", rpc.ErrDropped, relayFailedInDoubt},
-		{"link closed", rpc.ErrClosed, relayFailedInDoubt},
-		{"time ran out", context.DeadlineExceeded, relayFailedInDoubt},
-		{"assistant_in_doubt", coded(assistantwire.CodeAssistantInDoubt), relayFailedInDoubt},
-		{"node_closed from the bus", busError(coded(CodeNodeClosed)), relayFailedInDoubt},
-
-		{"no code", &rpc.Error{Message: "the launcher did not start, the message was not delivered"}, relayFailedNotNow},
-		{"internal", coded("internal"), relayFailedNotNow},
-		{"machine_offline", coded(CodeMachineOffline), relayFailedNotNow},
-		{"machine_offline from the bus", busError(coded(CodeMachineOffline)), relayFailedNotNow},
-		// The manager's own computers answer an offline machine with the bare error, no code (devices/machine.go).
-		{"offline on the manager's own computer", fmt.Errorf("%s: %w", "box", apierr.ErrOffline), relayFailedNotNow},
-		{"not sent before deadline", rpc.NotSent(context.DeadlineExceeded), relayFailedNotNow},
-		{"not sent before link closed", rpc.NotSent(rpc.ErrClosed), relayFailedNotNow},
-		{"not written before deadline", errors.Join(rpc.ErrNotWritten, context.DeadlineExceeded), relayFailedNotNow},
-		{"node_closed", coded(CodeNodeClosed), relayFailedNotNow},
-
-		{"no_device from the bus", busError(coded(assistantwire.CodeNoDevice)), relayFailedSetup},
-
-		{"the conversation is gone", &rpc.Error{Message: "conversation conv1 is gone"}, relayFailedGone},
-		{"the manager's pick is gone", errors.New("the picked model is gone"), relayFailedGone},
-
-		{"the manager's own refusal", errors.New("the model pick cannot be read"), relayFailedLocal},
-		{"the manager's own localized refusal", i18n.Err("external-adapter.scope_required"), relayFailedLocal},
-
-		{"assistant_supervision_runtime", coded(assistantwire.CodeSupervisionRuntime), relayFailedRefused},
-		{"account not enabled", coded(assistantwire.CodeSupervisionAccount), relayFailedRefused},
-		{"conversation_deleted", coded("conversation_deleted"), relayFailedRefused},
-		{"an unknown code", coded("unheard_of"), relayFailedRefused},
-	}
-	// The codes the review of #11393 found missing are named here, not only reached through the lists.
-	for _, code := range []string{"busy", "adapter_busy", "compacting", "runtime_away", "assistant_control_failed", "adapter_timeout",
-		"adapter_unavailable", "adapter_revision_mismatch", "handover", "node_restarting", "deadline"} {
-		cases = append(cases, row{code, coded(code), relayFailedBusy})
-	}
-	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing, proto.CodeNodeOutdated, "no_device",
-		"adapter_credentials_missing", "adapter_disabled", "adapter_config_conflict", "launcher_out_of_scope", "launcher_own_service",
-		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved"} {
-		cases = append(cases, row{code, coded(code), relayFailedSetup})
-	}
-	for _, code := range relayBusyCodes {
-		cases = append(cases, row{code, coded(code), relayFailedBusy})
-	}
-	for _, code := range relaySetupCodes {
-		cases = append(cases, row{code, coded(code), relayFailedSetup})
-	}
-	for _, tc := range cases {
-		if got := relayFailureOf(tc.err); got != tc.want {
-			t.Errorf("%s (%v): %d, want %d", tc.name, tc.err, got, tc.want)
-		}
-		if got := refusedForGood(tc.err); got != (tc.want == relayFailedRefused) {
-			t.Errorf("%s: refused for good %v", tc.name, got)
+// The manager also classifies the hub's bus-shaped refusals.
+func TestRelayFailureClassificationFromBus(t *testing.T) {
+	for code, want := range map[string]relayFailure{
+		CodeNodeClosed: relayFailedInDoubt, CodeMachineOffline: relayFailedNotNow,
+		devicewire.CodeNodeReconnecting: relayFailedNotNow, assistantwire.CodeNoDevice: relayFailedSetup,
+	} {
+		if got := relayFailureOf(busError(&rpc.Error{Code: code})); got != want {
+			t.Errorf("bus error %s: got %v, want %v", code, got, want)
 		}
 	}
-}
-
-// Every refusal an external launcher's adapter can answer (node/external_assistant.go externalStderrCode, the codes the
-// node passes back on assistant.send) waits: not now, or until the owner fixes the connection. None ends a message.
-func TestEveryExternalAdapterRefusalWaits(t *testing.T) {
-	src, err := os.ReadFile("../node/external_assistant.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(src)
-	start := strings.Index(body, "func externalStderrCode(")
-	if start < 0 {
-		t.Fatal("externalStderrCode is gone from node/external_assistant.go: read the adapter's codes where they are now")
-	}
-	end := strings.Index(body[start:], "\n}\n")
-	codes := regexp.MustCompile(`"(adapter_[a-z_]+)"`).FindAllStringSubmatch(body[start:start+end], -1)
-	if len(codes) < 10 {
-		t.Fatalf("read %d adapter codes, want the node's whole list", len(codes))
-	}
-	for _, m := range codes {
-		if m[1] == "adapter_source_options_ignored" { // a diagnostic the node drops, never a refusal
-			continue
-		}
-		if f := relayFailureOf(&rpc.Error{Code: m[1]}); f != relayFailedBusy && f != relayFailedSetup {
-			t.Errorf("%s ends a message (%d): list it in relayBusyCodes or relayAdapterSetupCodes", m[1], f)
-		}
-	}
-}
-
-// refuseSendsTo has the fake node refuse every assistant.send into conversation id with err, and take the others.
-func refuseSendsTo(f *fakeHub, id string, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		f.failAssistant = nil
-		if p["session_id"] == id {
-			f.failAssistant = err
-		}
-	}
-}
-
-// sentTexts are the texts of the sends that went into conversation id.
-func (f *fakeHub) sentTexts(id string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
 }
 
 func (f *fakeHub) pushList() []Notification {
@@ -175,17 +64,22 @@ func relayRefusalEnv(t *testing.T, refusal error) (*Service, *fakeHub, *[]string
 	return s, f, relayTries(f, "side1")
 }
 
-// A conversation that cannot take a message now, by a code (it is at work, compacting, away; its setup missing or too
-// old), keeps it queued: it is tried again on a later drain, never sooner than relayRetryGap after it failed, and goes
-// in once the conversation takes it.
+// Not-now refusals stay queued and retry after relayRetryGap; setup refusals notify the owner once, tools not loaded later (#31628).
 func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
-	for _, code := range append(slices.Clone(relayBusyCodes), relaySetupCodes...) {
+	testkit.Slow(t, "drains every relay failure code through the database (about 10 s)")
+	const gap = 100 * time.Millisecond
+	oldGap := relayRetryGap
+	relayRetryGap = gap
+	t.Cleanup(func() { relayRetryGap = oldGap })
+	for _, code := range slices.Concat(relayBusyCodes, relaySetupCodes, []string{"agy_mcp_unavailable"}) {
 		t.Run(code, func(t *testing.T) {
 			s, f := newQuietService(t)
-			gap := relayRetryGap
-			relayRetryGap = 100 * time.Millisecond
-			t.Cleanup(func() { relayRetryGap = gap })
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			t.Cleanup(func() {
+				s.stopping.Store(true)
+				stopRelayTimer(s, idle.SessionID)
+				waitFor(t, "the relay worker to finish", func() bool { return drainFinished(s, idle.SessionID) })
+			})
 			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "status?", At: time.Now().UTC()})
 			var at []time.Time
 			f.mu.Lock()
@@ -201,17 +95,18 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 				defer f.mu.Unlock()
 				return slices.Clone(at)
 			}
-			drainSettled(t, s, idle)
+			drainRelayTest(t, s, idle)
 			if len(tries()) != 1 || s.queuedFor("conv1") != 1 {
 				t.Fatalf("after the first try: %d tries, %d queued", len(tries()), s.queuedFor("conv1"))
 			}
 			s.drainRelays("server", []proto.Session{idle}) // at once: it waits for the gap, then its timer drains it
-			waitFor(t, "the try after the gap", func() bool { return len(tries()) == 2 && !drainingNow(s, "conv1") })
-			if got := tries(); got[1].Sub(got[0]) < relayRetryGap {
+			waitFor(t, "the try after the gap", func() bool { return len(tries()) == 2 && drainFinished(s, idle.SessionID) })
+			if got := tries(); got[1].Sub(got[0]) < gap {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
-			if s.queuedFor("conv1") != 1 || len(f.pushList()) != 0 || f.sentTo("conv2") != 0 {
-				t.Fatal("a refusal that only means not now left the queue or was reported")
+			wantPush := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)]
+			if s.queuedFor("conv1") != 1 || len(f.pushList()) != wantPush || f.sentTo("conv2") != 0 {
+				t.Fatalf("unexpected refusal state: queued=%d pushes=%d wantPush=%d sender=%d", s.queuedFor("conv1"), len(f.pushList()), wantPush, f.sentTo("conv2"))
 			}
 			f.mu.Lock()
 			f.failAssistant = nil
@@ -308,8 +203,11 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 				t.Fatalf("after completion: %d queued, %d sent, tries %q, texts %q", queued, sent, triesOf(f, tries), f.sentTexts("conv1"))
 			}
 			got := f.sentTexts("conv1")
+			for i, text := range got {
+				got[i] = relayWords(text)
+			}
 			slices.Sort(got) // pickLocked deliberately takes the message that was not stuck first
-			if len(got) != 2 || !strings.HasSuffix(got[0], "first") || !strings.HasSuffix(got[1], "second") {
+			if !slices.Equal(got, []string{"first", "second"}) {
 				t.Fatalf("delivered texts %q, want first and second once each", got)
 			}
 			drainSettled(t, s, idle) // a repeated completion event has nothing to deliver again
@@ -602,7 +500,7 @@ func TestConversationSendNotNowRefusals(t *testing.T) {
 		out, err := s.toolConversationSend(context.Background(), "conv2", []byte(`{"id":"conv1","text":"status?"}`))
 		return out, err, s.queuedFor("conv1")
 	}
-	for _, code := range append(slices.Clone(relayBusyCodes), relaySetupCodes...) {
+	for _, code := range slices.Concat(relayBusyCodes, relaySetupCodes, []string{"agy_mcp_unavailable"}) {
 		if out, err, queued := try(t, &rpc.Error{Code: code, Message: "not now"}); err == nil || queued != 0 {
 			t.Errorf("%s: reported %q, %d queued", code, out, queued)
 		}
@@ -716,7 +614,12 @@ func TestRelayRefusedLineInTheOwnersLanguage(t *testing.T) {
 			s.queueRelay("side1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "please check\nthe build", At: time.Now().UTC()})
 			drainSettled(t, s, side1)
 			waitFor(t, "the line to the sender", func() bool { return f.sentTo("conv2") == 1 })
-			golden(t, tc.golden, f.sentTexts("conv2")[0])
+			sent := f.lastSend(t)
+			text, id := sent["text"].(string), sent["once_id"].(string)
+			if id == "" || prompts.RelayMessageID(text) != id {
+				t.Fatalf("the refusal notice is missing its delivery ID %q", id)
+			}
+			golden(t, tc.golden, strings.Replace(text, id, "relay-example", 1))
 		})
 	}
 }
@@ -780,67 +683,212 @@ func TestRefusedChatReplyPushesOncePerConversation(t *testing.T) {
 	setRefusing(true)
 	h.round(migratedConnectorID, replyBatch(replyChat, KindGroup, now.Add(time.Second), "m5"))
 	dueNow()
-	if len(h.f.pushList()) != 2 {
-		t.Fatalf("%d pushes: a refusal after a reply went in is pushed again", len(h.f.pushList()))
+	waitFor(t, "a refusal after a reply went in is pushed again", func() bool { return len(h.f.pushList()) == 2 })
+}
+
+// When a conversation has multiple queued messages and delivery fails with a retryable error, each message gets one
+// try (preserving per-message fairness, #10194), and once all eligible messages have failed within relayRetryGap,
+// repeated session lists do not ping-pong between them around the backoff (#17592).
+func TestMultiMessageQueueDoesNotPingPongPastRetryGap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"uncoded node error", &rpc.Error{Message: "the launcher did not start"}},
+		{"busy code", &rpc.Error{Code: "runtime_away", Message: "runtime away"}},
+		{"local error", errors.New("node unreachable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			gap := relayRetryGap
+			relayRetryGap = time.Hour
+			t.Cleanup(func() { relayRetryGap = gap })
+			t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+
+			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			at := time.Now().UTC()
+			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})
+			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "second", At: at.Add(time.Second)})
+			tries := relayTries(f, "conv1")
+			refuseSendsTo(f, "conv1", tc.err)
+
+			// Drain 1 tries "first"; drain 2 tries "second" once (per-message fairness).
+			drainSettled(t, s, idle)
+			drainSettled(t, s, idle)
+			if got := len(triesOf(f, tries)); got != 2 {
+				t.Fatalf("after first two drains: %d tries, want 2 (one per message)", got)
+			}
+
+			// Further session lists inside relayRetryGap must not ping-pong between "first" and "second".
+			for range 5 {
+				drainSettled(t, s, idle)
+			}
+			if got := len(triesOf(f, tries)); got != 2 {
+				t.Fatalf("repeated session lists ping-ponged to %d tries inside relayRetryGap, want 2", got)
+			}
+			if got := s.queuedFor("conv1"); got != 2 {
+				t.Fatalf("queued = %d, want 2", got)
+			}
+
+			// A newly queued third message may still try once; when it succeeds, conversation backoff clears and the
+			// previously failed messages deliver immediately on subsequent drains.
+			f.mu.Lock()
+			f.onAssistantSend = nil
+			f.failAssistant = nil
+			f.mu.Unlock()
+			s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "third", At: at.Add(2 * time.Second)})
+			for range 3 {
+				drainSettled(t, s, idle)
+			}
+			if queued, sent := s.queuedFor("conv1"), f.sentTo("conv1"); queued != 0 || sent != 3 {
+				t.Fatalf("after recovery: queued=%d sent=%d, want 0 and 3", queued, sent)
+			}
+		})
 	}
 }
 
-// Every code the manager's devices layer answers a call with before or around the node (devices/machine.go callOnce,
-// devices/devices.go callNode and wireError) either waits on assistant.send or never answers it, so none ends a relay
-// that the owner's update or setup would let in. A new code there fails this until it is placed.
-func TestEveryDevicesLayerRefusalWaits(t *testing.T) {
-	known := map[string]string{
-		"proto.CodeNodeOutdated":         proto.CodeNodeOutdated,
-		"proto.CodeStartGoalUnsupported": proto.CodeStartGoalUnsupported,
-		"nodeproto.CodeRestarting":       nodeproto.CodeRestarting,
-		"devicewire.CodeNoDevice":        devicewire.CodeNoDevice,
-		"devicewire.CodeDeadline":        devicewire.CodeDeadline,
-		"devicewire.CodeMachineOffline":  devicewire.CodeMachineOffline,
-		"devicewire.CodeNodeClosed":      devicewire.CodeNodeClosed,
+// Once relayRetryGap elapses for a backed-off multi-message queue, the earliest-failed message becomes eligible again.
+func TestMultiMessageQueueRetriesAfterBackoffExpires(t *testing.T) {
+	s, f := newQuietService(t)
+	gap := relayRetryGap
+	relayRetryGap = 80 * time.Millisecond
+	t.Cleanup(func() { relayRetryGap = gap })
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+
+	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	at := time.Now().UTC()
+	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "first", At: at})
+	s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "second", At: at.Add(time.Second)})
+	tries := relayTries(f, "conv1")
+	refuseSendsTo(f, "conv1", &rpc.Error{Message: "the launcher did not start"})
+
+	drainSettled(t, s, idle)
+	drainSettled(t, s, idle)
+	if got := len(triesOf(f, tries)); got != 2 {
+		t.Fatalf("initial tries = %d, want 2", got)
 	}
-	notOnSend := map[string]string{ // the methods they answer; assistant.send is none of them
-		proto.CodeStartGoalUnsupported: "session.start with a goal",
-		"forbidden":                    "session.send_unseen",
-		"user_confirmation_required":   "session.codex.takeover.*",
-		"invalid_params":               "port.dial",
+
+	// Clear the failure and let the backoff timer expire; the next drain delivers.
+	f.mu.Lock()
+	f.onAssistantSend = nil
+	f.failAssistant = nil
+	f.mu.Unlock()
+	s.drainRelays("server", []proto.Session{idle})
+	waitFor(t, "backed-off queue delivers after relayRetryGap", func() bool { return f.sentTo("conv1") >= 1 && !drainingNow(s, "conv1") })
+	drainSettled(t, s, idle)
+	if queued, sent := s.queuedFor("conv1"), f.sentTo("conv1"); queued != 0 || sent != 2 {
+		t.Fatalf("after backoff expiry: queued=%d sent=%d, want 0 and 2", queued, sent)
 	}
-	code := regexp.MustCompile(`Code:\s*([A-Za-z.]+|"[a-z_]+")`)
-	found := 0
-	for _, fn := range []struct{ file, sig string }{
-		{"../devices/machine.go", "func (m *Machine) callOnce("},
-		{"../devices/devices.go", "func (d *Devices) callNode("},
-		{"../devices/devices.go", "func wireError("},
-	} {
-		src, err := os.ReadFile(fn.file)
-		if err != nil {
-			t.Fatal(err)
+}
+
+// RPC not_found is classified as relayFailedGone (#17592): sendNotTaken returns true, queued approval-results and
+// main-conversation card answers leave the queue instead of staying forever, side-conversation card answers move to
+// the main conversation, conversation_send notifies the sender with handoverGone, and logical placeholders keep their
+// transient deferral.
+func TestNotFoundClassifiedAsGoneAcrossRelayKinds(t *testing.T) {
+	notFound := &rpc.Error{Code: "not_found", Message: "conversation is unreadable"}
+	if !sendNotTaken(notFound) {
+		t.Fatal("sendNotTaken(not_found) = false, want true")
+	}
+
+	t.Run("approval result leaves queue immediately", func(t *testing.T) {
+		s, f, tries := relayRefusalEnv(t, notFound)
+		s.queueRelay("side1", relayMsg{From: approvalResultFrom + "ix1", FromTitle: "Approval result", Tool: askAnswerTool, Text: "Approval ix1 applied", At: time.Now().UTC()})
+		drainSettled(t, s, side1)
+		for range 3 {
+			drainSettled(t, s, side1)
 		}
-		body := string(src)
-		start := strings.Index(body, fn.sig)
-		if start < 0 {
-			t.Fatalf("%s is gone from %s: read the devices layer's codes where they are now", fn.sig, fn.file)
+		if got := s.queuedFor("side1"); got != 0 {
+			t.Fatalf("approval result remained queued (%d) after not_found", got)
 		}
-		end := strings.Index(body[start:], "\n}\n")
-		for _, m := range code.FindAllStringSubmatch(body[start:start+end], -1) {
-			name := strings.Trim(m[1], `"`)
-			if !strings.HasPrefix(m[1], `"`) {
-				v, ok := known[m[1]]
-				if !ok {
-					t.Errorf("%s answers %s, which this test does not know: classify it in relay_refusal.go and add it here", fn.sig, m[1])
-					continue
-				}
-				name = v
-			}
-			found++
-			if _, never := notOnSend[name]; never {
-				continue
-			}
-			if f := relayFailureOf(&rpc.Error{Code: name}); f != relayFailedNotNow && f != relayFailedBusy && f != relayFailedSetup {
-				t.Errorf("%s (%s) ends a relay refused with it (%d)", name, fn.sig, f)
-			}
+		if got := len(triesOf(f, tries)); got != 1 {
+			t.Fatalf("tries = %d, want 1", got)
 		}
-	}
-	if found < 8 {
-		t.Fatalf("read %d codes, want the devices layer's whole list", found)
-	}
+	})
+
+	t.Run("main conversation card answer leaves queue instead of looping", func(t *testing.T) {
+		s, f := newQuietService(t)
+		main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+		f.setSessions("server", main)
+		tries := relayTries(f, "conv1")
+		refuseSendsTo(f, "conv1", notFound)
+
+		s.queueRelay("conv1", relayMsg{From: "todo_1", FromTitle: "Todo", Tool: askAnswerTool, Text: "owner chose A", At: time.Now().UTC(), Owner: true})
+		drainSettled(t, s, main)
+		for range 3 {
+			drainSettled(t, s, main)
+		}
+		if got := s.queuedFor("conv1"); got != 0 {
+			t.Fatalf("main-chat card answer remained queued (%d) after not_found", got)
+		}
+		if got := len(triesOf(f, tries)); got != 1 {
+			t.Fatalf("tries = %d, want 1", got)
+		}
+	})
+
+	t.Run("side conversation card answer moves to main conversation", func(t *testing.T) {
+		s, f, tries := relayRefusalEnv(t, notFound)
+		s.queueRelay("side1", relayMsg{From: "todo_1", FromTitle: "Todo", Tool: askAnswerTool, Text: "owner chose B", At: time.Now().UTC(), Owner: true})
+		drainSettled(t, s, side1)
+		waitFor(t, "card answer delivered to main", func() bool { return f.sentTo("conv1") == 1 })
+		if got := s.queuedFor("side1"); got != 0 {
+			t.Fatalf("side1 queued = %d, want 0", got)
+		}
+		if got := len(triesOf(f, tries)); got != 1 {
+			t.Fatalf("side1 tries = %d, want 1", got)
+		}
+		if texts := f.sentTexts("conv1"); len(texts) != 1 || !strings.Contains(texts[0], "owner chose B") {
+			t.Fatalf("main conversation got %q, want card answer", texts)
+		}
+	})
+
+	t.Run("conversation_send notifies sender with gone", func(t *testing.T) {
+		s, f, tries := relayRefusalEnv(t, notFound)
+		f.mu.Lock()
+		f.hello.Locale = "en"
+		f.mu.Unlock()
+		s.queueRelay("side1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "status check", At: time.Now().UTC()})
+		drainSettled(t, s, side1)
+		waitFor(t, "sender notified of gone", func() bool { return f.sentTo("conv2") == 1 })
+		if got := s.queuedFor("side1"); got != 0 || len(triesOf(f, tries)) != 1 {
+			t.Fatalf("queued=%d tries=%d, want 0 and 1", s.queuedFor("side1"), len(triesOf(f, tries)))
+		}
+		if notice := f.sentTexts("conv2")[0]; !strings.Contains(notice, "no longer available (gone)") {
+			t.Fatalf("sender notice = %q, want gone notice", notice)
+		}
+	})
+
+	t.Run("logical placeholder still defers transient not_found until physical row arrives", func(t *testing.T) {
+		gap := relayRetryGap
+		relayRetryGap = 10 * time.Second
+		t.Cleanup(func() { relayRetryGap = gap })
+
+		s, f := newQuietService(t)
+		t.Cleanup(func() { stopRelayTimer(s, "lead1") })
+		f.mu.Lock()
+		f.known["conv1"] = true
+		f.known["lead1"] = true
+		f.mu.Unlock()
+		main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+		placeholder := proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusOffline, LogicalPlaceholder: true}
+		physical := proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+		f.setSessions("server", main, placeholder)
+
+		s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "wait for physical", At: time.Now().UTC()})
+		refuseSendsTo(f, "lead1", notFound)
+		drainSettled(t, s, placeholder)
+		if got := s.queuedFor("lead1"); got != 1 {
+			t.Fatalf("after first not_found on placeholder: queued = %d, want 1", got)
+		}
+
+		f.mu.Lock()
+		f.onAssistantSend = nil
+		f.failAssistant = nil
+		f.mu.Unlock()
+		f.setSessions("server", main, physical)
+		drainSettled(t, s, physical)
+		if got := f.sentTo("lead1"); got != 1 || s.queuedFor("lead1") != 0 {
+			t.Fatalf("after physical row listed: sent=%d queued=%d, want 1 and 0", got, s.queuedFor("lead1"))
+		}
+	})
 }

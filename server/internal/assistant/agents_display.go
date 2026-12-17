@@ -2,138 +2,86 @@ package assistant
 
 import (
 	"context"
-	"errors"
-	"net/http"
-	"time"
+	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
+	"github.com/nwverse/persona/server/internal/assistant/botmuxowner"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The default manager keeps the paired hub's display preference, like navigation and
-// triage. This never changes the devices' per-machine inventory or seeBotmux.
-const agentsShowBotmuxKey = "agents.show_botmux"
-const agentsUseHerdrTabNameKey = "agents.use_herdr_tab_name"
-const agentsSortByActivityKey = "agents.sort_by_activity"
-const agentsShowFilterKey = "agents.show_filter"
-
-// agentsDisplay is the answer of GET / PUT display-settings. SortByActivity and ShowFilter are the effective values: the
-// saved choice, else manager.json's agents.sort_by_activity / agents.show_filter, else off.
-type agentsDisplay struct {
-	ShowBotmux      bool `json:"show_botmux"`
-	Configured      bool `json:"configured"`
-	UseHerdrTabName bool `json:"use_herdr_tab_name"`
-	SortByActivity  bool `json:"sort_by_activity"`
-	ShowFilter      bool `json:"show_filter"`
+// The Agents display settings, with the hub's pins and deleted-session notes, are internal/assistant/agentprefs.
+// agentPrefs is the fleet book's: made at its first use, a Service a test builds as a literal too.
+func (s *Service) agentPrefs() *agentprefs.Component {
+	if c := s.fleet.prefs.Load(); c != nil {
+		return c
+	}
+	s.fleet.prefs.CompareAndSwap(nil, agentprefs.New(agentPrefsHost{s, s, s}))
+	return s.fleet.prefs.Load()
 }
 
-func (s *Service) readAgentsDisplay(ctx context.Context) (agentsDisplay, error) {
-	agents := s.hello(ctx).Agents
-	out := agentsDisplay{ShowBotmux: true, SortByActivity: agents.SortByActivity != nil && *agents.SortByActivity,
-		ShowFilter: agents.ShowFilter != nil && *agents.ShowFilter}
-	st := s.store()
-	if st == nil {
-		return out, errors.New("Agents display settings need a database")
-	}
-	var err error
-	out.Configured, err = st.Setting(ctx, agentsShowBotmuxKey, &out.ShowBotmux)
-	if err == nil {
-		_, err = st.Setting(ctx, agentsUseHerdrTabNameKey, &out.UseHerdrTabName)
-	}
-	if err == nil {
-		_, err = st.Setting(ctx, agentsSortByActivityKey, &out.SortByActivity)
-	}
-	if err == nil {
-		_, err = st.Setting(ctx, agentsShowFilterKey, &out.ShowFilter)
-	}
-	return out, err
+// agentPrefsHost is the Agents display settings' Host: the Service it forwards to, held in a field (platform_host.go
+// says why). Each method reads the Service when it is called, never when the component is made.
+type agentPrefsHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
 }
 
+func (h agentPrefsHost) FleetOn() bool                 { return h.s.fleetOn() }
+func (h agentPrefsHost) LiveChanged()                  { h.s.fleetLive().LiveChanged(false) }
+func (h agentPrefsHost) BotmuxOwner() agentprefs.Owner { return h.s.botmuxOwner() }
+
+// The component's names under the root's, for the root files that still call them.
 func (s *Service) useHerdrTabName(ctx context.Context) bool {
-	if s.fleetOn() {
-		// An Agent's manager may differ from the one that stores this hub-wide choice.
-		var shared struct {
-			UseHerdrTabName *bool `json:"use_herdr_tab_name"`
-		}
-		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := s.appCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
-		cancel()
-		if err == nil && shared.UseHerdrTabName != nil {
-			return *shared.UseHerdrTabName
-		}
-	}
-	var on bool
-	if st := s.store(); st != nil {
-		_, err := st.Setting(ctx, agentsUseHerdrTabNameKey, &on)
-		return err == nil && on
-	}
-	return false
+	return s.agentPrefs().UseHerdrTabName(ctx)
+}
+func (s *Service) hideAgentIntroducedUnread(ctx context.Context) bool {
+	return s.agentPrefs().HideAgentIntroducedUnread(ctx)
+}
+func (s *Service) setPins(p assistantwire.Pins) { s.agentPrefs().SetPins(p) }
+func (s *Service) pinsNow() assistantwire.Pins  { return s.agentPrefs().PinsNow() }
+func (s *Service) setHubDeleted(d assistantwire.DeletedSessions) bool {
+	return s.agentPrefs().SetHubDeleted(d)
+}
+func (s *Service) sessionHiddenByHubDeletion(machine string, row proto.Session) bool {
+	return s.agentPrefs().SessionHiddenByHubDeletion(machine, row)
+}
+func (s *Service) withoutHubDeleted(machine string, list []proto.Session) []proto.Session {
+	return s.agentPrefs().WithoutHubDeleted(machine, list)
+}
+func (s *Service) filterHubDeletedInPlace(machine string, list []proto.Session) []proto.Session {
+	return s.agentPrefs().FilterHubDeletedInPlace(machine, list)
 }
 
-func (s *Service) agentsDisplayRoutes() {
-	s.handle("GET /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
-		out, err := s.readAgentsDisplay(r.Context())
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		apierr.WriteJSON(w, out)
-	})
-	s.handle("PUT /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("only full access may change Agents display settings"))
-			return
-		}
-		var in struct {
-			ShowBotmux      *bool `json:"show_botmux"`
-			UseHerdrTabName *bool `json:"use_herdr_tab_name"`
-			SortByActivity  *bool `json:"sort_by_activity"`
-			ShowFilter      *bool `json:"show_filter"`
-			OnlyIfUnset     bool  `json:"only_if_unset"`
-		}
-		err := decodeBody(w, r, &in, 1<<16)
-		sent := 0
-		for _, p := range []*bool{in.ShowBotmux, in.UseHerdrTabName, in.SortByActivity, in.ShowFilter} {
-			if p != nil {
-				sent++
-			}
-		}
-		if err != nil || sent != 1 || in.OnlyIfUnset && in.ShowBotmux == nil {
-			writeBodyErr(w, err, errors.New("send one of show_botmux, use_herdr_tab_name, sort_by_activity or show_filter, with only_if_unset allowed for show_botmux"))
-			return
-		}
-		st := s.store()
-		if st == nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errors.New("Agents display settings need a database"))
-			return
-		}
-		if in.OnlyIfUnset {
-			atomic, ok := st.(interface {
-				PutSettingIfUnset(context.Context, string, any) error
-			})
-			if !ok {
-				apierr.Write(w, http.StatusServiceUnavailable, errors.New("atomic settings migration unavailable"))
-				return
-			}
-			err = atomic.PutSettingIfUnset(r.Context(), agentsShowBotmuxKey, *in.ShowBotmux)
-		} else if in.ShowBotmux != nil {
-			err = st.PutSetting(r.Context(), agentsShowBotmuxKey, *in.ShowBotmux)
-		} else if in.UseHerdrTabName != nil {
-			err = st.PutSetting(r.Context(), agentsUseHerdrTabNameKey, *in.UseHerdrTabName)
-		} else if in.SortByActivity != nil {
-			err = st.PutSetting(r.Context(), agentsSortByActivityKey, *in.SortByActivity)
-		} else {
-			err = st.PutSetting(r.Context(), agentsShowFilterKey, *in.ShowFilter)
-		}
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		out, err := s.readAgentsDisplay(r.Context())
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		apierr.WriteJSON(w, out)
-	})
+// The BotMux Owner Union ID (internal/assistant/botmuxowner) is kept with these settings. botmuxOwnerRef is the Service
+// field that holds it (Service.botmuxOwnerComp).
+type botmuxOwnerRef = atomic.Pointer[botmuxowner.Component]
+
+// botmuxOwner is the Service's BotMux Owner Union ID: made at its first use (New's agentRoutes), a Service a test builds
+// as a literal too.
+func (s *Service) botmuxOwner() *botmuxowner.Component {
+	if c := s.botmuxOwnerComp.Load(); c != nil {
+		return c
+	}
+	s.botmuxOwnerComp.CompareAndSwap(nil, botmuxowner.New(botmuxownerHost{s, s, s}))
+	return s.botmuxOwnerComp.Load()
 }
+
+// botmuxownerHost is the BotMux Owner Union ID's Host: the Service it forwards to, held in a field (platform_host.go
+// says why). Each method reads the Service when it is called, never when the component is made: tests set s.devs after
+// New.
+type botmuxownerHost struct {
+	platform.Base
+	platform.Routes
+	s *Service
+}
+
+func (h botmuxownerHost) FleetOn() bool { return h.s.fleetOn() }
+func (h botmuxownerHost) MachinePending(ctx context.Context, machine string) bool {
+	return h.s.machinePending(ctx, machine)
+}
+
+// Nodes is the Service's devs: nil when it has none (a nil Devices converts to a nil Nodes).
+func (h botmuxownerHost) Nodes() botmuxowner.Nodes { return h.s.devs }

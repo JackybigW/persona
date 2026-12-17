@@ -13,12 +13,17 @@ const (
 	ModeChangeRestartDone    = "restart_done"    // a queued restart into Full access ran: the agent runs in it now
 	ModeChangeRestartFailed  = "restart_failed"  // it ran and did not come up in the mode (the agent is as before, or stopped)
 	ModeChangeRestartDropped = "restart_dropped" // it never ran: another mode picked, its process gone, too old
+	// ModeChangeRuntimeObserved: the runtime reported an effective mode different from the requested one. No actor
+	// asked for it; reason says why the observation was kept. Existing clients ignore this kind instead of presenting
+	// it as a person's pick.
+	ModeChangeRuntimeObserved = "runtime_observed"
 )
 
 // How a ModeChangeSet took effect.
 const (
 	ModeAppliedNow     = "now"     // the agent runs in it already (shift+tab, or the next message of an assistant chat)
 	ModeAppliedRestart = "restart" // a restart into it waits for the turn to end (node/mode_restart.go)
+	ModeAppliedResume  = "resume"  // recorded on a stopped session to take effect on its next Resume (node/modes.go)
 )
 
 // SessionModeChange is a row of session_mode_changes: a permission mode change of a running session, or what became

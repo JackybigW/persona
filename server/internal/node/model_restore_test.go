@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,12 +82,8 @@ func newRestoreEnv(t *testing.T, lines ...string) *rsEnv {
 	fh.mu.Lock()
 	fh.model = map[string]any{"launcher": "claude", "model": "configured-model"}
 	fh.mu.Unlock()
-	path := filepath.Join(t.TempDir(), rsID+".jsonl")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	n.mu.Lock()
-	n.paths[rsID] = path
+	path := writeRefusalTranscript(t, n, rsID, lines...)
 	n.mu.Unlock()
 	return &rsEnv{n: n, fh: fh, path: path}
 }
@@ -106,14 +102,14 @@ func (e *rsEnv) appendLines(t *testing.T, lines ...string) {
 
 func (e *rsEnv) setProc(p *assistantProc) {
 	e.n.mu.Lock()
-	e.n.procs[rsID] = p
+	e.n.processes.Register(rsID, "", p)
 	e.n.mu.Unlock()
 }
 
 func (e *rsEnv) proc() *assistantProc {
 	e.n.mu.Lock()
 	defer e.n.mu.Unlock()
-	return e.n.procs[rsID]
+	return e.n.processes.Session(rsID)
 }
 
 // view is the session as a list shows it, from a fresh read of the transcript.
@@ -222,6 +218,13 @@ func TestRestoreModelKeepsWorkingProcess(t *testing.T) {
 		{"pending control", func(p *assistantProc) {
 			p.controls = map[string]chan assistantControlResponse{"req-1": make(chan assistantControlResponse, 1)}
 		}},
+		{"queued input", func(p *assistantProc) {
+			p.written = []assistantInput{{at: time.Now(), queued: true}}
+		}},
+		{"unacknowledged input", func(p *assistantProc) {
+			p.lifecycle = true
+			p.written = []assistantInput{{at: time.Now()}}
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
@@ -260,7 +263,7 @@ func TestRestoreModelWaitsOutPermissionRequest(t *testing.T) {
 	}
 	e.fh.mu.Unlock()
 	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: rsID, ToolName: "Bash",
-		ToolUseID: "toolu_synthetic", ToolInput: json.RawMessage(`{"command":"true"}`)})
+		ToolUseID: "toolu_synthetic", ToolInput: hookwire.Payload(`{"command":"true"}`)})
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -297,7 +300,7 @@ func TestRestoreModelLockHeldThenCancelled(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
 	p, counter := rsProc(rsID)
 	e.setProc(p)
-	unlock := e.n.assistantLife.lock(rsID)
+	unlock := e.n.assistantExec().Life().Take(rsID)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { _, err := e.n.restoreModel(ctx, rsID); done <- err }()
@@ -500,7 +503,7 @@ func TestRestoreModelCancelledDuringReads(t *testing.T) {
 	var heldDuring bool
 	e.fh.mu.Lock()
 	e.fh.onModel = func() {
-		if unlock, ok := e.n.assistantLife.tryLock(rsID); ok {
+		if unlock, ok := e.n.assistantExec().Life().TryTake(rsID); ok {
 			unlock()
 		} else {
 			heldDuring = true
@@ -536,9 +539,10 @@ func TestRestoreModelCancelledDuringReads(t *testing.T) {
 // compactIdle leaves a process a send, a restore or the user's compaction holds, and one no longer listed.
 func TestCompactIdleTakesTurns(t *testing.T) {
 	e := newRestoreEnv(t, rsUser)
+	e.n.state.put(rsID, sessionState{IsMain: true})
 	p, c := rsProc(rsID)
 	e.setProc(p)
-	unlock := e.n.assistantLife.lock(rsID)
+	unlock := e.n.assistantExec().Life().Take(rsID)
 	e.n.compactIdle(p)
 	unlock()
 	if _, writes := c.counts(); writes != 0 {
@@ -625,5 +629,74 @@ func TestRestoreModelReadsAgain(t *testing.T) {
 	}
 	if closes, _ := c.counts(); closes != 0 || e.proc() != p {
 		t.Fatal("closed for a fallback that is over")
+	}
+}
+
+// Active bounded turn recovery refuses restore_model as busy both when a process is registered and while a model
+// switch temporarily leaves the process directory[id] nil; once recovery clears, restore proceeds and releases the switched marker.
+func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		withProc bool
+	}{
+		{name: "with registered process", withProc: true},
+		{name: "without registered process during switch", withProc: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRestoreEnv(t, rsUser, rsReplyOld)
+			e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
+			e.n.putModelRecovery(rsID, &proto.ModelRecovery{
+				From: "configured-model",
+				To:   "fallback-model",
+				At:   time.Now().UTC(),
+			})
+			var p *assistantProc
+			var counter *stopCounter
+			if tc.withProc {
+				p, counter = rsProc(rsID)
+				e.setProc(p)
+			}
+			e.n.mu.Lock()
+			e.n.recoveries = map[string]*assistantTurnRecovery{rsID: {proc: p}}
+			e.n.mu.Unlock()
+
+			if _, err := e.n.restoreModel(context.Background(), rsID); codeOf(err) != restoreBusy {
+				t.Fatalf("err = %v, want %s", err, restoreBusy)
+			}
+			if tc.withProc {
+				if closes, writes := counter.counts(); closes != 0 || writes != 0 {
+					t.Fatalf("closes=%d writes=%d, want 0/0", closes, writes)
+				}
+				if e.proc() != p {
+					t.Fatal("registered process was removed during active recovery")
+				}
+			}
+			if r := e.n.modelRecovery(rsID); !modelRecoverySwitched(r) {
+				t.Fatalf("modelRecovery was cleared during active recovery: %+v", r)
+			}
+			if s := e.view(t); s.ModelRestore != nil {
+				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
+			}
+
+			e.n.mu.Lock()
+			delete(e.n.recoveries, rsID)
+			e.n.mu.Unlock()
+
+			res, err := e.n.restoreModel(context.Background(), rsID)
+			if err != nil {
+				t.Fatalf("restoreModel after recovery cleared: %v", err)
+			}
+			if res["closed"] != tc.withProc || res["restore_to"] != "configured-model" {
+				t.Fatalf("unexpected result after recovery cleared: %v", res)
+			}
+			if tc.withProc {
+				if closes, _ := counter.counts(); closes != 1 {
+					t.Fatalf("closes=%d, want 1", closes)
+				}
+			}
+			if r := e.n.modelRecovery(rsID); r != nil {
+				t.Fatalf("modelRecovery should be cleared once restore succeeds, got %+v", r)
+			}
+		})
 	}
 }

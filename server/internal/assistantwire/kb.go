@@ -1,13 +1,14 @@
 package assistantwire
 
 import (
-	"github.com/nwverse/persona/server/internal/wireids"
-
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/history"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The knowledge base is the assistant's (docs/assistant/knowledge.md "Who owns what"): its engine and loop, its files under the data
@@ -54,23 +55,7 @@ type Archives struct {
 	Items    []string        `json:"items"` // the ids of the connectors with documents, meetings and events
 }
 
-// ArchiveSource is a connector whose conversations the knowledge base reads now.
-type ArchiveSource struct {
-	ID string `json:"id"`
-	// FenceVersion identifies the commit protocol required by this source; zero is the legacy protocol.
-	FenceVersion int `json:"fence_version,omitempty"`
-	// PollMS is how often it wants to be asked (its manifest's Poll); 0: the knowledge base's own default.
-	PollMS int64 `json:"poll_ms,omitempty"`
-	// Sources are the other names its batches may be filed under: its manifest's ArchiveSources, minus the ids of the
-	// other connectors (one connector never writes into another's chats).
-	Sources []string `json:"sources,omitempty"`
-	// Media: it hands over its messages' attachments (connectors.archive_media).
-	Media bool `json:"media,omitempty"`
-	// History: it can import a conversation's older history (connectors.history_chats, connectors.history).
-	History bool `json:"history,omitempty"`
-	// HistoryAnchors: it can search for the owner's messages to read around (connectors.history_anchors).
-	HistoryAnchors bool `json:"history_anchors,omitempty"`
-}
+type ArchiveSource = history.ArchiveSource
 
 // HistoryChatsResult is connectors.history_chats' answer.
 type HistoryChatsResult struct {
@@ -95,6 +80,8 @@ type ChangesResult struct {
 	Next       string                    `json:"next"`
 	More       bool                      `json:"more,omitempty"`
 	Generation string                    `json:"generation,omitempty"`
+	// ReadError marks a partial source read. Its batches and cursor still describe safe progress.
+	ReadError connectorwire.SyncReadCode `json:"read_error,omitempty"`
 }
 
 const ArchiveFenceV1 = 1
@@ -131,6 +118,10 @@ const (
 	MethodKBPostsComments = "kb.posts_comments"
 	MethodKBPostsPending  = "kb.posts_pending"
 	MethodKBArchivedChats = "kb.archived_chats"
+	// The items a connector's program pushes into the unified item store (connector.items.put, the push twin of
+	// kb's connector items pull), for that connector (KBItemsPutParams.Connector; the extmgr binds it):
+	//   kb.items_put {connector, items} → {written, updated, skipped}
+	MethodKBItemsPut = "kb.items_put"
 
 	// EventKBKick: KBKick: a source has something new (a connector's realtime event, a feed turned on): go round soon,
 	// and read that connector's chats (or the items) at that round even before its poll interval. A manager before
@@ -141,11 +132,43 @@ const (
 	EventKBAgentTurn = "kb.agent_turn"
 )
 
+// Typed descriptors for the knowledge base's internal bus calls.
+var (
+	KBContextMethod       = buswire.Method[KBContextParams, KBContextResult]{Name: MethodKBContext}
+	KBProjectsMethod      = buswire.Method[KBProjectsParams, KBProjectsResult]{Name: MethodKBProjects}
+	KBForgetMethod        = buswire.Method[KBForget, KBForgotten]{Name: MethodKBForget}
+	KBPostsPutMethod      = buswire.Method[KBPosts, KBPostsPutResult]{Name: MethodKBPostsPut}
+	KBPostsCommentsMethod = buswire.Method[KBPosts, KBPostsCommentsAck]{Name: MethodKBPostsComments}
+	KBPostsPendingMethod  = buswire.Method[KBPosts, KBPostsPendingResult]{Name: MethodKBPostsPending}
+	KBArchivedChatsMethod = buswire.Method[KBPosts, KBArchivedChatsResult]{Name: MethodKBArchivedChats}
+	KBItemsPutMethod      = buswire.Method[KBItemsPutParams, KBItemsPutResult]{Name: MethodKBItemsPut}
+)
+
+// The knowledge base's bus methods and events are its kernel module's (module_methods.go; the assistant's
+// internal/assistant/knowledge registers them), in the order its own switches had them.
+func init() {
+	addModuleMethods(MethodKBProviderCheckpoint, MethodKBProviderSentMarkers, MethodKBBodylessItems, MethodKBList,
+		MethodKBRecent, MethodKBGet, MethodKBDay, MethodKBExtensionDay, MethodKBSearch, MethodKBUpdate,
+		MethodKBExtensionUpdate, MethodKBExtensionPutRecording, MethodKBPutRecording, MethodKBExtensionPutDoc,
+		MethodKBPutDoc, MethodKBCLIPutDoc, MethodKBOwner, MethodKBContext, MethodKBProjects, MethodKBForget, MethodKBPostsPut,
+		MethodKBPostsComments, MethodKBPostsPending, MethodKBArchivedChats, MethodKBItemsPut,
+		MethodKBExtensionPutSpeakerTurns, MethodKBPutSpeakerTurns, MethodKBReadRecordingAudio,
+		MethodKBExtensionAckRecordingAudio, MethodKBAckRecordingAudio, MethodKBExtensionRegenerateRecap, MethodKBRegenerateRecap)
+	addModuleEvents(EventKBKick, EventKBAgentTurn)
+}
+
 // KBKick is EventKBKick's params: the connector that has something new, and what (a connector scope: chats, items).
 type KBKick struct {
 	Connector string `json:"connector,omitempty"`
 	Scope     string `json:"scope,omitempty"`
 }
+
+// Agent knowledge tool names are shared with the node, which supplies the calling
+// Agent's session when the MCP request comes from its pane.
+const (
+	KBAgentSearch = "kb_agent_search"
+	KBAgentRead   = "kb_agent_read"
+)
 
 // KBRemoteFolder identifies a user-configured, read-in-place knowledge source.
 type KBRemoteFolder struct {
@@ -163,6 +186,8 @@ type KBSettings struct {
 	Off            bool              `json:"off,omitempty"`             // kb.enabled false: no knowledge base at all
 	TextDays       int               `json:"text_days,omitempty"`       // 0: 365
 	AttachmentDays int               `json:"attachment_days,omitempty"` // 0: 30
+	TrashDays      int               `json:"trash_days,omitempty"`      // 0: 30 (.trash/ retention)
+	SelectDays     int               `json:"select_days,omitempty"`     // 0: 14 (select/ staging TTL)
 	ExtraDirs      []string          `json:"extra_dirs,omitempty"`      // as written; "~/" is the assistant's home
 	RemoteFolders  []KBRemoteFolder  `json:"remote_folders,omitempty"`
 	// AttachmentDaysBySource: attachment_days for the chats of one source (kb.attachment_days_by_source); the sources
@@ -174,10 +199,12 @@ type KBSettings struct {
 	// LarkMinutes is kb.lark_minutes, importing the owner's Lark minutes and document titles through lark-cli (nil or
 	// not enabled: off). Like History it is read afresh every round, so a change never reopens the knowledge base.
 	LarkMinutes *KBLarkMinutes `json:"lark_minutes,omitempty"`
+	// ProjectsExistingOnly enables top-down project governance: automatic compression only classifies into existing
+	// projects and never auto-creates new standalone top-level projects; explicit user creation still works.
+	ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 }
 
-// KBSourceChatID identifies a chat in its connector account, before filing in the knowledge base.
-type KBSourceChatID string
+type KBSourceChatID = history.KBSourceChatID
 
 // KBImportProvider pins one installation to an exact connector chat and filing namespace.
 type KBImportProvider struct {
@@ -218,6 +245,17 @@ const CodeKBReadOnly = "kb_read_only"
 // CodeKBDisabled means the manager has disabled knowledge; retrying cannot enable it.
 const CodeKBDisabled = "kb_disabled"
 
+// KBProjectsParams identifies the machine and working directory to match against knowledge base projects.
+type KBProjectsParams struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	Cwd       string            `json:"cwd"`
+}
+
+// KBProjectsResult lists the projects whose code directories match the request.
+type KBProjectsResult struct {
+	Projects []KBProject `json:"projects"`
+}
+
 // KBProject is a project as kb.projects names it.
 type KBProject struct {
 	Slug string `json:"slug"`
@@ -239,6 +277,14 @@ type KBForgotten struct {
 	Items  int `json:"items"`
 }
 
+// KBChatID identifies a chat as filed in the knowledge base.
+type KBChatID string
+
+// KBContextParams identifies the chat whose context to read.
+type KBContextParams struct {
+	ChatID KBChatID `json:"chat_id"`
+}
+
 // KBContextResult is kb.context's answer.
 type KBContextResult struct {
 	Context *kbwire.ChatContext `json:"context"`
@@ -257,6 +303,24 @@ type KBPosts struct {
 	Source   string                      `json:"source,omitempty"`
 }
 
+// KBPostsPutResult contains one status per submitted post.
+type KBPostsPutResult struct {
+	Statuses []string `json:"statuses"`
+}
+
+// KBPostsCommentsAck is the empty acknowledgment of a comment update.
+type KBPostsCommentsAck = buswire.None
+
+// KBPostsPendingResult lists posts whose comments need to be read again.
+type KBPostsPendingResult struct {
+	Posts []connectorwire.PendingPost `json:"posts"`
+}
+
+// KBArchivedChatsResult lists conversations archived under the requested source.
+type KBArchivedChatsResult struct {
+	Chats []connectorwire.ArchivedChat `json:"chats"`
+}
+
 // KBAgentTurn is kb.agent_turn's params: the agent, where it works, and what its turn comes to (the hub's verdict
 // when it found it done, else its last words).
 type KBAgentTurn struct {
@@ -270,4 +334,54 @@ type KBAgentTurn struct {
 // KBItems is connectors.items' answer.
 type KBItems struct {
 	Items []kbwire.Item `json:"items"`
+}
+
+// KBItemsPutParams is kb.items_put's params: a connector's pushed item batch. The extmgr binds Connector to the
+// calling connector's id before the call reaches the knowledge base, so a program cannot name another source.
+type KBItemsPutParams struct {
+	Connector string        `json:"connector"`
+	Items     []kbwire.Item `json:"items"`
+}
+
+// KBItemsPutResult is kb.items_put's durable acknowledgment: the unified ingestion core's counts.
+type KBItemsPutResult struct {
+	Written int `json:"written"`
+	Updated int `json:"updated"`
+	Skipped int `json:"skipped"`
+}
+
+// KBChatInboxItem is an Inbox item as a knowledge base chat's page lists it (GET /api/v1/kb/chats/{id}, "inbox"):
+// what its row draws, and messages, the rows of the page's recent messages (detail.recent) it holds, each with its day
+// and its lines as written there.
+type KBChatInboxItem struct {
+	ID        KBChatInboxItemID `json:"id"`
+	Title     string            `json:"title"`
+	Tier      string            `json:"tier,omitempty"`
+	Status    KBChatInboxStatus `json:"status,omitempty"`
+	Summary   string            `json:"summary,omitempty"`
+	Preview   string            `json:"preview,omitempty"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	DoneAt    time.Time         `json:"done_at,omitzero"` // zero (left out) while the item is open
+	Messages  []KBChatInboxLine `json:"messages,omitempty"`
+}
+
+// KBChatInboxItemID is an Inbox item's id as a knowledge base chat's page lists it.
+type KBChatInboxItemID string
+
+// KBChatInboxStatus is the Inbox section an open item is listed in; empty for a done item.
+type KBChatInboxStatus string
+
+// The sections an open item is listed in (the Inbox's item statuses).
+const (
+	KBChatInboxAction  KBChatInboxStatus = "action"
+	KBChatInboxWorking KBChatInboxStatus = "working"
+	KBChatInboxFYI     KBChatInboxStatus = "fyi"
+	KBChatInboxNoise   KBChatInboxStatus = "noise"
+)
+
+// KBChatInboxLine is one row of a chat's recent messages: its day ("2006-01-02") and its lines, "- 15:04 name: text"
+// and any indented ones after it, joined by "\n" as the text has them.
+type KBChatInboxLine struct {
+	Day  string `json:"day"`
+	Line string `json:"line"`
 }

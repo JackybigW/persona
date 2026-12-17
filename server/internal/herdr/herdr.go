@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/host"
 )
 
 type Client struct {
@@ -36,8 +38,9 @@ type Client struct {
 	// Snapshot also logs once per streak of truncated session snapshots.
 	Log func(format string, args ...any)
 
-	seq   atomic.Int64
-	trips episode
+	seq     atomic.Int64
+	peerPID atomic.Int64
+	trips   episode
 	// noServer backs off the CLI while it, too, finds no server (call).
 	noServer cliBackoff
 	// lists keeps a `herdr session list` that found nothing running while that cannot have changed (sessionlist.go).
@@ -87,6 +90,34 @@ func (c *Client) note(method string, err error) {
 }
 
 func New() *Client { return &Client{Bin: "herdr", Socket: SocketPath(), Session: Session()} }
+
+// PeerPID returns the PID of the herdr server process as observed on the last unix socket RPC (in the caller's PID
+// namespace on Linux), or 0 when unavailable or on non-Linux platforms.
+func (c *Client) PeerPID() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.peerPID.Load())
+}
+
+// ReloadConfig applies the existing config to this server without restarting it
+// or replacing any terminal. Use the supported CLI so older servers fail clearly.
+func (c *Client) ReloadConfig(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var result struct {
+		Type        string   `json:"type"`
+		Status      string   `json:"status"`
+		Diagnostics []string `json:"diagnostics"`
+	}
+	if err := c.call(ctx, "server.reload_config", struct{}{}, &result, "server", "reload-config"); err != nil {
+		return err
+	}
+	if result.Type != "config_reload" || result.Status != "applied" {
+		return fmt.Errorf("herdr config reload status %q; inspect Herdr's configuration diagnostics before opening a terminal", result.Status)
+	}
+	return nil
+}
 
 // SocketPath is where herdr listens: $HERDR_SOCKET_PATH, else herdr.sock in the directory of its session (Session; the
 // default server's is its config directory: $XDG_CONFIG_HOME/herdr, else the platform's: ~/.config/herdr,
@@ -254,6 +285,9 @@ func (c *Client) rpc(ctx context.Context, method string, params any, out any) er
 }
 
 func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return fmt.Errorf("herdr %s: %w", method, cerr)
+	}
 	if c.Socket == "" {
 		return errNoSocket
 	}
@@ -266,9 +300,15 @@ func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any
 		if cerr := ctx.Err(); cerr != nil {
 			return fmt.Errorf("herdr %s: %w", method, cerr)
 		}
-		return fmt.Errorf("%w: %v", errNoSocket, err)
+		// A dial timeout indicates a busy/overloaded herdr rather than a missing socket (#13578).
+		var ne net.Error
+		if dctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+			return fmt.Errorf("herdr %s: %w", method, err)
+		}
+		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
+	c.recordPeerPID(conn)
 	return c.rpcConn(dctx, conn, method, params, out)
 }
 
@@ -276,7 +316,7 @@ func (c *Client) rpcConn(ctx context.Context, conn net.Conn, method string, para
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) }) // cancelled callers do not wait
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) }) // cancelled callers do not wait
 	defer stop()
 	if params == nil {
 		params = struct{}{}
@@ -286,6 +326,9 @@ func (c *Client) rpcConn(ctx context.Context, conn net.Conn, method string, para
 		return err
 	}
 	if _, err := conn.Write(append(req, '\n')); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("herdr %s: %w", method, cerr)
+		}
 		return fmt.Errorf("herdr %s: %w", method, err)
 	}
 	r := answerReaders.Get().(*bufio.Reader)
@@ -294,6 +337,9 @@ func (c *Client) rpcConn(ctx context.Context, conn net.Conn, method string, para
 	r.Reset(nil)
 	answerReaders.Put(r)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("herdr %s: %w", method, cerr)
+		}
 		return fmt.Errorf("herdr %s: %w", method, err)
 	}
 	return decodeResponse(method, line, out)
@@ -361,27 +407,37 @@ func readLine(r *bufio.Reader, max int) ([]byte, error) {
 	}
 }
 
+func decodeCLIError(stderr []byte) *Error {
+	var env struct {
+		Error *Error `json:"error"`
+	}
+	if json.Unmarshal(stderr, &env) == nil && env.Error != nil {
+		return env.Error
+	}
+	return nil
+}
+
 // run executes herdr with args and decodes `.result` into out.
 func (c *Client) run(ctx context.Context, out any, args ...string) error {
 	limit := 20 * time.Second
 	if len(args) > 0 && args[0] == "worktree" {
 		limit = worktreeTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
+	runCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	cmd := exec.CommandContext(runCtx, c.Bin, args...)
 	cmd.Env = c.env()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if err != nil {
-		var env struct {
-			Error *Error `json:"error"`
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("herdr %s: %w", strings.Join(args[:min(2, len(args))], " "), cerr)
 		}
-		if json.Unmarshal(stderr.Bytes(), &env) == nil && env.Error != nil {
-			return env.Error
+		if he := decodeCLIError(stderr.Bytes()); he != nil {
+			return he
 		}
-		return fmt.Errorf("herdr %s: %v: %s", strings.Join(args[:min(2, len(args))], " "), err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("herdr %s: %w: %s", strings.Join(args[:min(2, len(args))], " "), err, strings.TrimSpace(stderr.String()))
 	}
 	if out == nil {
 		return nil
@@ -395,9 +451,44 @@ func (c *Client) run(ctx context.Context, out any, args ...string) error {
 	return json.Unmarshal(env.Result, out)
 }
 
+// runRaw executes herdr with args and returns stdout as raw text, decoding JSON error envelopes from stderr.
+func (c *Client) runRaw(ctx context.Context, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, c.Bin, args...)
+	cmd.Env = c.env()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		label := strings.Join(args[:min(2, len(args))], " ")
+		if cerr := ctx.Err(); cerr != nil {
+			return "", fmt.Errorf("herdr %s: %w", label, cerr)
+		}
+		if he := decodeCLIError(stderr.Bytes()); he != nil {
+			return "", he
+		}
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", fmt.Errorf("herdr %s: %w: %s", label, err, msg)
+		}
+		return "", fmt.Errorf("herdr %s: %w", label, err)
+	}
+	return stdout.String(), nil
+}
+
 func IsNotFound(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && strings.HasSuffix(he.Code, "not_found")
+}
+
+// IsPaneNotFound reports whether herdr rejected a call because its target pane no longer exists.
+func IsPaneNotFound(err error) bool {
+	return IsErrorCode(err, "pane_not_found")
+}
+
+// IsErrorCode reports whether herdr returned the given RPC error code.
+func IsErrorCode(err error, code string) bool {
+	var he *Error
+	return errors.As(err, &he) && he.Code == code
 }
 
 // IsBlocked: herdr refused an agent prompt because it takes the agent to be waiting on the user (agent_blocked).
@@ -420,11 +511,13 @@ type Agent struct {
 	AgentSession  *AgentSession `json:"agent_session"`
 	Name          string        `json:"name"`
 	AgentStatus   string        `json:"agent_status"`
+	LaunchPending bool          `json:"launch_pending,omitempty"`
 	Cwd           string        `json:"cwd"`
 	ForegroundCwd string        `json:"foreground_cwd"`
 	PaneID        string        `json:"pane_id"`
 	TabID         string        `json:"tab_id"`
 	WorkspaceID   string        `json:"workspace_id"`
+	RestoreError  string        `json:"restore_error,omitempty"`
 	Title         string        `json:"terminal_title_stripped"`
 	// RawTitle keeps what the stripped title drops, e.g. the spinner a busy TUI puts in front ("⠸ fix the build").
 	RawTitle string            `json:"terminal_title"`
@@ -442,30 +535,60 @@ type Process struct {
 	Argv []string `json:"argv"`
 }
 
-// PaneForeground returns a pane's foreground processes.
-func (c *Client) PaneForeground(ctx context.Context, pane string) ([]Process, error) {
+type paneProcessInfo struct {
+	ShellPID   int       `json:"shell_pid"`
+	Foreground []Process `json:"foreground_processes"`
+}
+
+func (c *Client) paneProcessInfo(ctx context.Context, pane string) (paneProcessInfo, error) {
 	var out struct {
-		ProcessInfo struct {
-			Foreground []Process `json:"foreground_processes"`
-		} `json:"process_info"`
+		ProcessInfo paneProcessInfo `json:"process_info"`
 	}
 	// pane_id, never target: given a target herdr answers for the focused pane.
 	if err := c.call(ctx, "pane.process_info", map[string]any{"pane_id": pane}, &out, "pane", "process-info", "--pane", pane); err != nil {
-		return nil, err
+		return paneProcessInfo{}, err
 	}
-	return out.ProcessInfo.Foreground, nil
+	return out.ProcessInfo, nil
 }
 
-// PaneProcesses returns the pids of a pane's foreground processes, Claude Code's own first (claudeRank). herdr lists
-// the foreground group's leader first: a wrapper when the launcher runs claude under one ("<wrapper> run -- <claude
-// arguments>"), and the port scan takes the first pid for the agent itself, whose own listeners are no server it runs
-// (node ports.go).
+// PaneShellProcesses returns a pane's shell PID (0 when herdr does not report one) and its foreground processes.
+func (c *Client) PaneShellProcesses(ctx context.Context, pane string) (shellPID int, foreground []Process, err error) {
+	info, err := c.paneProcessInfo(ctx, pane)
+	return info.ShellPID, info.Foreground, err
+}
+
+// PaneForeground returns a pane's foreground processes.
+func (c *Client) PaneForeground(ctx context.Context, pane string) ([]Process, error) {
+	info, err := c.paneProcessInfo(ctx, pane)
+	return info.Foreground, err
+}
+
+// PaneShell names the original shell when it is in the process report. A startup command may put a different
+// shell in the foreground. Without a shell PID, use the first reported process, the foreground group leader.
+func (c *Client) PaneShell(ctx context.Context, pane string) (Process, error) {
+	info, err := c.paneProcessInfo(ctx, pane)
+	if err != nil {
+		return Process{}, err
+	}
+	if info.ShellPID == 0 && len(info.Foreground) > 0 {
+		return info.Foreground[0], nil
+	}
+	for _, p := range info.Foreground {
+		if p.PID == info.ShellPID {
+			return p, nil
+		}
+	}
+	return Process{}, nil
+}
+
+// PaneProcesses puts the Agent first so the port scan skips its own listeners.
+// The foreground group leader can be a launcher wrapper.
 func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) {
 	procs, err := c.PaneForeground(ctx, pane)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(procs, func(a, b Process) int { return claudeRank(a) - claudeRank(b) })
+	slices.SortStableFunc(procs, func(a, b Process) int { return agentRank(a) - agentRank(b) })
 	pids := make([]int, len(procs))
 	for i, p := range procs {
 		pids[i] = p.PID
@@ -473,35 +596,23 @@ func (c *Client) PaneProcesses(ctx context.Context, pane string) ([]int, error) 
 	return pids, nil
 }
 
-// claudeRank is how surely p is Claude Code itself, 0 surest: a process named after a version, as Claude Code names
-// itself ("2.1.312"); then one whose name or program file says claude, not a folder on the way to it (a wrapper may
-// live in one named after claude); then anything else.
-func claudeRank(p Process) int {
-	if versionName(p.Name) {
+// Prefer Claude Code's version name even over a wrapper named claude. Exact
+// executable matches outrank the older fuzzy Claude match.
+func agentRank(p Process) int {
+	if host.ClaudeVersionName(p.Name) {
 		return 0
 	}
 	started := p.Argv0
 	if started == "" && len(p.Argv) > 0 {
 		started = p.Argv[0]
 	}
-	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+	if host.AgentProgram(p.Name) != "" || host.AgentProgram(started) != "" {
 		return 1
 	}
-	return 2
-}
-
-// versionName: name is a version number, three or more dot-separated runs of digits ("2.1.312").
-func versionName(name string) bool {
-	parts := strings.Split(name, ".")
-	if len(parts) < 3 {
-		return false
+	if strings.Contains(p.Name, "claude") || strings.Contains(filepath.Base(started), "claude") {
+		return 2
 	}
-	for _, part := range parts {
-		if part == "" || strings.Trim(part, "0123456789") != "" {
-			return false
-		}
-	}
-	return true
+	return 3
 }
 
 func (a Agent) SessionID() string {
@@ -552,6 +663,17 @@ func (c *Client) AgentGet(ctx context.Context, target string) (*Agent, error) {
 		return nil, err
 	}
 	return &res.Agent, nil
+}
+
+// PaneGet reads the pane record, including restore errors omitted by agent.get.
+func (c *Client) PaneGet(ctx context.Context, id string) (*Agent, error) {
+	var res struct {
+		Pane Agent `json:"pane"`
+	}
+	if err := c.call(ctx, "pane.get", map[string]any{"pane_id": id}, &res, "pane", "get", id); err != nil {
+		return nil, err
+	}
+	return &res.Pane, nil
 }
 
 type Workspace struct {
@@ -804,49 +926,52 @@ func (c *Client) PaneRun(ctx context.Context, pane, command string) error {
 
 // PaneRead reads a pane as plain text. source is visible, recent, recent-unwrapped (the CLI's spelling) or detection.
 func (c *Client) PaneRead(ctx context.Context, pane, source string, lines int) (string, error) {
+	return c.paneRead(ctx, pane, source, lines, false)
+}
+
+// PaneReadANSI reads a pane with its colors and styles (SGR escapes kept): what tells grey text from typed text.
+func (c *Client) PaneReadANSI(ctx context.Context, pane, source string, lines int) (string, error) {
+	return c.paneRead(ctx, pane, source, lines, true)
+}
+
+func (c *Client) paneRead(ctx context.Context, pane, source string, lines int, ansi bool) (string, error) {
 	var res struct {
 		Read struct {
 			Text string `json:"text"`
 		} `json:"read"`
 	}
 	params := map[string]any{"pane_id": pane, "source": strings.ReplaceAll(source, "-", "_"), "lines": lines}
+	if ansi {
+		params["format"] = "ansi"
+		params["strip_ansi"] = false
+	}
 	err := c.rpc(ctx, "pane.read", params, &res)
-	if err == nil || !fallback(err) {
-		return res.Read.Text, err
+	if err == nil {
+		c.noServer.reset()
+		return res.Read.Text, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Bin, "pane", "read", pane, "--source", source, "--lines", fmt.Sprint(lines))
-	cmd.Env = c.env()
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("herdr pane read: %w", err)
+	if !fallback(err) {
+		return "", err
 	}
-	return string(out), nil
-}
-
-// PaneReadANSI reads a pane with its colors and styles (SGR escapes kept): what tells grey text from typed text.
-func (c *Client) PaneReadANSI(ctx context.Context, pane, source string, lines int) (string, error) {
-	var res struct {
-		Read struct {
-			Text string `json:"text"`
-		} `json:"read"`
+	noSocket := errors.Is(err, errNoSocket)
+	if noSocket {
+		if last := c.noServer.skip(c.clock()); last != nil {
+			return "", last
+		}
 	}
-	params := map[string]any{"pane_id": pane, "source": strings.ReplaceAll(source, "-", "_"), "lines": lines,
-		"format": "ansi", "strip_ansi": false}
-	err := c.rpc(ctx, "pane.read", params, &res)
-	if err == nil || !fallback(err) {
-		return res.Read.Text, err
+	args := []string{"pane", "read", pane, "--source", source, "--lines", fmt.Sprint(lines)}
+	if ansi {
+		args = append(args, "--format", "ansi")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Bin, "pane", "read", pane, "--source", source, "--lines", fmt.Sprint(lines), "--format", "ansi")
-	cmd.Env = c.env()
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("herdr pane read: %w", err)
+	text, err := c.runRaw(ctx, args...)
+	if err == nil {
+		c.noServer.reset()
+		return text, nil
 	}
-	return string(out), nil
+	if noSocket && serverNotRunning(err) {
+		c.noServer.failed(err, c.clock())
+	}
+	return "", err
 }
 
 func (c *Client) PaneSendText(ctx context.Context, pane, text string) error {
@@ -884,6 +1009,9 @@ type Event struct {
 // SubscriptionStarted, once herdr accepted the subscriptions. A connection takes one subscribe
 // call — a second is silently ignored — so a changed set of subscriptions needs a new call.
 func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Event)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.Socket == "" {
 		return errNoSocket
 	}
@@ -891,7 +1019,10 @@ func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Eve
 	conn, err := dialSocket(dctx, c.Socket)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("%w: %v", errNoSocket, err)
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -903,11 +1034,17 @@ func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Eve
 	}
 	_ = conn.SetDeadline(time.Now().Add(rpcTimeout))
 	if _, err := conn.Write(append(req, '\n')); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	r := bufio.NewReaderSize(conn, 64<<10)
 	line, err := readLine(r, maxLine)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return fmt.Errorf("herdr events.subscribe: %w", err)
 	}
 	if err := decodeResponse("events.subscribe", line, nil); err != nil {
@@ -1014,12 +1151,18 @@ func (c *Client) ServerID() string {
 // ReportSeq orders a reporter's reports (herdr drops one older than the last it took); tests fix it.
 var ReportSeq = func() int64 { return time.Now().UnixNano() }
 
-// Panes lists all panes in a workspace, including panes with no detected agent.
+// Panes lists panes, including panes with no detected agent. An empty workspace lists all panes.
 func (c *Client) Panes(ctx context.Context, workspace string) ([]Agent, error) {
 	var res struct {
 		Panes []Agent `json:"panes"`
 	}
-	err := c.call(ctx, "pane.list", map[string]any{"workspace_id": workspace}, &res, "pane", "list", "--workspace", workspace)
+	params := map[string]any{}
+	args := []string{"pane", "list"}
+	if workspace != "" {
+		params["workspace_id"] = workspace
+		args = append(args, "--workspace", workspace)
+	}
+	err := c.call(ctx, "pane.list", params, &res, args...)
 	return res.Panes, err
 }
 

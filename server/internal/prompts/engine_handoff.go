@@ -7,7 +7,10 @@ type EngineHandoff struct {
 	From, To string // the engines as the model reads them ("Claude Code", "Codex")
 	// Delta: To ran this conversation before and is resumed, so it remembers what came before it left; the note is
 	// only what happened while it was away.
-	Delta  bool
+	Delta bool
+	// Side: the note is a side chat's read-only record of the session it was opened from (#19005): framed as context
+	// to answer from, not a conversation to go on with. Delta is false then.
+	Side   bool
 	Ledger EngineHandoffLedger
 	// Index is the earlier turns, a line for each one's words and one for its last reply, oldest first; Omitted says
 	// older lines were left out.
@@ -89,9 +92,11 @@ func RenderEngineHandoff(h EngineHandoff) string { return render("agents/engine_
 // not known) and whether the conversation's earlier session of To was resumed. The apps draw the switch divider from
 // the block and show its text behind "View handoff context"; the model reads the text.
 type EngineHandoffMessage struct {
-	From, To, Model string
-	Resumed         bool
-	Text, Message   string
+	From, To, Model   string
+	FromTier, ToTier  string
+	HandoffID, TodoID string
+	Resumed           bool
+	Text, Message     string
 }
 
 // RenderEngineHandoffMessage is agents/engine_handoff_message.

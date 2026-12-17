@@ -33,3 +33,41 @@ type ThreadEvent struct {
 	Text  string
 	DM    bool
 }
+
+// FeishuAnswerDelivery describes which answer delivery the module could confirm.
+// AllRefused means every attempted send was definitively rejected.
+type FeishuAnswerDelivery struct {
+	Complete   bool
+	AllRefused bool
+}
+
+// InteractionResolveReceipt is the result of handing a channel answer to its interaction.
+// A queued receipt remains pending until the runtime confirms the selected answer.
+// InteractionResolveStatus is the closed set of receipt statuses returned for a channel answer.
+type InteractionResolveStatus string
+
+const (
+	InteractionResolveStatusNone      InteractionResolveStatus = ""
+	InteractionResolveStatusQueued    InteractionResolveStatus = "queued"
+	InteractionResolveStatusResolved  InteractionResolveStatus = "resolved"
+	InteractionResolveStatusCancelled InteractionResolveStatus = "cancelled"
+	InteractionResolveStatusExpired   InteractionResolveStatus = "expired"
+	InteractionResolveStatusFailed    InteractionResolveStatus = "failed"
+)
+
+// Valid reports whether s is a defined InteractionResolveStatus.
+func (s InteractionResolveStatus) Valid() bool {
+	switch s {
+	case InteractionResolveStatusNone, InteractionResolveStatusQueued,
+		InteractionResolveStatusResolved, InteractionResolveStatusCancelled,
+		InteractionResolveStatusExpired, InteractionResolveStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+type InteractionResolveReceipt struct {
+	OK     bool                     `json:"ok"`
+	Status InteractionResolveStatus `json:"status,omitempty"`
+}

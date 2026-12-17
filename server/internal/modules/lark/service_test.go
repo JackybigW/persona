@@ -131,7 +131,7 @@ func feishuHub(owner string, pairedAt time.Time) (*fakeHub, *[]map[string]any) {
 	f := newFakeHub()
 	var posts []map[string]any
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
-		return FeishuStatus{Ready: owner != "", Enabled: true, Owner: owner, PairedAt: pairedAt, Features: FeishuFeatures{Main: true, Cards: true, TopicCot: true}}, nil
+		return FeishuStatus{Ready: owner != "", Enabled: true, Owner: owner, PairedAt: pairedAt, PublicURL: "http://hub.example:18660", Features: FeishuFeatures{Main: true, Cards: true, TopicCot: true}}, nil
 	})
 	f.answerApp(AppFeishu, FeishuPost, func(p json.RawMessage) (any, error) {
 		var m map[string]any
@@ -198,13 +198,23 @@ type Service struct {
 	save    func(runs []*channel.Run) error
 	tmu     sync.Mutex
 	timings map[string]time.Duration
-	lists   map[string][]time.Duration
-	ctx     context.Context
-	logs    []string
-	wbd     *wbData      // the workbench's data (wb)
-	thd     *threadData  // the to-do threads (th)
-	chd     *chatData    // the chat side (ch)
-	hod     *handoffFake // a proxy reply's asks of the core (chat_fake_test.go)
+	// lang is the language the core answers in ("" is the default, Chinese). A test sets it.
+	lang             string
+	lists            map[string][]time.Duration
+	ctx              context.Context
+	logs             []string
+	wbd              *wbData      // the workbench's data (wb)
+	thd              *threadData  // the to-do threads (th)
+	chd              *chatData    // the chat side (ch)
+	hod              *handoffFake // a proxy reply's asks of the core (chat_fake_test.go)
+	recipientInvalid []struct {
+		todo string
+		code int
+	}
+	overview      assistantwire.OverviewDigest
+	overviewErr   error
+	charts        bool
+	secondOpinion assistantwire.CardReview
 }
 
 func newTestService(t testing.TB, f Hub) *Service {
@@ -315,7 +325,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) {
 	if strings.TrimSpace(answer) == "" && res.Note == "" && !quiet {
 		answer = "(empty: " + res.Stopped + ")"
 	}
-	if err := s.layer.TurnAnswer(context.Background(), &snap, answer, res.Note, took, !res.Held, quiet, res.End); err != nil {
+	if _, err := s.layer.TurnAnswer(context.Background(), &snap, answer, res.Note, took, !res.Held, quiet, res.End, false); err != nil {
 		c.mu.Lock()
 		if prog.failing.IsZero() {
 			prog.failing = now
@@ -331,7 +341,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) {
 	if res.Held {
 		r.Held = true
 		delete(r.Ext, "card")
-		for _, k := range []string{"cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off"} {
+		for _, k := range []string{"cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off", "cot_answer"} {
 			delete(r.Ext, k)
 		}
 		prog.steps, prog.from = nil, 0
@@ -511,7 +521,7 @@ func (s *Service) setLarkTimingList(name string, l []time.Duration) {
 	s.lists[name] = l
 }
 
-func (s *Service) Lang(context.Context) i18n.Lang { return "" }
+func (s *Service) Lang(context.Context) i18n.Lang { return i18n.Lang(s.lang) }
 
 func (s *Service) SendAs(ctx context.Context, _, _, _ string) context.Context { return ctx }
 
@@ -602,16 +612,6 @@ func (s *Service) SetLiveRunExt(r *channel.Run, key, value string) {
 		s.SetRunExt(real, key, value)
 	}
 	s.SetRunExt(r, key, value)
-}
-
-func (s *Service) RunTo(ext map[string]string) assistantwire.ChannelTarget {
-	if ext[readChatKey] != "" {
-		return assistantwire.ChannelTarget{ChatID: ext[readChatKey], InThread: ext["read_thread"] != "", NoDetour: true, Read: true}
-	}
-	if ext["chat"] == "" || ext["thread"] == "" {
-		return assistantwire.ChannelTarget{}
-	}
-	return assistantwire.ChannelTarget{ChatID: ext["chat"], InThread: true}
 }
 
 func (s *Service) RunState(id string, kept bool, make func() any) (any, <-chan struct{}, bool) {
@@ -705,23 +705,30 @@ func lastCard(t *testing.T, r *channel.Run, posts []map[string]any) string {
 	return card
 }
 
+func (s *Service) AnswerDefinitelyRejected(err error) bool {
+	return botcard.Refused(err) || botcard.ChatRefused(err) || botcard.MessageGone(err) || botcard.RateLimited(err)
+}
+
 // ---- the workbench's part of the host ----
 
 // wbData is what the fake core gives the workbench (tests set it).
 type wbData struct {
-	web     string
-	counts  assistantwire.WorkbenchCounts
-	agents  []assistantwire.WorkbenchAgent
-	inbox   []assistantwire.WorkbenchItem
-	board   []assistantwire.WorkbenchBoardRow
-	today   json.RawMessage
-	target  string
-	main    *bool
-	done    []string
-	mutes   []string
-	drafts  []string
-	replies []string
-	draft   string
+	web           string
+	counts        assistantwire.WorkbenchCounts
+	agents        []assistantwire.WorkbenchAgent
+	inbox         []assistantwire.WorkbenchItem
+	inboxLang     i18n.Lang
+	inboxLimits   []int
+	board         []assistantwire.WorkbenchBoardRow
+	today         json.RawMessage
+	target        string
+	main          *bool
+	done          []string
+	mutes         []string
+	drafts        []string
+	replies       []string
+	draft         string
+	decisionCards func(context.Context) ([]*botcard.Card, []string)
 }
 
 func (s *Service) wb() *wbData {
@@ -742,7 +749,15 @@ func (s *Service) WorkbenchAgents(context.Context, time.Time) (assistantwire.Wor
 	return d.counts, d.agents
 }
 
-func (s *Service) WorkbenchInbox() []assistantwire.WorkbenchItem { return slices.Clone(s.wb().inbox) }
+func (s *Service) WorkbenchInbox(_ context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
+	d := s.wb()
+	s.tmu.Lock()
+	d.inboxLang = l
+	d.inboxLimits = append(d.inboxLimits, projectLimit)
+	out := slices.Clone(d.inbox)
+	s.tmu.Unlock()
+	return out
+}
 
 func (s *Service) WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool) {
 	for _, it := range s.wb().inbox {
@@ -763,8 +778,33 @@ func (s *Service) TodayBody(context.Context) json.RawMessage { return s.wb().tod
 
 func (s *Service) TasksOverview(context.Context) ([]*botcard.Card, []string) { return nil, nil }
 
+func (s *Service) DecisionGroupsCards(ctx context.Context) ([]*botcard.Card, []string) {
+	if f := s.wb().decisionCards; f != nil {
+		return f(ctx)
+	}
+	return nil, nil
+}
+
 func (s *Service) BoardCard(context.Context, time.Time) (*botcard.Card, string, string) {
 	return botcard.NewCard("Board", botcard.Blue, "Board"), "board", "board"
+}
+
+func (s *Service) OverviewDigest(context.Context, string, int) (assistantwire.OverviewDigest, error) {
+	return s.overview, s.overviewErr
+}
+
+func (s *Service) FeishuCardChartsEnabled(context.Context) bool { return s.charts }
+
+func (s *Service) SecondOpinion() assistantwire.CardReview {
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	return s.secondOpinion
+}
+
+func (s *Service) setSecondOpinion(p assistantwire.CardReview) {
+	s.tmu.Lock()
+	s.secondOpinion = p
+	s.tmu.Unlock()
 }
 
 func (s *Service) FleetReady() bool { return true }
@@ -824,6 +864,10 @@ func (s *Service) ThreadOf(id string) (string, string, bool) {
 	defer s.tmu.Unlock()
 	b, ok := d.bound[id]
 	return b[0], b[1], ok
+}
+
+func (s *Service) DeliverTopicLine(_ context.Context, _, _, _, _, _, _ string, send func() error) error {
+	return send()
 }
 
 func (s *Service) TodoLink(web, id string) string { return web + "/todos/" + id }

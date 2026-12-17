@@ -63,7 +63,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, open = true): 
   // before any effect runs, so an effect would see that field and give the focus back to it (then to body) on close.
   const opener = useRef<Element | null>(null);
   if (!open) opener.current = null;
-  else if (opener.current === null) opener.current = document.activeElement;
+  else if (opener.current === null && typeof document !== "undefined") opener.current = document.activeElement;
   // What had the focus inside at the last cleanup. StrictMode replays the effect of a modal mounted open (cleanup, which
   // gives the focus back to the opener, then setup), and an autoFocus field does not take it again by itself.
   const inside = useRef<Element | null>(null);
@@ -201,7 +201,7 @@ const escapeStack: EscapeEntry[] = [];
 let escapeOrder = 0;
 
 function onEscapeKey(e: KeyboardEvent): void {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
   let top: EscapeEntry | undefined;
   for (const entry of escapeStack) if (!top || entry.order > top.order) top = entry;
   if (!top) return;

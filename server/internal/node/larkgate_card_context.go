@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,21 +92,13 @@ var larkContextFromGate = func(ctx context.Context, n *Node, cfg proto.Assistant
 		if action, ok := matchLark(g.Rules, call); !ok || action != "allow" {
 			return nil, false
 		}
-		return gateContextRead(ctx, n, g, resource, id)
+		return gateContextRead(ctx, n, g, resource, id, c.Account)
 	}
 	return resolveGateCardContext(kind, chatID, messageID, read)
 }
 
-func normalizeGatePathPrefix(raw string) string {
-	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
-	if trimmed == "" {
-		return ""
-	}
-	return "/" + trimmed
-}
-
-func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource, id string) ([]byte, bool) {
-	prefix := normalizeGatePathPrefix(g.PathPrefix)
+func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource, id, account string) ([]byte, bool) {
+	prefix := execpolicy.GatePathPrefix(g.PathPrefix)
 	escapedSeg := "/" + resource + "/" + url.PathEscape(id)
 	if g.Relay {
 		if n == nil || n.peer == nil {
@@ -150,6 +143,9 @@ func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource
 	up.Path = basePath + "/" + resource + "/" + id
 	up.RawPath = escapedBase + escapedSeg
 	up.RawQuery = ""
+	if account != "" {
+		up.RawQuery = url.Values{"ol_account": {account}}.Encode()
+	}
 	up.Fragment = ""
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, up.String(), nil)
@@ -405,8 +401,9 @@ func isFeishuOpenAPIID(kind, chatID, messageID string) bool {
 	return safeGatePathID(chatID) && strings.HasPrefix(chatID, "oc_")
 }
 
-// larkContextFromCLI reads only the message's own chat and, for a reply, the message it answers. It is a variable
-// so tests can substitute a fake binary or reader; no gate decision depends on it.
+// larkContextFromCLI reads, as the user, only the message's own chat and, for a reply, the message it answers, from
+// inside lark-cli's {ok, identity, data} envelope. It is a variable so tests can substitute a fake binary or reader; no
+// gate decision depends on it.
 var larkContextFromCLI = func(ctx context.Context, n *Node, cfg proto.AssistantLark, c larkCall) larkCardContext {
 	if c.Gate >= 0 && c.Gate < len(cfg.Gates) && !isLarkGateTitle(cfg.Gates[c.Gate].Title) {
 		return larkCardContext{}
@@ -431,74 +428,73 @@ var larkContextFromCLI = func(ctx context.Context, n *Node, cfg proto.AssistantL
 		if cli == nil {
 			cli = &proto.LarkCLI{}
 		}
-		args := append(larkCLIProfile(cli), "api", "GET", path)
+		args := append(larkCLIProfile(cli), "api", "GET", path, "--as", "user")
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Env = larkCLIEnv(bin)
 		data, err := cmd.Output()
-		if err != nil || json.Unmarshal(data, out) != nil {
-			return false
-		}
-		return true
+		return err == nil && decodeLarkCardCLIData(data, out) == nil
+	}
+	var info struct {
+		Name string `json:"name"`
 	}
 	chat := chatID
 	if kind == "reply" {
 		var answer struct {
-			Message struct {
-				ChatID   string `json:"chat_id"`
-				ThreadID string `json:"thread_id"`
-				Sender   struct {
-					Name string `json:"name"`
-					ID   string `json:"id"`
-				} `json:"sender"`
-				Body struct {
+			Items []struct {
+				MessageID string `json:"message_id"`
+				ChatID    string `json:"chat_id"`
+				ThreadID  string `json:"thread_id"`
+				Deleted   bool   `json:"deleted"`
+				Body      struct {
 					Content string `json:"content"`
 				} `json:"body"`
-			} `json:"message"`
+			} `json:"items"`
 		}
 		if !read("/open-apis/im/v1/messages/"+messageID, &answer) {
 			return larkCardContext{}
 		}
-		text := larkNestedText(answer.Message.Body.Content)
-		if text == "" {
-			return larkCardContext{}
-		}
-		if answer.Message.ChatID != "" {
-			if !safeGatePathID(answer.Message.ChatID) {
+		for _, message := range answer.Items {
+			if message.MessageID != messageID {
+				continue
+			}
+			if message.Deleted {
 				return larkCardContext{}
 			}
-			if chatID != "" && answer.Message.ChatID != chatID {
+			text := larkNestedText(message.Body.Content)
+			if text == "" {
 				return larkCardContext{}
 			}
-			chat = answer.Message.ChatID
+			if message.ChatID != "" {
+				if !safeGatePathID(message.ChatID) || (chatID != "" && message.ChatID != chatID) {
+					return larkCardContext{}
+				}
+				chat = message.ChatID
+			}
+			if safeGatePathID(chat) && read("/open-apis/im/v1/chats/"+chat, &info) && info.Name != "" {
+				chat = info.Name
+			}
+			return larkCardContext{OK: chat != "", Chat: chat, ReplyText: larkExcerpt(text, 160), InTopic: message.ThreadID != ""}
 		}
-		sender := answer.Message.Sender.Name
-		if sender == "" {
-			sender = answer.Message.Sender.ID
-		}
-		out := larkCardContext{Chat: chat, ReplySender: sender, ReplyText: larkExcerpt(text, 160), InTopic: answer.Message.ThreadID != ""}
-		var info struct {
-			Chat struct {
-				Name string `json:"name"`
-			} `json:"chat"`
-		}
-		if safeGatePathID(chat) && read("/open-apis/im/v1/chats/"+chat, &info) && info.Chat.Name != "" {
-			out.Chat = info.Chat.Name
-		}
-		out.OK = out.Chat != ""
-		return out
-	}
-	var info struct {
-		Chat struct {
-			Name string `json:"name"`
-		} `json:"chat"`
+		return larkCardContext{}
 	}
 	if !safeGatePathID(chat) || !read("/open-apis/im/v1/chats/"+chat, &info) {
 		return larkCardContext{}
 	}
-	if info.Chat.Name != "" {
-		chat = info.Chat.Name
+	if info.Name != "" {
+		chat = info.Name
 	}
 	return larkCardContext{OK: true, Chat: chat}
+}
+
+func decodeLarkCardCLIData(raw []byte, out any) error {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return err
+	}
+	if data := envelope["data"]; len(data) > 0 && string(data) != "null" {
+		raw = data
+	}
+	return json.Unmarshal(raw, out)
 }
 
 // larkCardContexts enriches each message write independently, with a short total budget per call. Any other gated
@@ -553,6 +549,124 @@ func larkMessageTarget(c larkCall) (kind, chatID, messageID string) {
 		}
 	}
 	return "", "", ""
+}
+
+const larkInvalidClientIDMsg = "clientId must be a valid UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) or omitted; fix clientId and retry"
+
+// larkInvalidClientIDReason fails fast before popping an approval card when an HTTP message, reply,
+// scheduled-message, upload, or outbox write supplies a non-empty, non-UUID clientId. Omitted, null,
+// empty "", dynamic ($), and valid canonical UUID values pass through, and unrelated routes stay untouched.
+func larkInvalidClientIDReason(c larkCall) string {
+	checkBodyAndQuery, outboxPathID := larkClientIDRoute(c)
+	if outboxPathID != "" && !strings.Contains(outboxPathID, "$") && !isCanonicalUUID(outboxPathID) {
+		return larkInvalidClientIDMsg
+	}
+	if !checkBodyAndQuery {
+		return ""
+	}
+	if !c.fileBody && !c.dataInQuery && strings.TrimSpace(c.Body) != "" && larkBodyHasInvalidClientID(c.Body) {
+		return larkInvalidClientIDMsg
+	}
+	if !c.queryUnknown && c.Query != "" {
+		q, _ := url.ParseQuery(c.Query)
+		for _, v := range q["clientId"] {
+			if v != "" && !strings.Contains(v, "$") && !isCanonicalUUID(v) {
+				return larkInvalidClientIDMsg
+			}
+		}
+	}
+	return ""
+}
+
+func larkClientIDRoute(c larkCall) (checkBodyAndQuery bool, outboxPathID string) {
+	if c.CLI || c.Gate < 0 {
+		return false, ""
+	}
+	if kind, _, _ := larkMessageTarget(c); kind != "" {
+		return true, ""
+	}
+	parts := strings.Split(strings.Trim(c.Path, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return false, ""
+	}
+	switch parts[0] {
+	case "conversations":
+		if c.Method == http.MethodPost && len(parts) == 3 {
+			switch parts[2] {
+			case "scheduled-messages", "files", "images", "videos", "voice", "image-uploads", "stickers", "location":
+				return true, ""
+			}
+		}
+	case "scheduled-messages":
+		if c.Method == http.MethodPost && len(parts) == 1 {
+			return true, ""
+		}
+	case "outbox":
+		if len(parts) == 2 && c.Method == http.MethodDelete {
+			return false, parts[1]
+		}
+		if len(parts) == 3 && c.Method == http.MethodPost &&
+			(parts[2] == "retry" || parts[2] == "cancel" || parts[2] == "reconcile") {
+			return true, parts[1]
+		}
+		if c.Method == http.MethodPost || c.Method == http.MethodPut || c.Method == http.MethodPatch {
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+func larkBodyHasInvalidClientID(body string) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		name, ok := key.(string)
+		if !ok {
+			return false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+		if name != "clientId" {
+			continue
+		}
+		s, ok := decodeJSONNullOrString(raw)
+		if !ok {
+			return true
+		}
+		if s != "" && !strings.Contains(s, "$") && !isCanonicalUUID(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCanonicalUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		ch := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if ch != '-' {
+				return false
+			}
+			continue
+		}
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func larkNestedText(content string) string {

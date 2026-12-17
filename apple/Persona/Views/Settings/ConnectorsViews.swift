@@ -1,3 +1,6 @@
+#if canImport(PersonaIntegrations)
+import PersonaIntegrations
+#endif
 import PersonaKit
 import SwiftUI
 import PersonaWire
@@ -35,6 +38,7 @@ enum ConnectorText {
     static func state(_ c: HubConnector) -> String {
         switch c.status {
         case "ok": String(localized: "Connected [V N C Page 5be032]")
+        case "starting": String(localized: "Starting [Session Modes 087739]")
         case "not_configured": String(localized: "Not set up")
         case "not_signed_in": String(localized: "Not signed in")
         case "no_permission": String(localized: "No permission")
@@ -53,6 +57,10 @@ enum ConnectorText {
         case "error", "no_permission": Theme.danger
         default: .secondary
         }
+    }
+
+    static func isCalmNotice(_ c: HubConnector?) -> Bool {
+        c?.status == "starting" || c?.status == "rate_limited"
     }
 
     static func summary(_ c: HubConnector) -> String {
@@ -142,6 +150,8 @@ nonisolated struct HubConnector: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var name: String
     var status: String
+    /// The hosting extension, when known to the hub.
+    var extensionID: String?
     var account: String?
     var via: String?
     var error: String?
@@ -164,12 +174,22 @@ nonisolated struct HubConnector: Codable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, status, account, via, error, guide, capabilities, hosts, options, enabled, archive, inbox, manager
+        case extensionID = "extension_id"
         case lastSync = "last_sync"
         case lastEvent = "last_event"
     }
 
     /// Its identity in a merged list: the id and the manager.
     var listKey: String { manager.map { "\($0)/\(id)" } ?? id }
+
+    var hostingExtensionID: String {
+        #if canImport(PersonaIntegrations)
+        ConnectorOwnership.hostingExtensionID(extensionID, connectorID: id)
+        #else
+        if let extensionID, !extensionID.isEmpty { return extensionID }
+        return id
+        #endif
+    }
 
     /// The user signs in to it here, a step at a time (Telegram), rather than on the hub's side.
     var signsInHere: Bool { capabilities?.contains("login") == true }
@@ -280,10 +300,12 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     /// rows, as before. Feishu's row (its page reads `/api/v1/lark/…`) is there only while the hub has Feishu chats
     /// (`LarkFeatures`, the Lark extension).
     /// Mail's row (its page reads `/api/v1/mail/…`) is there only while the hub's mail module is on (`MailAccess`, #15995).
-    static func rows(_ list: [HubConnector], lark: Bool = true, mail: Bool = true) -> [ConnectorRow] {
+    static func rows(_ list: [HubConnector], lark: Bool = true, mail: Bool = true,
+                     installedExtensionIDs: Set<String> = []) -> [ConnectorRow] {
         let listed = list.contains { $0.id == "lark" }
         let legacy: [ConnectorRow] = listed ? (list.contains { $0.id == "mail" } ? [.mail, .lark] : [.lark]) : [.mail, .lark]
-        return legacy.filter { (lark || $0 != .lark) && (mail || $0 != .mail) } + list.filter { $0.id != "mail" && $0.id != "lark" }.map(ConnectorRow.hub)
+        let standalone = list.filter { $0.id != "mail" && $0.id != "lark" && !installedExtensionIDs.contains($0.hostingExtensionID) }
+        return legacy.filter { (lark || $0 != .lark) && (mail || $0 != .mail) } + standalone.map(ConnectorRow.hub)
     }
 }
 
@@ -295,10 +317,11 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     struct Deps {
         var api: () -> APIClient?
         var report: (Error) -> Void
+        var roster: (String) -> ManagerRoster? = { _ in nil }
 
         static var live: Deps {
             let model = AppModel.shared
-            return Deps(api: { model.api }, report: { model.show($0) })
+            return Deps(api: { model.api }, report: { model.show($0) }, roster: { model.managerRosters[$0] })
         }
     }
 
@@ -315,18 +338,39 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
         self.deps = deps
     }
 
-    /// The contributed connectors the hub lists with an inbox switch, in `ids`' order. Messages has its own Hand to
-    /// Persona switch, so its page is linked without the generic inbox switch. A connector the hub does not list draws nothing.
-    nonisolated static func shown(_ all: [HubConnector], ids: [String]) -> [HubConnector] {
-        ids.compactMap { id in all.first { $0.id == id && ($0.inbox != nil || id == "imessage") } }
+    /// Keep the manifest order, including older hubs' declared Inbox connectors, then add other connectors the hub
+    /// reports under this extension. Messages has its own Hand to Persona switch.
+    nonisolated static func shown(_ all: [HubConnector], extensionID: String, ids: [String]) -> [HubConnector] {
+        let declared = ids.compactMap { id in
+            all.first {
+                $0.id == id && ($0.hostingExtensionID == extensionID ||
+                    ($0.extensionID?.isEmpty != false && ($0.inbox != nil || id == "imessage")))
+            }
+        }
+        let hosted = all.filter { $0.hostingExtensionID == extensionID }
+        var seen: Set<String> = []
+        return (declared + hosted).filter { seen.insert($0.id).inserted }
     }
 
     /// Unreadable (a hub without connectors answers 404), the sections stay away: the connector's page says what is
     /// wrong. Not gated on the hub's features: opened at launch, the page is there before they are.
-    func load(ids: [String]) async {
-        guard !ids.isEmpty, let api = deps.api()?.manager(manager) else { connectors = []; return }
-        guard let all = try? await api.connectors() else { connectors = []; return }
-        connectors = Self.shown(all, ids: ids)
+    func load(extensionID: String?, ids: [String]) async {
+        guard let extensionID, let api = deps.api()?.manager(manager) else { connectors = []; return }
+        guard var all = try? await api.connectors() else {
+            if !Task.isCancelled { connectors = [] }
+            return
+        }
+        if manager == nil, all.contains(where: { $0.manager != nil }) {
+            // An unnamed request may include every assistant. Only the default's connectors belong on this page.
+            var roster = deps.roster(api.group)
+            if roster == nil { roster = await ManagerRoster.read(api, keeping: nil) }
+            all = all.filter { connector in
+                if let roster { return roster.owner(connector.manager) == roster.defaultID }
+                return connector.manager == nil
+            }
+        }
+        guard !Task.isCancelled else { return }
+        connectors = Self.shown(all, extensionID: extensionID, ids: ids)
     }
 
     func setInbox(_ id: String, on: Bool) async {
@@ -355,6 +399,7 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     private(set) var connectors: [HubConnector] = []
     private(set) var roster: ManagerRoster?
     private(set) var manager: String?
+    private var installedExtensionIDs: Set<String> = []
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var context: APIClient?
     @ObservationIgnored private var read = 0
@@ -362,13 +407,16 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
     init(deps: Deps = .live) { self.deps = deps }
 
     var groups: [ManagerGroup<HubConnector>]? { nil }
-    func rows(lark: Bool, mail: Bool = true) -> [ConnectorRow] { ConnectorRow.rows(connectors, lark: lark, mail: mail) }
+    func rows(lark: Bool, mail: Bool = true) -> [ConnectorRow] {
+        ConnectorRow.rows(connectors, lark: lark, mail: mail, installedExtensionIDs: installedExtensionIDs)
+    }
     func manager(of c: HubConnector) -> String? { manager }
 
     func load(listed: Bool) async {
         guard let api = deps.api()?.currentAssistantSettings() else { return }
         if !api.sameSettingsScope(as: context) {
             connectors = []
+            installedExtensionIDs = []
             roster = nil
         }
         context = api
@@ -377,11 +425,14 @@ nonisolated enum ConnectorRow: Hashable, Identifiable {
         let revision = read
         guard listed else { return }
         async let managers = ManagerRoster.read(api.manager(nil), keeping: roster)
+        async let extensions = try? api.plugins()
         guard let list = try? await api.connectors(all: true) else { return }
-        let roster = await managers
+        let (roster, extensionsList) = await (managers, extensions)
         guard revision == read, !Task.isCancelled, api.sameSettingsScope(as: deps.api()) else { return }
         self.roster = roster
         connectors = ManagerRoster.settingsItems(list, roster: roster, manager: manager, stamped: { $0.manager })
+        let installed = ManagerRoster.settingsItems(extensionsList ?? [], roster: roster, manager: manager, stamped: { $0.manager })
+        installedExtensionIDs = Set(installed.map(\.id))
     }
 }
 
@@ -532,7 +583,6 @@ struct FeishuConnectorView: View {
     /// the current assistant's.
     var manager: String? = nil
     @Environment(AppModel.self) private var model
-    @Bindable private var larkHome = LarkHomePreference.shared
     @State private var status: LarkStatus?
     @State private var accounts: APIClient.LarkAccounts?
     @State private var loading = true
@@ -560,7 +610,7 @@ struct FeishuConnectorView: View {
                 if let at = status?.lastEventAt, at > 0 {
                     LabeledContent("Last Live Message") {
                         TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                            Text(Fmt.relative(Date(timeIntervalSince1970: TimeInterval(at)), now: ctx.date)).lineLimit(1)
+                            Text(WhenText.text(of: Date(timeIntervalSince1970: TimeInterval(at)), now: ctx.date)).lineLimit(1)
                         }
                     }
                 }
@@ -586,10 +636,16 @@ struct FeishuConnectorView: View {
             }
 
             Section {
-                Toggle("Show Messages on Home", isOn: $larkHome.enabled)
-                .accessibilityIdentifier("feishu-home-enabled")
+                NavigationLink(value: SettingsPage.messages) {
+                    SettingsRow(title: String(localized: "messages.settings.shortcut", defaultValue: "Messages Settings",
+                                              comment: "Shortcut row from connector settings to independent Settings › Messages"),
+                                symbol: Theme.Icon.conversation, tint: Theme.accent)
+                }
+                .accessibilityIdentifier("feishu-messages-settings-link")
             } footer: {
-                Text("Adds a Messages entry on Home to browse all direct and group chats. It shares accounts and chat history with the Inbox.")
+                Text(String(localized: "messages.settings.movedFooter",
+                            defaultValue: "Manage the Messages tab on Home, messaging sources, AI assistants, and coding Agents in Settings › Messages.",
+                            comment: "Note explaining Messages tab switches moved to Settings › Messages"))
             }
 
             if !absent {
@@ -719,6 +775,7 @@ struct HubConnectorView: View {
     @Environment(AppModel.self) private var model
     @State private var connector: HubConnector?
     @State private var loading = true
+    @State private var loadGeneration = 0
     @State private var failure: String?
     /// The manager's name on another manager's copy, for the page to say whose it is.
     @State private var managerName: String?
@@ -756,14 +813,19 @@ struct HubConnectorView: View {
                 if let at = connector?.lastSync {
                     LabeledContent("Last Sync") {
                         TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                            Text(Fmt.relative(at, now: ctx.date)).lineLimit(1)
+                            Text(WhenText.text(of: at, now: ctx.date)).lineLimit(1)
                         }
                     }
                 }
-                if let e = connector?.error ?? failure, !e.isEmpty {
-                    // Waiting out a rate limit is not something broken: said in gray beside the yellow dot.
+                if let e = connector?.error, !e.isEmpty {
+                    // Waiting out startup preparation or a rate limit is not something broken: said in gray.
                     Text(e).font(Theme.Font.label)
-                        .foregroundStyle(connector?.status == "rate_limited" ? Color.secondary : Theme.danger)
+                        .foregroundStyle(ConnectorText.isCalmNotice(connector) ? Color.secondary : Theme.danger)
+                        .textSelection(.enabled)
+                }
+                if let failure, !failure.isEmpty {
+                    Text(failure).font(Theme.Font.label)
+                        .foregroundStyle(Theme.danger)
                         .textSelection(.enabled)
                 }
             } footer: {
@@ -780,7 +842,7 @@ struct HubConnectorView: View {
             } else if let connector, connector.signsInHere || connector.undescribed {
                 ConnectorSignInSections(connector: connector, manager: manager, reload: { await load() })
             }
-            if connector?.status != "ok", let guide = connector?.guide, !guide.isEmpty {
+            if connector?.status != "ok", connector?.status != "starting", let guide = connector?.guide, !guide.isEmpty {
                 Section {
                     ForEach(Array(guide.enumerated()), id: \.offset) { i, step in
                         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
@@ -797,7 +859,10 @@ struct HubConnectorView: View {
                 }
             }
             if id == "github", let connector, let options = GitHubInboxOptions(connector.options) {
-                GitHubInboxSettings(options: options, manager: manager) { connector in self.connector = connector }
+                GitHubInboxSettings(options: options, manager: manager) { connector in
+                    loadGeneration += 1
+                    self.connector = connector
+                }
             }
         }
         .themedPage()
@@ -807,10 +872,13 @@ struct HubConnectorView: View {
         .task(id: model.config) { await load() }
         // Its own manager's subscriptions (the current assistant's in Settings), as everything else on the page.
         .subscriptionCounts($subscriptions, manager: manager) { [id] in $0.connector == id }
-        // Switched on, its program takes a moment to start and say it signs in: asked again until it has (15 s at most).
-        .task(id: starting) {
-            for _ in 0..<15 where starting {
-                try? await Task.sleep(for: .seconds(1))
+        // Switched on, its program takes a moment to start (1 s while undescribed, 3 s while reporting starting).
+        .tabActiveTask(id: startPoll) {
+            guard let mode = startPoll else { return }
+            let every: Duration = mode == .undescribed ? .seconds(1) : .seconds(3)
+            let maxTicks = mode == .undescribed ? 15 : 60
+            for _ in 0..<maxTicks where startPoll == mode {
+                try? await Task.sleep(for: every)
                 if Task.isCancelled { return }
                 await load(quietly: true)
             }
@@ -818,7 +886,14 @@ struct HubConnectorView: View {
         .refreshable { await load() }
     }
 
-    private var starting: Bool { connector?.enabled != false && connector?.undescribed == true }
+    nonisolated private enum StartPoll: Equatable, Hashable, Sendable { case undescribed, starting }
+
+    private var startPoll: StartPoll? {
+        guard connector?.enabled != false else { return nil }
+        if connector?.undescribed == true { return .undescribed }
+        if connector?.status == "starting" { return .starting }
+        return nil
+    }
 
     private var title: String { connector?.name ?? (id == "github" ? "GitHub" : id) }
 
@@ -843,16 +918,21 @@ struct HubConnectorView: View {
     private func load(quietly: Bool = false) async {
         // Not paired yet: still Checking…. Another manager's: its own list, where the id is its copy.
         guard let api = model.api?.manager(manager) else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         if !quietly { loading = true }
-        defer { loading = false }
+        defer { if generation == loadGeneration { loading = false } }
         let whose = managerName == nil ? manager : nil
         async let name = ManagerRoster.name(of: whose, api)
         do {
-            connector = try await api.connectors().first { $0.id == id }
-            failure = connector == nil ? String(localized: "The hub doesn't have this connector") : nil
+            let found = try await api.connectors().first { $0.id == id }
+            guard generation == loadGeneration else { return }
+            connector = found
+            failure = found == nil ? String(localized: "The hub doesn't have this connector") : nil
         } catch {
+            guard generation == loadGeneration else { return }
             failure = error.shown.map { String(localized: "Couldn't get the connector's status: \($0)") }
         }
-        if let name = await name { managerName = name }
+        if let name = await name, generation == loadGeneration { managerName = name }
     }
 }

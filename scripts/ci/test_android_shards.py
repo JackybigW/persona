@@ -4,8 +4,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -173,7 +177,9 @@ class ShellLaneTests(unittest.TestCase):
         self.hub_log = self.root / "android-hub-driver-arguments"
         for name in ("test_refract_about_version.py", "test_refract_about_build.py", "test_android_i18n_check.py", "test_android_token_baseline.py",
                      "test_android_motion_baseline.py", "test_android_slot_order.py", "android_i18n_check.py",
-                     "android_token_baseline.py", "android_motion_baseline.py", "android_slot_order.py"):
+                     "android_token_baseline.py", "android_motion_baseline.py", "android_slot_order.py",
+                     "test_android_compose_budget.py", "test_android_nested_throwables.py",
+                     "android_compose_budget.py", "android_nested_throwables.py"):
             (self.root / "scripts/app" / name).write_text("pass\n")
         (self.root / "scripts/app/refract_about_version.py").write_text("pass\n")  # pinned About Version regeneration (#9694)
         (self.root / "scripts/app/refract_about_build.py").write_text("pass\n")  # independent Build probe (#13001)
@@ -215,7 +221,7 @@ class ShellLaneTests(unittest.TestCase):
     def run_lane(self, *args):
         self.log.unlink(missing_ok=True)
         self.hub_log.unlink(missing_ok=True)
-        return subprocess.run(["bash", str(self.root / "scripts/ci/android.sh"), *args],
+        return subprocess.run([host_bash.bash(), str(self.root / "scripts/ci/android.sh"), *args],
                               env=self.env, capture_output=True, text=True, timeout=30)
 
     def test_default_full_and_every_lane_use_expected_tasks(self):
@@ -254,6 +260,28 @@ class ShellLaneTests(unittest.TestCase):
                     self.assertIn("--android-dir", self.hub_log.read_text())
                     self.assertIn("--evidence", self.hub_log.read_text())
                 self.assertIn("run 1.98.0 cargo --version", (self.root / "rustup-arguments").read_text())
+
+    def test_compile_release_lane_compiles_only_the_release_kotlin(self):
+        # #27133's PR check: the release APK's Kotlin compile, with no NDK, Rust, checkers, tests or hub.
+        shutil.rmtree(self.root / "sdk/ndk")
+        result = self.run_lane("--lane", "compile-release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1, calls)
+        arguments = calls[0]
+        self.assertEqual(arguments[-1], ":app:compileReleaseKotlin")
+        self.assertNotIn("-Ppersona.releaseUnitTests=true", arguments)
+        for flag in ("-PpersonaApplicationId=com.example.persona", "-PpersonaGoogleOAuthScheme=persona.oauth.unset",
+                     "--max-workers=2", "--no-daemon"):
+            self.assertIn(flag, arguments)
+        self.assertFalse((self.root / "rustup-arguments").exists())
+        self.assertFalse(self.hub_log.exists())
+        self.assertNotIn("checker tests", result.stdout)
+        self.assertIn("PASSED (lane compile-release)", result.stdout)
+        self.env["MOCK_GRADLE_STATUS"] = "1"
+        result = self.run_lane("--lane", "compile-release")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILED (Gradle compile-release", result.stderr)
 
     def test_profile_and_gradle_failure_are_preserved(self):
         self.env["MOCK_GRADLE_STATUS"] = "1"

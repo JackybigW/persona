@@ -13,6 +13,7 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.clipped
@@ -25,6 +26,13 @@ import persona.core.domain.answer.askWords
 import persona.core.domain.messageText
 import persona.core.domain.parseContexts
 import persona.core.domain.plainMarkdown
+import persona.core.domain.tasks.TrayDraft
+import persona.core.domain.tasks.TrayNeedsYou
+import persona.core.domain.tasks.TrayNeedsYouRow
+import persona.core.domain.tasks.assistantEntries
+import persona.core.domain.tasks.conversationTaskKeys
+import persona.core.domain.tasks.trayNeedsYou
+import persona.core.domain.tasks.trayRequests
 import java.time.Instant
 import java.time.ZoneId
 
@@ -47,7 +55,25 @@ enum class MainChatPhase(val wire: String) {
     }
 }
 
-/** Pending approval, question, or plan card surfaced on [MainChatWidget] with direct deep-link routing. */
+/**
+ * Where a tap on [MainChatWidget]'s banner goes: a card opens at its request, a task at its to-do page, an Inbox draft at
+ * its item, and a plan or a message card's draft in the main conversation, whose Needs you holds them (#23995).
+ */
+enum class MainChatPendingTarget(val wire: String) {
+    Request("request"),
+    Todo("todo"),
+    Inbox("inbox"),
+    Chat("chat");
+
+    companion object {
+        fun fromWire(value: String?): MainChatPendingTarget = entries.firstOrNull { it.wire == value } ?: Request
+    }
+}
+
+/**
+ * The first row of the main conversation's Needs you, surfaced on [MainChatWidget] with direct deep-link routing: a card
+ * (approval, question, plan card), or a task, plan or draft waiting for the owner ([target], [targetId]).
+ */
 data class MainChatPendingItem(
     val id: String,
     val machineId: String,
@@ -55,6 +81,9 @@ data class MainChatPendingItem(
     val assistant: Boolean?,
     val kind: String,
     val title: String,
+    val target: MainChatPendingTarget = MainChatPendingTarget.Request,
+    /** The to-do's or Inbox item's id for [MainChatPendingTarget.Todo] and [MainChatPendingTarget.Inbox]. */
+    val targetId: String? = null,
 ) {
     /** Reconstructs the minimal [Interaction] target for [SurfaceLinks.request]. */
     fun toInteraction(): Interaction = Interaction(
@@ -84,6 +113,10 @@ data class MainChatWidgetSnapshot(
     val pendingCount: Int = 0,
     val pending: MainChatPendingItem? = null,
     val todos: List<MainChatTodoItem> = emptyList(),
+    val title: String? = null,
+    val isMainChat: Boolean = true,
+    val targetAssistant: Boolean? = true,
+    val bindingMissing: Boolean = false,
 )
 
 /** Pure projection from repository state into [MainChatWidgetSnapshot]. */
@@ -96,9 +129,27 @@ object MainChatWidgetState {
         sessions: List<Session>,
         interactions: List<Interaction>,
         resources: Resources,
+        targetBinding: ConversationWidgetBinding? = null,
+        tray: MainChatTray? = null,
+        now: Long = System.currentTimeMillis(),
+        manager: AssistantManagerChoice.Choice = AssistantManagerChoice.current.value,
     ): MainChatWidgetSnapshot {
         if (!paired) {
-            return MainChatWidgetSnapshot(paired = false, phase = MainChatPhase.Unpaired)
+            return MainChatWidgetSnapshot(
+                paired = false,
+                phase = MainChatPhase.Unpaired,
+                title = targetBinding?.takeUnless { it.isMain }?.titleSnapshot?.takeIf(String::isNotBlank),
+                isMainChat = targetBinding == null || targetBinding.isMain,
+            )
+        }
+        if (targetBinding != null && !targetBinding.isMain) {
+            return buildTarget(
+                binding = targetBinding,
+                assistant = assistant,
+                sessions = sessions,
+                interactions = interactions,
+                resources = resources,
+            )
         }
 
         val liveByKey = sessions.associateBy { it.key }
@@ -110,11 +161,11 @@ object MainChatWidgetState {
         val tree = assistant.directionTree
         val hasSelectedGroupAnchor = mainKey != null ||
             assistant.conversations.isNotEmpty() ||
-            tree?.directions?.any { direction -> direction.tasks.any { task -> task.agents.isNotEmpty() } } == true
+            tree?.homes?.any { direction -> direction.tasks.any { task -> task.agents.isNotEmpty() } } == true
         val selectedNamespace: String? = when {
             mainKey != null -> GroupKeys.namespaceOf(mainKey.machineId)
             assistant.conversations.isNotEmpty() -> GroupKeys.namespaceOf(assistant.conversations.first().machineId)
-            else -> tree?.directions.orEmpty()
+            else -> tree?.homes.orEmpty()
                 .asSequence()
                 .flatMap { it.tasks.asSequence() }
                 .flatMap { it.agents.asSequence() }
@@ -133,7 +184,9 @@ object MainChatWidgetState {
         if (mainKey != null) {
             val _ = mainOwnedKeys.add(mainKey)
         }
-        tree?.secretary?.tasks.orEmpty()
+        // The device's sidebar display preference must leave the widget's Main chat task scope intact.
+        val mainTasks = tree?.secretary?.tasks.orEmpty() + tree?.conversations.orEmpty().flatMap { it.tasks }
+        mainTasks
             .flatMap { it.agents }
             .flatMap { it.flatten() }
             .forEach { agent ->
@@ -143,6 +196,7 @@ object MainChatWidgetState {
         if (hasSelectedGroupAnchor) {
             sessions.forEach { session ->
                 if (session.startedByPersona &&
+                    countsForMainChat(session) &&
                     !session.isSpace &&
                     session.key !in leaderAgentKeys &&
                     GroupKeys.namespaceOf(session.machineId) == selectedNamespace &&
@@ -155,7 +209,7 @@ object MainChatWidgetState {
 
         val matchingPending = interactions
             .asSequence()
-            .filterNot { it.isDelegating }
+            .filterNot { it.delegating }
             .filter { ix ->
                 if (ix.sessionId.isBlank() || !hasSelectedGroupAnchor) return@filter false
                 if (GroupKeys.namespaceOf(ix.machineId) != selectedNamespace) return@filter false
@@ -197,11 +251,19 @@ object MainChatWidgetState {
         val mainNeedsYou = mainSession?.foldedState == AgentState.NeedsYou ||
             mainSession?.agentState == AgentState.NeedsYou ||
             (mainSession?.pendingInteractions ?: 0) > 0
+        // With the tasks store, the number and the banner are the in-app tray's own (#23995); without one, the cards'.
+        val trayNeeds = if (tray != null && mainKey != null) {
+            mainTrayNeedsYou(mainKey, mainSession, sessions, interactions, tray, now, manager)
+        } else null
         val pendingCount = when {
+            trayNeeds != null -> trayNeeds.count
             matchingPending.isNotEmpty() -> maxOf(matchingPending.size, mainSession?.pendingInteractions ?: 0)
             mainNeedsYou -> maxOf(mainSession?.pendingInteractions ?: 0, 1)
             else -> 0
         }
+        val lead = if (trayNeeds != null && mainKey != null) {
+            trayNeeds.first?.let { row -> pendingItem(row, mainKey, liveByKey, resources) }
+        } else leadPending
 
         val mainWorking = mainSession?.foldedState == AgentState.Working ||
             mainSession?.agentState == AgentState.Working ||
@@ -223,7 +285,7 @@ object MainChatWidgetState {
         val summary = MainChatText.sanitize(rawSummary, maxChars = SUMMARY_MAX_CHARS)
         val updatedAt = mainSession?.updatedAt ?: mainSession?.activityAt ?: mainSession?.stateSince
 
-        val todos = pickUrgentTodos(tree?.secretary?.tasks.orEmpty(), tree?.leaders.orEmpty().flatMap { it.tasks })
+        val todos = pickUrgentTodos(mainTasks, tree?.leaders.orEmpty().flatMap { it.tasks })
 
         return MainChatWidgetSnapshot(
             paired = true,
@@ -232,10 +294,237 @@ object MainChatWidgetState {
             summary = summary,
             updatedAt = updatedAt,
             pendingCount = pendingCount,
-            pending = leadPending,
+            pending = lead,
             todos = todos,
         )
     }
+
+    /**
+     * The main conversation's Needs you exactly as its chat page builds it (ChatScreen's tray): the cards it may show
+     * ([trayRequests]), the tasks' entries ([assistantEntries]) and the Inbox's drafts of the manager it belongs to. The
+     * main conversation folds background rounds unless the owner turned it off, so its rows are grouped as the page groups them.
+     */
+    internal fun mainTrayNeedsYou(
+        mainKey: SessionKey,
+        mainSession: Session?,
+        sessions: List<Session>,
+        interactions: List<Interaction>,
+        tray: MainChatTray,
+        now: Long,
+        manager: AssistantManagerChoice.Choice,
+    ): TrayNeedsYou {
+        val conversation = mainKey.sessionId
+        val owner = mainSession?.manager ?: manager.shown
+        val requests = trayRequests(mainKey, interactions, sessions, conversationTaskKeys(tray.todos, mainKey), owner, manager.defaultId)
+        val feed = tray.feeds[conversation].orEmpty().filterNot { it.id in tray.later }
+        val entries = assistantEntries(conversation, conversation, tray.todos, sessions, requests, tray.plans, feed, now,
+            tray.restored, tray.hierarchy)
+        val inbox = tray.inboxDrafts.filter { (it.manager ?: manager.defaultId) == owner }
+        return trayNeedsYou(conversation, entries, requests, inbox, groupByOrigin = true)
+    }
+
+    /** The widget's banner for the tray's first [row]: its words and where a tap takes the user. */
+    internal fun pendingItem(
+        row: TrayNeedsYouRow,
+        mainKey: SessionKey,
+        liveByKey: Map<SessionKey, Session>,
+        resources: Resources,
+    ): MainChatPendingItem = when (row) {
+        is TrayNeedsYouRow.Card -> {
+            val ix = row.request
+            val session = liveByKey[ix.sessionKey] ?: liveByKey[ix.homeKey]
+            MainChatPendingItem(
+                id = ix.id,
+                machineId = ix.machineId,
+                sessionId = ix.sessionId,
+                assistant = session?.assistant ?: (ix.sessionKey == mainKey || ix.homeKey == mainKey),
+                kind = ix.kind,
+                title = MainChatText.pendingTitle(ix, resources),
+            )
+        }
+        is TrayNeedsYouRow.Task -> mainRow(
+            id = row.entry.todo.id, mainKey = mainKey, kind = "todo",
+            title = MainChatText.rowTitle(row.entry.todo.title, R.string.shortcuts_main_chat_pending_task, R.string.shortcuts_main_chat_pending_default, resources),
+            target = MainChatPendingTarget.Todo, targetId = row.entry.todo.id,
+        )
+        is TrayNeedsYouRow.Plan -> mainRow(
+            id = row.entry.plan.id, mainKey = mainKey, kind = "plan",
+            title = MainChatText.rowTitle(row.entry.plan.tasks.firstOrNull()?.title,
+                R.string.shortcuts_main_chat_pending_plan_titled, R.string.shortcuts_main_chat_pending_plan, resources),
+            target = MainChatPendingTarget.Chat,
+        )
+        is TrayNeedsYouRow.Draft -> {
+            val inbox = row.draft as? TrayDraft.Inbox
+            mainRow(
+                id = row.draft.id, mainKey = mainKey, kind = "draft",
+                title = MainChatText.rowTitle(row.draft.title, R.string.shortcuts_main_chat_pending_draft, R.string.shortcuts_main_chat_pending_draft_untitled, resources),
+                target = if (inbox != null) MainChatPendingTarget.Inbox else MainChatPendingTarget.Chat,
+                targetId = inbox?.draft?.itemId,
+            )
+        }
+    }
+
+    private fun mainRow(id: String, mainKey: SessionKey, kind: String, title: String, target: MainChatPendingTarget, targetId: String? = null) =
+        MainChatPendingItem(
+            id = id,
+            machineId = mainKey.machineId,
+            sessionId = mainKey.sessionId,
+            assistant = true,
+            kind = kind,
+            title = title,
+            target = target,
+            targetId = targetId,
+        )
+
+    private fun buildTarget(
+        binding: ConversationWidgetBinding,
+        assistant: AssistantSnapshot,
+        sessions: List<Session>,
+        interactions: List<Interaction>,
+        resources: Resources,
+    ): MainChatWidgetSnapshot {
+        val targetKey = binding.sessionKey ?: return MainChatWidgetSnapshot(
+            paired = true,
+            phase = MainChatPhase.Idle,
+            title = binding.titleSnapshot.takeIf(String::isNotBlank),
+            isMainChat = false,
+            bindingMissing = true,
+        )
+        val liveByKey = sessions.associateBy { it.key }
+        val targetSession = liveByKey[targetKey] ?: assistant.conversations.firstOrNull { it.key == targetKey }
+        val tree = assistant.directionTree
+        val direction = tree?.leaders?.firstOrNull { dir ->
+            dir.id == targetKey.sessionId || dir.external?.target == targetKey
+        }
+        val isLeader = direction != null ||
+            binding.kind == ConversationWidgetKind.Leader ||
+            targetKey.sessionId in assistant.leaders
+
+        val missing = (targetSession == null && direction == null) || targetSession?.archived == true
+        val resolvedTitle = when {
+            direction?.name?.isNotBlank() == true -> direction.name
+            !assistant.directionNames[targetKey.sessionId].isNullOrBlank() -> assistant.directionNames[targetKey.sessionId]
+            !targetSession?.displayTitle.isNullOrBlank() -> targetSession?.displayTitle
+            else -> binding.titleSnapshot.takeIf(String::isNotBlank)
+        }
+        val targetAssistant = targetSession?.assistant ?: when {
+            direction?.external?.target == targetKey -> false
+            isLeader || binding.kind == ConversationWidgetKind.Assistant -> true
+            binding.kind == ConversationWidgetKind.Agent -> false
+            else -> null
+        }
+
+        if (missing) {
+            return MainChatWidgetSnapshot(
+                paired = true,
+                phase = MainChatPhase.Idle,
+                mainSession = targetKey,
+                title = resolvedTitle,
+                isMainChat = false,
+                targetAssistant = targetAssistant,
+                bindingMissing = true,
+            )
+        }
+
+        val ownedKeys = LinkedHashSet<SessionKey>()
+        val _ = ownedKeys.add(targetKey)
+        if (direction != null) {
+            direction.tasks
+                .flatMap { it.agents }
+                .flatMap { it.flatten() }
+                .forEach { agent ->
+                    val _ = ownedKeys.add(agent.key)
+                    val _ = ownedKeys.add(agent.openKey)
+                }
+        }
+
+        val matchingPending = interactions
+            .asSequence()
+            .filterNot { it.delegating }
+            .filter { ix ->
+                ix.sessionId.isNotBlank() && (ix.sessionKey in ownedKeys || ix.homeKey in ownedKeys)
+            }
+            .distinctBy { it.id }
+            .sortedWith(
+                compareByDescending<Interaction> { it.sessionKey == targetKey || it.homeKey == targetKey }
+                    .thenByDescending { parseTime(it.createdAt) ?: Instant.MIN }
+                    .thenBy { it.id },
+            )
+            .toList()
+
+        val leadPending = matchingPending.firstOrNull()?.let { ix ->
+            val session = liveByKey[ix.sessionKey] ?: liveByKey[ix.homeKey]
+            val isAssistant = session?.assistant ?: if (ix.sessionKey == targetKey || ix.homeKey == targetKey) targetAssistant else false
+            MainChatPendingItem(
+                id = ix.id,
+                machineId = ix.machineId,
+                sessionId = ix.sessionId,
+                assistant = isAssistant,
+                kind = ix.kind,
+                title = MainChatText.pendingTitle(ix, resources),
+            )
+        }
+
+        val targetNeedsYou = targetSession?.foldedState == AgentState.NeedsYou ||
+            targetSession?.agentState == AgentState.NeedsYou ||
+            (targetSession?.pendingInteractions ?: 0) > 0 ||
+            (direction?.counts?.needsYou ?: 0) > 0
+        val pendingCount = when {
+            matchingPending.isNotEmpty() -> maxOf(matchingPending.size, targetSession?.pendingInteractions ?: 0, direction?.counts?.needsYou ?: 0)
+            targetNeedsYou -> maxOf(targetSession?.pendingInteractions ?: 0, direction?.counts?.needsYou ?: 0, 1)
+            else -> 0
+        }
+
+        val targetWorking = targetSession?.foldedState == AgentState.Working ||
+            targetSession?.agentState == AgentState.Working ||
+            targetSession?.starting == true ||
+            targetSession?.compaction?.running == true ||
+            direction?.running == true
+
+        val phase = when {
+            pendingCount > 0 -> MainChatPhase.NeedsYou
+            targetWorking -> MainChatPhase.Working
+            else -> MainChatPhase.Idle
+        }
+
+        val rawSummary = when {
+            targetSession?.awaitsReply == true && !targetSession.asks.isNullOrBlank() -> targetSession.asks
+            !targetSession?.lastText.isNullOrBlank() -> targetSession.lastText
+            !targetSession?.reasonPreview.isNullOrBlank() -> targetSession.reasonPreview
+            else -> null
+        }
+        val summary = MainChatText.sanitize(rawSummary, maxChars = SUMMARY_MAX_CHARS)
+        val updatedAt = targetSession?.updatedAt ?: targetSession?.activityAt ?: targetSession?.stateSince
+        val todos = if (direction != null) pickUrgentTodos(direction.tasks, emptyList()) else emptyList()
+
+        return MainChatWidgetSnapshot(
+            paired = true,
+            phase = phase,
+            mainSession = targetKey,
+            summary = summary,
+            updatedAt = updatedAt,
+            pendingCount = pendingCount,
+            pending = leadPending,
+            todos = todos,
+            title = resolvedTitle,
+            isMainChat = false,
+            targetAssistant = targetAssistant,
+            bindingMissing = false,
+        )
+    }
+
+    /**
+     * Origins (docs/protocol/protocol.md "Origin of assistant chats") of the Persona-started conversations whose cards
+     * count as the main chat's: the user's own (absent / `user`), scheduled tasks and follow-ups with their needs_user
+     * escalations (`task`), and chats the main chat opened itself (`spawned`). An Inbox item's handling chat (`inbox`),
+     * a channel's, Lark's, an extension's or a meeting's, and any origin this client does not know yet, have their own
+     * "Needs you" (the Inbox's, the channel's...) and stay off the widget's "Needs you" count and banner.
+     */
+    internal val MAIN_CHAT_ORIGINS: Set<String> = setOf("user", "task", "spawned")
+
+    /** Whether a Persona-started [session]'s waiting cards are the main chat's to show (see [MAIN_CHAT_ORIGINS]). */
+    internal fun countsForMainChat(session: Session): Boolean =
+        session.origin.isNullOrBlank() || session.origin in MAIN_CHAT_ORIGINS
 
     private fun pickUrgentTodos(
         secretaryTasks: List<DirectionTask>,
@@ -367,7 +656,7 @@ object MainChatText {
         do {
             previous = text
             text = parseContexts(text).second
-            text = ProtocolCompatibility.contextBlock.replace(text, " ")
+            text = ProtocolCompatibility.stripContextBlocks(text, " ", trimTrailingWhitespace = true)
             text = ProtocolCompatibility.fileTag.replace(text, " ")
         } while (text != previous)
 
@@ -417,6 +706,12 @@ object MainChatText {
         val cleaned = sanitize(candidate, maxChars = PENDING_MAX_CHARS)
         if (cleaned.isNotEmpty()) return cleaned
         return pendingFallback(interaction.kind, resources)
+    }
+
+    /** A task's, plan's or draft's banner line: [raw] cleaned and put in [titled] ("To review: …"), else [untitled]. */
+    fun rowTitle(raw: String?, titled: Int, untitled: Int, resources: Resources): String {
+        val cleaned = sanitize(raw, maxChars = PENDING_MAX_CHARS)
+        return if (cleaned.isEmpty()) resources.getString(untitled) else resources.getString(titled, cleaned)
     }
 
     fun pendingFallback(kind: String, resources: Resources): String = resources.getString(
@@ -475,16 +770,29 @@ internal object MainChatWidgetStore {
         val snapshot: MainChatWidgetSnapshot,
     )
 
-    fun save(context: Context, pairingScope: String?, snapshot: MainChatWidgetSnapshot) {
+    private fun snapshotKey(conversationKey: String): String =
+        if (conversationKey.isBlank() || conversationKey == ConversationWidgetPrefs.MAIN_CONVERSATION_KEY) KEY_SNAPSHOT
+        else "${KEY_SNAPSHOT}_$conversationKey"
+
+    fun save(
+        context: Context,
+        pairingScope: String?,
+        snapshot: MainChatWidgetSnapshot,
+        conversationKey: String = ConversationWidgetPrefs.MAIN_CONVERSATION_KEY,
+    ) {
         if (!snapshot.paired) {
             clear(context)
             return
         }
         val scope = pairingScope?.takeIf(String::isNotBlank) ?: return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val storedPairing = prefs.getString(KEY_PAIRING, null)?.takeIf(String::isNotBlank)
         prefs.edit {
+            if (storedPairing != null && storedPairing != scope) {
+                val _ = clear()
+            }
             val _ = putString(KEY_PAIRING, scope)
-            val _ = putString(KEY_SNAPSHOT, encode(snapshot, scope))
+            val _ = putString(snapshotKey(conversationKey), encode(snapshot, scope))
         }
     }
 
@@ -493,22 +801,23 @@ internal object MainChatWidgetStore {
      * match [activePairing]. Legacy unscoped records, corrupt payloads, or snapshots belonging to a
      * different pairing are cleared immediately and never returned.
      */
-    fun read(context: Context, activePairing: String?): MainChatWidgetSnapshot? {
+    fun read(
+        context: Context,
+        activePairing: String?,
+        conversationKey: String = ConversationWidgetPrefs.MAIN_CONVERSATION_KEY,
+    ): MainChatWidgetSnapshot? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_SNAPSHOT, null)
         val storedPairing = prefs.getString(KEY_PAIRING, null)?.takeIf(String::isNotBlank)
-        if (raw == null) {
-            if (storedPairing != null) clear(context)
-            return null
-        }
         val scope = activePairing?.takeIf(String::isNotBlank)
         if (scope == null || storedPairing != scope) {
-            clear(context)
+            if (storedPairing != null || prefs.all.isNotEmpty()) clear(context)
             return null
         }
+        val key = snapshotKey(conversationKey)
+        val raw = prefs.getString(key, null) ?: return null
         val record = decodeRecord(raw)
         if (record == null || record.pairingScope != scope) {
-            clear(context)
+            if (key == KEY_SNAPSHOT) clear(context) else prefs.edit { val _ = remove(key) }
             return null
         }
         return record.snapshot
@@ -539,6 +848,8 @@ internal object MainChatWidgetStore {
             pending.assistant?.let { val _ = obj.put("assistant", it) }
             val _ = obj.put("kind", pending.kind)
             val _ = obj.put("title", pending.title)
+            val _ = obj.put("target", pending.target.wire)
+            pending.targetId?.let { val _ = obj.put("target_id", it) }
             val _ = root.put("pending", obj)
         }
         if (snapshot.todos.isNotEmpty()) {
@@ -551,6 +862,12 @@ internal object MainChatWidgetStore {
                 val _ = arr.put(obj)
             }
             val _ = root.put("todos", arr)
+        }
+        snapshot.title?.let { val _ = root.put("title", it) }
+        val _ = root.put("is_main_chat", snapshot.isMainChat)
+        snapshot.targetAssistant?.let { val _ = root.put("target_assistant", it) }
+        if (snapshot.bindingMissing) {
+            val _ = root.put("binding_missing", true)
         }
         return root.toString()
     }
@@ -582,6 +899,8 @@ internal object MainChatWidgetStore {
                     assistant = if (obj.has("assistant")) obj.optBoolean("assistant") else null,
                     kind = obj.optString("kind", "unknown"),
                     title = title,
+                    target = MainChatPendingTarget.fromWire(obj.optString("target", "")),
+                    targetId = obj.optString("target_id", "").takeIf(String::isNotEmpty),
                 )
             } else null
         }
@@ -607,6 +926,10 @@ internal object MainChatWidgetStore {
                 pendingCount = root.optInt("pending_count", 0).coerceAtLeast(0),
                 pending = pending,
                 todos = todos.take(MainChatWidgetState.MAX_TODOS),
+                title = root.optString("title", "").takeIf { it.isNotEmpty() },
+                isMainChat = root.optBoolean("is_main_chat", true),
+                targetAssistant = if (root.has("target_assistant")) root.optBoolean("target_assistant") else true,
+                bindingMissing = root.optBoolean("binding_missing", false),
             ),
         )
     }.getOrNull()

@@ -26,6 +26,7 @@ import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.*
 import persona.core.contracts.WorkState
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.designsystem.*
 import persona.core.domain.tasks.TasksStore
 import java.io.File
@@ -168,9 +169,9 @@ class CloseoutShotsTest {
                 rule.onNodeWithText("Added a test for the restart path").assertIsDisplayed()
                 rule.onNodeWithText("PR #128").assertIsDisplayed()
                 rule.onNodeWithTag("closeout-claim-merged-confirmed", useUnmergedTree = true).assertIsDisplayed()
-                rule.onNodeWithText("Hub confirmed", useUnmergedTree = true).assertIsDisplayed()
+                rule.onNodeWithText("Persona server confirmed", useUnmergedTree = true).assertIsDisplayed()
                 rule.onNodeWithTag("closeout-claim-deployed-unchecked", useUnmergedTree = true).assertIsDisplayed()
-                rule.onNodeWithText("Not checked by the hub", useUnmergedTree = true).assertIsDisplayed()
+                rule.onNodeWithText("Not checked by the Persona server", useUnmergedTree = true).assertIsDisplayed()
                 // the reply keeps its words and loses exactly the block
                 rule.onNodeWithText("The import now retries once", substring = true).assertIsDisplayed()
                 rule.onAllNodesWithText("<closeout", substring = true).assertCountEquals(0)
@@ -179,8 +180,8 @@ class CloseoutShotsTest {
 
                 work = contradicted; rows.value = listOf(agent(summary(contradicted)).copy(waiting = false, rev = 2)); settle()
                 rule.onNodeWithTag("closeout-claim-merged-contradicted", useUnmergedTree = true).assertIsDisplayed()
-                rule.onNodeWithText("Hub found it isn't merged", useUnmergedTree = true).assertIsDisplayed()
-                rule.onNodeWithText("Hub found it isn't deployed", useUnmergedTree = true).assertIsDisplayed()
+                rule.onNodeWithText("Persona server found it isn't merged", useUnmergedTree = true).assertIsDisplayed()
+                rule.onNodeWithText("Persona server found it isn't deployed", useUnmergedTree = true).assertIsDisplayed()
                 rule.onNodeWithText("A review of the pull request").assertIsDisplayed()
                 shot("card-contradicted-${variant(s, d)}")
 
@@ -224,9 +225,9 @@ class CloseoutShotsTest {
         ask = TodoAsk("decide", "Needs your decision: release 2.4 to everyone now?", "Release now", askedAt,
             question = "Release 2.4 to everyone now, or wait for the crash fix?", whyOwner = "irreversible",
             background = "From your message on Nov 8 (\"get 2.4 out this week\"). The build passed its tests and is not deployed.",
-            options = listOf(AskOption("Release now", "Everyone gets 2.4 today; the crash fix follows in 2.4.1"),
-                AskOption("Wait for the crash fix", "2.4 goes out with the fix, about two days later"),
-                AskOption("Release to 10% first", "A staged rollout; widen it once the crash rate is known")),
+            options = listOf(TodoDecisionOption(label = "Release now", leadsTo = "Everyone gets 2.4 today; the crash fix follows in 2.4.1"),
+                TodoDecisionOption(label = "Wait for the crash fix", leadsTo = "2.4 goes out with the fix, about two days later"),
+                TodoDecisionOption(label = "Release to 10% first", leadsTo = "A staged rollout; widen it once the crash rate is known")),
             costOfWaiting = "The importer fix in 2.4 stays unreleased", default = "never",
             responses = listOf("decide_yourself", "not_what_i_asked", "explain_first")))
     private val orphan = Todo("task-billing", stopped.title, origin = "main", createdAt = askedAt, updatedAt = askedAt,

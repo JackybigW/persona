@@ -31,6 +31,7 @@ type TodoContextHandoffRow struct {
 	Generator      string
 	Summary        string
 	MissingSources json.RawMessage
+	Metadata       json.RawMessage
 	SupersedesID   string
 	DeliveryStatus string
 	DeliveryError  string
@@ -42,29 +43,19 @@ type TodoContextHandoffRow struct {
 const todoContextHandoffCols = `id, operation_id, todo_id, source_machine, source_session, source_launcher, source_agent,
 	target_machine, target_session, target_launcher, target_agent,
 	source_ranges, brief_revision, diff_ref, strategy, generator, summary, missing_sources,
-	supersedes_id, delivery_status, delivery_error, created_at, updated_at, delivered_at`
+	supersedes_id, delivery_status, delivery_error, created_at, updated_at, delivered_at, metadata`
 
 func scanTodoContextHandoff(row pgx.Row) (*TodoContextHandoffRow, error) {
 	var r TodoContextHandoffRow
-	var sourceRanges, diffRef, missingSources []byte
 	err := row.Scan(
 		&r.ID, &r.OperationID, &r.TodoID,
 		&r.SourceMachine, &r.SourceSession, &r.SourceLauncher, &r.SourceAgent,
 		&r.TargetMachine, &r.TargetSession, &r.TargetLauncher, &r.TargetAgent,
-		&sourceRanges, &r.BriefRevision, &diffRef, &r.Strategy, &r.Generator, &r.Summary, &missingSources,
-		&r.SupersedesID, &r.DeliveryStatus, &r.DeliveryError, &r.CreatedAt, &r.UpdatedAt, &r.DeliveredAt,
+		&r.SourceRanges, &r.BriefRevision, &r.DiffRef, &r.Strategy, &r.Generator, &r.Summary, &r.MissingSources,
+		&r.SupersedesID, &r.DeliveryStatus, &r.DeliveryError, &r.CreatedAt, &r.UpdatedAt, &r.DeliveredAt, &r.Metadata,
 	)
 	if err != nil {
 		return nil, err
-	}
-	if len(sourceRanges) > 0 {
-		r.SourceRanges = sourceRanges
-	}
-	if len(diffRef) > 0 {
-		r.DiffRef = diffRef
-	}
-	if len(missingSources) > 0 {
-		r.MissingSources = missingSources
 	}
 	return &r, nil
 }
@@ -80,6 +71,10 @@ func (d *DB) CreateTodoContextHandoff(ctx context.Context, r TodoContextHandoffR
 	if len(missingSources) == 0 {
 		missingSources = json.RawMessage(`[]`)
 	}
+	metadata := r.Metadata
+	if len(metadata) == 0 {
+		metadata = json.RawMessage(`{}`)
+	}
 	var diffRef any
 	if len(r.DiffRef) > 0 && string(r.DiffRef) != "null" {
 		diffRef = []byte(r.DiffRef)
@@ -93,30 +88,31 @@ func (d *DB) CreateTodoContextHandoff(ctx context.Context, r TodoContextHandoffR
 	if r.UpdatedAt.IsZero() {
 		r.UpdatedAt = r.CreatedAt
 	}
-	tag, err := d.pool.Exec(ctx, `INSERT INTO todo_context_handoffs (
+	row, err := scanTodoContextHandoff(d.pool.QueryRow(ctx, `INSERT INTO todo_context_handoffs (
 		id, operation_id, todo_id, source_machine, source_session, source_launcher, source_agent,
 		target_machine, target_session, target_launcher, target_agent,
 		source_ranges, brief_revision, diff_ref, strategy, generator, summary, missing_sources,
-		supersedes_id, delivery_status, delivery_error, created_at, updated_at, delivered_at
+		supersedes_id, delivery_status, delivery_error, created_at, updated_at, delivered_at, metadata
 	) VALUES (
 		$1, $2, $3, $4, $5, $6, $7,
 		$8, $9, $10, $11,
 		$12, $13, $14, $15, $16, $17, $18,
-		$19, $20, $21, $22, $23, $24
-	) ON CONFLICT (todo_id, operation_id) DO NOTHING`,
+		$19, $20, $21, $22, $23, $24, $25
+	) ON CONFLICT (todo_id, operation_id) DO NOTHING
+	RETURNING `+todoContextHandoffCols,
 		r.ID, r.OperationID, r.TodoID, r.SourceMachine, r.SourceSession, r.SourceLauncher, r.SourceAgent,
 		r.TargetMachine, r.TargetSession, r.TargetLauncher, r.TargetAgent,
 		[]byte(sourceRanges), r.BriefRevision, diffRef, r.Strategy, r.Generator, r.Summary, []byte(missingSources),
-		r.SupersedesID, r.DeliveryStatus, r.DeliveryError, r.CreatedAt, r.UpdatedAt, r.DeliveredAt,
-	)
-	if err != nil {
-		return nil, false, err
+		r.SupersedesID, r.DeliveryStatus, r.DeliveryError, r.CreatedAt, r.UpdatedAt, r.DeliveredAt, []byte(metadata),
+	))
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return row, err == nil, err
 	}
-	if tag.RowsAffected() == 1 {
-		saved, err := d.GetTodoContextHandoff(ctx, r.ID)
-		return saved, true, err
-	}
+	// A conflicting transaction may have committed after the INSERT took its snapshot.
 	existing, err := d.GetTodoContextHandoffByOperation(ctx, r.TodoID, r.OperationID)
+	if err == nil && existing == nil {
+		err = ErrTodoNotFound
+	}
 	return existing, false, err
 }
 

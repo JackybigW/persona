@@ -343,7 +343,7 @@ func TestLauncherSwitchRefusals(t *testing.T) {
 		}, map[string]any{"launcher": "work"}, proto.CodeSwitchUnsupported},
 		{"an assistant conversation", func(t *testing.T, n *Node, f *fakeHerdr, home, cwd string) {
 			n.mu.Lock()
-			n.procs[sidA] = &assistantProc{}
+			n.processes.Register(sidA, "", &assistantProc{})
 			n.mu.Unlock()
 		}, map[string]any{"launcher": "work"}, proto.CodeSwitchUnsupported},
 		{"a folder that is not the conversation's", func(t *testing.T, n *Node, f *fakeHerdr, home, cwd string) {
@@ -505,6 +505,9 @@ func TestLauncherSwitchWaitsWhileBusy(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t, n)
 			}
+			// The fake transcript never takes the prompt, so each send would wait out the whole 2 s grace before it
+			// looks at the input box; the subject here is which launcher the message goes on.
+			withSubmitGrace(t, 10*time.Millisecond)
 			n.state.setPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 			f.reset()
 			if err := tell(t, n, "hello", tc.user); err != nil {
@@ -609,6 +612,7 @@ func TestLauncherSwitchFailureRollsBack(t *testing.T) {
 		{"stopped", false, proto.CodeSwitchFailedStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			useSignedInClaudeProbe(t)
 			n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 			n.claudeStart, n.claudeReady = time.Second, time.Second
 			n.noteModel(sidA, "sonnet", "")
@@ -945,7 +949,7 @@ func TestCdThen(t *testing.T) {
 // out holds the session's typing lock (stopping the agent it starts then would leave the switch for nothing).
 func TestStopRefusedAtOnceDuringASwitch(t *testing.T) {
 	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	unlock := n.typing.lock(sidA) // the message carrying the switch out
+	unlock := n.execution().Writes().Take(sidA) // the message carrying the switch out
 	defer unlock()
 	done := n.markSwitching(sidA)
 	defer done()

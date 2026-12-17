@@ -7,10 +7,24 @@ import PersonaWire
     final class Socket: LocalSocket {
         var deliver: ((Data) -> Void)?
         var sent: [ExtensionStreamJSON] = []
-        var supports = true
+        let features: [String]
+
+        init(features: [String] = ["extension_ui_stream_v1"]) {
+            self.features = features
+        }
+        func connect() -> LiveConnection {
+            let connection = LiveConnection()
+            connection.makeLocalForTests = { self }
+            connection.usesExtensionUIStream = true
+            connection.connect(.demo)
+            return connection
+        }
         func open(deliver: @escaping (Data) -> Void) {
             self.deliver = deliver
-            emit(#"{"type":"hello","features":\#(supports ? "[\"extension_ui_stream_v1\"]" : "[]")}"#)
+            // An admitted hub can lack the stream feature. A hello without
+            // either identity or protocol is a diagnostic rejection instead.
+            let hello: [String: Any] = ["type": "hello", "hub_id": "fixture", "protocol": 1, "features": features]
+            if let data = try? JSONSerialization.data(withJSONObject: hello) { deliver(data) }
         }
         func receive(_ message: [String: Any]) {
             guard let data = try? JSONSerialization.data(withJSONObject: message), let raw = try? ExtensionStreamJSON.parse(data) else { return }
@@ -19,6 +33,10 @@ import PersonaWire
         func close() { deliver = nil }
         func emit(_ string: String) { deliver?(Data(string.utf8)) }
         var request: ExtensionStreamJSON? { sent.last { $0["type"]?.string == "extension_ui_stream" }?["request"] }
+        func failRequest(_ code: String) throws {
+            let id = try #require(request?["request_id"]?.string)
+            emit(#"{"type":"extension_ui_stream","kind":"error","manager":"owner","request_id":"\#(id)","error":{"code":"\#(code)","message":""}}"#)
+        }
         func snapshot(version: Int64 = 1, epoch: String = "epoch", title: String = "Initial") {
             let id = request?["request_id"]?.string ?? ""
             emit(#"{"type":"extension_ui_stream","kind":"snapshot","manager":"owner","request_id":"\#(id)","snapshot":{"protocol":1,"session":"session","epoch":"\#(epoch)","version":\#(version),"root_key":"page","view":{"title":"\#(title)","sections":[{"key":"main","items":[{"type":"button","key":"button","title":"Use","action":{"id":"callback","confirm":"Confirm saved action"}}]}]}}}"#)
@@ -57,6 +75,43 @@ import PersonaWire
         return button.action
     }
 
+    @Test(arguments: [
+        "persona://compose?prompt=plan&text=Draft+from+the+page",
+        "persona://settings/connectors/phone",
+    ])
+    func actionReceiptCarriesTheLinkAndStreamOwnersScope(_ link: String) async throws {
+        let socket = Socket()
+        let connection = LiveConnection()
+        connection.makeLocalForTests = { socket }
+        connection.usesExtensionUIStream = true
+        connection.connect(.demo)
+        var client = FakeHub().client
+        client.group = "second-group"
+        let model = ExtensionViewModel(plugin: "example", ui: "page", context: .here().forPage(),
+                                       deps: .init(api: { client }, connection: { connection }))
+        defer { model.cancelConfirmation(); model.stream?.close(); connection.disconnect() }
+        model.setVisible(true)
+        socket.snapshot()
+        let page = try #require(model.stream)
+        let revision = try #require(page.displayedRevision)
+        let action = try savedAction(page)
+        let task = Task { await model.prepared(action, displayed: revision)() }
+        for _ in 0..<10 where model.confirmation == nil { await Task.yield() }
+        let frozen = try #require(model.confirmation)
+        model.approveConfirmation()
+        for _ in 0..<10 where socket.request?["request"]?.string != "event" { await Task.yield() }
+        try #require(socket.request?["request"]?.string == "event")
+        let request = try #require(socket.request?["request_id"]?.string)
+        socket.delta()
+        socket.receipt(frozen.interaction.eventId, request: request, result: #"{"open_url":"\#(link)"}"#)
+
+        let outcome = await task.value
+        #expect(outcome.url?.absoluteString == link)
+        #expect(outcome.settingsOwner == .page("owner"))
+        #expect(outcome.openGroup == "second-group")
+        #expect(outcome.error == nil)
+    }
+
     @Test func opensWithExplicitStateAndHonestCapabilities() throws {
         let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
         let socket = Socket()
@@ -64,7 +119,7 @@ import PersonaWire
         let (connection, page) = setup(socket, context: context); defer { page.close(); connection.disconnect() }
         #expect(socket.request?["request"]?.string == "open")
         #expect(socket.request?["state"] == .string(""))
-        #expect(ExtensionPageStream.uiVersion == 8)
+        #expect(ExtensionPageStream.uiVersion == 18)
         #expect(socket.request?["context"]?["ui_version"] == .number("\(ExtensionPageStream.uiVersion)"))
         #expect(context.uiVersion == 3 && ExtensionUIContext.here().uiVersion == 3)
         #expect(socket.request?["context"]?["launcher"] == .string("test-launcher"))
@@ -78,6 +133,39 @@ import PersonaWire
         #expect(socket.request?["context"]?["stream"]?["components"]?.array?.contains(.string("html")) == false)
         socket.snapshot()
         #expect(page.ready && page.tree?.version == 1)
+    }
+
+    @Test func displayedTabsUseSelectionGenerationsAndRestoreAnIneffectiveReceipt() async throws {
+        let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
+        let socket = Socket(); LiveConnection.makeLocal = { socket }
+        let connection = LiveConnection(); connection.usesExtensionUIStream = true; connection.connect(.demo)
+        let model = ExtensionViewModel(plugin: "example", ui: "page", context: .here().forPage(),
+            deps: .init(api: { nil }, connection: { connection }))
+        defer { model.stream?.close(); connection.disconnect() }
+        model.setVisible(true)
+        let request = try #require(socket.request?["request_id"]?.string)
+        socket.emit(#"{"type":"extension_ui_stream","kind":"snapshot","manager":"owner","request_id":"\#(request)","snapshot":{"protocol":1,"session":"session","epoch":"epoch","version":1,"root_key":"page","view":{"tabs":{"name":"space","value":"a","items":[{"value":"a","title":"A"},{"value":"b","title":"B"}],"action":{"id":"switch"}},"sections":[]}}}"#)
+        let stream = try #require(model.stream)
+        let revision = try #require(stream.displayedRevision)
+        let first = model.preparedTab("b", displayed: revision)
+        let second = model.preparedTab("a", displayed: revision)
+        let latest = model.preparedTab("b", displayed: revision)
+        #expect(await first().cancelled)
+        #expect(await second().cancelled)
+        #expect(model.values["space"] == "b")
+        let task = Task { await latest() }
+        for _ in 0..<10 where socket.request?["request"]?.string != "event" { await Task.yield() }
+        let event = try #require(socket.request?["interaction"]?["event_id"]?.string)
+        let eventRequest = try #require(socket.request?["request_id"]?.string)
+        #expect(socket.request?["interaction"]?["value"]?["space"] == .string("b"))
+        socket.receipt(event, request: eventRequest)
+        socket.delta()
+        let outcome = await task.value
+        #expect(outcome.error == nil && !outcome.cancelled)
+        #expect(model.values["space"] == "a", "An accepted receipt without a tab change restores the authoritative tab")
+        #expect(socket.sent.filter { $0["request"]?["request"]?.string == "event" }.count == 1)
+        _ = model.preparedTab("b", displayed: stream.displayedRevision)
+        #expect(model.values["space"] == "b", "The same tab can be selected again")
     }
 
     @Test func reviewSummarySurvivesUpdatesAndFreezesWithItsOwnActionValues() async throws {
@@ -343,10 +431,11 @@ import PersonaWire
         let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
         let socket = Socket(); let (connection, page) = setup(socket); defer { page.close(); connection.disconnect() }
         socket.snapshot()
-        var resolved: [String] = []
+        var resolved: [Interaction] = []
         page.resolveHostConfirmation = { resolved.append($0) }
-        func host(_ id: String, session: String = "session", confirm: String = "Confirm saved action") {
-            socket.emit(#"{"type":"interaction","interaction":{"id":"\#(id)","machine_id":"","session_id":"\#(session)","kind":"permission","tool_name":"extension.ui","tool_input":{"id":"callback","confirm":"\#(confirm)"},"summary":"\#(confirm)"}}"#)
+        func host(_ id: String, session: String = "session", confirm: String = "Confirm saved action",
+                  createdAt: String = "2026-01-02T03:04:05.000000001Z") {
+            socket.emit(#"{"type":"interaction","interaction":{"id":"\#(id)","machine_id":"","session_id":"\#(session)","kind":"permission","created_at":"\#(createdAt)","tool_name":"extension.ui","tool_input":{"id":"callback","confirm":"\#(confirm)"},"summary":"\#(confirm)"}}"#)
         }
         let unconfirmed = try page.freeze(savedAction(page), values: [:])
         let noConsent = Task { try? await page.perform(unconfirmed) }
@@ -361,8 +450,10 @@ import PersonaWire
         host("changed-consent", confirm: "Different consent")
         #expect(resolved.isEmpty)
         host("saved-consent"); host("saved-consent")
+        host("saved-consent", createdAt: "2026-01-02T03:04:05.000000002Z")
         for _ in 0..<10 where resolved.isEmpty { await Task.yield() }
-        #expect(resolved == ["saved-consent"])
+        #expect(resolved.map(\.id) == ["saved-consent"])
+        #expect(resolved.first?.createdAtWire == "2026-01-02T03:04:05.000000001Z")
         socket.delta(); socket.receipt(confirmed.interaction.eventId)
         #expect(try await consent.value?.toast == "Once")
     }
@@ -389,7 +480,7 @@ import PersonaWire
 
     @Test func oldServerDoesNotOpenStreamSession() {
         let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
-        let socket = Socket(); socket.supports = false
+        let socket = Socket(features: [])
         let (connection, page) = setup(socket); defer { page.close(); connection.disconnect() }
         #expect(page.supported == false && socket.request == nil)
     }

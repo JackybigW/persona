@@ -40,6 +40,7 @@ func (d *mirrorDevices) Request(context.Context, string, json.RawMessage) (any, 
 func (d *mirrorDevices) Event(string, json.RawMessage) bool     { return false }
 func (d *mirrorDevices) Handler(next http.Handler) http.Handler { return next }
 func (d *mirrorDevices) Has(string) bool                        { return false } // node calls go through the hub, as before
+func (d *mirrorDevices) ConnectedNodeIDs() []string             { return nil }   // this manager owns no direct node peers
 func (d *mirrorDevices) SetKeep(map[string][]string)            {}
 func (d *mirrorDevices) Watched(string, string) bool            { return false } // no suggestions in these tests
 
@@ -57,7 +58,7 @@ func (d *mirrorDevices) List() []devices.Summary {
 	var out []devices.Summary
 	for _, m := range d.h.machinesNow() {
 		m.mu.Lock()
-		s := devices.Summary{ID: m.cfg.ID, Name: m.cfg.Name, Kind: m.cfg.Kind, Home: m.info.Home, DataDir: m.info.DataDir, Online: m.online}
+		s := devices.Summary{ID: m.cfg.ID, Name: m.cfg.Name, Kind: m.cfg.Kind, Home: m.info.Home, DataDir: m.info.DataDir, Online: m.online, Reachable: m.online}
 		m.mu.Unlock()
 		out = append(out, s)
 	}
@@ -145,6 +146,9 @@ func (d *mirrorDevices) CapacitySnapshot(context.Context) proto.CapacitySnapshot
 func (d *mirrorDevices) UsageAccounts(context.Context) []proto.UsageAccount { return nil }
 
 func (d *mirrorDevices) GatewayRetryAt(string, string, time.Time) time.Time { return time.Time{} }
+
+func (d *mirrorDevices) UsageGatewayAccounts() proto.GatewayAccounts    { return proto.GatewayAccounts{} }
+func (d *mirrorDevices) UsageGatewaySourceForURL(string) (string, bool) { return "", false }
 
 func (d *mirrorDevices) SetAttention(link.Attention) {}
 

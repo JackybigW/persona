@@ -1,3 +1,5 @@
+import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 /// A page or sheet an Agent's action opens. A list row routes to its Agent's chat with this request;
@@ -10,6 +12,7 @@ nonisolated enum AgentMenuDestination: Hashable, Sendable {
     case subagents
     case sideSessions
     case space
+    case share
 }
 
 /// A pending route lives only in memory and is consumed by the destination chat.
@@ -40,14 +43,22 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     var preview: Bool
     var screen: Bool
     var todoHub: Bool
+    var showsLinkedTodo: Bool
     var sideCount: Int
     var hosted: Bool
     var showsSpace: Bool
     var offersTakeover: Bool
     var offersContinuation: Bool
     var terminalResume: TerminalResume
+    var terminalPlacement: UIPlacementVisibility
+    var headerProjection: UIPlacementProjection?
+    var rowProjection: UIPlacementProjection?
+    var workspaceProjection: UIPlacementProjection?
+    var autoRename: Bool
+    var canShare: Bool
     var phone: Bool
-    var paneActions: Bool
+    /// The node items its pane's host does (`NodeMenu.PaneItems`).
+    var paneActions: NodeMenu.PaneItems
     /// Move To…'s choices (#11516, `DirectionFilings.offers`): none, no Move To… (no `direction_sessions`, another
     /// manager's page, an Agent that follows its supervised task).
     var moveChoices: [DirectionFilings.Choice]
@@ -56,7 +67,9 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     /// by a row or a header that holds it (#10231). Elsewhere this does not compile.
     @MainActor
     fileprivate init(session: Session, model: AppModel, currentPane: SessionPane = .chat, hosted: Bool = false,
-                     showsSpace: Bool = true, sides: SideSessions? = nil) {
+                     showsSpace: Bool = true, showsLinkedTodo: Bool = true, sides: SideSessions? = nil,
+                     headerProjection: UIPlacementProjection? = nil, rowProjection: UIPlacementProjection? = nil,
+                     workspaceProjection: UIPlacementProjection? = nil) {
         let moveChoices = DirectionFilings.shared.offers(session.key, in: model)
         self.init(session: session,
                   pinned: model.isPinned(session.key), muted: model.isMuted(session.key),
@@ -66,19 +79,33 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
                   preview: !model.isDemo && model.features(session.group).contains(PreviewLogic.feature) && !session.cwd.isEmpty,
                   screen: model.liveScreen?.canShow(session.key.machineRef) ?? false,
                   todoHub: TodoStore.shared.isSupported && TodosLogic.isOnTodosHub(sessionGroup: session.group, hubGroup: model.hub?.group),
+                  showsLinkedTodo: showsLinkedTodo,
                   sideCount: (sides ?? (hosted ? SideSessions() : model.sides(of: session.key))).rows.count,
                   hosted: hosted, showsSpace: showsSpace,
                   terminalResume: session.status == .offline || session.status == .unknown
                     ? session.terminalResume(on: model.machine(session.key.machineRef)) : .hidden,
-                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices)
+                  terminalPlacement: headerProjection?.visibility(of: ConversationHeaderPlacement.terminal.id) ?? .more,
+                  headerProjection: headerProjection,
+                  rowProjection: rowProjection,
+                  workspaceProjection: workspaceProjection,
+                  autoRename: model.features(session.group).contains(APIClient.agentAutonameFeature),
+                  canShare: !model.isDemo && !session.assistant,
+                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices,
+                  abilities: HostAbilityMemory.shared.abilities(for: session))
     }
 
-    /// Test and preview construction needs no live hub. Production uses the model initializer above.
+    /// Test and preview construction needs no live hub. Production uses the model initializer above. `abilities`: what
+    /// the pane's host does; nil is what a node that does not say did (`HostAbilities.fallback`).
     init(session: Session, pinned: Bool = false, muted: Bool = false, panes: [SessionPane]? = nil,
          paneBadges: [SessionPane: String] = [:], currentPane: SessionPane = .chat, review: Bool = false,
-         preview: Bool = false, screen: Bool = false, todoHub: Bool = false, sideCount: Int = 0,
+         preview: Bool = false, screen: Bool = false, todoHub: Bool = false, showsLinkedTodo: Bool = true, sideCount: Int = 0,
          hosted: Bool = false, showsSpace: Bool = true, terminalResume: TerminalResume = .hidden,
-         phone: Bool = false, git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = []) {
+         terminalPlacement: UIPlacementVisibility = .more, headerProjection: UIPlacementProjection? = nil,
+         rowProjection: UIPlacementProjection? = nil,
+         workspaceProjection: UIPlacementProjection? = nil,
+         autoRename: Bool = false, canShare: Bool = false, phone: Bool = false,
+         git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = [],
+         abilities: HostAbilities? = nil) {
         key = session.key
         self.session = session
         self.pinned = pinned
@@ -90,23 +117,33 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         self.preview = preview
         self.screen = screen
         self.todoHub = todoHub
+        self.showsLinkedTodo = showsLinkedTodo
         self.sideCount = sideCount
         self.hosted = hosted
         self.showsSpace = showsSpace
         offersTakeover = session.isCodex && !session.canSend && session.capabilities?.takeover?.canResume == true
         offersContinuation = session.isCodex && !session.canSend && session.capabilities?.takeover != nil
         self.terminalResume = terminalResume
+        self.terminalPlacement = terminalPlacement
+        self.headerProjection = headerProjection
+        self.rowProjection = rowProjection
+        self.workspaceProjection = workspaceProjection
+        self.autoRename = autoRename && !session.assistant
+        self.canShare = canShare && !session.assistant
         self.phone = phone
-        paneActions = NodeMenu.offersPaneActions(session)
+        paneActions = NodeMenu.paneItems(session, abilities: abilities ?? .fallback(HostAbilities.host(of: session)))
         self.moveChoices = moveChoices
     }
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.key == b.key && a.pinned == b.pinned && a.muted == b.muted && a.panes == b.panes
             && a.paneBadges == b.paneBadges && a.currentPane == b.currentPane && a.review == b.review
-            && a.preview == b.preview && a.screen == b.screen && a.todoHub == b.todoHub && a.sideCount == b.sideCount
+            && a.preview == b.preview && a.screen == b.screen && a.todoHub == b.todoHub && a.showsLinkedTodo == b.showsLinkedTodo && a.sideCount == b.sideCount
             && a.hosted == b.hosted && a.showsSpace == b.showsSpace && a.offersTakeover == b.offersTakeover
-            && a.offersContinuation == b.offersContinuation && a.terminalResume == b.terminalResume && a.phone == b.phone
+            && a.offersContinuation == b.offersContinuation && a.terminalResume == b.terminalResume && a.phone == b.phone && a.autoRename == b.autoRename
+            && a.canShare == b.canShare && a.terminalPlacement == b.terminalPlacement && a.headerProjection == b.headerProjection
+            && a.rowProjection == b.rowProjection
+            && a.workspaceProjection == b.workspaceProjection
             && a.session.state == b.session.state && a.session.status == b.session.status
             && a.session.capabilities == b.session.capabilities
             && a.session.state == b.session.state && a.session.status == b.session.status
@@ -134,8 +171,18 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             out.append(AgentActionItem(id: id, group: group))
         }
         if currentPane != .chat { add(.backToChat) }
-        for pane in panes where pane == .files || pane == .git { add(pane == .files ? .files : .git) }
-        if review { add(.review) }
+        if canShare, headerProjection?.visibility(of: ConversationHeaderPlacement.share.id) != .hidden { add(.share) }
+        for pane in panes where pane == .files || pane == .git {
+            if pane == .git {
+                if workspaceProjection?.deviceVisibility(of: FileWorkspacePlacement.workspaceGit.id) != .hidden { add(.git) }
+            } else if currentPane == .git || currentPane == .files {
+                if (workspaceProjection?.deviceVisibility(of: FileWorkspacePlacement.workspaceBrowser.id)
+                    ?? headerProjection?.visibility(of: ConversationHeaderPlacement.files.id)) != .hidden { add(.files) }
+            } else if headerProjection?.visibility(of: ConversationHeaderPlacement.files.id) != .hidden {
+                add(.files)
+            }
+        }
+        if review, workspaceProjection?.deviceVisibility(of: FileWorkspacePlacement.workspaceReview.id) != .hidden { add(.review) }
         if preview { add(.preview) }
         if !hosted, subagentCount > 0 { add(.subagents) }
         if sideCount > 0 { add(.sideSessions) }
@@ -147,12 +194,16 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             if offersTakeover { add(.takeover) }
             if offersContinuation { add(.continueInNewSession) }
         }
-        if session.canRename { add(.rename) }
+        if session.canRename, headerProjection?.visibility(of: ConversationHeaderPlacement.rename.id) != .hidden { add(.rename) }
+        if autoRename { add(.autoRename) }
         add(.pin, .session)
         add(.mute, .session)
         if todoHub {
-            if session.todo != nil { add(.todo, .session); add(.moveTodo, .session); add(.unlinkTodo, .session) }
-            else { add(.linkTodo, .session) }
+            if session.todo != nil {
+                if showsLinkedTodo { add(.todo, .session) }
+                add(.moveTodo, .session)
+                add(.unlinkTodo, .session)
+            } else { add(.linkTodo, .session) }
         }
         // After the to-do's own entries, so Move To… reads apart from Move to Another To-do… (#11516).
         if !moveChoices.isEmpty { add(.moveTo, .session) }
@@ -161,19 +212,23 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         if screen { add(.screen, .session) }
         add(.copyDirectory, .utilities)
         if session.canTerminal {
-            add(.terminal, .utilities)
+            if terminalPlacement != .hidden { add(.terminal, .utilities) }
             add(.copyResume, .utilities)
         }
         if terminalResume != .hidden { add(.resume, .utilities) }
-        if paneActions {
+        // Each where the pane's host does it (`NodeMenu.PaneItems`, #17056): herdr all three, Orca Git and what its
+        // node reports.
+        if paneActions.split {
             add(.splitPane, .node)
             for direction in NodeMenu.Direction.allCases { add(direction == .right ? .splitRight : .splitDown, .node) }
+        }
+        if paneActions.git {
             add(.nodeGit, .node)
             for operation in NodeMenu.GitOp.allCases {
                 add(operation == .pull ? .gitPull : operation == .push ? .gitPush : .gitFetch, .node)
             }
-            add(.closeTab, .node)
         }
+        if paneActions.closeTab { add(.closeTab, .node) }
         if session.state.isLive, session.canClose { add(.close, .destructive) }
         if session.canDelete { add(.delete, .destructive) }
         return out
@@ -209,23 +264,42 @@ enum AgentMenuFacts {
 }
 
 nonisolated struct AgentActionItem: Equatable, Identifiable, Sendable {
-    enum ID: String, Sendable {
+    enum ID: String, CaseIterable, Sendable {
         case backToChat, files, git, review, preview, subagents, sideSessions, space
-        case attach, interrupt, markSeen, takeover, continueInNewSession, rename, pin, mute
-        case todo, moveTodo, unlinkTodo, linkTodo, moveTo, stopLoop, handToPersona, screen
+        case attach, interrupt, markSeen, takeover, continueInNewSession, rename, autoRename, pin, mute
+        case todo, moveTodo, unlinkTodo, linkTodo, moveTo, stopLoop, handToPersona, screen, share
         case copyDirectory, terminal, copyResume, resume
         case splitPane, splitRight, splitDown, nodeGit, gitPull, gitPush, gitFetch, closeTab, close, delete
+
+        var rowPlacement: AgentRowPlacement? {
+            switch self {
+            case .markSeen: .seen
+            case .attach: .attach
+            case .pin: .pin
+            case .rename, .autoRename: .rename
+            case .mute: .mute
+            case .handToPersona: .handOff
+            case .linkTodo, .moveTodo: .linkTodo
+            case .unlinkTodo: .unlinkTodo
+            case .moveTo: .moveDirection
+            case .copyDirectory: .copyFolder
+            case .copyResume: .copyResume
+            case .close: .close
+            case .delete: .delete
+            default: nil
+            }
+        }
     }
     enum Group: String, CaseIterable, Sendable { case navigation, session, utilities, node, destructive }
+    static let screenTitle: LocalizedStringResource = "Live Screen"
     let id: ID
     let group: Group
 }
 
-/// Where the Agent menu draws each item of its inventory (#13396): at most seven on the top level, More counted. Interrupt,
-/// Mark as Seen, Rename and Pin, with Back to Chat while the chat shows another pane, stay there, then More, then one
-/// destructive item last: Close Agent…, else Delete Chat…. Everything else is in More, in the inventory's order.
+/// The native Agent menu (#13396) keeps its frequent actions, More and one destructive action at the top level.
+/// Explicit row choices can add actions to that level, while preserving the order of the inventory.
 nonisolated struct AgentActionLayout: Equatable, Sendable {
-    /// The most items the top level holds, More and the last item counted.
+    /// The native top-level budget, with More and the last item counted.
     static let topLimit = 7
     /// What stays on the top level when offered, before More.
     static let topIDs: Set<AgentActionItem.ID> = [.backToChat, .interrupt, .markSeen, .rename, .pin]
@@ -234,10 +308,25 @@ nonisolated struct AgentActionLayout: Equatable, Sendable {
     var more: [AgentActionItem]
     var last: AgentActionItem?
 
-    init(_ items: [AgentActionItem]) {
-        let last = items.first { $0.id == .close } ?? items.first { $0.id == .delete }
-        top = items.filter { Self.topIDs.contains($0.id) }
-        more = items.filter { !Self.topIDs.contains($0.id) && $0.id != last?.id }
+    init(_ inventory: [AgentActionItem], pinned: Set<AgentActionItem.ID> = [], row: UIPlacementProjection? = nil) {
+        func choice(_ item: AgentActionItem.ID) -> UIPlacementVisibility? {
+            item.rowPlacement.flatMap { row?.deviceVisibility(of: $0.id) }
+        }
+        let items = inventory.filter { choice($0.id) != .hidden }
+        let last = items.first { $0.id == .close && choice($0.id) != .more }
+            ?? items.first { $0.id == .delete && choice($0.id) != .more }
+        var frequent = Self.topIDs.filter { choice($0) != .more }
+        frequent.formUnion(items.lazy.map(\.id).filter { $0 != last?.id && choice($0) == .pinned })
+        // Conversation shortcuts use spare slots. Explicit row placements already have their requested position.
+        let reserved = 1 + (last == nil ? 0 : 1) // More and the destructive action
+        var room = Self.topLimit - reserved - items.filter { frequent.contains($0.id) }.count
+        for item in items where room > 0 && item.id != last?.id && pinned.contains(item.id) && !frequent.contains(item.id) {
+            frequent.insert(item.id)
+            room -= 1
+        }
+        if room > 0, choice(.autoRename) != .more { frequent.insert(.autoRename) }
+        top = items.filter { frequent.contains($0.id) }
+        more = items.filter { !frequent.contains($0.id) && $0.id != last?.id }
         self.last = last
     }
 
@@ -246,7 +335,17 @@ nonisolated struct AgentActionLayout: Equatable, Sendable {
 }
 
 extension AgentActionFacts {
-    nonisolated var layout: AgentActionLayout { AgentActionLayout(items) }
+    nonisolated var layout: AgentActionLayout {
+        var pinned: Set<AgentActionItem.ID> = []
+        if terminalPlacement == .pinned { pinned.insert(.terminal) }
+        if currentPane == .files || currentPane == .git {
+            if (workspaceProjection?.deviceVisibility(of: FileWorkspacePlacement.workspaceBrowser.id)
+                ?? headerProjection?.visibility(of: ConversationHeaderPlacement.files.id)) == .pinned { pinned.insert(.files) }
+        } else if headerProjection?.visibility(of: ConversationHeaderPlacement.files.id) == .pinned {
+            pinned.insert(.files)
+        }
+        return AgentActionLayout(items, pinned: pinned, row: rowProjection)
+    }
 
     /// What More's items are and say: a change builds its nested menu again (`AgentActionMenu.more`).
     nonisolated var moreIdentity: [String] {
@@ -291,13 +390,23 @@ struct AgentActionMenuReader: View {
     var currentPane: SessionPane = .chat
     var hosted = false
     var showsSpace = true
+    var showsLinkedTodo = true
     var sides: SideSessions?
+    var usesHeaderPlacements = false
+    var fromWorktreeSubmenu = false
+    /// Visible pinned Agent keys when the row sits inside the reorderable Pinned section (#26887).
+    var pinnedOrder: [SessionKey]? = nil
     let handlers: AgentMenuHandlers
 
     var body: some View {
+        let link = model.link(session.group)
+        let projection = usesHeaderPlacements ? link?.uiPlacementProjection : nil
+        let rowProjection = usesHeaderPlacements ? nil : link?.uiPlacementProjection(in: AgentRowPlacement.region.id)
+        let workspaceProjection = usesHeaderPlacements ? link?.uiPlacementProjection(in: FileWorkspacePlacement.region.id) : nil
         AgentActionMenu(facts: AgentActionFacts(session: session, model: model, currentPane: currentPane, hosted: hosted,
-                                                showsSpace: showsSpace, sides: sides),
-                        handlers: handlers)
+                                                showsSpace: showsSpace, showsLinkedTodo: showsLinkedTodo, sides: sides,
+                                                headerProjection: projection, rowProjection: rowProjection, workspaceProjection: workspaceProjection),
+                        fromWorktreeSubmenu: fromWorktreeSubmenu, pinnedOrder: pinnedOrder, handlers: handlers)
             .equatable()
     }
 
@@ -314,10 +423,13 @@ struct AgentActionMenu: View, Equatable {
     @Environment(AppModel.self) private var model
     nonisolated var facts: AgentActionFacts
     nonisolated var key: SessionKey { facts.key }
+    nonisolated var fromWorktreeSubmenu = false
+    nonisolated var pinnedOrder: [SessionKey]? = nil
     nonisolated let handlers: AgentMenuHandlers
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.facts == b.facts && a.handlers === b.handlers
+        a.facts == b.facts && a.handlers === b.handlers && a.fromWorktreeSubmenu == b.fromWorktreeSubmenu
+            && a.pinnedOrder == b.pinnedOrder
     }
 
     var body: some View {
@@ -333,10 +445,22 @@ struct AgentActionMenu: View, Equatable {
                 ForEach(layout.top) { item in AnyView(row(item, now: now)) }
                 AnyView(more(layout.more, now: now))
             })
-            if let last = layout.last {
-                AnyView(Section { AnyView(row(last, now: now)) })
+            if pinnedOrder != nil || layout.last != nil {
+                trailingSections(last: layout.last, now: now)
             }
         }
+    }
+
+    @inline(never)
+    private func trailingSections(last: AgentActionItem?, now: @escaping () -> Session?) -> AnyView {
+        AnyView(Group {
+            if let pinnedOrder {
+                PinnedAgentOrderMenu(key: facts.key, shown: pinnedOrder)
+            }
+            if let last {
+                Section { AnyView(row(last, now: now)) }
+            }
+        })
     }
 
     /// More: the items the top level leaves out, in the inventory's order and sections. A nested menu keeps the items
@@ -346,7 +470,7 @@ struct AgentActionMenu: View, Equatable {
         if !items.isEmpty {
             Menu {
                 ForEach(AgentActionItem.Group.allCases, id: \.self) { group in AnyView(section(group, in: items, now: now)) }
-            } label: { Label("More", systemImage: Theme.Icon.more) }
+            } label: { Label(String(localized: Self.moreTitle), systemImage: Theme.Icon.more) }
             .id(facts.moreIdentity)
             .accessibilityIdentifier("agent-menu-more")
         }
@@ -360,63 +484,76 @@ struct AgentActionMenu: View, Equatable {
         }
     }
 
+    static let moreTitle: LocalizedStringResource = "More"
+
+    private func label(_ id: AgentActionItem.ID, _ symbol: String) -> some View {
+        Label { Text(id.menuTitle(in: facts)) } icon: { Theme.Icon.image(symbol) }
+            .lineLimit(1)
+    }
+
     @ViewBuilder private func row(_ item: AgentActionItem, now: @escaping () -> Session?) -> some View {
         let s = facts.session
         switch item.id {
         case .backToChat:
-            Button { handlers.navigate(s, .pane(.chat)) } label: { Label("Back to Chat", systemImage: SessionPane.chat.symbol) }
+            Button { handlers.navigate(s, .pane(.chat)) } label: { label(item.id, SessionPane.chat.symbol) }
         case .files, .git:
             let pane: SessionPane = item.id == .files ? .files : .git
             Button { handlers.navigate(s, .pane(pane)) } label: {
-                Label(facts.paneBadges[pane].map { String(localized: "\(pane.title) (\($0))") } ?? pane.title, systemImage: pane.symbol)
+                label(item.id, pane.symbol)
             }
         case .review:
-            Button { handlers.navigate(s, .review) } label: { Label("Review Changes", systemImage: Theme.Icon.reviewChanges).lineLimit(1) }
+            Button { handlers.navigate(s, .review) } label: { label(item.id, Theme.Icon.reviewChanges) }
         case .preview:
-            Button { handlers.navigate(s, .preview) } label: { Label("Preview", systemImage: Theme.Icon.servedPage).lineLimit(1) }
+            Button { handlers.navigate(s, .preview) } label: { label(item.id, Theme.Icon.servedPage) }
                 .accessibilityIdentifier("chat-preview")
         case .subagents:
             Button { handlers.navigate(s, .subagents) } label: {
-                Label(String(localized: "Subagents (\(facts.subagentCount)) [Session Overview]"), systemImage: Theme.Icon.subagent).lineLimit(1)
+                label(item.id, Theme.Icon.subagent)
             }
+            .accessibilityValue(Text(facts.subagentCount, format: .number))
         case .sideSessions:
             Button { handlers.navigate(s, .sideSessions) } label: {
-                Label(SideSessionsSheet.menuTitle(facts.sideCount), systemImage: Theme.Icon.sideSessions).lineLimit(1)
+                label(item.id, Theme.Icon.sideSessions)
             }
+            .accessibilityValue(Text(facts.sideCount, format: .number))
             .accessibilityIdentifier("side-sessions-menu")
         case .space:
-            Button { handlers.navigate(s, .space) } label: { Label("All Agents in Space", systemImage: Theme.Icon.space) }
+            Button { handlers.navigate(s, .space) } label: { label(item.id, Theme.Icon.space) }
         case .attach:
-            Button { Task { await model.attach(facts.key) } } label: { Label("Attach Live", systemImage: Theme.Icon.link).lineLimit(1) }
+            Button { Task { await model.attach(facts.key) } } label: { label(item.id, Theme.Icon.link) }
         case .interrupt:
-            Button { Task { await model.interrupt(facts.key) } } label: { Label("Interrupt [Composer Buttons f9d193]", systemImage: Theme.Icon.interrupt) }
+            Button { Task { await model.interrupt(facts.key) } } label: { label(item.id, Theme.Icon.interrupt) }
         case .markSeen:
-            Button { model.markSeen(facts.key) } label: { Label("Mark as Seen", systemImage: Theme.Icon.view) }
+            Button { model.markSeen(facts.key) } label: { label(item.id, Theme.Icon.view) }
         case .takeover:
-            Button { if let s = now() { handlers.takeover(s) } } label: { Label("Take over", systemImage: Theme.Icon.terminal) }
+            Button { if let s = now() { handlers.takeover(s) } } label: { label(item.id, Theme.Icon.terminal) }
         case .continueInNewSession:
             Button { if let s = now() { handlers.continueInNewSession(s) } } label: {
-                Label("Continue in a new session", systemImage: Theme.Icon.compose)
+                label(item.id, Theme.Icon.compose)
             }
         case .rename:
             Button { if let s = now() { handlers.rename(s) } } label: {
-                Label(String(localized: "agent.rename", defaultValue: "Rename Agent…"), systemImage: Theme.Icon.edit)
+                label(item.id, Theme.Icon.edit)
             }
+        case .autoRename:
+            Button { model.autoRenameAgent(now() ?? s, fromWorktreeSubmenu: fromWorktreeSubmenu) } label: {
+                label(item.id, Theme.Icon.ai)
+            }
+            .disabled(model[naming: facts.key])
+            .accessibilityIdentifier("agent-auto-rename")
         case .pin:
             Button { model.togglePin(facts.key) } label: {
-                Label(facts.pinned ? String(localized: "Unpin [Personal Agent List View c92179]") : String(localized: "Pin [Personal Agent List View 173f88]"),
-                      systemImage: facts.pinned ? Theme.Icon.unpin : Theme.Icon.pin)
+                label(item.id, facts.pinned ? Theme.Icon.unpin : Theme.Icon.pin)
             }
         case .mute:
             Button { model.toggleMute(facts.key) } label: {
-                Label(facts.muted ? String(localized: "Unmute [Chat View 3834f9]") : String(localized: "Mute"),
-                      systemImage: facts.muted ? Theme.Icon.unmute : Theme.Icon.mute)
+                label(item.id, facts.muted ? Theme.Icon.unmute : Theme.Icon.mute)
             }
         case .todo:
-            Button { if let s = now() { handlers.openTodo(s) } } label: { Label(s.todo?.title ?? "", systemImage: Theme.Icon.todo) }
+            Button { if let s = now() { handlers.openTodo(s) } } label: { label(item.id, Theme.Icon.todo) }
         case .moveTodo, .linkTodo:
             Button { if let s = now() { handlers.linkTodo(s) } } label: {
-                Label(item.id == .moveTodo ? "Move to Another To-do…" : "Link to To-do…", systemImage: Theme.Icon.todo)
+                label(item.id, Theme.Icon.todo)
             }
         case .unlinkTodo:
             Button {
@@ -425,47 +562,50 @@ struct AgentActionMenu: View, Equatable {
                     do { try await TodoStore.shared.unlinkAgent(todoID: todo.id, machineID: s.machineID, sessionID: s.sessionID) }
                     catch { model.show(error) }
                 }
-            } label: { Label("Unlink", systemImage: Theme.Icon.link) }
+            } label: { label(item.id, Theme.Icon.link) }
         case .moveTo:
-            MoveToChoices(choices: facts.moveChoices) { choice in
+            MoveToChoices(choices: facts.moveChoices, title: MoveToChoices.agentTitle) { choice in
                 guard let s = now() else { return }
                 DirectionFilings.shared.move(s.key, title: s.displayTitle, state: s.state, to: choice,
                                              from: DirectionFilings.shared.placed(s.key))
             }
         case .stopLoop:
-            Button(role: .destructive) { model.stopLoop(facts.key) } label: { Label("Stop Loop", systemImage: Theme.Icon.stopLoop) }
+            Button(role: .destructive) { model.stopLoop(facts.key) } label: { label(item.id, Theme.Icon.stopLoop) }
         case .handToPersona:
             Button {
                 guard let s = now() else { return }
                 Task { await model.askPersona(AgentHandoff.prompt(s, machine: model.machine(s.machineRef)?.name)) }
-            } label: { Label("Hand to Persona", systemImage: Theme.Icon.ai) }
+            } label: { label(item.id, Theme.Icon.ai) }
         case .screen:
             ModuleViews(place: .chatMenu, context: .init(machine: facts.key.machineRef, from: facts.key))
+        case .share:
+            Button { handlers.navigate(s, .share) } label: { label(item.id, Theme.Icon.share) }
+                .accessibilityIdentifier("agent-share")
         case .copyDirectory:
-            Button { UIPasteboard.general.string = now()?.cwd } label: { Label("Copy Directory", systemImage: Theme.Icon.folder) }
+            Button { UIPasteboard.general.string = now()?.cwd } label: { label(item.id, Theme.Icon.folder) }
         case .terminal:
-            Button { handlers.navigate(s, .terminal(resume: false)) } label: { Label("Terminal", systemImage: Theme.Icon.terminal).lineLimit(1) }
+            Button { handlers.navigate(s, .terminal(resume: false)) } label: { label(item.id, Theme.Icon.terminal) }
         case .copyResume:
             Button {
                 guard let s = now(), s.canTerminal else { return }
                 UIPasteboard.general.string = "\(s.resumeCommand) \(s.sourceThreadID ?? s.sessionID)"
-            } label: { Label("Copy Resume Command", systemImage: Theme.Icon.copy).lineLimit(1) }
+            } label: { label(item.id, Theme.Icon.copy) }
         case .resume:
             switch facts.terminalResume {
             case .available:
                 Button { handlers.navigate(s, .terminal(resume: true)) } label: {
-                    Label("Resume in Terminal", systemImage: Theme.Icon.resume).lineLimit(1)
+                    label(item.id, Theme.Icon.resume)
                 }
                 .accessibilityIdentifier("chat-resume-terminal")
             case .noEngine:
-                Button {} label: {
-                    Text("Resume in Terminal")
-                    Text("No terminal engine on \(model.machine(facts.key.machineRef)?.name ?? facts.key.machineID)",
-                         comment: "Why Resume in Terminal is off: the computer enables no terminal engine")
-                    Theme.Icon.image(Theme.Icon.resume)
-                }
-                .disabled(true)
-                .accessibilityIdentifier("chat-resume-terminal")
+                let machine = model.machine(facts.key.machineRef)?.name ?? facts.key.machineID
+                let reason = Text("No terminal engine on \(machine)", comment: "Why Resume in Terminal is off: the computer enables no terminal engine")
+                Section {
+                    Button {} label: { label(item.id, Theme.Icon.resume) }
+                        .disabled(true)
+                        .accessibilityHint(reason)
+                        .accessibilityIdentifier("chat-resume-terminal")
+                } header: { reason }
             case .hidden:
                 EmptyView()
             }
@@ -476,7 +616,7 @@ struct AgentActionMenu: View, Equatable {
                         Label(direction.title, systemImage: direction.symbol)
                     }
                 }
-            } label: { Label("Split Pane", systemImage: Theme.Icon.splitRight).lineLimit(1) }
+            } label: { label(item.id, Theme.Icon.splitRight) }
         case .splitRight, .splitDown, .gitPull, .gitPush, .gitFetch:
             // These entries describe the nested inventory; their parent submenu renders them above/below.
             EmptyView()
@@ -487,19 +627,71 @@ struct AgentActionMenu: View, Equatable {
                         Label(operation.title, systemImage: operation.symbol)
                     }
                 }
-            } label: { Label("Git", systemImage: Theme.Icon.gitBranch) }
+            } label: { label(item.id, Theme.Icon.gitBranch) }
         case .closeTab:
             Button(role: .destructive) { if let s = now() { NodeActions.shared.askCloseTab(s) } } label: {
-                Label("Close Tab…", systemImage: Theme.Icon.closeTab).lineLimit(1)
+                label(item.id, Theme.Icon.closeTab)
             }
         case .close:
             Button(role: .destructive) { if let s = now() { handlers.close(s) } } label: {
-                Label("Close Agent…", systemImage: Theme.Icon.end)
+                label(item.id, Theme.Icon.end)
             }
         case .delete:
             Button(role: .destructive) { if let s = now(), s.canDelete { handlers.delete(s) } } label: {
-                Label("Delete Chat…", systemImage: Theme.Icon.delete).lineLimit(1)
+                label(item.id, Theme.Icon.delete)
             }
+        }
+    }
+}
+
+extension AgentActionItem.ID {
+    /// A command title stays bounded even when its linked to-do or computer has a long name.
+    @MainActor func menuTitle(in facts: AgentActionFacts) -> LocalizedStringResource {
+        switch self {
+        case .backToChat: "Back to Chat [Agent Menu]"
+        case .files, .git:
+            if let badge = facts.paneBadges[self == .files ? .files : .git] {
+                "\(self == .files ? SessionPane.files.title : SessionPane.git.title) (\(badge))"
+            } else {
+                self == .files ? "Files" : "Git"
+            }
+        case .review: "Review [Agent Menu]"
+        case .preview: "Preview"
+        case .subagents: "Children \(CountBadge.text(facts.subagentCount) ?? "0") [Agent Menu]"
+        case .sideSessions: "Threads \(CountBadge.text(facts.sideCount) ?? "0") [Agent Menu]"
+        case .space: "Space Agents"
+        case .attach: "Attach Live"
+        case .interrupt: "Interrupt [Composer Buttons f9d193]"
+        case .markSeen: "Mark as Seen [Agent Menu]"
+        case .takeover: "Take over"
+        case .continueInNewSession: "Continue in New Chat"
+        case .rename: "Rename Agent"
+        case .autoRename: "Auto Rename"
+        case .pin: facts.pinned ? "Unpin [Personal Agent List View c92179]" : "Pin [Personal Agent List View 173f88]"
+        case .mute: facts.muted ? "Unmute [Chat View 3834f9]" : "Mute"
+        case .todo: "Open Linked To-do"
+        case .screen: AgentActionItem.screenTitle
+        case .share: "Share"
+        case .moveTodo: "Change Linked To-do"
+        case .linkTodo: "Link To-do [Agent Menu]"
+        case .unlinkTodo: "Unlink [Agent Menu]"
+        case .moveTo: MoveToChoices.agentTitle
+        case .stopLoop: "Stop Loop"
+        case .handToPersona: "To Persona [Agent Menu]"
+        case .copyDirectory: "Copy Path [Agent Menu]"
+        case .terminal: "Terminal"
+        case .copyResume: "Copy Resume Cmd"
+        case .resume: "Resume [Agent Menu]"
+        case .splitPane: "Split Pane [Agent Menu]"
+        case .splitRight: NodeMenu.Direction.right.titleResource
+        case .splitDown: NodeMenu.Direction.down.titleResource
+        case .nodeGit: "Git"
+        case .gitPull: NodeMenu.GitOp.pull.titleResource
+        case .gitPush: NodeMenu.GitOp.push.titleResource
+        case .gitFetch: NodeMenu.GitOp.fetch.titleResource
+        case .closeTab: "Close Tab"
+        case .close: "Close Agent"
+        case .delete: "Delete Chat"
         }
     }
 }

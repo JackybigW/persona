@@ -11,9 +11,12 @@ match word for word (hub output, a prompt, a test's expected UI string). Swift, 
 comments (the UI strings are checked by apple_l10n.py).
 """
 
+import io
 import os
+from pathlib import PurePath
 import re
 import sys
+import tokenize
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 APPLE = os.path.join(ROOT, "apple")
@@ -23,14 +26,21 @@ C_LIKE = (".swift", ".m", ".h", ".mm", ".c", ".js", ".ts")
 HASH = (".yml", ".yaml", ".sh", ".py")
 HTML = (".html",)
 SKIP_DIRS = {".build", "DerivedData", "build", "node_modules", ".swiftpm"}
+JS_REGEX_KEYWORDS = frozenset({
+    "return", "case", "throw", "else", "do", "typeof", "yield", "await",
+    "in", "of", "void", "delete", "new",
+})
+JS_REGEX_PRECEDERS = set("([{=,:;!?&|+-*%^~<>}")
 
 
-def c_comments(src):
+def c_comments(src, path=".swift"):
     """The (start, end) spans of the comments in Swift / C-like source; string literals (raw, multi-line, with
     interpolations that hold strings and comments of their own) are skipped."""
     spans, n = [], len(src)
+    js = path.endswith((".js", ".ts"))
+    swift = path.endswith(".swift")
 
-    def string(i):
+    def swift_string(i):
         j = i
         while j < n and src[j] == "#":
             j += 1
@@ -43,7 +53,7 @@ def c_comments(src):
             if src.startswith(esc, k):
                 m = k + len(esc)
                 if m < n and src[m] == "(":
-                    k = code(m + 1, True)
+                    k = code(m + 1, ")")
                     continue
                 k = m + 1
                 continue
@@ -54,8 +64,78 @@ def c_comments(src):
             k += 1
         return k
 
-    def code(i, paren=False):
+    def quoted(i):
+        quote = src[i]
+        k = i + 1
+        while k < n:
+            if src[k] == "\\":
+                k += 2
+                continue
+            if src[k] == quote:
+                return k + 1
+            if src[k] == "\n":
+                return k
+            k += 1
+        return k
+
+    def js_template(i):
+        k = i + 1
+        while k < n:
+            if src[k] == "\\":
+                k += 2
+                continue
+            if src.startswith("${", k):
+                k = code(k + 2, "}")
+                continue
+            if src[k] == "`":
+                return k + 1
+            k += 1
+        return k
+
+    def js_regex(i):
+        k = i + 1
+        in_class = False
+        while k < n and src[k] != "\n":
+            ch = src[k]
+            if ch == "\\":
+                k += 2
+                continue
+            if ch == "[":
+                in_class = True
+            elif ch == "]":
+                in_class = False
+            elif ch == "/" and not in_class:
+                k += 1
+                while k < n and src[k].isalpha():
+                    k += 1
+                return k
+            k += 1
+        return i + 1
+
+    def c_char(i):
+        if i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_"):
+            for p in ("u8", "L", "u", "U"):
+                start = i - len(p)
+                if start >= 0 and src[start:i] == p and (
+                    start == 0 or not (src[start - 1].isalnum() or src[start - 1] == "_")
+                ):
+                    break
+            else:
+                return i + 1
+        k = i + 1
+        while k < n and src[k] != "\n":
+            if src[k] == "\\":
+                k += 2
+                continue
+            if src[k] == "'":
+                return k + 1
+            k += 1
+        return i + 1
+
+    def code(i, stop=None):
+        open_ch = "(" if stop == ")" else ("{" if stop == "}" else None)
         depth = 0
+        prev_token = "expr"
         while i < n:
             c = src[i]
             if src.startswith("//", i):
@@ -67,7 +147,7 @@ def c_comments(src):
             if src.startswith("/*", i):
                 start, d, i = i, 1, i + 2
                 while i < n and d:
-                    if src.startswith("/*", i):
+                    if swift and src.startswith("/*", i):
                         d, i = d + 1, i + 2
                     elif src.startswith("*/", i):
                         d, i = d - 1, i + 2
@@ -75,19 +155,57 @@ def c_comments(src):
                         i += 1
                 spans.append((start, i))
                 continue
-            if c == '"' or (c == "#" and re.match(r'#+"', src[i:i + 8])):
-                i = string(i)
-                continue
-            if c == "'" and i + 2 < n and src[i + 2] == "'":
-                i += 3  # a C / JS character literal like '"' (Swift has none)
-                continue
-            if paren:
-                if c == "(":
+            if js:
+                if c in "\"'":
+                    i = quoted(i)
+                    prev_token = "value"
+                    continue
+                if c == "`":
+                    i = js_template(i)
+                    prev_token = "value"
+                    continue
+                if c == "/" and prev_token == "expr":
+                    end = js_regex(i)
+                    if end > i + 1:
+                        i = end
+                        prev_token = "value"
+                        continue
+            elif swift:
+                if c == '"' or (c == "#" and re.match(r'#+"', src[i:i + 8])):
+                    i = swift_string(i)
+                    continue
+            else:
+                if c == '"':
+                    i = quoted(i)
+                    continue
+                if c == "'":
+                    i = c_char(i)
+                    continue
+            if stop:
+                if c == open_ch:
                     depth += 1
-                elif c == ")":
+                elif c == stop:
                     if depth == 0:
                         return i + 1
                     depth -= 1
+            if js and not c.isspace():
+                if c.isalpha() or c in "_$":
+                    j = i + 1
+                    while j < n and (src[j].isalnum() or src[j] in "_$"):
+                        j += 1
+                    prev_token = "expr" if src[i:j] in JS_REGEX_KEYWORDS else "value"
+                    i = j
+                    continue
+                if c.isdigit() or c in ")]":
+                    prev_token = "value"
+                elif c in "+-" and i + 1 < n and src[i + 1] == c:
+                    prev_token = "value"
+                    i += 2
+                    continue
+                elif c in JS_REGEX_PRECEDERS or c == "/":
+                    prev_token = "expr"
+                else:
+                    prev_token = "value"
             i += 1
         return i
 
@@ -95,20 +213,56 @@ def c_comments(src):
     return spans
 
 
-def hash_comments(src):
-    """`#` comments of YAML and shell: from a `#` at the start of a line or after a space, outside quotes."""
+def python_comments(src):
+    """Comment (start, end) spans in Python source via the standard tokenizer."""
+    line_starts = [0]
+    for line in src.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    spans = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                start = line_starts[tok.start[0] - 1] + tok.start[1]
+                end = line_starts[tok.end[0] - 1] + tok.end[1]
+                spans.append((start, end))
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return spans
+
+
+def hash_comments(src, path=".yml"):
+    """`#` comments of YAML, shell, and Python: outside quotes (and multi-line strings for Python)."""
+    if path.endswith(".py"):
+        return python_comments(src)
+    yaml = path.endswith((".yml", ".yaml"))
+    shell = path.endswith(".sh")
     spans, pos = [], 0
     for line in src.splitlines(keepends=True):
         quote = None
-        for k, c in enumerate(line):
-            if quote:
-                if c == quote:
+        k, m = 0, len(line)
+        while k < m:
+            c = line[k]
+            if quote == '"':
+                if c == "\\":
+                    k += 2
+                    continue
+                if c == '"':
                     quote = None
-            elif c in "\"'":
+            elif quote == "'":
+                if yaml and k + 1 < m and c == "'" and line[k + 1] == "'":
+                    k += 2
+                    continue
+                if c == "'":
+                    quote = None
+            elif shell and c == "\\":
+                k += 2
+                continue
+            elif c in "\"'" and (not yaml or k == 0 or line[k - 1] in " \t:,[]{}"):
                 quote = c
             elif c == "#" and (k == 0 or line[k - 1].isspace()):
                 spans.append((pos + k, pos + len(line.rstrip("\n"))))
                 break
+            k += 1
         pos += len(line)
     return spans
 
@@ -119,9 +273,9 @@ def html_comments(src):
 
 def comments(path, src):
     if path.endswith(C_LIKE):
-        return c_comments(src)
+        return c_comments(src, path)
     if path.endswith(HASH):
-        return hash_comments(src)
+        return hash_comments(src, path)
     if path.endswith(HTML):
         return html_comments(src)
     return []
@@ -164,7 +318,7 @@ def check():
         with open(path, encoding="utf-8", errors="replace") as fh:
             found = problems(path, fh.read())
         for p in found:
-            print(f"{os.path.relpath(path, ROOT)}:{p}")
+            print(f"{PurePath(os.path.relpath(path, ROOT)).as_posix()}:{p}")
         bad += len(found)
     if bad:
         print(f"\n{bad} comment(s) under apple/ have Chinese / Japanese text outside 「…」: write them in English "

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { currentLanguage, initI18n } from "../i18n";
 import {
-  addMarket, agreeLabel, extensionSignatureLabel, parseKeyList, canUninstall, catalogOf, catalogQuery, getCatalog, installPreview, isGitMarket, itemLine, itemState, listMarkets, MARKET_SPEC_HINT, marketView, marketKind, marketLine, marketOf,
+  addMarket, agreeLabel, extensionSignatureLabel, parseKeyList, canUninstall, catalogOf, catalogQuery, getCatalog, installPreview, isGitMarket, itemLine, itemState, listMarkets, MARKET_SPEC_HINT, marketView, marketKind, marketLine, marketOf, newerIncompatibleHint,
   extensionsRoute, previewFromMarket, previewVersion, renameConsent, refreshMarket, removeMarket, routeSub, setMarketToken, specLabel, uninstallExtension, upgradePreview, upgradingFrom, wantsGitHubToken,
   type CatalogItem, type Market, type MarketPreview, type ExtensionsRoute,
 } from "./extension-market";
@@ -39,12 +40,19 @@ describe("private market keys", () => {
 describe("市场的规矩", () => {
   it("says where a catalog extension stands", () => {
     expect(itemState(item())).toEqual({ kind: "install", label: "未安装", tone: "gray" });
-    expect(itemState(item({ problem: "没有这台 hub 能用的包" }))).toMatchObject({ kind: "problem", label: "装不了" });
+    expect(itemState(item({ problem: "没有这台 hub 能用的包" }))).toMatchObject({ kind: "problem", label: "无法安装" });
     expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true }))).toMatchObject({ kind: "upgrade", label: "可升级到 1.1.0" });
-    expect(itemState(item({ installed: "1.1.0", installed_source: "installed" }))).toMatchObject({ kind: "installed", label: "已装 1.1.0" });
-    expect(itemState(item({ installed: "1.0.0", installed_source: "builtin" }))).toMatchObject({ kind: "elsewhere", label: "hub 自带" });
+    expect(itemState(item({ installed: "1.1.0", installed_source: "installed" }))).toMatchObject({ kind: "installed", label: "已安装 1.1.0" });
+    expect(itemState(item({ installed: "1.0.0", installed_source: "builtin" }))).toMatchObject({ kind: "elsewhere", label: "Persona 服务器内置" });
     expect(itemState(item({ installed: "1.0.0", installed_source: "hub.json" }))).toMatchObject({ kind: "elsewhere" });
-    expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true, problem: "要更新的 hub" }))).toMatchObject({ kind: "problem" });
+    expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true, problem: "要更新版本的 Persona 服务器" }))).toMatchObject({ kind: "problem" });
+    expect(newerIncompatibleHint(item())).toBeNull();
+    expect(newerIncompatibleHint(item({ latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 Persona 服务器" }))).toEqual({
+      version: "3.0.0",
+      reason: "需要更新版本的 Persona 服务器",
+    });
+    expect(newerIncompatibleHint(item({ latest_incompatible_version: "3.0.0" }))).toEqual({ version: "3.0.0", reason: "" });
+    expect(newerIncompatibleHint(item({ problem: "需要更新版本的 Persona 服务器", latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 Persona 服务器" }))).toBeNull();
   });
   it("uninstalls only what this market installed", () => {
     expect(canUninstall(item({ installed: "1.0.0", from_this_market: true }))).toBe(true);
@@ -70,10 +78,10 @@ describe("市场的规矩", () => {
   });
   it("words a market and a preview", () => {
     const m: Market = { id: "m1", spec: "github:example/x", name: "x", has_token: true, extensions: 3, fetched_at: "2026-11-04T06:00:00Z" };
-    expect(marketLine(m, () => "1 小时前")).toBe("3 个扩展 · 1 小时前读过 · 有 token");
-    expect(marketLine({ ...m, has_token: false, fetched_at: undefined }, () => "")).toBe("3 个扩展 · 还没读过");
-    expect(marketLine({ ...m, signature: { state: "verified", key_id: "32ed46cdbe349656" } }, () => "1 小时前")).toBe("3 个扩展 · 1 小时前读过 · 有 token · 签名已验证");
-    expect(marketLine({ ...m, signature: { state: "key_changed" } }, () => "1 小时前")).toContain("官方签名 key 不匹配，等待验签");
+    expect(marketLine(m, () => "1 小时前")).toBe("3 个扩展 · 1 小时前读取 · 已配置 token");
+    expect(marketLine({ ...m, has_token: false, fetched_at: undefined }, () => "")).toBe("3 个扩展 · 尚未读取");
+    expect(marketLine({ ...m, signature: { state: "verified", key_id: "32ed46cdbe349656" } }, () => "1 小时前")).toBe("3 个扩展 · 1 小时前读取 · 已配置 token · 签名已验证");
+    expect(marketLine({ ...m, signature: { state: "key_changed" } }, () => "1 小时前")).toContain("官方签名密钥不匹配，需要验证");
     expect(specLabel("github:example/x")).toBe("example/x");
     expect(specLabel("https://extensions.example.com/persona/persona-extensions.json")).toBe("extensions.example.com/persona/persona-extensions.json");
     expect(specLabel("https://example.com/")).toBe("example.com");
@@ -153,6 +161,7 @@ describe("市场的接口", () => {
     await upgradePreview("x", pv);
     await uninstallExtension("x");
     await uninstallExtension("x", true);
+    await uninstallExtension("x", false);
     expect(calls).toEqual([
       "GET /api/v1/extensions/-/markets",
       'POST /api/v1/extensions/-/markets {"spec":"github:example/x"}',
@@ -165,8 +174,9 @@ describe("市场的接口", () => {
       'POST /api/v1/extensions/-/catalog/preview {"market":"m1","extension":"x","plugin":"x"}',
       'POST /api/v1/extensions/-/install {"preview_id":"pv1","permissions_digest":"d1"}',
       'POST /api/v1/extensions/x/-/upgrade {"preview_id":"pv1","permissions_digest":"d1"}',
-      "DELETE /api/v1/extensions/x/-/",
       "DELETE /api/v1/extensions/x/-/?keep_data=1",
+      "DELETE /api/v1/extensions/x/-/?keep_data=1",
+      "DELETE /api/v1/extensions/x/-/?keep_data=0",
     ]);
     expect(catalogQuery()).toBe("");
   });
@@ -240,5 +250,36 @@ describe("upgradingFrom", () => {
   it("does not guess when the hub does not name the market", () => {
     expect(upgradingFrom("m1", [{ auto_upgrade: true }], "assistant")).toBeNull();
     expect(upgradingFrom("m1", [{}], "assistant")).toBe(0);
+  });
+});
+
+describe("catalog language and localized tags", () => {
+  it("sends Accept-Language for the active UI language and preserves hub-localized tags", async () => {
+    const prev = currentLanguage();
+    const seenHeaders: string[] = [];
+    const byLang: Record<string, string[]> = {
+      en: ["Feishu", "Messaging"],
+      ja: ["Feishu", "メッセージ"],
+      "zh-Hans": ["飞书", "消息"],
+    };
+    vi.stubGlobal("localStorage", { getItem: () => "t", setItem: () => {}, removeItem: () => {} });
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const lang = new Headers(init.headers).get("Accept-Language") ?? "";
+      seenHeaders.push(lang);
+      return new Response(JSON.stringify({
+        markets: [{ id: "official", spec: "github:example/official", name: "Official", official: true, has_token: false, extensions: 1 }],
+        extensions: [item({ market: "official", id: "larkx", tags: byLang[lang] ?? [] })],
+      }));
+    });
+    try {
+      for (const lang of ["en", "ja", "zh-Hans"] as const) {
+        await initI18n(lang);
+        const c = await getCatalog();
+        expect(c.extensions[0]?.tags).toEqual(byLang[lang]);
+      }
+      expect(seenHeaders).toEqual(["en", "ja", "zh-Hans"]);
+    } finally {
+      await initI18n(prev);
+    }
   });
 });

@@ -39,10 +39,18 @@ type File struct {
 	refs map[int]lineRef
 	// A big file opened cold is parsed from a window at its end (window.go): lines 1..base are not parsed yet, win
 	// says where they are, and meta covers only the parsed lines (partialMeta) until Meta works it out for the file.
-	base        int
-	win         *window
-	partialMeta bool
-	coldInputs  *coldInputStructure
+	base           int
+	win            *window
+	partialMeta    bool
+	coldInputs     *coldInputStructure
+	coldHighlights *coldHighlightStructure
+	// The scans building coldInputs and coldHighlights, while they run (cold_scan.go).
+	inputScan     *coldScan
+	highlightScan *coldScan
+	// Persisted item locator/blob index for this transcript version (window.go).
+	idx *itemIndex
+	// Whether the persisted cold projection was already looked up for this version (cold_scan.go).
+	coldDiskChecked bool
 }
 
 type lineRef struct {
@@ -129,6 +137,10 @@ func (f *File) refreshSpan(strict bool) ([]proto.Item, Span, error) {
 	f.offset, f.lines, f.partial, f.items, f.refs, f.meta = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}
 	f.base, f.win, f.partialMeta, f.firstHash = 0, nil, false, 0
 	f.coldInputs = nil
+	f.coldHighlights = nil
+	f.dropColdScans()
+	f.idx = nil
+	f.coldDiskChecked = false
 	f.tree = &branchTree{manual: manual, marked: f.tree.marked}
 	f.gen++
 	return f.refresh(strict)
@@ -198,6 +210,10 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 		f.offset, f.lines, f.partial, f.items, f.refs, f.meta, f.tree = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}, nil
 		f.base, f.win, f.partialMeta = 0, nil, false
 		f.coldInputs = nil
+		f.coldHighlights = nil
+		f.dropColdScans()
+		f.idx = nil
+		f.coldDiskChecked = false
 		f.firstHash = 0
 		f.readMtime = time.Time{}
 		f.gen++
@@ -253,7 +269,11 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 		if f.tree == nil {
 			f.tree = &branchTree{}
 		}
-		if trackLine(f.tree, &f.meta, items, &f.items, &fresh) { // on a branch that was gone back over (branch.go)
+		drop, changed := trackLine(f.tree, &f.meta, items, &f.items, &fresh)
+		if changed && f.Path != "" {
+			f.itemIdx().dirty = true
+		}
+		if drop { // on a branch that was gone back over (branch.go)
 			continue
 		}
 		// New items go out with their images (subscribers that did not ask for lazy images get them whole); the
@@ -266,14 +286,16 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 			if cut || it.SourceFingerprint != "" {
 				f.rememberLine(f.lines, lineRef{at, i})
 			}
+			f.rememberLineIndex(f.lines, lineRef{at, i}, it, cut)
 		}
 	}
 	f.partial = append([]byte(nil), data...)
 	if st.Size() != f.offset { // a writer appended while the read was in progress
-		if latest, err := fh.Stat(); err == nil && latest.Size() == f.offset {
+		if latest, err := statOpenedTranscript(fh); err == nil && latest.Size() == f.offset {
 			st = latest
 		}
 	}
+	f.persistItemIndex(fh, st)
 	if st.Size() == f.offset {
 		f.readMtime = st.ModTime()
 	}
@@ -354,9 +376,20 @@ func (f *File) Full(id string) (proto.Item, error) {
 	f.mu.Lock()
 	it, found := f.item(id)
 	var err error
+	if found {
+		if full, ok := f.fullFromBlobLocked(id, it); ok {
+			f.mu.Unlock()
+			return full, nil
+		}
+	}
 	if !found { // an item in lines not parsed yet: parse back to it (window.go)
+		if full, ok, ferr := f.fullFromDiskLocked(id); ok || ferr != nil {
+			f.mu.Unlock()
+			return full, ferr
+		}
 		it, found, err = f.findOlder(id)
 	}
+	path := f.Path
 	ref, reread := f.refs[it.Seq]
 	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex,
 		agentCalls: maps.Clone(f.meta.agentCalls), taskCalls: maps.Clone(f.meta.taskCalls)}
@@ -376,7 +409,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 		}
 		return it, nil
 	}
-	parsed, err := f.reparse(it.Seq, ref, &scratch)
+	parsed, err := f.reparse(path, it.Seq, ref, &scratch)
 	if it.SourceFingerprint != "" && err != nil && !errors.Is(err, io.EOF) {
 		return it, err
 	}
@@ -411,6 +444,7 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 			continue
 		}
 		f.mu.Lock()
+		path := f.Path
 		ref, cut := f.refs[it.Seq]
 		scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex}
 		f.mu.Unlock()
@@ -418,7 +452,7 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 			continue
 		}
 		if parsed[it.Seq] == nil {
-			parsed[it.Seq], _ = f.reparse(it.Seq, ref, &scratch)
+			parsed[it.Seq], _ = f.reparse(path, it.Seq, ref, &scratch)
 		}
 		if full, ok := parsed[it.Seq][it.ID]; ok && full.Image != nil {
 			if out == nil {
@@ -433,9 +467,9 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 	return out
 }
 
-// reparse reads line seq again and returns its items by id.
-func (f *File) reparse(seq int, ref lineRef, scratch *Meta) (map[string]proto.Item, error) {
-	fh, err := openTranscript(f.Path)
+// reparse reads line seq again from path and returns its items by id.
+func (f *File) reparse(path string, seq int, ref lineRef, scratch *Meta) (map[string]proto.Item, error) {
+	fh, err := openTranscript(path)
 	if err != nil {
 		return nil, err
 	}

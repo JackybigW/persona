@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -52,7 +54,7 @@ func (s *Service) spaceMD(ctx context.Context, slug string, c assistantwire.Spac
 		return assistantwire.SpaceMD{}, "", http.StatusNotFound, fmt.Errorf("track %q has no SPACE.md", slug)
 	}
 	machine := s.settings(ctx).MachineID
-	if machine == "" || s.isWorkMachine(machine) {
+	if machine == "" {
 		return assistantwire.SpaceMD{}, "", http.StatusServiceUnavailable, errSpaceMDNode
 	}
 	if !s.trackSpaceMDNode(machine) {
@@ -155,28 +157,32 @@ func (s *Service) trackSpaceMDPut(w http.ResponseWriter, r *http.Request) {
 }
 
 // spaceTools are the tools conversation session on machine gets for being in a space track (spaceTrack): the one
-// that replaces its SPACE.md's state block. None for any other conversation, the main chat's and the health space's
-// included, so their lists stay as they were.
+// that replaces its SPACE.md's state block (none in the health space or the main chat), and spacereview's opt-in tool
+// in an isolated space. With that setting off, every other conversation's list stays as it was.
 func (s *Service) spaceTools(ctx context.Context, machine, session string) []proto.Tool {
 	if session == "" || !s.sameMachine(machine, s.settings(ctx).MachineID) {
 		return nil
 	}
 	space, ok := s.selfSpace(ctx, session)
-	if !ok || space == "" || space == SpaceHealth {
+	if !ok || space == "" {
 		return nil
 	}
-	if _, ok := s.spaceTrack(ctx, space); !ok {
-		return nil
+	review := spacereview.New(secondOpinionHost{s: s}).Tools(ctx, machine, session) // opt-in, isolated spaces only
+	if _, ok := s.spaceTrack(ctx, space); !ok || space == SpaceHealth {
+		return review
 	}
-	return toolsNamed([]string{spaceStateTool})
+	return append(review, toolsNamed([]string{spaceStateTool})...)
 }
 
 // toolSpaceStateUpdate replaces the state block of the SPACE.md of the space track conversation self is in. The list
 // offers it only there (spaceTools); a call from anywhere else is refused here as well.
 func (s *Service) toolSpaceStateUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	_, guest, err := s.guestOf(ctx, machine, self)
-	if err != nil || guest || s.isWorkMachine(machine) || isOutwardReader(ctx) || len(s.spaceTools(ctx, machine, self)) == 0 {
+	if err != nil || guest || !slices.ContainsFunc(s.spaceTools(ctx, machine, self), func(t proto.Tool) bool { return t.Name == spaceStateTool }) {
 		return "", errors.New(spaceStateTool + " is only for the conversations inside a space")
+	}
+	if why := s.spaceStateRefusal(ctx, machine, self); why != "" {
+		return "", errors.New(why)
 	}
 	var p struct {
 		Text string `json:"text"`
@@ -209,4 +215,38 @@ func (s *Service) toolSpaceStateUpdate(ctx context.Context, machine, self string
 	// The instructions are written again from it at the next refresh (refreshInstructions), not in the middle of this
 	// turn.
 	return "The state block of SPACE.md now holds what you gave; the rest of SPACE.md is unchanged, and the previous file is kept in .space/history/.", nil
+}
+
+// spaceStateRefusal says why conversation self on machine, inside a space (spaceTools), may not write its SPACE.md's
+// state block, "" when it may. The state block ends the space's instructions, so what writes it is what other people's
+// words must not reach: a conversation that talks with others (the inbox's AI twin, a Feishu /agent) or that an
+// extension opened for its own ends (outward_reader.go) does not write it. A conversation the extension contributing
+// the space's kind opened in that space is the space's own, as the user's in the app is: that extension is the space
+// product itself (space-conversations opens each of a space's conversations from the user's message on its page).
+// It is refused while where the conversation comes from cannot be told, as outwardReader is.
+func (s *Service) spaceStateRefusal(ctx context.Context, machine, self string) string {
+	if !isOutwardReader(ctx) {
+		return ""
+	}
+	refused := spaceStateTool + " is only for the space's own conversations: this one talks with other people or was opened by an extension for its own use"
+	b := &s.origins
+	b.mu.Lock()
+	if !s.originsLocked(ctx) {
+		b.mu.Unlock()
+		return refused
+	}
+	o := b.m[self]
+	b.mu.Unlock()
+	if o == nil || o.Origin != OriginExtension || o.Ext == "" || !s.sameMachine(machine, o.MachineID) {
+		return refused
+	}
+	space, _ := s.selfSpace(ctx, self)
+	e, ok := s.spaceTrack(ctx, space)
+	if !ok {
+		return refused
+	}
+	if k, ok := kindOf(s.trackKinds(ctx), e.Kind); !ok || !k.Extension || k.Owner == "" || k.Owner != o.Ext {
+		return refused
+	}
+	return ""
 }

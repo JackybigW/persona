@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,7 +18,8 @@ import (
 // GET /api/v1/todos and GET /api/v1/todos/{id} emit the server-computed strongly-typed TodoWait on waiting and
 // parked rows and omit it on non-waiting rows (#16168).
 func TestTodosRoutesEmitTypedWait(t *testing.T) {
-	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		now := time.Now().UTC().Truncate(time.Second)
 		sentAt := now.Add(-20 * time.Minute)
@@ -70,7 +74,7 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 				On:     proto.WaitAgent,
 				Wait:   "Waiting for backend auth PR to merge",
 				Then:   "Rebase and run login tests",
-				WakeAt: &wakeAt,
+				WakeAt: wakeAt,
 				Agent:  &proto.WorkAgent{MachineID: "server", SessionID: "s_auth", Label: "Auth API Worker"},
 			},
 		})
@@ -103,15 +107,20 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 			t.Fatalf("unexpected parked wait: %+v", pw)
 		}
 
-		aw := byID[agentWaitID].Wait
-		if aw == nil {
-			t.Fatalf("agent-wait todo missing wait: %s", body)
-		}
-		if aw.Kind != assistantwire.TodoWaitKindAgent || aw.WaitingOn != "Auth API Worker" ||
-			aw.Reason != "Waiting for backend auth PR to merge" ||
-			aw.WakeCondition != "Rebase and run login tests" ||
-			!aw.WakeAt.Equal(wakeAt) {
-			t.Fatalf("unexpected agent wait: %+v", aw)
+		// A session-only wait is projected from live data when there is no state record.
+		if database == nil {
+			aw := byID[agentWaitID].Wait
+			if aw == nil {
+				t.Fatalf("agent-wait todo missing wait: %s", body)
+			}
+			if aw.Kind != assistantwire.TodoWaitKindAgent || aw.WaitingOn != "Auth API Worker" ||
+				aw.Reason != "Waiting for backend auth PR to merge" ||
+				aw.WakeCondition != "Rebase and run login tests" ||
+				!aw.WakeAt.Equal(wakeAt) {
+				t.Fatalf("unexpected agent wait: %+v", aw)
+			}
+		} else if byID[agentWaitID].Wait != nil {
+			t.Fatal("the session snapshot should not create a persisted wait")
 		}
 
 		// GET /api/v1/todos/{id} must return the exact same wait object as the list.
@@ -132,31 +141,34 @@ func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
 	list := []listedTodo{
 		{
 			Todo: Todo{ID: "t1", Title: "Deploy release"},
-			ActiveBlockers: []todoActiveBlockerView{
-				{ID: "b1", Kind: todoBlockerKindExternalPR, TargetRef: "https://github.com/example/app/pull/77", State: "active"},
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{
+				{ID: "b1", Kind: assistantwire.TodoActiveBlockerKindExternalPr, TargetRef: "https://github.com/example/app/pull/77", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 		{
 			Todo: Todo{ID: "t2", Title: "Publish docs"},
-			ActiveBlockers: []todoActiveBlockerView{
-				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: "active"},
-				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: "active"},
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{
+				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: assistantwire.TodoBlockerStateActive},
+				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 	}
-	views := []assistantwire.TodoSummary{
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
+	facts := make([]projection.Facts, len(list))
+	for i, row := range list {
+		facts[i] = projectionFacts(row, nil, nil)
 	}
-	waits := make([]*assistantwire.TodoWait, 2)
-	applyActiveBlockersToViews(list, views, waits)
+	views, waits := projection.ViewsAndWaits(facts, time.Now())
 
 	if waits[0] == nil || waits[0].Kind != assistantwire.TodoWaitKindPrMerge ||
 		waits[0].WaitingOn != "example/app#77" || waits[0].URL != "https://github.com/example/app/pull/77" {
 		t.Fatalf("unexpected PR blocker wait: %+v", waits[0])
 	}
 	if waits[1] == nil || waits[1].Kind != assistantwire.TodoWaitKindExternalEvent ||
-		waits[1].WaitingOn != "Upstream CDN rollout (+1 more)" {
+		waits[1].WaitingOn != "Upstream CDN rollout" {
 		t.Fatalf("unexpected external blocker wait: %+v", waits[1])
+	}
+	if line := views[1].Line; !line.HasKey(assistantwire.TodoLineKeyParked) ||
+		line.Args[assistantwire.TodoLineArgReason] != "Upstream CDN rollout" || line.Args["remaining"] != "1" {
+		t.Fatalf("external blocker did not send a target and separate count: %+v", line)
 	}
 }

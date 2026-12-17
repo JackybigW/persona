@@ -6,19 +6,27 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// MeetingHandoffID identifies one hand-off of a meeting to an Agent (#8852).
+type MeetingHandoffID string
+
+// String returns the ID as it is on the wire.
+func (v MeetingHandoffID) String() string { return string(v) }
 
 // MeetingHandoff is one hand-off of a meeting to an Agent (#8852): when, to which session (and the title the app
 // showed for it), whether the transcript went too, and its state: HandoffSent, or HandoffFailed with Problem.
 type MeetingHandoff struct {
-	ID         string    `json:"id"`
-	At         time.Time `json:"at"`
-	MachineID  string    `json:"machine_id"`
-	SessionID  string    `json:"session_id"`
-	Title      string    `json:"title,omitempty"`
-	Transcript bool      `json:"transcript,omitempty"`
-	State      string    `json:"state"`
-	Problem    string    `json:"problem,omitempty"`
+	ID         MeetingHandoffID  `json:"id"`
+	At         time.Time         `json:"at"`
+	MachineID  wireids.MachineID `json:"machine_id"`
+	SessionID  wireids.SessionID `json:"session_id"`
+	Title      string            `json:"title,omitempty"`
+	Transcript bool              `json:"transcript,omitempty"`
+	State      string            `json:"state"`
+	Problem    string            `json:"problem,omitempty"`
 }
 
 // MeetingRoom is a room meeting's room conversation.
@@ -26,10 +34,17 @@ type MeetingRoom struct {
 	// Attendance is the role the room attends in: AttendanceNotes, AttendanceListener, AttendanceParticipant, or ""
 	// (off).
 	Attendance string `json:"attendance,omitempty"`
-	State      string `json:"state"`
-	Problem    string `json:"problem,omitempty"`
-	MachineID  string `json:"machine_id,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
+	// Told is the role the room conversation was last told: by its first message, then by a message each time the
+	// role changed during the meeting (#28665), "participant/<reason>" while a participant's meeting bot cannot speak
+	// (recordingwire.SpeakUnavailable). "" for a room started before it was kept, which is told its role once. ToldN
+	// counts the role messages sent, which name each one (sent once). The apps never see either, so their changes raise
+	// no revision.
+	Told      string `json:"told,omitempty"`
+	ToldN     int    `json:"told_n,omitempty"`
+	State     string `json:"state"`
+	Problem   string `json:"problem,omitempty"`
+	MachineID string `json:"machine_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
 	// Pending: the room's creation is (or is about to be) asked of the node under SessionID and is not settled yet
 	// ("Made once"): after a restart the manager looks there first.
 	Pending bool `json:"pending,omitempty"`
@@ -86,14 +101,20 @@ type MeetingRoomLean struct {
 	Never    bool      `json:"never,omitempty"`
 }
 
+// MeetingFollowupOpID is the client-supplied idempotency operation ID for creating a meeting follow-up conversation.
+type MeetingFollowupOpID string
+
+// String returns the ID as it is on the wire.
+func (v MeetingFollowupOpID) String() string { return string(v) }
+
 // MeetingFollowup is the meeting's follow-up conversation.
 type MeetingFollowup struct {
-	MachineID string `json:"machine_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
+	MachineID wireids.MachineID `json:"machine_id,omitempty"`
+	SessionID wireids.SessionID `json:"session_id,omitempty"`
 	// Pending: its creation was asked of the node by the call OpID and is not settled yet. OpID stays once it is made:
 	// that call repeated is answered as made, with nothing sent again.
-	Pending bool   `json:"pending,omitempty"`
-	OpID    string `json:"op_id,omitempty"`
+	Pending bool                `json:"pending,omitempty"`
+	OpID    MeetingFollowupOpID `json:"op_id,omitempty"`
 }
 
 // RoomView is a room as the apps read it (GET …/live, detail.meta, the upload's 200): the ids once it has started,
@@ -133,15 +154,18 @@ const (
 // revision is kept in photos.json (recording_photos.go); PartAsks', PartTopics' and PartHighlights' in live.json, and
 // PartLines' is the live log's length (live.go); the others' in meeting.json.
 const (
-	PartRoom     = "room"
-	PartAsks     = "asks"
-	PartPrivate  = "private"
-	PartFollowup = "followup"
-	PartPhotos   = "photos"
-	PartLines    = "lines"
-	PartTopics   = "topics"
+	PartRoom      = "room"
+	PartAsks      = "asks"
+	PartPrivate   = "private"
+	PartFollowup  = "followup"
+	PartPhotos    = "photos"
+	PartArtifacts = "artifacts"
+	PartLines     = "lines"
+	PartTopics    = "topics"
 	// PartHighlights is the room's highlights of the meeting so far (phase 2b, live.go HighlightsSet).
 	PartHighlights = "highlights"
+	// PartSpeakers is the meeting's speaker list, state and timeline (#17674, meeting.json).
+	PartSpeakers = "speakers"
 )
 
 // Hand-off states and how many a meeting keeps.
@@ -173,7 +197,13 @@ type Meeting struct {
 	// MeetingHandoffsKept: whether each went, and why not. No part of their own: the apps read them with the detail and
 	// from the hand-off's answer.
 	Handoffs []MeetingHandoff `json:"handoffs,omitempty"`
-	// Revs are the parts' revisions (PartRoom, PartPrivate, PartFollowup, PartTranscription): each only goes up.
+	// Speakers is the meeting's speaker list, state and quality (#17674): nil until speaker separation runs or a
+	// timeline is imported. Kept when a transcript is trimmed.
+	Speakers *MeetingSpeakers `json:"speakers,omitempty"`
+	// Capture is server-internal capture state (for example, a Lark meeting bot session) used for pagination
+	// and restart recovery. Nil for phone, watch and web recordings.
+	Capture *MeetingCapture `json:"capture,omitempty"`
+	// Revs are the parts' revisions (PartRoom, PartPrivate, PartFollowup, PartTranscription, PartSpeakers): each only goes up.
 	Revs map[string]int64 `json:"revs,omitempty"`
 }
 
@@ -202,6 +232,12 @@ func (m Meeting) Clone() Meeting {
 	}
 	out.Transcription = m.Transcription.Clone()
 	out.Handoffs = slices.Clone(m.Handoffs)
+	out.Speakers = m.Speakers.Clone()
+	if m.Capture != nil {
+		c := *m.Capture
+		c.Participants = slices.Clone(c.Participants)
+		out.Capture = &c
+	}
 	return out
 }
 
@@ -230,7 +266,7 @@ func (m Meeting) FollowupView() *ConvView {
 	if f == nil || f.Pending || f.SessionID == "" {
 		return nil
 	}
-	return &ConvView{MachineID: f.MachineID, SessionID: f.SessionID}
+	return &ConvView{MachineID: f.MachineID.String(), SessionID: f.SessionID.String()}
 }
 
 // TranscriptionView is m's transcription as the apps read it; nil while no mode was decided. gaps are the spans the

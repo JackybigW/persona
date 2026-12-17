@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { chatLines } from "./turns";
 import type { Item } from "./types";
-import { NAV_RAIL_PREVIEW_MAX, activeNavRailOffset, navRailExcerpt, navRailMark, navRailPreview, navRailTicks, planNavRailTicks } from "./nav-rail";
+import {
+  NAV_RAIL_PREVIEW_MAX,
+  activeNavRailOffset,
+  filterInternalReviewInputs,
+  indexedNavTicks,
+  navRailExcerpt,
+  navRailMark,
+  navRailPreview,
+  navRailTicks,
+  parseNavRailInput,
+  planNavRailTicks,
+  withInputPreview,
+} from "./nav-rail";
 import { NAV_RAIL_METRICS as M } from "../ui/nav-rail-metrics";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -33,6 +45,18 @@ describe("navRailTicks", () => {
     expect(ticks.map((x) => x.preview)).toEqual(["第一个问题", "第二个问题", "第三个问题", "第四个问题"]);
     // a question not answered yet has a tick with no excerpt; the wake itself is not a turn
     expect(ticks[3].answerExcerpt).toBeUndefined();
+  });
+
+  it("excludes routed internal card-review turns so folded groups leave no dead rail target", () => {
+    const items = [
+      ...ask(1, "My real question"),
+      u(3, "请审核这张内部卡片（agent_permission）。interaction_id=ix_1"),
+      a(4, "Reviewed one."),
+      u(5, "请审核这张内部卡片（agent_question）。interaction_id=ix_2"),
+      a(6, "Reviewed two."),
+    ];
+    const ticks = navRailTicks(chatLines(items));
+    expect(ticks.map((x) => x.preview)).toEqual(["My real question"]);
   });
 
   it("keeps a question that is only pictures or picked contexts, counting the attachments", () => {
@@ -97,6 +121,106 @@ describe("navRailPreview", () => {
     expect(navRailPreview(line)).toBe("a".repeat(NAV_RAIL_PREVIEW_MAX - 2) + "…");
     // one unit earlier it fits whole
     expect(navRailPreview("a".repeat(NAV_RAIL_PREVIEW_MAX - 3) + "😀" + "b".repeat(20))).toBe("a".repeat(NAV_RAIL_PREVIEW_MAX - 3) + "😀…");
+  });
+
+  it("extracts concrete comment notes and accompanying queries instead of bare Comment 1", () => {
+    const commentOnly = [
+      "> Comment 1",
+      "> Selected text:",
+      "> > Retry three times",
+      ">",
+      "> Use exponential backoff instead",
+    ].join("\n");
+    expect(parseNavRailInput(commentOnly)).toEqual({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+    });
+    expect(navRailPreview(commentOnly)).toBe("Use exponential backoff instead");
+
+    const multiCommentAndQuery = [
+      "> Earlier quoted passage",
+      "",
+      "> Comment 1",
+      "> Selected text:",
+      "> > First line",
+      ">",
+      "> Tighten the intro",
+      "",
+      "> Code comment 2",
+      "> File: web/src/ui/nav-rail-metrics.ts:8-9",
+      "> ```ts",
+      "> tickPitch: 8,",
+      "> ```",
+      ">",
+      "> Widen pitch to 12px",
+      "",
+      "Please update the unit tests too.",
+    ].join("\n");
+    expect(parseNavRailInput(multiCommentAndQuery)).toEqual({
+      preview: "Please update the unit tests too.",
+      comments: ["Tighten the intro", "Widen pitch to 12px"],
+    });
+
+    const fallbackWithoutNote = [
+      "> Comment 1",
+      "> Selected text:",
+      "> > Selected fallback excerpt",
+      "",
+      "> Code comment 2",
+      "> File: web/src/lib/nav-rail.ts:84-89",
+      "> ```ts",
+      "> const preview = navRailPreview(text);",
+      "> ```",
+      "",
+      "> Element comment 3",
+      "> Page: http://localhost:5173/chat",
+      "> Element: nav.rail",
+      "> Component: NavRail (src/views/chat/NavRail.tsx:137)",
+      "> ```html",
+      "> <nav class=\"rail\"></nav>",
+      "> ```",
+    ].join("\n");
+    expect(parseNavRailInput(fallbackWithoutNote)).toEqual({
+      preview: "",
+      comments: [
+        "Selected fallback excerpt",
+        "web/src/lib/nav-rail.ts:84-89",
+        "NavRail",
+      ],
+    });
+
+    // Loaded comment-only ticks keep comments without duplicating the server preview into title.
+    const commentItem = u(1, commentOnly);
+    const replyItem = a(2, "Switched to exponential backoff.");
+    const index = {
+      history: "h1",
+      total: 2,
+      inputs: [
+        { id: "u1#0", seq: 1, preview: "Use exponential backoff instead", answer: "Switched to exponential backoff." },
+        { id: "u3#0", seq: 3, preview: "Please apply · Use 12px pitch", answer: "Applied." },
+      ],
+    };
+    const ticks = indexedNavTicks(index, chatLines([commentItem, replyItem]), [commentItem, replyItem]);
+    expect(ticks[0]).toMatchObject({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+      answerExcerpt: "Switched to exponential backoff.",
+    });
+    expect(ticks[1]).toMatchObject({
+      preview: "Please apply · Use 12px pitch",
+      answerExcerpt: "Applied.",
+    });
+
+    // Lazy preview fallback never regresses to bare "Comment 1" even if raw comment markdown arrives.
+    const unloaded = withInputPreview(
+      { id: "seg:u9#0", preview: "", ordinal: 9, loadPreview: true },
+      { id: "u9#0", seq: 9, preview: commentOnly, answer: "Done." },
+    );
+    expect(unloaded).toMatchObject({
+      preview: "",
+      comments: ["Use exponential backoff instead"],
+      answerExcerpt: "Done.",
+    });
   });
 });
 
@@ -174,19 +298,19 @@ describe("navRailMark", () => {
 });
 
 describe("planNavRailTicks", () => {
-  it("uses one 8 px row per input while the ticks fit", () => {
-    expect(planNavRailTicks(10, 200)).toEqual({ start: 0, pitch: 8, count: 10, content: 80, viewport: 80 });
-    expect(planNavRailTicks(0, 0)).toEqual({ start: 0, pitch: 8, count: 0, content: 0, viewport: 0 });
+  it("uses one 12 px row per input while the ticks fit", () => {
+    expect(planNavRailTicks(10, 200)).toEqual({ start: 0, pitch: 12, count: 10, content: 120, viewport: 120 });
+    expect(planNavRailTicks(0, 0)).toEqual({ start: 0, pitch: 12, count: 0, content: 0, viewport: 0 });
   });
 
-  it("compresses to a 7 px pitch in a short pane", () => {
-    expect(planNavRailTicks(20, 140)).toEqual({ start: 0, pitch: 7, count: 20, content: 140, viewport: 140 });
+  it("compresses to a 10 px pitch in a short pane", () => {
+    expect(planNavRailTicks(20, 200)).toEqual({ start: 0, pitch: 10, count: 20, content: 200, viewport: 200 });
   });
 
   it("mounts only the viewport plus overscan while every input has a scroll position", () => {
     for (let focus = 0; focus < 1000; focus++) {
       const plan = planNavRailTicks(1000, 200, focus * M.minTickPitch);
-      expect(plan.content).toBe(7000);
+      expect(plan.content).toBe(1000 * M.minTickPitch);
       expect(plan.viewport).toBe(200);
       expect(plan.count).toBeLessThanOrEqual(Math.ceil(plan.viewport / plan.pitch) + M.overscan * 2 + 1);
       expect(plan.start).toBeLessThanOrEqual(focus);
@@ -203,5 +327,85 @@ describe("activeNavRailOffset", () => {
     expect(activeNavRailOffset(offsets, 800)).toBe(2);
     expect(activeNavRailOffset(offsets, 1500)).toBe(4);
     expect(activeNavRailOffset([], 100)).toBeNull();
+  });
+});
+
+describe("indexedNavTicks excludes internal card-review inputs", () => {
+  const reviewText = "请审核这张内部卡片（agent_permission）。interaction_id=ix_1";
+  it("filters review inputs from current lines but keeps real unloaded history inputs", () => {
+    const items = [
+      u(1, "My real question"),
+      a(2, "Answer one."),
+      u(3, reviewText),
+      a(4, "Reviewed."),
+    ];
+    const index = {
+      history: "h1",
+      total: 3,
+      inputs: [
+        { id: "u1#0", seq: 1, preview: "My real question" },
+        { id: "u3#0", seq: 3, preview: reviewText },
+        { id: "u9#0", seq: 9 },
+      ],
+    };
+    const ticks = indexedNavTicks(index as never, chatLines(items), items);
+    expect(ticks.map((t) => t.id)).toEqual(["seg:u1#0", "seg:u9#0"]);
+    expect(ticks.map((t) => t.ordinal)).toEqual([1, 2]);
+    expect(ticks.some((t) => t.id === "seg:u3#0")).toBe(false);
+    // the genuinely unloaded history item is retained for lazy preview
+    expect(ticks[1]?.loadPreview).toBe(true);
+  });
+
+  it("filters review inputs coming from retained history lines too", () => {
+    const current = [u(1, "Current question"), a(2, "Current answer.")];
+    const retainedItems = [u(5, reviewText), a(6, "Reviewed old.")];
+    const retainedLines = chatLines(retainedItems);
+    const index = {
+      history: "h1",
+      total: 2,
+      inputs: [
+        { id: "u1#0", seq: 1, preview: "Current question" },
+        { id: "u5#0", seq: 5, preview: reviewText },
+      ],
+    };
+    const ticks = indexedNavTicks(index as never, chatLines(current), current, { lines: retainedLines, items: retainedItems });
+    expect(ticks.map((t) => t.id)).toEqual(["seg:u1#0"]);
+  });
+
+  it("derives one filtered index (total recomputed) aligned with ticks and preview positions", () => {
+    const reviewText2 = "请审核这张内部卡片（agent_question）。";
+    // Current lines own the two review inputs; the other three are real inputs (one unloaded history).
+    const items = [
+      u(1, "Loaded question"), a(2, "Answer."),
+      u(3, reviewText), a(4, "Reviewed one."),
+      u(5, reviewText2), a(6, "Reviewed two."),
+    ];
+    const lines = chatLines(items);
+    const index = {
+      history: "h1",
+      total: 5,
+      inputs: [
+        { id: "u1#0", seq: 1, preview: "Loaded question" },
+        { id: "u3#0", seq: 3, preview: reviewText },
+        { id: "u7#0", seq: 7 }, // real unloaded history input (no preview excerpt)
+        { id: "u5#0", seq: 5, preview: reviewText2 },
+        { id: "u9#0", seq: 9 }, // another real unloaded history input
+      ],
+    };
+    const filtered = filterInternalReviewInputs(index as never, lines);
+    expect(filtered.total).toBe(3);
+    expect(filtered.inputs.map((i) => i.id)).toEqual(["u1#0", "u7#0", "u9#0"]);
+
+    const ticks = indexedNavTicks(filtered, lines, items);
+    expect(ticks).toHaveLength(3);
+    // useInputPreviews indexes filtered.inputs[at] with the tick position: every position must resolve.
+    ticks.forEach((tick, at) => {
+      expect(filtered.inputs[at]).toBeTruthy();
+      expect(`seg:${filtered.inputs[at]!.id}`).toBe(tick.id);
+    });
+    // The first previewable unloaded position is present, not an undefined target.
+    const firstUnloaded = ticks.findIndex((t) => t.loadPreview);
+    expect(firstUnloaded).toBeGreaterThanOrEqual(0);
+    expect(filtered.inputs[firstUnloaded]).toBeTruthy();
   });
 });

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,23 +34,17 @@ func (h *Hub) scopedDeviceRoute(r *http.Request) string {
 		return ""
 	}
 	_, pattern := h.apiMux.Handler(r)
-	switch pattern {
-	case assistantwire.A2ARPC, assistantwire.A2ACard:
-		return assistantwire.ScopeA2A
-	case "GET /api/v1/interactions/history", "POST /api/v1/interactions/{id}/reanswer":
-		// Stored answers have no pending card to prove their visibility or kind here.
-		return ""
-	case "GET /api/v1/ws",
-		"GET /api/v1/machines/{mid}/launchers",
-		"GET /api/v1/machines/{mid}/launchers/{name}/models":
-		return extwire.ScopeAgentsRead
-	}
-	return extwire.RouteScopes[pattern]
+	return httpauth.DeviceScope(pattern)
 }
 
+// deviceAgentScope: a scope a scoped device token may hold. Besides the Agent integration's, health.archive.read lets
+// a consumer read the Health archive and nothing else (docs/assistant/health-archive.md "Credentials for a consumer").
+// Each token is its own row: a new one leaves the old working until the owner revokes it, so a consumer rotates
+// without a gap.
 func deviceAgentScope(scope string) bool {
 	switch scope {
-	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A:
+	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A,
+		extwire.ScopeHealthArchiveRead, extwire.ScopeConversationsQuietWrite:
 		return true
 	default:
 		return false

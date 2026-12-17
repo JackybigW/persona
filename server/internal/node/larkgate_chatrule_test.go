@@ -60,9 +60,7 @@ func TestServedChatRuleIsReadByTheNodesGate(t *testing.T) {
 		fh.mu.Lock()
 		fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 		fh.mu.Unlock()
-		n.mu.Lock()
-		n.larkCfg, n.larkCfgAt = olCfg(c.rules...), time.Now().Add(time.Hour)
-		n.mu.Unlock()
+		n.setPolicy(olCfg(c.rules...), time.Now().Add(time.Hour))
 		cwd := c.cwd
 		if cwd == "" {
 			cwd = t.TempDir()
@@ -100,8 +98,8 @@ func TestGateProxyHoldsToTheServedChatRule(t *testing.T) {
 		{"the same path, an id character encoded", "POST", "/api/v1/conversations/F%31/messages", http.StatusOK, "/api/v1/conversations/F1/messages"},
 		{"another conversation", "POST", "/api/v1/conversations/F2/messages", http.StatusForbidden, ""},
 		{"a longer id", "POST", "/api/v1/conversations/F11/messages", http.StatusForbidden, ""},
-		{"a path that climbs out of it, encoded", "POST", "/api/v1/conversations/F1%2F..%2FF2/messages", http.StatusForbidden, ""},
-		{"a path that climbs out of it, in two segments", "POST", "/api/v1/conversations/F1/messages/../../F2/messages", http.StatusForbidden, ""},
+		{"a path that climbs out of it, encoded", "POST", "/api/v1/conversations/F1%2F..%2FF2/messages", http.StatusBadRequest, ""},
+		{"a path that climbs out of it, in two segments", "POST", "/api/v1/conversations/F1/messages/../../F2/messages", http.StatusBadRequest, ""},
 		{"a reply", "POST", "/api/v1/messages/M1/replies", http.StatusForbidden, ""},
 		{"a reply under the conversation", "POST", "/api/v1/conversations/F1/messages/M1/replies", http.StatusForbidden, ""},
 		{"a file", "POST", "/api/v1/conversations/F1/files", http.StatusForbidden, ""},

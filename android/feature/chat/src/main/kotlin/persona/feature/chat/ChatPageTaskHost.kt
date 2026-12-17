@@ -60,8 +60,11 @@ internal fun rememberChatPageTaskHost(
     val taskCards = remember(allRequests, taps.resolved) { taps.shown(allRequests) }
     val currentOnNotice by rememberUpdatedState(onNotice)
     val currentOnOpenSession by rememberUpdatedState(chrome.onOpenSession)
+    val currentOnOpenTerminal by rememberUpdatedState(chrome.onOpenTerminal)
+    val hasOpenTerminal = chrome.onOpenTerminal != null
     val currentOnOpenSetup by rememberUpdatedState(chrome.onOpenSetup)
     val hasOpenSetup = chrome.onOpenSetup != null
+    val currentOnAskDecisionInChat by rememberUpdatedState(chrome.onAskDecisionInChat)
     val namespace = GroupKeys.namespaceOf(key.machineId)
     val hostSessions = remember(tasks != null, namespace, sessionList, taskAgentSessions) {
         if (tasks == null) emptyList()
@@ -88,22 +91,46 @@ internal fun rememberChatPageTaskHost(
     }
     val manager = session?.manager
     val backgroundRecords = assistantPresentation.background
+    val feedback = persona.core.designsystem.LocalAppFeedback.current
     val taskHost = remember(
         tasks, key, namespace, hostSessions, hostMachines, machineDisplayNames, hostPending,
-        manager, backgroundRecords, hasOpenSetup, scope, res, sender, taskSheet, backgroundOpenState,
+        manager, backgroundRecords, hasOpenSetup, hasOpenTerminal, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
+        chrome.collaborationRolesEnabled, currentOnAskDecisionInChat,
     ) {
         tasks?.let { store ->
             AssistantTaskHost(
                 store, key.sessionId, hostSessions,
                 { id -> machineDisplayNames[id] ?: id },
                 onOpen = { k -> currentOnOpenSession?.invoke(GroupKeys.key(k, namespace)) },
-                onError = { currentOnNotice(operationFeedback(it).text.resolve(res)) },
+                onError = { error ->
+                    val coded = persona.core.contracts.api.hubCodedFailure(error)
+                    val overlapTodoId = coded?.takeIf { it.code == "plan_overlap" }?.todoId?.trim()?.takeIf { it.isNotEmpty() }
+                    val message = if (coded?.code == "plan_overlap") {
+                        error.message?.trim()?.takeIf { it.isNotEmpty() } ?: operationFeedback(error).text.resolve(res)
+                    } else {
+                        operationFeedback(error).text.resolve(res)
+                    }
+                    if (overlapTodoId != null) {
+                        val action = persona.core.designsystem.FeedbackAction(res.getString(R.string.chat_tasks_open_task)) {
+                            taskSheet.value = TaskSheet.Task(overlapTodoId)
+                        }
+                        if (feedback?.notice(message, action, persona.core.designsystem.FeedbackStyle.Error) != true) {
+                            currentOnNotice(message)
+                        }
+                    } else {
+                        currentOnNotice(message)
+                    }
+                },
                 say = { text -> scope.launch { val _ = runCatching { sendTodayCardMessage(sender, key, text, UUID.randomUUID().toString()) } } },
                 sheet = taskSheet, machines = hostMachines,
                 pending = hostPending,
                 manager = manager,
                 backgroundRecords = backgroundRecords, onOpenBackground = { backgroundOpenState.value = true },
                 onOpenSetup = if (hasOpenSetup) { page: persona.core.contracts.BriefSetupPage -> currentOnOpenSetup?.invoke(page, manager) } else null,
+                review = chrome.review,
+                collaborationRolesEnabled = chrome.collaborationRolesEnabled,
+                onOpenTerminal = if (hasOpenTerminal) { k: SessionKey -> currentOnOpenTerminal?.invoke(GroupKeys.key(k, namespace)) } else null,
+                onAskDecisionInChat = currentOnAskDecisionInChat,
             )
         }
     }

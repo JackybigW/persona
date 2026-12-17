@@ -1,66 +1,21 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // What the leaders report up (leader_reports.go, #3485): reached, decision and stuck, each told once from the ledger;
 // a replay or a restart tells nothing again; stuck at most once per 24 hours. All ids are placeholders.
-
-func (e *todoEventEnv) reports(at time.Time, stuckToo bool) []assistantwire.LeaderReportEvent {
-	e.t.Helper()
-	e.s.leaderReportsSync(context.Background(), at, stuckToo)
-	var out []assistantwire.LeaderReportEvent
-	for _, ev := range e.told() {
-		if ev.name != assistantwire.EventLeaderReport {
-			continue
-		}
-		var r assistantwire.LeaderReportEvent
-		if err := json.Unmarshal(ev.raw, &r); err != nil {
-			e.t.Fatal(err)
-		}
-		out = append(out, r)
-	}
-	return out
-}
-
-// leaderTask is a task of leader lead, created now.
-func (e *todoEventEnv) leaderTask(title, lead string) string {
-	e.t.Helper()
-	id := e.create(title).ID
-	e.s.superviseTodo(context.Background(), id, lead, []string{"it works"}, 0)
-	return id
-}
-
-// worked gives todo id an agent that worked on it and was let go: it has started, so it can be stuck (taskStuck).
-func (e *todoEventEnv) worked(id string) {
-	e.t.Helper()
-	gone := time.Now().UTC().Add(-time.Hour)
-	e.s.todos.mu.Lock()
-	t := e.s.todos.todos[id]
-	t.Agents = append(t.Agents, TodoAgent{MachineID: "mac", SessionID: "s-worked", LinkedAt: gone.Add(-time.Hour), ReleasedAt: &gone})
-	e.s.todos.mu.Unlock()
-}
-
-func (e *todoEventEnv) review(id, verdict, note string) {
-	e.t.Helper()
-	_, _, err := e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
-		v.State = verdict
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: verdict, Note: note})
-		return true
-	})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-}
 
 func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 	st := &memStore{}
@@ -118,38 +73,54 @@ func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 }
 
 func TestLeaderReportsStuckOncePerDay(t *testing.T) {
-	e := directionEnv(t, &memStore{})
-	e.leaders("conv_lead_a")
-	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle},
-		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking})
-	idle := e.leaderTask("Stopped unfinished", "conv_lead_a")
-	running := e.leaderTask("Running for days", "conv_lead_a")
-	offline := e.leaderTask("On a machine that does not answer", "conv_lead_a")
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[idle].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
-	e.s.todos.todos[running].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-run"}}
-	e.s.todos.todos[offline].Agents = []TodoAgent{{MachineID: "gone", SessionID: "s-x"}}
-	e.s.todos.mu.Unlock()
-	start := time.Now()
+	for _, space := range []bool{false, true} {
+		t.Run(map[bool]string{false: "original", true: "USM04"}[space], func(t *testing.T) {
+			e := directionEnv(t, &memStore{})
+			if space {
+				setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main" })
+				spaceSupervised(e.s, "space-alpha", "conv_lead_a")
+				e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: e.s.settings(t.Context()).MachineID, SessionID: "conv_lead_a", Space: "space-alpha"}})
+			} else {
+				e.leaders("conv_lead_a")
+			}
+			e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle},
+				proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking})
+			idle := e.leaderTask("Stopped unfinished", "conv_lead_a")
+			running := e.leaderTask("Running for days", "conv_lead_a")
+			offline := e.leaderTask("On a machine that does not answer", "conv_lead_a")
+			e.s.todos.mu.Lock()
+			e.s.todos.todos[idle].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
+			e.s.todos.todos[running].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-run"}}
+			e.s.todos.todos[offline].Agents = []TodoAgent{{MachineID: "gone", SessionID: "s-x"}}
+			e.s.todos.mu.Unlock()
+			start := time.Now()
 
-	if got := e.reports(start.Add(119*time.Minute), true); len(got) != 0 {
-		t.Fatalf("under two hours: %+v", got)
-	}
-	got := e.reports(start.Add(121*time.Minute), true)
-	if len(got) != 1 || got[0].Todo != idle || got[0].Kind != "stuck" || !strings.Contains(got[0].Text, "Stopped unfinished") {
-		t.Fatalf("stuck: %+v", got)
-	}
-	first := got[0].ID
-	if got = e.reports(start.Add(3*time.Hour), true); len(got) != 0 {
-		t.Fatalf("stuck again within the day: %+v", got)
-	}
-	// Only the loop reads stuck tasks (it asks the machines): a change's read does not.
-	if got = e.reports(start.Add(60*time.Hour), false); len(got) != 0 {
-		t.Fatalf("a change's read told stuck: %+v", got)
-	}
-	got = e.reports(start.Add(50*time.Hour), true)
-	if len(got) != 1 || got[0].Todo != idle || got[0].ID == first {
-		t.Fatalf("the next day: %+v", got)
+			if got := e.reports(start.Add(119*time.Minute), true); len(got) != 0 {
+				t.Fatalf("under two hours: %+v", got)
+			}
+			got := e.reports(start.Add(121*time.Minute), true)
+			if len(got) != 1 || got[0].Todo != idle || got[0].Kind != "stuck" || !strings.Contains(got[0].Text, "Stopped unfinished") {
+				t.Fatalf("stuck: %+v", got)
+			}
+			if space && got[0].SpaceSlug != "space-alpha" {
+				t.Fatal(got)
+			}
+			if space {
+				waitForLeaderStuck(t, e.s, idle, "[space:space-alpha]")
+			}
+			first := got[0].ID
+			if got = e.reports(start.Add(3*time.Hour), true); len(got) != 0 {
+				t.Fatalf("stuck again within the day: %+v", got)
+			}
+			// Only the loop reads stuck tasks (it asks the machines): a change's read does not.
+			if got = e.reports(start.Add(60*time.Hour), false); len(got) != 0 {
+				t.Fatalf("a change's read told stuck: %+v", got)
+			}
+			got = e.reports(start.Add(50*time.Hour), true)
+			if len(got) != 1 || got[0].Todo != idle || got[0].ID == first {
+				t.Fatalf("the next day: %+v", got)
+			}
+		})
 	}
 }
 

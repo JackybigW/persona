@@ -47,6 +47,39 @@ struct ModelConfigurationModelTests {
         #expect(page.inheritanceStatus(purpose) == String(localized: "Follow Agents"))
     }
 
+    @Test func currentLarkCatalogFollowsConversationDefaultsInsteadOfAgents() async throws {
+        var raw = Self.lark
+        raw = raw.replacingOccurrences(of: "\"category_id\":\"agent.new\"", with: "\"category_id\":\"assistant\"")
+        raw = raw.replacingOccurrences(of: "\"parent\":\"agent.new\"", with: "\"parent\":\"assistant\"")
+        raw = raw.replacingOccurrences(of: "\"inherited_from\":\"Agents\"", with: "\"inherited_from\":\"assistant\"")
+        let purpose = try JSON.decoder.decode(ModelPurpose.self, from: Data(raw.utf8))
+        #expect(ModelConfigurationModel.followsConversationDefaults(purpose))
+        #expect(!ModelConfigurationModel.followsAgents(purpose))
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/model-config/purposes/lark.agent", json: #"{"purpose":\#(raw),"providers":\#(Self.providers)}"#)
+        let page = make(hub)
+        await page.load(purposeID: "lark.agent")
+        #expect(page.purpose?.parent == "assistant")
+        #expect(page.inheritanceStatus(purpose) == String(localized: "Follow Conversation defaults"))
+        #expect(page.followLabel == String(localized: "Follow Conversation defaults"))
+    }
+
+    /// A hub from before #25947 still lists Lark /agent under Agents (`Self.lark`): there it follows Agents, as before.
+    @Test func olderLarkCatalogStillFollowsAgents() async throws {
+        let purpose = try JSON.decoder.decode(ModelPurpose.self, from: Data(Self.lark.utf8))
+        #expect(ModelConfigurationModel.followsAgents(purpose))
+        #expect(!ModelConfigurationModel.followsConversationDefaults(purpose))
+        #expect(ModelConfigurationModel.followsCategory(purpose))
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/model-config/purposes/lark.agent", json: Self.larkDetail)
+        let page = make(hub)
+        await page.load(purposeID: "lark.agent")
+        let loaded = try #require(page.purpose)
+        #expect(page.isLarkAgent && page.isAgentsOverride)
+        #expect(page.followLabel == String(localized: "Follow Agents"))
+        #expect(page.inheritanceStatus(loaded) == String(localized: "Follow Agents"))
+    }
+
     @Test func returningFromTheModelPickerKeepsTheCompleteIndependentDraft() async {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/model-config/purposes/lark.agent", json: Self.larkDetail)
@@ -291,7 +324,7 @@ struct ModelConfigurationModelTests {
         hub.on("GET", "/api/v1/model-config/purposes/lark.agent", json: #"{"purpose":\#(old),"providers":[]}"#)
         let page = make(hub)
         await page.load(purposeID: "lark.agent")
-        #expect(page.purpose == nil && page.error?.contains("更新服务器") == true)
+        #expect(page.purpose == nil && page.error?.contains("更新 Persona 服务器") == true)
         #expect(await page.save() == false)
         #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/lark.agent").isEmpty)
     }
@@ -303,7 +336,7 @@ struct ModelConfigurationModelTests {
         let page = make(hub)
         await page.load()
         #expect(page.categories.isEmpty)
-        #expect(page.error?.contains("更新服务器") == true)
+        #expect(page.error?.contains("更新 Persona 服务器") == true)
     }
 
     /// A use whose connection the hub holds (docs/assistant/model-config.md「Upstream rate limits」): the time as Go writes it, counted down.
@@ -329,7 +362,7 @@ struct ModelConfigurationModelTests {
         hub.on("GET", "/api/v1/model-config") { _ in throw APIError(status: 404, message: "not found") }
         let page = make(hub)
         await page.load()
-        #expect(page.loaded && page.error?.contains("更新服务器") == true)
+        #expect(page.loaded && page.error?.contains("更新 Persona 服务器") == true)
         #expect(!page.loading && page.purpose == nil)
         #expect(await page.save() == false)
         #expect(hub.sent("PATCH", "/api/v1/model-config/purposes/agent.new").isEmpty)
@@ -395,5 +428,194 @@ struct ModelConfigurationModelTests {
         let body = try JSONSerialization.jsonObject(with: JSON.encoder.encode(task)) as! [String: Any]
         #expect(body["launcher"] == nil && body["effort"] == nil)
         #expect(body["title"] as? String == "早报")
+    }
+
+    @Test func claudeSettingDecodesIgnoredValueForInvalidCodexConfigModel() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/machines/m1/codex-settings", json: #"{"settings":[{"key":"model","title":"Default model","detail":"config.toml sets \"GPT-6.2 Sol\", which isn't a valid model ID.","type":"enum","options":["gpt-6.2-sol","codex-mini-latest"],"ignored_value":"GPT-6.2 Sol"}]}"#)
+        let settings = try await hub.client.codexSettings(machine: "m1")
+        let model = try #require(settings.first)
+        #expect(model.type == "enum")
+        #expect(model.options == ["gpt-6.2-sol", "codex-mini-latest"])
+        #expect(model.ignoredValue == "GPT-6.2 Sol")
+    }
+
+    @Test func discoverSavedProviderModelsMapsModelsAndSurfacesErrors() async throws {
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/launchers/discover") { req in
+            let body = try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any]
+            let name = body?["name"] as? String
+            if name == "broken" {
+                return Data(#"{"models":[],"error":"bad api key"}"#.utf8)
+            }
+            #expect(name == "custom")
+            return Data(#"{"models":[{"id":"gpt-6.2-sol","title":"GPT-6.2 Sol","efforts":["low","high"],"default_effort":"high"}]}"#.utf8)
+        }
+        let ok = try await hub.client.discoverSavedProviderModels(name: "custom")
+        #expect(ok.agent == "api")
+        #expect(ok.models.map(\.id) == ["gpt-6.2-sol"])
+        #expect(ok.models.first?.displayName == "GPT-6.2 Sol")
+        #expect(ok.models.first?.efforts == ["low", "high"])
+        #expect(ok.models.first?.defaultEffort == "high")
+
+        await #expect(throws: APIError.self) {
+            _ = try await hub.client.discoverSavedProviderModels(name: "broken")
+        }
+    }
+
+    @Test func resolvedBindingsAndLocalDefaultDecodeAndFilterEffortsBySelectedModel() throws {
+        let json = #"""
+        {
+          "purpose": {
+            "id": "assistant",
+            "name": "Main Chat",
+            "group": "Default",
+            "kind": "launcher",
+            "override": {},
+            "effective": {"provider": "launcher.codex"},
+            "effective_resolved": {
+              "provider": "launcher.codex",
+              "provider_name": "Codex",
+              "model": "gpt-6.2-sol",
+              "model_name": "GPT-6.2 Sol",
+              "effort": "high",
+              "origin_kind": "local_cli",
+              "origin_label": "Codex local config (~/.codex/config.toml)",
+              "jump_target": "agent:codex",
+              "warning": "Ignored invalid local model",
+              "warning_target": "agent:codex",
+              "model_efforts": ["low", "high"]
+            },
+            "revision": 2,
+            "fields": ["provider", "model", "effort"]
+          },
+          "providers": [{"id": "launcher.codex", "name": "Codex", "kind": "launcher"}]
+        }
+        """#
+        let detail = try JSON.decoder.decode(ModelPurposeDetail.self, from: Data(json.utf8))
+        #expect(detail.purpose.effectiveResolved?.model == "gpt-6.2-sol")
+        #expect(ModelConfigurationModel.parseOriginJumpTarget(detail.purpose.effectiveResolved?.jumpTarget) == .agent(.codex))
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("purpose:assistant") == .purpose("assistant"))
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("providers") == .providers)
+        #expect(ModelConfigurationModel.parseOriginJumpTarget("agent:omp") == nil)
+
+        let listJSON = #"""
+        {
+          "agent": "codex",
+          "models": [
+            {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "efforts": ["low", "high"], "default_effort": "low", "default": true},
+            {"id": "mini", "name": "Mini", "resolved": "gpt-mini", "efforts": ["minimal", "low"]}
+          ],
+          "local_default": {
+            "model": "gpt-6.2-sol",
+            "effort": "medium",
+            "origin_file": "~/.codex/config.toml",
+            "settings_target": "codex"
+          }
+        }
+        """#
+        let list = try JSON.decoder.decode(LauncherModels.self, from: Data(listJSON.utf8))
+        #expect(list.localDefault?.originFile == "~/.codex/config.toml")
+        #expect(ModelConfigurationModel.filteredEffortLevels(for: "gpt-6.2-sol", in: list, resolved: detail.purpose.effectiveResolved, currentEffort: nil) == ["low", "high"])
+        #expect(ModelConfigurationModel.filteredEffortLevels(for: "gpt-mini", in: list, resolved: nil, currentEffort: "max", allowOff: true) == ["off", "minimal", "low", "max"])
+        #expect(ModelConfigurationModel.resolvedDefaultEffort(for: "gpt-6.2-sol", in: list, resolved: detail.purpose.effectiveResolved) == "low")
+
+        let page = ModelConfigurationModel(deps: .init(api: { nil }))
+        let summary = page.modelSummary(detail.purpose)
+        #expect(summary.contains("GPT-6.2 Sol (gpt-6.2-sol)"))
+    }
+
+    @Test func childOverrideDetectionOverviewAndResetPreserveRuntime() async throws {
+        let runtimeOnlyChild = #"{"id":"assistant.main","category_id":"assistant","parent":"assistant","name":"Main Chat","group":"Default","kind":"launcher","override":{"runtime":"agentsdk"},"effective":{"provider":"launcher.codex","model":"gpt-6.2-sol","runtime":"agentsdk"},"revision":3,"fields":["provider","model","effort","runtime"]}"#
+        let pinnedChild = #"{"id":"lark.agent","category_id":"agent.new","parent":"agent.new","name":"飞书 /agent","group":"Agents","kind":"launcher","override":{"model":"custom-model","runtime":"agentsdk"},"effective":{"provider":"launcher.strong","model":"custom-model","effort":"medium","runtime":"agentsdk"},"revision":7,"fields":["provider","model","effort","runtime"]}"#
+        let catalogBefore = #"{"purposes":[\#(runtimeOnlyChild),\#(Self.purpose),\#(pinnedChild)],"providers":\#(Self.providers)}"#
+        let catalogAfter = #"{"purposes":[\#(runtimeOnlyChild),\#(Self.purpose),\#(Self.lark)],"providers":\#(Self.providers)}"#
+
+        let hub = FakeHub()
+        var currentCatalog = catalogBefore
+        hub.on("GET", "/api/v1/model-config") { _ in Data(currentCatalog.utf8) }
+        var sentPatch: [String: Any] = [:]
+        hub.on("PATCH", "/api/v1/model-config/purposes/lark.agent") { req in
+            sentPatch = try self.decodeJSON(try #require(req.body))
+            currentCatalog = catalogAfter
+            return Data(Self.larkDetail.utf8)
+        }
+
+        let page = make(hub)
+        await page.load()
+
+        let mainItem = try #require(page.purposes.first { $0.id == "assistant.main" })
+        let larkItem = try #require(page.purposes.first { $0.id == "lark.agent" })
+        #expect(!ModelConfigurationModel.hasChildOverride(mainItem))
+        #expect(ModelConfigurationModel.hasChildOverride(larkItem))
+        #expect(page.pinnedChildOverrides.map(\.id) == ["lark.agent"])
+        #expect(page.effectiveOverviewItems().map(\.slot) == [.mainChat, .scheduled, .newAgent, .background])
+
+        #expect(await page.resetPurposeOverride(larkItem))
+        #expect(sentPatch["provider"] is NSNull)
+        #expect(sentPatch["model"] is NSNull)
+        #expect(sentPatch["effort"] is NSNull)
+        #expect(sentPatch["runtime"] == nil)
+        #expect(page.pinnedChildOverrides.isEmpty)
+
+        // Follow target label names the concrete parent and appends active scheme when present.
+        let followLarkPlain = page.followTargetLabel(for: larkItem, activeProfileName: nil)
+        #expect(followLarkPlain.contains(ModelConfigurationModel.EffectiveOverviewEntry.Slot.newAgent.title))
+        let followMainWithScheme = page.followTargetLabel(for: mainItem, activeProfileName: "Work")
+        #expect(followMainWithScheme.contains("Work"))
+        #expect(followMainWithScheme.contains(String(localized: "New Persona chats [Model Configuration]")))
+    }
+
+    @Test func dispatchOverviewDependsOnTheAdvertisedRoleCatalog() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/model-config", json: #"{"purposes":[\#(Self.purpose)],"providers":\#(Self.providers)}"#)
+        let page = make(hub)
+        await page.load()
+        let older = try JSON.decoder.decode(ModelRoles.self, from: Data(#"{"revision":1,"roles":{}}"#.utf8))
+        let supported = try JSON.decoder.decode(ModelRoles.self, from: Data(#"{"revision":1,"roles":{},"effective_default_role":""}"#.utf8))
+        #expect(page.effectiveOverviewItems().contains { $0.slot == .newAgent })
+        #expect(page.effectiveOverviewItems(roleCatalog: older).contains { $0.slot == .newAgent })
+        #expect(supported.supportsRoleDispatch)
+        #expect(page.effectiveOverviewItems(roleCatalog: supported).map(\.slot) == [.mainChat, .scheduled, .background])
+        #expect(page.purposes.first?.effective.provider == "launcher.strong")
+        #expect(hub.requests.allSatisfy { $0.method == "GET" })
+    }
+
+    @Test func purposeAndRoleSourceOptionsDistinguishDuplicateNamesAndKeepLauncherIDs() async throws {
+        let catalog = #"""
+            [
+                {"id":"launcher.codex","name":"Codex","kind":"launcher","agent":"codex","source":"builtin"},
+                {"id":"launcher.codex-east","name":"Shared","kind":"launcher","agent":"codex","source":"persona"},
+                {"id":"launcher.codex-west","name":"Shared","kind":"launcher","agent":"codex","source":"persona"},
+                {"id":"launcher.claude-shared","name":"Shared","kind":"launcher","agent":"claude","source":"persona"}
+            ]
+            """#
+        let purpose = Self.purpose.replacingOccurrences(of: #","provider_ids":["launcher.strong"]"#, with: "")
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/model-config/purposes/agent.new", json: #"{"purpose":\#(purpose),"providers":\#(catalog)}"#)
+        let page = make(hub)
+        await page.load(purposeID: "agent.new")
+        let ids = ["launcher.codex", "launcher.codex-east", "launcher.codex-west", "launcher.claude-shared"]
+        #expect(page.candidates.map(\.id) == ids)
+        let flat = page.providerOptionLabels
+        #expect(Set(flat.values).count == ids.count)
+        #expect(flat["launcher.codex-east"]?.contains("codex-east") == true)
+        #expect(flat["launcher.codex-west"]?.contains("codex-west") == true)
+        #expect(flat["launcher.claude-shared"]?.contains("Claude") == true)
+        let codex = page.candidates.filter { ModelProviderLabels.agent($0) == "codex" }
+        let sources = ModelProviderLabels.sourceLabels(codex)
+        #expect(sources["launcher.codex"] == String(localized: "Built-in"))
+        #expect(sources["launcher.codex-east"]?.contains("codex-east") == true)
+        #expect(sources["launcher.codex-west"]?.contains("codex-west") == true)
+        page.draft.model = "old-model"
+        page.draft.effort = "high"
+        page.chooseProvider("launcher.codex-west")
+        #expect(page.draft.provider == "launcher.codex-west")
+        #expect(page.draft.model == nil && page.draft.effort == nil)
+    }
+
+
+    private func decodeJSON(_ data: Data) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }

@@ -19,31 +19,66 @@ struct RecordingMinutesSummary: View {
     var summary: RecordingMinutesCards.Summary
     /// A time tapped: the page shows that line in its Transcript.
     var show: (Double) -> Void
+    /// An inline artifact citation tapped when the artifact is listed on this page: scrolls to it.
+    var onJumpArtifact: ((Int) -> Void)? = nil
+    /// A referenced artifact's safe `http`/`https` link tapped: opens in-app Safari.
+    var onOpenArtifactURL: ((URL) -> Void)? = nil
 
     var body: some View {
         if let overview = summary.overview {
-            RecordingMinutesOverview(entry: entry, model: model, synced: synced, summary: summary, overview: overview, show: show)
+            RecordingMinutesOverview(entry: entry, model: model, synced: synced, summary: summary, overview: overview,
+                                     show: show, onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
         } else {
             cards
         }
     }
 
-    /// The four cards (#5026), as they were.
+    /// The four cards (#5026), with Disagreements (#16728) between Decisions and Open Questions when present.
     @ViewBuilder private var cards: some View {
         // The recording's name: the minutes' own title shows only when it says something else.
         let title = summary.title.flatMap { $0 == entry.displayTitle ? nil : $0 }
         let updates = RecordingMinutesUpdates.shows(entry, model, synced: synced)
-        if title != nil || summary.facts != nil || summary.attendees != nil || summary.cards.isEmpty || updates {
+        let empty = summary.cards.isEmpty && summary.debates.isEmpty
+        if title != nil || summary.facts != nil || summary.attendees != nil || empty || updates {
             Section {
-                MinutesHeaderCard(title: title, facts: summary.facts, attendees: summary.attendees, empty: summary.cards.isEmpty) {
+                MinutesHeaderCard(title: title, facts: summary.facts, attendees: summary.attendees, empty: empty) {
                     if updates { RecordingMinutesUpdates(entry: entry, model: model, synced: synced, boxed: true) }
                 }
             }
         }
-        ForEach(summary.cards) { card in
+        if summary.debates.isEmpty {
+            ForEach(summary.cards) { card in
+                Section {
+                    MinutesCard(card: card, recording: entry.id, offered: summary.offered, addable: summary.addable,
+                                asking: model.asking, add: add, show: show, references: summary.referencesByNumber,
+                                onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                }
+            }
+        } else {
+            ForEach([RecordingMinutesCards.Kind.points, .decisions], id: \.self) { kind in
+                if let card = summary.cards.first(where: { $0.kind == kind }) {
+                    Section {
+                        MinutesCard(card: card, recording: entry.id, offered: summary.offered, addable: summary.addable,
+                                    asking: model.asking, add: add, show: show, references: summary.referencesByNumber,
+                                    onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                    }
+                }
+            }
+            MinutesDebatesSections(debates: summary.debates, recording: entry.id, show: show, byWidth: false)
+            ForEach([RecordingMinutesCards.Kind.open, .actions], id: \.self) { kind in
+                if let card = summary.cards.first(where: { $0.kind == kind }) {
+                    Section {
+                        MinutesCard(card: card, recording: entry.id, offered: summary.offered, addable: summary.addable,
+                                    asking: model.asking, add: add, show: show, references: summary.referencesByNumber,
+                                    onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                    }
+                }
+            }
+        }
+        if !summary.references.isEmpty {
             Section {
-                MinutesCard(card: card, recording: entry.id, offered: summary.offered, addable: summary.addable,
-                            asking: model.asking, add: add, show: show)
+                MinutesReferencesCard(recording: entry.id, references: summary.references,
+                                      onJump: onJumpArtifact, onOpenURL: onOpenArtifactURL)
             }
         }
     }
@@ -51,6 +86,127 @@ struct RecordingMinutesSummary: View {
     /// Makes action items to-dos (`RecordingMinutesModel.add`): one, or all those left.
     private func add(_ ids: [String]) {
         Task { await model.add(ids, to: entry, synced: synced) }
+    }
+}
+
+/// Read-only minutes layout for hub-only recordings (such as Feishu meeting bot recordings opened in Knowledge):
+/// renders both the summary-card layout and legacy 4-card layout without write controls (Regenerate, Add to To-Dos),
+/// preserving inline artifact citations and the Referenced material section.
+struct RecordingMinutesReadOnlySummary: View {
+    var recording: UUID
+    var entryTitle: String
+    var summary: RecordingMinutesCards.Summary
+    var trimmed = false
+    var show: (Double) -> Void
+    var onJumpArtifact: ((Int) -> Void)? = nil
+    var onOpenArtifactURL: ((URL) -> Void)? = nil
+
+    var body: some View {
+        if let overview = summary.overview {
+            let heading = overview.headline ?? summary.title.flatMap { $0 == entryTitle ? nil : $0 }
+            if heading != nil || overview.facts != nil || overview.attendees != nil || !overview.conclusions.isEmpty || trimmed {
+                Section {
+                    MinutesSummaryCard(heading: heading, overview: overview, recording: recording, show: show,
+                                       references: summary.referencesByNumber, onJumpArtifact: onJumpArtifact,
+                                       onOpenArtifactURL: onOpenArtifactURL) {
+                        if trimmed {
+                            Text("The transcript has expired. Only these minutes are kept.")
+                                .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if !summary.debates.isEmpty {
+                MinutesDebatesSections(debates: summary.debates, recording: recording, show: show, byWidth: true)
+            }
+            ForEach(overview.groups) { group in
+                ForEach(group.topics) { topic in
+                    if let title = group.title, topic.id == group.topics.first?.id {
+                        Section {
+                            MinutesTopicCard(topic: topic, recording: recording, show: show,
+                                             references: summary.referencesByNumber, onJumpArtifact: onJumpArtifact,
+                                             onOpenArtifactURL: onOpenArtifactURL).id(topic.says)
+                        } header: {
+                            MinutesGroupHeading(title: title, hue: group.hue).accessibilityIdentifier("minutes-\(group.id)")
+                        }
+                    } else {
+                        Section {
+                            MinutesTopicCard(topic: topic, recording: recording, show: show,
+                                             references: summary.referencesByNumber, onJumpArtifact: onJumpArtifact,
+                                             onOpenArtifactURL: onOpenArtifactURL).id(topic.says)
+                        }
+                    }
+                }
+            }
+            ForEach([RecordingMinutesCards.Kind.actions, .open], id: \.self) { kind in
+                if let card = summary.cards.first(where: { $0.kind == kind }) {
+                    Section {
+                        MinutesCard(card: card, recording: recording, offered: false, addable: [], asking: false,
+                                    add: { _ in }, show: show, circles: false, references: summary.referencesByNumber,
+                                    onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                    }
+                }
+            }
+            if !summary.references.isEmpty {
+                Section {
+                    MinutesReferencesCard(recording: recording, references: summary.references,
+                                          onJump: onJumpArtifact, onOpenURL: onOpenArtifactURL)
+                }
+            }
+            Section {
+                EmptyView()
+            } footer: {
+                MinutesAINote()
+            }
+        } else {
+            let title = summary.title.flatMap { $0 == entryTitle ? nil : $0 }
+            let empty = summary.cards.isEmpty && summary.debates.isEmpty
+            if title != nil || summary.facts != nil || summary.attendees != nil || empty || trimmed {
+                Section {
+                    MinutesHeaderCard(title: title, facts: summary.facts, attendees: summary.attendees, empty: empty) {
+                        if trimmed {
+                            Text("The transcript has expired. Only these minutes are kept.")
+                                .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if summary.debates.isEmpty {
+                ForEach(summary.cards) { card in
+                    Section {
+                        MinutesCard(card: card, recording: recording, offered: false, addable: [], asking: false,
+                                    add: { _ in }, show: show, references: summary.referencesByNumber,
+                                    onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                    }
+                }
+            } else {
+                ForEach([RecordingMinutesCards.Kind.points, .decisions], id: \.self) { kind in
+                    if let card = summary.cards.first(where: { $0.kind == kind }) {
+                        Section {
+                            MinutesCard(card: card, recording: recording, offered: false, addable: [], asking: false,
+                                        add: { _ in }, show: show, references: summary.referencesByNumber,
+                                        onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                        }
+                    }
+                }
+                MinutesDebatesSections(debates: summary.debates, recording: recording, show: show, byWidth: false)
+                ForEach([RecordingMinutesCards.Kind.open, .actions], id: \.self) { kind in
+                    if let card = summary.cards.first(where: { $0.kind == kind }) {
+                        Section {
+                            MinutesCard(card: card, recording: recording, offered: false, addable: [], asking: false,
+                                        add: { _ in }, show: show, references: summary.referencesByNumber,
+                                        onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL)
+                        }
+                    }
+                }
+            }
+            if !summary.references.isEmpty {
+                Section {
+                    MinutesReferencesCard(recording: recording, references: summary.references,
+                                          onJump: onJumpArtifact, onOpenURL: onOpenArtifactURL)
+                }
+            }
+        }
     }
 }
 
@@ -157,6 +313,10 @@ struct MinutesCard: View {
     var show: (Double) -> Void
     /// The summary card's layout: added actions show their to-do's circle (`MinutesTodoCircle`).
     var circles = false
+    /// Referenced shared materials keyed by artifact number (`n`), for inline citation badges.
+    var references: [Int: RecordingMinutes.Reference] = [:]
+    var onJumpArtifact: ((Int) -> Void)? = nil
+    var onOpenArtifactURL: ((URL) -> Void)? = nil
     @State private var open: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -169,7 +329,9 @@ struct MinutesCard: View {
             ForEach(card.items) { item in
                 if item.id != card.items.first?.id { Divider() }
                 MinutesItemRow(item: item, recording: recording, open: open.contains(item.id), toggle: { toggle(item.id) }, show: show,
-                               mark: column ? .todo(item.todo, action: item.text) : .none, byWidth: circles) {
+                               mark: column ? .todo(item.todo, action: item.text) : .none, byWidth: circles,
+                               reference: item.artifact.flatMap { references[$0] },
+                               onJumpArtifact: onJumpArtifact, onOpenArtifactURL: onOpenArtifactURL) {
                     if card.kind == .actions { todo(item) }
                 }
             }
@@ -254,6 +416,10 @@ struct MinutesItemRow<Below: View>: View {
     /// The summary card's layout: the time and the disclosure beside the words while they have room, else on the line
     /// under them with who said it (`MinutesItemLayout`). The four cards' items keep their own layout.
     var byWidth = false
+    /// Fallback metadata for an inline artifact citation when the artifact is no longer in the live shelf.
+    var reference: RecordingMinutes.Reference? = nil
+    var onJumpArtifact: ((Int) -> Void)? = nil
+    var onOpenArtifactURL: ((URL) -> Void)? = nil
     @ViewBuilder var below: Below
     /// The size its words read at: the layout follows them, not the interface's cap.
     @Environment(\.readingTypeSize) private var reading
@@ -281,6 +447,10 @@ struct MinutesItemRow<Below: View>: View {
                     controls.layoutValue(key: MinutesItemLayout.Part.self, value: .controls)
                 }
                 if let photo = item.photo { MinutesPhoto(recording: recording, n: photo) }
+                if let artifact = item.artifact {
+                    MinutesArtifactBadge(recording: recording, n: artifact, reference: reference, onAITint: chip != nil,
+                                         onJump: onJumpArtifact, onOpenURL: onOpenArtifactURL)
+                }
             } else {
                 layout {
                     words.frame(maxWidth: .infinity, alignment: .leading)
@@ -319,6 +489,10 @@ struct MinutesItemRow<Below: View>: View {
             if let byline = item.byline { bylineText(byline) }
             // The photo it cites, as the minutes' sections show it: a tap opens it full screen; Photo removed once gone.
             if let photo = item.photo { MinutesPhoto(recording: recording, n: photo) }
+            if let artifact = item.artifact {
+                MinutesArtifactBadge(recording: recording, n: artifact, reference: reference, onAITint: chip != nil,
+                                     onJump: onJumpArtifact, onOpenURL: onOpenArtifactURL)
+            }
         }
     }
 
@@ -361,20 +535,14 @@ struct MinutesItemRow<Below: View>: View {
         .accessibilityIdentifier("minutes-time")
     }
 
-    /// Opens the transcript lines around it under the item. A chevron beside the time, so an item stays one line taller
-    /// than its words; VoiceOver hears what it opens and whether it is open.
+    /// Opens the transcript lines around it under the item: the words as they were said, the shared fold's Original
+    /// (3.10.1 `.raw`, #23900) beside the time. VoiceOver hears which time. The shared button takes taps a space around
+    /// its words; that much room before it keeps them off the time's own target.
     private func disclosure(_ at: Double) -> some View {
-        Button(action: toggle) {
-            ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand)
-                .font(Theme.Font.captionStrong)
-                .foregroundStyle(.secondary)
-                .scaledFrame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(String(localized: "Transcript around \(RecordingFormat.clock(at))"))
-        .accessibilityValue(open ? Text("Expanded") : Text("Collapsed"))
-        .accessibilityIdentifier("minutes-item-context")
+        DisclosureButton(kind: .raw, open: open, identifier: "minutes-item-context", action: toggle)
+            .padding(.leading, Theme.Space.m)
+            .scaledFrame(minHeight: Theme.Size.tapTarget)
+            .accessibilityHint(String(localized: "Transcript around \(RecordingFormat.clock(at))"))
     }
 }
 
@@ -525,6 +693,164 @@ struct MinutesContext: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The Disagreements section (#16728, docs/assistant/meeting-minutes.md "Disagreements (#16728)",
+/// docs/design/DESIGN_SYSTEM.md "Minutes cards (#5026)"): a section heading over the first card, then one card per
+/// disagreement. Reused by `RecordingMinutesOverview` (after the summary card, before the first topic),
+/// `RecordingMinutesSummary` (after Decisions, before Open Questions), and `MeetingPage` after mode (`minutesBoxed`).
+struct MinutesDebatesSections: View {
+    var debates: [RecordingMinutesCards.Debate]
+    var recording: UUID
+    var show: (Double) -> Void
+    /// True in the summary-card layout (`MinutesItemLayout`), false in the legacy cards' layout.
+    var byWidth: Bool
+
+    var body: some View {
+        ForEach(debates) { debate in
+            if debate.id == debates.first?.id {
+                Section {
+                    MinutesDebateCard(debate: debate, recording: recording, show: show, byWidth: byWidth).id(debate.says)
+                } header: {
+                    MinutesDebatesHeading()
+                }
+            } else {
+                Section {
+                    MinutesDebateCard(debate: debate, recording: recording, show: show, byWidth: byWidth).id(debate.says)
+                }
+            }
+        }
+    }
+}
+
+/// The Disagreements section heading: icon (hidden from VoiceOver) and title, no count (contract principle 3).
+private struct MinutesDebatesHeading: View {
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            ThemedIcon(Theme.Icon.disagreement).font(Theme.Font.heading).foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            // `Color.primary`: a section header's `.primary` is its own secondary gray.
+            Text("Disagreements").font(Theme.Font.heading).foregroundStyle(Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .textCase(nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("minutes-debates-heading")
+    }
+}
+
+/// One disagreement card: its question (a VoiceOver heading), its status as a text chip (omitted when unknown; never
+/// color alone), one row per position reusing `MinutesItemRow` (stance, optional speaker, time chip jumping to the
+/// transcript and inline context), and for a settled disagreement an inset outcome well with the hub-linked decision
+/// when `outcome.decision` is valid. Supports both List sections and `minutesBoxed` via `.minutesCard()`.
+struct MinutesDebateCard: View {
+    var debate: RecordingMinutesCards.Debate
+    var recording: UUID
+    var show: (Double) -> Void
+    var byWidth: Bool
+    @State private var open: Set<String> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            header
+            ForEach(debate.positions) { position in
+                if position.id != debate.positions.first?.id { Divider() }
+                MinutesItemRow(item: position, recording: recording, open: open.contains(position.id),
+                               toggle: { toggle(position.id) }, show: show, mark: .point(Theme.accent), byWidth: byWidth) {
+                    EmptyView()
+                }
+                .transition(.opacity)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("minutes-debate-position")
+            }
+            if let outcome = debate.outcome {
+                outcomeBox(outcome)
+            }
+        }
+        .minutesCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("minutes-\(debate.id)")
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text(debate.question).font(Theme.Font.heading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("minutes-debate-question")
+            if let status = debate.status, let label = debate.statusLabel {
+                Chip(text: label, look: statusLook(status), compact: true)
+                    .accessibilityIdentifier("minutes-debate-status")
+            }
+        }
+    }
+
+    private func statusLook(_ status: RecordingMinutes.Debate.Status) -> Chip.Look {
+        switch status {
+        case .open: .tint(Theme.softTint(Theme.caution), text: Theme.cautionText)
+        case .settled: .tint(Theme.positive)
+        }
+    }
+
+    private func outcomeBox(_ outcome: RecordingMinutesCards.DebateOutcome) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                ThemedIcon(Theme.Icon.decided)
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(Theme.positive)
+                    .accessibilityHidden(true)
+                Text("Outcome")
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            MinutesItemRow(item: outcome.item, recording: recording, open: open.contains(outcome.item.id),
+                           toggle: { toggle(outcome.item.id) }, show: show, byWidth: byWidth) {
+                if let label = outcome.decisionLabel {
+                    if let decisionAt = outcome.decisionAt {
+                        Button { show(decisionAt) } label: {
+                            decisionLinkLabel(label)
+                        }
+                        .buttonStyle(.plain)
+                        .tapTargetHeight()
+                        .accessibilityIdentifier("minutes-debate-decision")
+                    } else {
+                        decisionLinkLabel(label)
+                            .accessibilityIdentifier("minutes-debate-decision")
+                    }
+                }
+            }
+        }
+        .padding(Theme.Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("minutes-debate-outcome")
+    }
+
+    private func decisionLinkLabel(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+            ThemedIcon(Theme.Icon.decision)
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func toggle(_ id: String) {
+        var next = open
+        let opening = next.insert(id).inserted
+        if !opening { next.remove(id) }
+        withAnimation(reduceMotion ? nil : (opening ? Theme.Motion.reveal : Theme.Motion.conceal)) { open = next }
     }
 }
 #endif

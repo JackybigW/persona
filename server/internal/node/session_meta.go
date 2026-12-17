@@ -2,8 +2,11 @@ package node
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -17,25 +20,30 @@ import (
 
 // quickMeta is a cheap summary of a transcript read from its head and tail only.
 type quickMeta struct {
-	size         int64
-	mtime        time.Time
-	title        string
-	titleManual  bool
-	titleSource  string
-	outputTokens int
-	codex        bool
-	first        string
-	activity     time.Time // last real exchange, the tail's or the last before it; zero when unknown, never the first prompt's (#5896)
-	queue        []string
-	loop         *proto.LoopInfo
-	toolLoop     toolLoopScan
-	goal         *proto.GoalInfo        // from backgroundTasks too: a goal is often set at the start of a long transcript
-	plan         *proto.PlanInfo        // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
-	bg           []proto.BackgroundTask // from backgroundTasks: the tail alone misses tasks started earlier in a long turn
-	bgEnded      []proto.BackgroundTask // recent shell / Monitor outcomes from the same scan
-	bgWait       bool                   // bg and loop are not known yet (a big first read is running)
-	wf           []proto.Workflow       // workflow runs, as the transcript tells them (bgWorkflows)
-	wfScript     map[string]string      // their script files by run id
+	size           int64
+	mtime          time.Time
+	title          string
+	titleManual    bool
+	titleSource    string
+	outputTokens   int
+	codex          bool
+	first          string
+	promptTitle    string // cached promptTitle(first), computed once when quickMeta is read
+	promptTitleSet bool
+	activity       time.Time // last real exchange, the tail's or the last before it; zero when unknown, never the first prompt's (#5896)
+	queue          []string
+	loop           *proto.LoopInfo
+	goalTurn       bool // latest Codex turn was a goal continuation (transcript.Meta.GoalTurn)
+	toolLoop       toolLoopScan
+	goal           *proto.GoalInfo        // from backgroundTasks too: a goal is often set at the start of a long transcript
+	plan           *proto.PlanInfo        // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
+	bg             []proto.BackgroundTask // from backgroundTasks: the tail alone misses tasks started earlier in a long turn
+	bgEnded        []proto.BackgroundTask // recent shell / Monitor outcomes from the same scan
+	bgWait         bool                   // bg and loop are not known yet (a big first read is running)
+	wf             []proto.Workflow       // workflow runs, as the transcript tells them (bgWorkflows)
+	wfScript       map[string]string      // their script files by run id
+
+	agentIntroduced bool // Claude opening isSidechain or Agent Teams teamName/agentName (#19545)
 	// cwd: where the session runs. An agent's latest directory (Claude Code writes the shell's directory after each
 	// Bash `cd` into every line), but where it started when that latest one is an assistant or health directory; for
 	// a session started in an assistant directory or inside a health space, the starting directory (#2368).
@@ -59,29 +67,39 @@ type quickMeta struct {
 	// session's first when no nearer one is).
 	lastPromptAt time.Time
 	// doing / doingAt: what the agent's latest tool call does, when no text came after it (transcript.Activity).
-	doing       string
-	doingAt     time.Time
-	tool        string // the name of that call (transcript.Meta.LastTool)
-	wake        bool   // the latest turn was a background task waking the agent
-	readAt      time.Time
-	mode        string
-	modeAt      time.Time
-	effort      string
-	effortAt    time.Time
-	modelAt     time.Time
-	version     string
-	versionAt   time.Time // when the line that said version was written: a resumed process has written none yet
-	ultracode   *bool
-	ultracodeAt time.Time
-	speed       transcript.SpeedObservation
-	sandbox     string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
+	doing        string
+	doingAt      time.Time
+	doingWords   string // the Agent's own words doing quotes, unclipped for the row's opened part (transcript.ActivityWords)
+	tool         string // the name of that call (transcript.Meta.LastTool)
+	wake         bool   // the latest turn was a background task waking the agent
+	readAt       time.Time
+	mode         string
+	modeAt       time.Time
+	modeFromHead bool
+	effort       string
+	effortAt     time.Time
+	modelAt      time.Time
+	version      string
+	versionAt    time.Time // when the line that said version was written: a resumed process has written none yet
+	ultracode    *bool
+	ultracodeAt  time.Time
+	speed        transcript.SpeedObservation
+	sandbox      string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
+	// Only the complete scan can distinguish a model change from an effort-only acknowledgment.
+	codexModelSwitchAt time.Time
 	// contextTokens / contextWindow: the latest reply's input tokens and, for Codex, the window its rollout records
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
 	contextTokens, contextWindow int
-	contextStats                 transcript.ContextStats
-	contextFullWindow            bool
-	contextRestartRecommended    bool
+	// contextAt / cacheTTL: when the native request behind contextTokens was sampled, and the Claude cache lifetime the
+	// latest reply that wrote to the cache reported (transcript.Meta.ContextAt / CacheTTL; Session.PromptCache, #18249).
+	// contextAt is carried over with contextTokens; cacheTTL on its own, when the tail's replies only read the cache.
+	contextAt                 time.Time
+	codexContextTotal         int64
+	cacheTTL                  proto.PromptCacheTTL
+	contextStats              transcript.ContextStats
+	contextFullWindow         bool
+	contextRestartRecommended bool
 	// turnClosed: the tail ends with a turn finished (transcript.Meta.TurnClosed): a Codex rollout's, a Claude
 	// transcript's (turn_duration, an interrupt)
 	turnClosed        bool
@@ -167,16 +185,32 @@ func (n *Node) metaNow(path string, st os.FileInfo) quickMeta {
 }
 
 func (n *Node) meta(path string, st os.FileInfo) quickMeta {
+	return n.metaWithBG(path, st, true)
+}
+
+// metaQuick reads head+tail metadata without starting full-file bgScan work (for offline history and search discovery).
+func (n *Node) metaQuick(path string, st os.FileInfo) quickMeta {
+	return n.metaWithBG(path, st, false)
+}
+
+func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 	n.mu.Lock()
 	m, ok := n.metas[path]
 	n.mu.Unlock()
+	if len(m.rewound) == 0 {
+		if rw := n.persistedRewindLines(path); len(rw) > 0 {
+			m.rewound = rw
+			ok = false
+		}
+	}
 	// A working agent's transcript grows all the time and every list rebuild (each herdr event) would re-read its
 	// 384 KB tail and scan the new bytes: a dozen busy agents with large transcripts kept a node reading ~20 MB/s.
 	// A growing file's meta is re-read at most every metaMinInterval; the list's rev comes from stat, so it stays exact.
 	if ok && (m.size == st.Size() && m.mtime.Equal(st.ModTime()) || time.Since(m.readAt) < metaMinInterval) {
 		// Retention advances even when the transcript does not. The scan itself stays cached.
 		m.bgEnded = recentBackgroundEnded(m.bgEnded)
-		if m.bgWait { // the background read may be done now
+		m.loop = activeLoop(m.loop, time.Now())
+		if withBG && m.bgWait { // the background read may be done now
 			m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
 			m.wf, m.wfScript = n.bgWorkflows(path)
 			m.bgEnded = n.bgEnded(path)
@@ -208,13 +242,20 @@ func (n *Node) meta(path string, st os.FileInfo) quickMeta {
 		}
 	}
 	m.readAt = time.Now()
-	m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
-	m.wf, m.wfScript = n.bgWorkflows(path)
-	m.bgEnded = n.bgEnded(path)
-	m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-	m.plan = n.bgPlan(path)
-	n.mergeModelFallback(path, &m)
-	n.mergeNamingMetadata(path, &m)
+	if withBG {
+		m.bg, m.loop, m.goal, m.bgWait = n.backgroundTasks(path)
+		m.wf, m.wfScript = n.bgWorkflows(path)
+		m.bgEnded = n.bgEnded(path)
+		m.ultracode, m.ultracodeAt = n.bgUltracode(path)
+		m.plan = n.bgPlan(path)
+		n.mergeModelFallback(path, &m)
+		n.mergeNamingMetadata(path, &m)
+	} else {
+		if !m.titleManual && st.Size() <= bgSyncLimit {
+			n.mergeNamingMetadata(path, &m)
+		}
+		m.bgWait = true // a subsequent full n.meta call will populate bgScan state
+	}
 	n.mu.Lock()
 	current := n.metas[path]
 	m.toolLoop = current.toolLoop
@@ -241,11 +282,39 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		return m
 	}
 	defer f.Close()
-	head, start := transcriptHead(f)
+	if strings.HasSuffix(path, ".zst") {
+		head, start, agentIntro := transcriptHeadZst(f)
+		m.agentIntroduced = agentIntro
+		m.codex = head.Codex
+		m.cwd, m.start = head.Cwd, start
+		if identity.IsAssistantDir(start) || identity.InSpace(start) || start != "" && identity.IsAssistantDir(m.cwd) {
+			m.cwd = start
+		}
+		m.first = head.FirstUser
+		m.promptTitle, m.promptTitleSet = promptTitle(m.first), true
+		m.surface = head.Surface
+		m.model, m.modelAt = head.Model, head.ModelAt
+		m.serviceTier, m.serviceTierAt = head.ServiceTier, head.ServiceTierAt
+		m.effort, m.effortAt = head.Effort, head.EffortAt
+		m.version, m.versionAt = head.Version, head.VersionAt
+		m.lastPromptAt = head.LastPromptAt
+		m.mode, m.modeAt, m.sandbox = head.PermissionMode, head.ModeAt, head.CodexSandbox
+		m.modeFromHead = m.mode != ""
+		return m
+	}
+	var head transcript.Meta
+	var start string
+	if prev.size > 0 && prev.size <= st.Size() && prev.first != "" {
+		head = transcript.Meta{Codex: prev.codex, Cwd: prev.cwd, FirstUser: prev.first, Surface: prev.surface, Version: prev.version, VersionAt: prev.versionAt, Model: prev.model, ModelAt: prev.modelAt, ServiceTier: prev.serviceTier, ServiceTierAt: prev.serviceTierAt, Effort: prev.effort, EffortAt: prev.effortAt, LastPromptAt: prev.lastPromptAt, PermissionMode: prev.mode, ModeAt: prev.modeAt, CodexSandbox: prev.sandbox}
+		start, m.agentIntroduced = prev.start, prev.agentIntroduced
+	} else {
+		head, start, m.agentIntroduced = transcriptHead(f)
+	}
 	// What the tail may not repeat: a rollout names its directory, version and client on its first line only, its model
 	// and effort once a turn. Nothing of the head's exchange, turn or mode.
 	tm := transcript.Meta{Codex: head.Codex, Cwd: head.Cwd, Version: head.Version, VersionAt: head.VersionAt, Surface: head.Surface,
-		Model: head.Model, ModelAt: head.ModelAt, ServiceTier: head.ServiceTier, ServiceTierAt: head.ServiceTierAt, Effort: head.Effort, EffortAt: head.EffortAt}
+		Model: head.Model, ModelAt: head.ModelAt, ServiceTier: head.ServiceTier, ServiceTierAt: head.ServiceTierAt, Effort: head.Effort, EffortAt: head.EffortAt,
+		GoalTurn: prev.goalTurn}
 	if prev.titleManual && prev.size <= st.Size() {
 		tm.Title, tm.TitleManual, tm.TitleSource = prev.title, true, "manual"
 	}
@@ -272,8 +341,8 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	m.rewound = prev.rewound
 	whole := off // where the tail's whole lines begin: after the line off cuts
 	buf := make([]byte, st.Size()-off)
-	_, _ = f.ReadAt(buf, off)
-	lines := bytes.Split(buf, []byte("\n"))
+	n, _ := f.ReadAt(buf, off)
+	lines := bytes.Split(buf[:n], []byte("\n"))
 	if off > 0 && len(lines) > 0 {
 		whole += int64(len(lines[0]))
 		lines = lines[1:] // first line is partial
@@ -346,6 +415,11 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	}
 	words := off > 0 && tm.LastText == "" && (!covered || rewound) // the words that stand come from before the tail
 	m.title, m.cwd, m.model, m.lastText, m.first, m.activity, m.queue = tm.Title, tm.Cwd, tm.Model, tm.LastText, head.FirstUser, tm.LastActivity, tm.Queue
+	if prev.promptTitleSet && prev.first == m.first {
+		m.promptTitle, m.promptTitleSet = prev.promptTitle, true
+	} else {
+		m.promptTitle, m.promptTitleSet = promptTitle(m.first), true
+	}
 	if m.activity.IsZero() {
 		// No exchange in the tail (a tool result or a request bigger than it, then only a recap, a title, a hook's
 		// summary): the last one before it. Never the head's, the session's first; none known leaves the file's time.
@@ -380,6 +454,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	}
 	m.codexClosedTurnID = tm.CodexClosedTurnID
 	m.wake, m.turnClosed, m.lastTextAt, m.lastPromptAt = tm.LastTurnWake, tm.TurnClosed, tm.LastTextAt, tm.LastPromptAt
+	m.goalTurn = tm.GoalTurn
 	if m.lastText == "" {
 		// An agent that said a line and then ran tools for a while: their results and hook lines push its words out of
 		// the tail (a 1.5 MB transcript whose last text was 900 KB back, 2026-11-04) and its task card said "No activity yet".
@@ -417,7 +492,8 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		m.asks = closeout.AskOf(m.lastText)
 	}
 	if t := tm.LastTool; t != nil {
-		m.doing, m.doingAt, m.tool = transcript.Activity(t.Name, t.Input), t.At, t.Name
+		m.doing, m.doingWords = transcript.ActivityWords(t.Name, t.Input)
+		m.doingAt, m.tool = t.At, t.Name
 	}
 	m.turnOpen = tm.Codex && (tm.TurnOpen || off > 0 && !tm.TurnClosed)
 	m.claudeTurn = !tm.Codex && tm.TurnOpen
@@ -452,16 +528,31 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// The tail names no mode: the latest one before it, the session's first when none nearer is known.
 		if m.mode, m.modeAt, m.sandbox = before.mode, before.modeAt, before.sandbox; m.mode == "" && m.sandbox == "" {
 			m.mode, m.modeAt, m.sandbox = head.PermissionMode, head.ModeAt, head.CodexSandbox
+			m.modeFromHead = m.mode != ""
 		}
 	}
 	m.speed = tm.Speed
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
-	m.contextTokens, m.contextWindow = tm.ContextTokens, tm.ContextWindow
+	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
+	m.codexContextTotal = tm.CodexContextTotal
+	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
+		// A bounded tail can start at a quota replay whose original request is outside it.
+		// Do not date that same request again or revive context already compacted away.
+		if tm.CodexContextTotal > 0 && tm.CodexContextTotal <= prev.codexContextTotal && !tm.ContextCompacted {
+			m.contextTokens, m.contextAt = prev.contextTokens, prev.contextAt
+		}
+		m.codexContextTotal = max(m.codexContextTotal, prev.codexContextTotal)
+	}
+
 	m.contextStats = tm.ContextStats
 	m.contextFullWindow = off == 0 || tm.ContextStats.CompactedInWindow
 	if m.contextTokens == 0 && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		// No reply in the tail: the last read's stands, unless the tail compacted it away (unknown until a reply, #9207).
-		m.contextTokens, m.contextWindow = prev.contextTokens, prev.contextWindow
+		m.contextTokens, m.contextWindow, m.contextAt = prev.contextTokens, prev.contextWindow, prev.contextAt
+		m.codexContextTotal = prev.codexContextTotal
+	}
+	if m.cacheTTL == "" && prev.size > 0 && prev.size <= st.Size() {
+		m.cacheTTL = prev.cacheTTL // the tail's replies only read the cache: the lifetime of the last write stands
 	}
 	if m.contextTokens > 0 && m.contextStats.Empty() && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		m.contextStats, m.contextFullWindow = prev.contextStats, prev.contextFullWindow
@@ -472,9 +563,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 // mergeNamingMetadata reuses the existing incremental scan, including when a cold scan finishes without another
 // file append. Never publish a partial tail's automatic provenance before historical manual titles are checked.
 func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
-	n.mu.Lock()
-	sc := n.bgScans[path]
-	n.mu.Unlock()
+	sc := n.backgroundScan(path)
 	if sc == nil {
 		return
 	}
@@ -494,6 +583,9 @@ func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
 	if m.codex && sc.meta.ModelAt.After(m.modelAt) {
 		// A long tool result can push the latest turn_context out of the quick tail.
 		m.model, m.modelAt = sc.meta.Model, sc.meta.ModelAt
+	}
+	if m.codex && sc.meta.Model == m.model {
+		m.codexModelSwitchAt = sc.meta.CodexModelSwitchAt
 	}
 	if m.codex && sc.meta.ServiceTierAt.After(m.serviceTierAt) {
 		m.serviceTier, m.serviceTierAt = sc.meta.ServiceTier, sc.meta.ServiceTierAt
@@ -516,31 +608,95 @@ func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
 
 // transcriptHead reads a transcript's head up to its first prompt, for what belongs to the session's start: the first
 // prompt, and start, the first directory its lines name (head.Cwd moves with every `cd` they record).
-func transcriptHead(f *os.File) (head transcript.Meta, start string) {
+func transcriptHead(f *os.File) (head transcript.Meta, start string, agentIntroduced bool) {
 	// The first prompt is usually in the first 32 KB. A Codex rollout puts its instructions first (the assistant's
 	// AGENTS.md and snapshot: 74 KB in), so up to 256 KB is read while it has not turned up.
 	buf := make([]byte, 32*1024)
 	nr, _ := f.ReadAt(buf, 0)
 	for {
-		for _, line := range bytes.Split(buf[:nr], []byte("\n")) {
-			if bytes.Contains(line, []byte(`"cwd"`)) || bytes.Contains(line, []byte(`"type":"user"`)) ||
-				bytes.Contains(line, []byte(`"type":"UserMessage"`)) { // Codex rollouts: session_meta, then the first prompt
-				transcript.ParseLine(0, line, &head)
-				if start == "" {
-					start = head.Cwd
-				}
-				if head.Cwd != "" && head.FirstUser != "" {
-					break
+		head, start, agentIntroduced = parseTranscriptHeadBytes(buf[:nr])
+		if head.FirstUser != "" || nr < len(buf) || len(buf) >= 256*1024 {
+			if !head.Codex && !agentIntroduced && nr == len(buf) && bytes.IndexByte(buf[:nr], '\n') < 0 {
+				big := make([]byte, 2<<20)
+				if bn, _ := f.ReadAt(big, 0); bn > nr {
+					line, _, _ := bytes.Cut(big[:bn], byteNewline)
+					agentIntroduced = claudeLineAgentIntroduced(line)
 				}
 			}
-		}
-		if head.FirstUser != "" || nr < len(buf) || len(buf) >= 256*1024 {
 			break
 		}
 		buf = make([]byte, len(buf)*2)
 		nr, _ = f.ReadAt(buf, 0)
 	}
-	return head, start
+	return head, start, agentIntroduced
+}
+
+func transcriptHeadZst(f *os.File) (head transcript.Meta, start string, agentIntroduced bool) {
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return transcript.Meta{}, "", false
+	}
+	defer closeReader()
+	const maxHead = 256 * 1024
+	var buf []byte
+	for target := 32 * 1024; ; target *= 2 {
+		if target > maxHead {
+			target = maxHead
+		}
+		chunk := make([]byte, target-len(buf))
+		n, rerr := io.ReadFull(reader, chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			head, start, agentIntroduced = parseTranscriptHeadBytes(buf)
+			if head.Cwd != "" && head.FirstUser != "" {
+				break
+			}
+		}
+		if rerr != nil || len(buf) >= maxHead {
+			break
+		}
+	}
+	return head, start, agentIntroduced
+}
+
+var (
+	byteNewline, byteCwdKey, byteTypeUser, byteTypePerm, byteTypeUserMsg = []byte{'\n'}, []byte(`"cwd"`), []byte(`"type":"user"`), []byte(`"type":"permission-mode"`), []byte(`"type":"UserMessage"`)
+	byteIsSidechain, byteTeamName, byteAgentName                         = []byte(`"isSidechain"`), []byte(`"teamName"`), []byte(`"agentName"`)
+)
+
+func claudeLineAgentIntroduced(line []byte) bool {
+	if !bytes.Contains(line, byteIsSidechain) && !bytes.Contains(line, byteTeamName) && !bytes.Contains(line, byteAgentName) {
+		return false
+	}
+	var h struct {
+		IsSidechain         bool
+		TeamName, AgentName string
+	}
+	return json.Unmarshal(line, &h) == nil && (h.IsSidechain || h.TeamName != "" || h.AgentName != "")
+}
+
+func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, agentIntroduced bool) {
+	for len(b) > 0 {
+		var line []byte
+		line, b, _ = bytes.Cut(b, byteNewline)
+		if len(line) == 0 {
+			continue
+		}
+		if bytes.Contains(line, byteCwdKey) || bytes.Contains(line, byteTypeUser) ||
+			bytes.Contains(line, byteTypePerm) || bytes.Contains(line, byteTypeUserMsg) {
+			if !head.Codex && !agentIntroduced && claudeLineAgentIntroduced(line) {
+				agentIntroduced = true
+			}
+			transcript.ParseLine(0, line, &head)
+			if start == "" {
+				start = head.Cwd
+			}
+			if head.FirstUser != "" {
+				break
+			}
+		}
+	}
+	return head, start, agentIntroduced
 }
 
 // quickLine reads one line of a transcript's end into tm, as the quick read does: tail is the tree the line takes its
@@ -555,6 +711,16 @@ func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 		ts := lineTime(line)
 		if ts.After(tm.LastActivity) {
 			tm.LastActivity = ts
+		}
+		if mode, modeTS, ok := transcript.TopLevelPermissionMode(line); ok {
+			tm.PermissionMode = mode
+			if !modeTS.IsZero() {
+				tm.ModeAt = modeTS
+			} else if !ts.IsZero() {
+				tm.ModeAt = ts
+			} else {
+				tm.ModeAt = tm.Updated
+			}
 		}
 		if !bytes.Contains(line, []byte(`"tool_result"`)) {
 			tm.LastTool = nil // a long prompt: a new turn
@@ -639,7 +805,7 @@ func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bo
 	if p == "" {
 		return false
 	}
-	st, err := os.Stat(p)
+	st, err := pass.stat(p)
 	if err != nil {
 		return false
 	}
@@ -668,16 +834,15 @@ func lineTime(line []byte) time.Time {
 	return t
 }
 
-// activityOf is the session's activity for the list: what its latest tool call does, and since when.
-func (m quickMeta) activityOf() (string, *time.Time) {
-	if m.doing == "" {
-		return "", nil
+// putActivity puts the session's activity on s for the list: what its latest tool call does, since when, and the
+// Agent's own words its line quotes, whole (Session.ActivityOriginal, #24758; the manager adds the summary).
+func (m quickMeta) putActivity(s *proto.Session) {
+	s.Activity, s.ActivityAt = m.doing, nil
+	if m.doing != "" && !m.doingAt.IsZero() {
+		at := m.doingAt.UTC()
+		s.ActivityAt = &at
 	}
-	if m.doingAt.IsZero() {
-		return m.doing, nil
-	}
-	at := m.doingAt.UTC()
-	return m.doing, &at
+	s.SetActivityParts(s.ActivitySummary(), m.doingWords)
 }
 
 // lastUsed is when the session was last really used: its last exchange, or the file time for transcripts
@@ -694,7 +859,11 @@ func untitled(s *proto.Session, m quickMeta) {
 	if s.Title != "" {
 		return
 	}
-	if title := promptTitle(m.first); title != "" {
+	title := m.promptTitle
+	if !m.promptTitleSet {
+		title = promptTitle(m.first)
+	}
+	if title != "" {
 		s.Title = title
 		if m.titleSource == "prompt" {
 			s.TitleSource = proto.TitleSourcePrompt
@@ -715,4 +884,65 @@ func promptTitle(first string) string {
 		r = append(r[:40], '…')
 	}
 	return string(r)
+}
+
+const (
+	permissionModeScanReach int64 = 64 << 20
+	permissionModeScanChunk int64 = 512 << 10
+	permissionModeMaxLine         = 16 << 20
+)
+
+// lastTranscriptPermissionMode scans backwards from EOF (bounded by permissionModeScanReach)
+// for the newest non-sidechain user or permission-mode record carrying a top-level permissionMode.
+// Used when long turns (e.g. ultracode workflows / request blobs) push the last prompt past lookBackReach.
+func lastTranscriptPermissionMode(path string, size int64) (string, time.Time) {
+	if path == "" || size <= 0 {
+		return "", time.Time{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", time.Time{}
+	}
+	defer f.Close()
+	floor := max(size-permissionModeScanReach, 0)
+	buf := make([]byte, permissionModeScanChunk)
+	var carry []byte
+	for end := size; end > floor; {
+		start := max(end-permissionModeScanChunk, floor)
+		chunk := buf[:end-start]
+		n, err := f.ReadAt(chunk, start)
+		if err != nil && n < len(chunk) {
+			break
+		}
+		chunk = chunk[:n]
+		lines := bytes.Split(chunk, []byte("\n"))
+		if len(carry) > 0 && len(lines) > 0 {
+			last := len(lines) - 1
+			if len(lines[last])+len(carry) <= permissionModeMaxLine {
+				joined := make([]byte, len(lines[last])+len(carry))
+				copy(joined, lines[last])
+				copy(joined[len(lines[last]):], carry)
+				lines[last] = joined
+			} else {
+				lines[last] = nil
+			}
+			carry = nil
+		}
+		firstComplete := 0
+		if start > 0 {
+			firstComplete = 1
+		}
+		for i := len(lines) - 1; i >= firstComplete; i-- {
+			if mode, ts, ok := transcript.TopLevelPermissionMode(lines[i]); ok {
+				return mode, ts
+			}
+		}
+		if start > 0 && len(lines) > 0 && len(lines[0]) <= permissionModeMaxLine {
+			carry = append(carry[:0], lines[0]...)
+		} else {
+			carry = nil
+		}
+		end = start
+	}
+	return "", time.Time{}
 }

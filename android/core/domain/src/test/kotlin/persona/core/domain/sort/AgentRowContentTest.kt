@@ -59,7 +59,9 @@ class AgentRowContentTest {
         assertEquals("#1", botmux.rowContent().words())
         assertEquals("botmux · #1", botmux.rowContent(AgentRowContext(host = true)).words())
         assertEquals("#1", row { copy(paneId = "w1:p2", slotIndex = 1) }.rowContent(AgentRowContext(host = true)).words())
-        assertEquals("herdr-core · #1", row { copy(paneId = "herdr-core:t1", slotIndex = 1) }.rowContent(AgentRowContext(host = true)).words())
+        // the host by its name, never its id (#17054)
+        assertEquals("Herdr App · #1", row { copy(paneId = "herdr-core:t1", slotIndex = 1) }.rowContent(AgentRowContext(host = true)).words())
+        assertEquals("Orca · #1", row { copy(paneId = "orca:tab1:leaf1", slotIndex = 1) }.rowContent(AgentRowContext(host = true)).words())
     }
 
     @Test fun theSourceTagIsWhereItWasOpened() {
@@ -72,7 +74,7 @@ class AgentRowContentTest {
     @Test fun theModelIsNamedByItsShortNameElseTheLaunchers() {
         // Never the raw id (DESIGN_SYSTEM.md 3.4), unlike iOS's row.
         assertEquals("Sonnet 4.5", row { copy(model = " claude-sonnet-4-5 ", launcher = "deepseek") }.rowContent().model)
-        assertEquals("Deepseek", row { copy(launcher = "deepseek") }.rowContent().model)
+        assertEquals("DeepSeek", row { copy(launcher = "deepseek") }.rowContent().model)
         assertNull(row { copy(model = " ") }.rowContent().model)
         assertNull(row().rowContent().model)
     }

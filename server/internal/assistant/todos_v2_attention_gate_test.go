@@ -1,29 +1,69 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func putAssistantSettingsReq(s *Service, body string, withTarget bool) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-	if withTarget {
-		r.Header.Set(assistantwire.ManagerHeader, s.managerIdentity())
+func TestTodosV2SettingsBroadcastOnlyAfterEffectiveChanges(t *testing.T) {
+	f := newFakeHub().withMachine()
+	h := labsSeenHub{f, make(chan json.RawMessage, 8)}
+	st := &memStore{}
+	const manager = "m-0c0c0c"
+	s := New(Options{ID: manager, Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
+	s.tpush.SetAfter(func(time.Duration, func()) {}) // observe the settings event separately from the settled to-do event
+	for _, tc := range []struct {
+		body  string
+		code  int
+		event bool
+	}{
+		{`{"todos_v2":false,"expected_todos_v2":false}`, http.StatusConflict, false},
+		{`{"todos_v2":false,"expected_todos_v2":true}`, http.StatusConflict, false},
+		{`{"todos_v2_fold_children":true,"todos_v2_can_wait_sla_hours":48}`, http.StatusOK, false},
+		{`{"todos_v2":true,"expected_todos_v2":true}`, http.StatusOK, false},
+		{`{"todos_v2_pending_review_sla_hours":12,"todos_v2_can_wait_sla_hours":72}`, http.StatusOK, true},
+		{`{"todos_v2_auto_seen":"off","todos_v2_fold_children":false}`, http.StatusOK, true},
+		{`{"todos_v2_quiet_hours":"22:00-08:00"}`, http.StatusOK, true},
+		{`{"todos_v2_digest_window_minutes":60}`, http.StatusOK, true},
+		{`{"todos_v2_digest_window_minutes":60}`, http.StatusOK, false},
+		{`{"recent_task_chats":true}`, http.StatusOK, false},
+		{`{"todos_v2":true}`, http.StatusInternalServerError, false},
+	} {
+		if tc.code == http.StatusInternalServerError {
+			st.FailPuts(errors.New("settings unavailable"))
+		}
+		w := putAssistantSettingsReq(s, tc.body, true)
+		if w.Code != tc.code {
+			t.Fatalf("PUT %s: %d %s, want %d", tc.body, w.Code, w.Body, tc.code)
+		}
+		events := 0
+		for len(h.events) > 0 {
+			raw := <-h.events
+			var event map[string]string
+			if json.Unmarshal(raw, &event) == nil && event["type"] == "assistant_settings" {
+				events++
+				if len(event) != 2 || event["manager"] != manager {
+					t.Errorf("unexpected settings broadcast payload: %s", raw)
+				}
+			}
+		}
+		if (events == 1) != tc.event || events > 1 {
+			t.Errorf("PUT %s: got %d settings broadcasts, want one = %v", tc.body, events, tc.event)
+		}
 	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
 }
 
 func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
@@ -92,7 +132,7 @@ func TestTodosV2AttentionPrefsValidationAndPersistence(t *testing.T) {
 
 	// 4. persona_settings exposure (get + set + validation + todosChanged).
 	byKey := map[string]ownSetting{}
-	for _, st := range s.ownSettings() {
+	for _, st := range s.ownSettings(t.Context()) {
 		byKey[st.Key] = st
 	}
 	for _, key := range []string{todosV2QuietHoursSettingKey, todosV2DigestWindowMinutesSettingKey} {
@@ -165,7 +205,6 @@ func TestTodosV2AttentionPushGateQuietHoursAndImmunity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Configure quiet hours 22:00-08:00 in Asia/Shanghai, with todos_v2 initially OFF.
 	off := false
 	win30 := 30
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
@@ -181,22 +220,6 @@ func TestTodosV2AttentionPushGateQuietHoursAndImmunity(t *testing.T) {
 	// 23:15 local time is inside 22:00-08:00.
 	now := time.Date(2026, 11, 26, 23, 15, 0, 0, shanghai)
 	s.setTodosV2AttentionClock(func() time.Time { return now })
-
-	// 1. todos_v2=false completely bypasses quiet hours and digest window.
-	nBypass := Notification{Kind: NotifyPush, SessionID: "s1", Level: assistantwire.LevelP1}
-	s.applyTodosV2PushAttention(ctx, &nBypass)
-	if nBypass.Level != assistantwire.LevelP1 {
-		t.Fatalf("todos_v2=false should bypass, got level=%q", nBypass.Level)
-	}
-
-	// Enable todos_v2=true.
-	on := true
-	if _, err := s.updateSettings(ctx, func(v *Settings) error {
-		v.TodosV2 = &on
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	// 2. Inside overnight quiet hours: routine P1 and unset level downgrade to LevelP2.
 	if _, err := s.pushResult(ctx, Notification{SessionID: "s1", Title: "Routine", Level: assistantwire.LevelP1}); err != nil {
@@ -322,6 +345,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	ctx := context.Background()
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
+	setTodosV2Enabled(t, s, false)
 
 	getGroups := func() *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/todos/decisions/groups", nil)
@@ -330,24 +354,10 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 		return w
 	}
 
-	// 1. Gated under todos_v2=true: returns 409 Conflict when disabled.
-	if w := getGroups(); w.Code != http.StatusConflict {
-		t.Fatalf("GET /api/v1/todos/decisions/groups with todos_v2=false: status=%d body=%s, want 409", w.Code, w.Body.String())
-	}
-
-	// Enable todos_v2=true.
-	on := true
-	if _, err := s.updateSettings(ctx, func(v *Settings) error {
-		v.TodosV2 = &on
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	now := time.Now().UTC()
 	doneAt := now.Add(-time.Minute)
 
-	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
+	seedTodo := func(id, title, prURL, partOf, dirID, reason string, done bool, ask *acceptAsk) {
 		td := &Todo{
 			ID:          id,
 			Title:       title,
@@ -370,6 +380,21 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 		s.todos.loaded = true
 		s.todos.todos[id] = td
 		s.todos.mu.Unlock()
+		if ask != nil {
+			ask.AskedAt, ask.Reason = now, reason
+			s.accept.mu.Lock()
+			defer s.accept.mu.Unlock()
+			if !s.loadAcceptLocked(ctx) {
+				t.Fatal("could not load the acceptance book")
+			}
+			s.accept.asks[id] = ask
+		}
+	}
+	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
+		seedTodo(id, title, prURL, partOf, dirID, reason, done, &acceptAsk{
+			Conclusion: true, Outcome: outcomeDecide, Recommend: "Proceed",
+			Options: []DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
+		})
 	}
 
 	// Parent goal (no pending decision itself, provides label for shared_parent group).
@@ -416,12 +441,16 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 
 	// Completed item must be excluded.
 	seedNeedsUser("t_done", "Completed decision", sharedPR, "", "dir1", "Old question", true)
+	seedTodo("t_verify", "Verify deployment", sharedPR, "", "dir1", "Check the result", false, &acceptAsk{})
+	seedTodo("t_cannot", "Unavailable", sharedPR, "", "dir1", "Cannot be done", false, &acceptAsk{Conclusion: true, Outcome: outcomeCannot})
+	seedTodo("t_legacy", "Old decision", sharedPR, "", "dir1", "Old question", false, &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Recommend: "Proceed"})
+	seedTodo("t_review", "Review without an ask", sharedPR, "", "dir1", "Which option?", false, nil)
 
 	w := getGroups()
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/todos/decisions/groups: status=%d body=%s, want 200", w.Code, w.Body.String())
 	}
-	var got decisionGroupsResponse
+	var got assistantwire.TodoDecisionGroupsResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode groups: %v", err)
 	}
@@ -435,24 +464,24 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	// First group must be the 3-item shared_blocker group.
 	g0 := got.Groups[0]
 	if g0.CauseKind != "shared_blocker" || g0.Count != 3 || g0.URL != sharedBlockerURL ||
-		!slices.Equal(g0.TodoIDs, []string{"t_blk_1", "t_blk_2", "t_blk_3"}) {
+		!slices.Equal(g0.TodoIds, []wireids.TodoID{"t_blk_1", "t_blk_2", "t_blk_3"}) {
 		t.Fatalf("groups[0] = %+v, want shared_blocker count=3", g0)
 	}
 
 	// Next three groups have count=2, sorted by key asc: cause:..., parent:..., pr:...
-	if got.Groups[1].CauseKind != "shared_cause" || !slices.Equal(got.Groups[1].TodoIDs, []string{"t_fb_1", "t_fb_2"}) {
+	if got.Groups[1].CauseKind != "shared_cause" || !slices.Equal(got.Groups[1].TodoIds, []wireids.TodoID{"t_fb_1", "t_fb_2"}) {
 		t.Fatalf("groups[1] = %+v, want shared_cause [t_fb_1 t_fb_2]", got.Groups[1])
 	}
 	if got.Groups[2].CauseKind != "shared_parent" || got.Groups[2].Label != "Ship v2 release" ||
-		!slices.Equal(got.Groups[2].TodoIDs, []string{"t_par_1", "t_par_2"}) {
+		!slices.Equal(got.Groups[2].TodoIds, []wireids.TodoID{"t_par_1", "t_par_2"}) {
 		t.Fatalf("groups[2] = %+v, want shared_parent Ship v2 release [t_par_1 t_par_2]", got.Groups[2])
 	}
 	if got.Groups[3].CauseKind != "shared_pr" || got.Groups[3].URL != sharedPR ||
-		!slices.Equal(got.Groups[3].TodoIDs, []string{"t_pr_1", "t_pr_2"}) {
+		!slices.Equal(got.Groups[3].TodoIds, []wireids.TodoID{"t_pr_1", "t_pr_2"}) {
 		t.Fatalf("groups[3] = %+v, want shared_pr [t_pr_1 t_pr_2]", got.Groups[3])
 	}
 	if got.Groups[4].CauseKind != "singleton" || got.Groups[4].Count != 1 ||
-		!slices.Equal(got.Groups[4].TodoIDs, []string{"t_solo"}) {
+		!slices.Equal(got.Groups[4].TodoIds, []wireids.TodoID{"t_solo"}) {
 		t.Fatalf("groups[4] = %+v, want singleton [t_solo]", got.Groups[4])
 	}
 }

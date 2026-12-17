@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +46,10 @@ func TestMain(m *testing.M) {
 			serveRawAutoConfirm()
 			os.Exit(0)
 		}
+		if os.Getenv("PERSONA_PROC_KIND") == "raw-hang-items" { // raw extension that never answers items.put (linked_call_timeout_test.go)
+			serveRawHangItems()
+			os.Exit(0)
+		}
 		err := serve.Main(context.Background(), os.Stdin, os.Stdout, func(cfg json.RawMessage, s connector.Secrets) (connector.Connector, error) {
 			switch os.Getenv("PERSONA_PROC_KIND") {
 			case "recall-go", "recall-go-undeclared":
@@ -55,6 +60,8 @@ func TestMain(m *testing.M) {
 				return &slowProgram{exampleProgram: &exampleProgram{secrets: s}, tools: true}, nil
 			case "slow-status":
 				return &slowProgram{exampleProgram: &exampleProgram{secrets: s}}, nil
+			case "starting":
+				return &startingProgram{exampleProgram: &exampleProgram{secrets: s}}, nil
 			case "flaky-settings":
 				return &flakySettingsProgram{settingsProgram: &settingsProgram{}}, nil
 			case "chatty":
@@ -231,6 +238,18 @@ func (p *slowProgram) Status(ctx context.Context) connector.Status {
 	return p.exampleProgram.Status(ctx)
 }
 
+type startingProgram struct {
+	*exampleProgram
+	calls atomic.Int32
+}
+
+func (p *startingProgram) Status(context.Context) connector.Status {
+	if p.calls.Add(1) == 1 {
+		return connector.Status{State: connector.StateStarting, Error: "Preparing runtime environment."}
+	}
+	return connector.Status{State: connector.StateOK, Account: "Ready"}
+}
+
 // memSecrets is the hub's store for one connector, in memory.
 type memSecrets struct {
 	mu    sync.Mutex
@@ -274,7 +293,9 @@ func program(t *testing.T, s connector.Secrets, env ...string) Config {
 
 func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	// A readiness poll returns as soon as the condition holds, so the cap is generous: a loaded machine can take
+	// longer than 10s just to start the program's process.
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if ok() {
 			return
 		}
@@ -333,7 +354,7 @@ func TestProgramAsPlugin(t *testing.T) {
 func exercise(t *testing.T, c *Conn, sec *memSecrets) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if st := c.Status(ctx); st.State != connector.StateError {
+	if st := c.Status(ctx); st.State != connector.StateStarting {
 		t.Fatalf("before Run: %+v", st)
 	}
 	go c.Run(ctx)
@@ -557,7 +578,8 @@ func TestProgramDeclaringOtherwiseIsLogged(t *testing.T) {
 	}
 }
 
-// shortCalls makes the hub give up on a program's call soon, for the slow programs.
+// shortCalls makes the hub give up on a program's call soon, for the slow programs. Call it only after the child is
+// ready: the same bound covers startup and initialization, which need the normal generous timeout on a loaded host.
 func shortCalls(t *testing.T) {
 	callTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { callTimeout = 2 * time.Minute })
@@ -577,8 +599,8 @@ func runSlow(t *testing.T, kind string) *Conn {
 // A tools list that times out in a refresh keeps the last one: the assistant does not lose the connector's tools
 // until the next refresh.
 func TestRefreshKeepsToolsWhenTheirCallFails(t *testing.T) {
-	shortCalls(t)
 	c := runSlow(t, "slow-tools")
+	shortCalls(t)
 	if _, err := c.LoginStep(context.Background(), "phone", nil); err != nil { // refreshes after
 		t.Fatal(err)
 	}
@@ -595,8 +617,8 @@ func TestRefreshKeepsToolsWhenTheirCallFails(t *testing.T) {
 
 // A status call that times out puts the connector in error instead of leaving a hung program's last ok.
 func TestRefreshStatusTimeoutIsAnError(t *testing.T) {
-	shortCalls(t)
 	c := runSlow(t, "slow-status")
+	shortCalls(t)
 	if _, err := c.LoginStep(context.Background(), "phone", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -872,4 +894,80 @@ func TestAProgramThatDoesNotDeclareRecallCannotRecall(t *testing.T) {
 	if _, ok := connector.RecallerOf(New(program(t, &memSecrets{}))); ok {
 		t.Fatal("a program's connector that does not declare recall is a Recaller")
 	}
+}
+
+func TestStartingPollsFasterUntilReady(t *testing.T) {
+	c := New(program(t, &memSecrets{}, "PERSONA_PROC_KIND=starting"))
+	c.statusPollEvery = 30 * time.Second
+	c.startingStatusPollEvery = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitUntil(t, "program reports starting state with progress message", func() bool {
+		st := c.Status(ctx)
+		return st.State == connector.StateStarting && st.Error == "Preparing runtime environment."
+	})
+	waitUntil(t, "starting connector polls again quickly until ready", func() bool {
+		st := c.Status(ctx)
+		return st.State == connector.StateOK && st.Account == "Ready"
+	})
+}
+
+func TestLinkedHostStartingIsNotError(t *testing.T) {
+	oldOfflineGrace, oldRemoteRetry := host.OfflineGrace, host.RemoteRetry
+	host.OfflineGrace = 180 * time.Millisecond
+	host.RemoteRetry = 20 * time.Millisecond
+	defer func() {
+		host.OfflineGrace = oldOfflineGrace
+		host.RemoteRetry = oldRemoteRetry
+	}()
+
+	p := host.Start(context.Background(), host.Spec{
+		ID:        "slow-init",
+		Name:      "Slow",
+		Attached:  true,
+		Startup:   true,
+		RPC:       true,
+		RPCSocket: filepath.Join(t.TempDir(), "missing.sock"),
+		Logf:      t.Logf,
+	})
+	defer p.Stop()
+
+	c := New(Config{
+		ID:       "slow-init",
+		Name:     "Slow",
+		Manifest: (&exampleProgram{}).Manifest(),
+		Logf:     t.Logf,
+		Link:     &Link{Proc: p, ID: "slow-init"},
+	})
+	if initial := c.Status(context.Background()); initial.State != connector.StateStarting || initial.Error != "" {
+		t.Fatalf("initial status before Run = %+v, want starting with empty error", initial)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitUntil(t, "linked host in starting state maps to StateStarting", func() bool {
+		state, _ := p.Status()
+		st := c.Status(ctx)
+		return state == host.StateStarting && st.State == connector.StateStarting && st.Error == ""
+	})
+	waitUntil(t, "linked host exceeding OfflineGrace transitions to StateError", func() bool {
+		return c.Status(ctx).State == connector.StateError
+	})
 }

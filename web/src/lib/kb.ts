@@ -46,12 +46,24 @@ export interface KBEntry {
   extra?: string;
   /** recordings: meeting, note or day (#8870); absent from an older hub */
   recording_kind?: string;
+  /** recordings: why in-flight work (minutes, recap or upload) is paused on the hub ("module_off"); absent otherwise (#15214) */
+  paused?: string;
   /** chats: the source they came from; docs, meetings and events: the connector that supplied them (#8872) */
   source?: string;
   /** recordings: the id of the imported meeting it overlaps, as the meetings list has it (#8872) */
   meeting_id?: string;
   /** recordings in the meetings list (this client's, `mergeMeetingLists` in views/knowledge/meetings.ts): the imported meeting it stands for (#8872) */
   imported?: KBEntry;
+}
+
+/** Why a stored recording's in-flight work is paused on the hub (#15214): closed so an unknown reason from a newer hub
+ *  neither crashes nor triggers module-off wording. */
+export type RecordingPause = "module_off" | "unknown";
+
+/** Decodes `paused` from a recording entry or detail into the closed set; empty, absent or non-string values are null. */
+export function recordingPaused(value: unknown): RecordingPause | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  return value === "module_off" ? "module_off" : "unknown";
 }
 
 /** The tag a recording's row carries in the meetings list (#8871): notes and all-day recordings are the exceptions among
@@ -98,10 +110,16 @@ export interface KBDetail {
   moments?: KBMomentRef[] | null;
   /** recordings: the transcript, seconds from the start (docs/protocol/protocol.md "Recording sync"). */
   segments?: KBSegment[] | null;
+  /** recordings: hub-separated speakers and owner-chosen names (#17674, docs/assistant/meeting-minutes.md "Speakers
+   *  (#17674)"). Read defensively on its own (lib/recording-speakers.ts `decodeSpeakers`), so a broken block never
+   *  costs the rest of the detail. */
+  speakers?: unknown;
   /** Recordings may retain older minutes while a newer revision is pending or failed. */
   minutes?: RecordingMinutes | null;
   /** An all-day recording's recap (#4741), kept while a newer one is pending or failed. */
   recap?: DayRecap | null;
+  /** recordings: why in-flight work (minutes, recap or upload) is paused on the hub ("module_off"); absent otherwise (#15214) */
+  paused?: string;
   /** topics: the knowledge points (docs/assistant/knowledge.md "Knowledge points"). */
   points?: TopicPoint[] | null;
 }
@@ -120,6 +138,8 @@ export interface MinutesPoint {
   who?: string;
   /** The meeting photo it cites instead of a transcript line (#3862 phase 3): its `n`; `at` is then the photo's. */
   photo?: number;
+  /** The shared meeting artifact it cites (`GET /api/v1/recordings/{id}/artifacts`): its `n`. */
+  artifact?: number;
 }
 
 export interface MinutesAction {
@@ -132,6 +152,21 @@ export interface MinutesAction {
   todo_id?: string;
   /** The meeting photo it cites instead of a transcript line (#3862 phase 3): its `n`; `at` is then the photo's. */
   photo?: number;
+  /** The shared meeting artifact it cites (`GET /api/v1/recordings/{id}/artifacts`): its `n`. */
+  artifact?: number;
+}
+
+/** One entry in a meeting's "Referenced material" list at the end of its minutes. */
+export interface MinutesReference {
+  n: number;
+  kind: string;
+  title?: string;
+  url?: string;
+  sharer?: string;
+  at: number;
+  cited?: boolean;
+  has_image?: boolean;
+  unreadable_reason?: string;
 }
 
 export interface RecordingMinutes {
@@ -153,7 +188,14 @@ export interface RecordingMinutes {
   /** The summary card (#6563): the headline, the core conclusions and the points and decisions grouped by topic. Read
    *  defensively on its own (modules/recording/minutes-overview.ts `minutesOverview`), so a broken one never costs the fields above. */
   overview?: unknown;
+  /** Real disagreements and each side's stance (#16728). Read defensively on its own
+   *  (modules/recording/minutes-debates.ts `minutesDebates`), so a broken block never costs the fields above. */
+  debates?: unknown;
+  /** Referenced shared meeting materials listed at the end of the minutes. Read defensively via `minutesReferences`. */
+  references?: unknown;
   partial?: boolean;
+  /** Shared material text exceeded the prompt cap and was trimmed. */
+  materials_truncated?: boolean;
   /** The same minutes as Markdown, what Copy sends; it follows the summary card when there is one. */
   markdown: string;
 }
@@ -216,6 +258,10 @@ export interface KBSegment {
   /** Persona's own answer heard by the meeting's microphone (#5905, docs/assistant/meeting-minutes.md "Persona's echo"):
    *  kept on the hub, not shown as the meeting's. */
   echo?: boolean;
+  /** Hub-assigned speaker id ("s1", "s2", ...) for a hub-transcribed meeting with a timeline (#17674). */
+  speaker?: string;
+  /** True when the line's speaker assignment is unsure or the meeting's separation quality is low (#17674). */
+  speaker_unsure?: boolean;
 }
 
 /** One question asked in an attended meeting (docs/assistant/meeting-minutes.md "Attending a meeting", `Ask`). `state`,
@@ -271,6 +317,12 @@ export interface RecordingLive {
   private?: boolean;
   room?: MeetingRoom;
   followup?: MeetingConversation;
+  /** True only while a live server-hosted meeting bot supports bidirectional voice switching. */
+  can_speak?: boolean;
+  /** Why it cannot, while it cannot and the hub knows (#28501). An open set: `realtime_refused` (the meeting service
+   *  did not open the meeting's live audio to the bot), `voice_outdated` (the voice extension is too old to talk in a
+   *  meeting, #28665); any other value reads as "can only listen". */
+  speak_unavailable?: string;
   revs?: Record<string, number>;
   /** Phase 2 (`meeting_live_view`, "Phase 2: live view"): the live log from `?from=` (no `lines` without it), at most
    *  500, `more` when there are more; the room's topics (always present) and when they last changed. Read through
@@ -316,6 +368,32 @@ export interface RecordingPhoto {
   note?: string;
   cited: boolean;
   forwarded: boolean;
+  added_at: string;
+}
+
+/** One shared online-meeting artifact as `GET /api/v1/recordings/{id}/artifacts` lists them: magic-share documents
+ *  and in-meeting chat images, files, or links. When `has_image` is true, `GET …/artifacts/{n}` serves its image. */
+export interface RecordingArtifact {
+  n: number;
+  id: string;
+  kind: string;
+  source: string;
+  at: number;
+  shared_at?: string;
+  ended_at?: string;
+  sharer?: string;
+  share_id?: string;
+  title?: string;
+  url?: string;
+  content?: string;
+  caption?: string;
+  note?: string;
+  unreadable_reason?: string;
+  has_image?: boolean;
+  mime?: string;
+  width?: number;
+  height?: number;
+  cited: boolean;
   added_at: string;
 }
 

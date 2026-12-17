@@ -18,12 +18,15 @@ type sessionJSON Session
 type sessionWire struct {
 	*sessionJSON
 	*SessionHierarchy
-	LegacyStarted bool `json:"started_by_jarvis"`
+	// CurrentSummary is derived from the row while encoding: it is not stored on Session and costs the row no size.
+	CurrentSummary string `json:"current_summary,omitempty"`
+	LegacyStarted  bool   `json:"started_by_jarvis"`
 }
 
 // wireOf is s as sent (sessionWire).
 func wireOf(s *sessionJSON) *sessionWire {
-	return &sessionWire{sessionJSON: s, SessionHierarchy: s.Hierarchy, LegacyStarted: s.StartedByPersona}
+	return &sessionWire{sessionJSON: s, SessionHierarchy: s.Hierarchy,
+		CurrentSummary: currentSummary((*Session)(s)), LegacyStarted: s.StartedByPersona}
 }
 
 // legacyStartedMember is sessionWire's legacy key as appendSession (session_wire.go) writes it: the literal stays in
@@ -148,6 +151,10 @@ func (s *Session) UnmarshalJSON(data []byte) error {
 // Only the managed-launcher enum is projected; focus-source IDs and arbitrary
 // extension source strings do not pass through this adapter.
 const legacyLauncherSource = "jarvis"
+
+// legacyMCPServer is the Persona MCP server's former name: a tool an older node or Agent still calls through it is
+// mcp__<legacyMCPServer>__<tool> (compat.MCPServer is the same name; proto cannot import compat).
+const legacyMCPServer = "jarvis"
 
 // Managed launcher source is a wire enum, independent of the MCP namespace.
 func CanonicalLauncherSource(value string) string {

@@ -53,7 +53,7 @@ afterEach(() => {
 
 async function openTree() {
   act(() => root.render(<><KnowledgeMap onToggleSidebar={() => {}} /><Toasts /></>));
-  const tab = [...host.querySelectorAll('[role="tab"]')].find((b) => b.textContent === "Project tree")!;
+  const tab = [...host.querySelectorAll('[role="radio"]')].find((b) => b.textContent === "Project tree")!;
   await act(async () => (tab as HTMLElement).click());
   await answer(get("/kb/projects"), { items, tags: ["home"] });
 }
@@ -65,7 +65,7 @@ describe("the project tree view", () => {
     expect(node("garden-app")).toBeTruthy();
     expect(node("seeds")).toBeTruthy();
     expect(host.querySelector('[data-node="seeds"] [data-flag="open"]')?.textContent).toBe("12-15");
-    const byTag = [...host.querySelectorAll('[role="tab"]')].find((b) => b.textContent === "By tag")!;
+    const byTag = [...host.querySelectorAll('[role="radio"]')].find((b) => b.textContent === "By tag")!;
     await act(async () => (byTag as HTMLElement).click());
     expect(host.textContent).toContain("#home");
     expect(host.textContent).toContain("No tag");
@@ -101,11 +101,13 @@ describe("the project tree view", () => {
     expect(document.body.textContent).toContain("Couldn’t move it");
   });
 
-  it("opens a project's home with its parent, sub-projects, milestones and a Report placeholder", async () => {
+  it("opens a project's home with its parent, sub-projects and milestones, without a placeholder tab", async () => {
     await openTree();
     await act(async () => node("garden-app").dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await answer(get("/kb/projects/garden-app"), { detail: { kind: "projects", id: "garden-app", path: "", log: [] }, tree: { ancestors: [], children: [], milestones: [], depth: 1 } });
     const home = host.querySelector('aside [data-project-home="garden-app"]')!;
+    expect(home.querySelector('[role="tablist"]')).toBeNull();
+    expect(home.textContent).not.toContain("Report");
     expect(home.textContent).toContain("Top level (no parent)");
     expect(home.textContent).toContain("Seeds");
     expect(home.textContent).toContain("No notes on this project from yesterday.");
@@ -120,9 +122,6 @@ describe("the project tree view", () => {
     });
     await act(async () => form.requestSubmit());
     expect(body(requests.find(put("/kb/projects/garden-app"))!)).toEqual({ milestone: { title: "Launch", target: "", state: "open" } });
-    const report = [...home.querySelectorAll('[role="tab"]')].find((b) => b.textContent === "Report")!;
-    await act(async () => (report as HTMLElement).click());
-    expect(home.querySelector("[data-report-placeholder]")).toBeTruthy();
   });
 
   it("drags a project onto another: invalid targets dim with the reason, the drop moves it", async () => {
@@ -146,5 +145,33 @@ describe("the project tree view", () => {
     await fire(window, "pointerup", to);
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     expect(body(requests.find(put("/kb/projects/garden-app"))!)).toEqual({ parent: "docs-site" });
+  });
+
+  it("drags onto the project under the pointer, the ghost beside it, after closing a branch moved the map", async () => {
+    await openTree();
+    const svg = host.querySelector<SVGSVGElement>("svg[data-map]")!;
+    const toggle = [...svg.querySelectorAll<SVGGElement>("g[role=button]")].find((g) => g.getAttribute("aria-label") === "Collapse Garden app")!;
+    await act(async () => toggle.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    const [vx, vy] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    expect([vx, vy]).not.toEqual([0, 0]); // the map moved to keep Garden app in place
+    const zoom = Number(/(\d+)%/.exec(host.textContent ?? "")![1]) / 100;
+    // a point 6 px inside a node, in the drawing's units, and where that is on screen (the drawing starts at the viewBox)
+    const inside = (id: string) => /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(node(id).style.transform)!.slice(1).map((v) => Number(v) + 6);
+    const screen = ([x, y]: number[]) => ({ clientX: (x - vx) * zoom, clientY: (y - vy) * zoom });
+    const fire = (target: EventTarget, type: string, at: { clientX: number; clientY: number }) => act(async () => {
+      target.dispatchEvent(Object.assign(new MouseEvent(type, { bubbles: true, button: 0, ...at }), { pointerId: 1, pointerType: "mouse" }));
+    });
+    await fire(node("garden-app"), "pointerdown", screen(inside("garden-app")));
+    await fire(window, "pointermove", screen(inside("docs-site")));
+    expect(node("docs-site").getAttribute("data-drop")).toBe("ok");
+    const [gx, gy] = /translate\(([-\d.]+),([-\d.]+)\)/.exec(host.querySelector("[data-drag-ghost]")!.getAttribute("transform")!)!.slice(1).map(Number);
+    const [px, py] = inside("docs-site");
+    expect([gx - px, gy - py]).toEqual([12, -14]);
+    // letting go drops it on the project under the pointer
+    await fire(window, "pointerup", screen(inside("docs-site")));
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const move = requests.find(put("/kb/projects/garden-app"));
+    expect(move, "the drop moved Garden app").toBeDefined();
+    expect(body(move!)).toEqual({ parent: "docs-site" });
   });
 });

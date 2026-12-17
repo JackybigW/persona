@@ -5,10 +5,14 @@
 import { createContext, useContext } from "react";
 import type { ChildPlace } from "../../lib/child-cards";
 import type { ExternalOrigin } from "../../lib/conversation-origins";
+import { sameManager } from "../../lib/manager-choice";
 import { emptyTaskIndex, type TaskIndex } from "../../lib/tasks";
-import type { Subagent } from "../../lib/types";
-import { NO_WORKFLOW_CALLS, type WorkflowCalls } from "../../lib/workflows";
+import type { AssistantInfo, Subagent } from "../../lib/types";
+import { NO_WORKFLOW_CALLS, type WorkflowCalls } from "../../lib/workflow-reads";
 import type { WorkLineStyle } from "../../lib/work-groups";
+
+/** The chat displaying an approval, including embedded chats. A standalone request has no host chat. */
+export const ApprovalHostChat = createContext<{ mid: string; sid: string } | null>(null);
 
 export interface ChatContextValue {
   tasks: TaskIndex;
@@ -24,6 +28,9 @@ export interface ChatContextValue {
   workflowCalls?: WorkflowCalls;
   /** Conversation identity; both styles share the collapsed work-line default (#2602). */
   lineStyle?: WorkLineStyle;
+  collaborationRoles?: boolean;
+  /** The Assistant whose role settings apply to this conversation. */
+  manager?: string;
   /** What runs the chat's subagents, as its agent is called ("Claude Code", "Codex", a Paseo provider's label, #8142);
    *  unset: Claude Code. */
   harness?: string;
@@ -42,6 +49,10 @@ export interface ChatContextValue {
   /** A deferred body just replaced its estimated placeholder. ChatView compensates it now and advances its observer
    *  baseline; the old height was read before that commit. */
   windowDrawn?: (section: HTMLElement, was: number) => void;
+  /** Suppresses eager `flushSync` mounting of deferred segments while a fast jump-to-bottom skips over them. */
+  suppressWindowMount?: { readonly current: boolean };
+  /** Registers a callback run once a fast jump settles so truly near-viewport deferred segments mount then. */
+  registerJumpSettled?: (fn: () => void) => () => void;
   /** The chat is drawn inside another page's panel (the Team panel's worker, ChatView `embedded`): what would open in
    *  the side panel opens in place instead, since that panel is the one it is drawn in (a workflow card, #5421). */
   embedded?: boolean;
@@ -55,4 +66,8 @@ export const LiveClockContext = createContext<((delta: 1 | -1) => void) | null>(
 
 export function useChatContext() {
   return useContext(ChatContext);
+}
+
+export function collaborationRolesEnabled(assistant: AssistantInfo | null, manager: string | undefined): boolean {
+  return assistant?.collaboration_roles === true && sameManager(assistant.manager, manager);
 }

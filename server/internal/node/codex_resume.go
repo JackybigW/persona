@@ -21,7 +21,8 @@ import (
 // is left out of the words, as at the start); one started elsewhere (`codex` in a terminal, since closed) lists as a
 // Codex history row and comes back in the directory its rollout names, through the launcher the caller picked when
 // that one runs Codex, else plain codex. Afterwards it is Persona's like any other: retired and resumed again the same
-// way.
+// way. Orca resumes it as herdr does (#17044): a new terminal in the Orca worktree holding its directory, `cd` there,
+// then codex-start; the stock launcher with Orca's own Codex arguments, as a new start of it there.
 //
 // Only a thread nothing has open: no app-server owns it (codex_remote.go: sends go there), no process holds its
 // rollout (a Codex CLI still running it, the Codex App's own app-server: a second writer would fork it), no Codex App
@@ -52,7 +53,7 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 		return false
 	}
 	kind := n.startKind(n.withResumeHost(ctx, id))
-	if _, runtime := engineRuntimes[kind]; runtime || kind == proto.EngineOrca {
+	if _, runtime := engineRuntimes[kind]; runtime { // herdr, Herdr App, Orca (#17044), Tern open the terminal; a runtime does not
 		return false
 	}
 	if _, err := hostCapFor[host.Launcher](n, kind); err != nil {
@@ -70,7 +71,12 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	if n.codexRemoteConnecting(src.home) { // its app-server may own the thread once it is back
 		return false
 	}
-	o := readCodexOrigin(src.path)
+	if _, err := resolveCodexRolloutPath(src.path, pass); errors.Is(err, os.ErrNotExist) {
+		if moved := rolloutPathIn(src.home, src.thread, pass); moved != "" {
+			src.path = moved
+		}
+	}
+	o := readCodexOriginIn(src.path, pass)
 	if o.exec || o.sub || o.parent != "" || o.guardian {
 		return false
 	}
@@ -100,13 +106,13 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	}
 	// The turn state is the session scan's (quickMeta), not the rollout header's.
 	var turn quickMeta
-	if st, err := os.Stat(src.path); err == nil {
+	if st, err := pass.stat(src.path); err == nil {
 		turn = n.meta(src.path, st)
 	}
 	if n.codexEncryptedFailed(id, turn) || desktop && n.codexTurnRunning(src, turn) {
 		return false
 	}
-	return !m.sub && m.cwd != ""
+	return !m.sub && m.cwd != "" && !n.codexWriterLockHeldIn(src, pass)
 }
 
 // codexRemoteConnecting: an app-server of home is configured but not connected yet.
@@ -206,8 +212,8 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	previousMode := st.AppMode
 	if mode != "" {
 		st.AppMode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
-		if mode == "plan" {
-			st.AppMode = mode
+		if codexModeIsReadOnly(mode) {
+			st.AppMode = proto.ModePlan
 		}
 	}
 	complete := mine && st.Launcher != "" && st.Cwd != ""
@@ -229,11 +235,15 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	}
 	if !complete {
 		src, ok := n.codexSource(id)
-		if !ok || src.path == "" {
+		path := ""
+		if ok {
+			path = firstNonEmpty(n.codexPath(id), src.path)
+		}
+		if !ok || path == "" {
 			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
-		st.Cwd = metaOf(src.home, src.path).cwd
+		st.Cwd = metaOf(src.home, path).cwd
 	}
 	err := n.resumeOtherWith(ctx, id, st, text, images)
 	if err != nil && encryptedCodexFailure(err.Error()) {
@@ -252,6 +262,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		codexResumes.Delete(id)
 	}
 	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
+		st.ExternalResume = !n.state.ownsLaunch(id)
 		// Kept even when the start was not confirmed: the Codex may be up in its tab by now, and it is Persona's.
 		if a, ok := n.agent(id); ok {
 			st.Pane = a.PaneID
@@ -266,9 +277,9 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 // resumeCodexSession is session.start's resume of a Codex thread that is not running: resumed like a message would
 // resume it, without one unless the start brings its first.
 func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mode string) (*proto.Session, error) {
-	defer n.typing.lock(id)() // not while a message to it is resuming it too
+	defer n.execution().Writes().Take(id)() // not while a message to it is resuming it too
 	if a, ok := n.agent(id); ok {
-		if mode == "plan" {
+		if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // A concurrent start cannot receive new CLI permission flags.
 		}
 		return n.sessionFor(id, a), nil
@@ -282,7 +293,7 @@ func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mod
 	}
 	a, ok := n.agent(id)
 	if !ok {
-		return nil, fmt.Errorf("Codex 没有接上会话 %s", id)
+		return nil, refusal(codexResumeRefused, fmt.Sprintf("Codex 没有接上会话 %s", id), nil)
 	}
 	return n.sessionFor(id, a), nil
 }

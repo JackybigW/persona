@@ -11,8 +11,14 @@ import (
 // choose the recording's language first; other calls use the owner's current language.
 // Original source content and existing names remain in their recorded language.
 type KBOwner struct {
-	Owner    string
-	Language string
+	Owner        string
+	Language     string
+	Speakers     bool
+	MeSpeaker    string // anonymous speaker id (for example "S2") marked as the owner, when known
+	Artifacts    bool
+	Online       bool
+	PersonaSpoke bool // true when Persona itself spoke in the meeting (〔Persona〕 lines)
+	Merge        bool // set by RenderKBMinutesMerge: the merged minutes of a long meeting (kb/minutes_card's topic budget)
 }
 
 func RenderKBCompress(o KBOwner) string { return render("kb/compress", o) }
@@ -195,16 +201,20 @@ func RenderKBRecordingTitleInput(in KBRecordingTitleInput) string {
 func RenderKBMinutes(o KBOwner) string { return render("kb/minutes", o) }
 
 // RenderKBMinutesMerge is the system prompt merging the parts' notes of a long meeting into its minutes
-// (kb/minutes_merge).
-func RenderKBMinutesMerge(o KBOwner) string { return render("kb/minutes_merge", o) }
+// (kb/minutes_merge), with the merged card's topic budget (Merge).
+func RenderKBMinutesMerge(o KBOwner) string {
+	o.Merge = true
+	return render("kb/minutes_merge", o)
+}
 
 // KBMinutesInput is a meeting recording to make minutes of (kb/minutes_input, kb/minutes_meeting): times in the user's
 // zone; Title the user's or the calendar's; Meeting the knowledge base's calendar item; Attendees and Location the
-// phone calendar's. Part of Parts (both 1 for a transcript read at once); Transcript is that part's numbered lines,
-// the meeting's photos ("[P3] … photo: …", their words only) among them.
+// phone calendar's; Participants who the meeting platform says joined (Attendees empty then, #28751). Part of Parts
+// (both 1 for a transcript read at once); Transcript is that part's numbered lines, the meeting's photos ("[P3] …
+// photo: …", their words only) among them.
 type KBMinutesInput struct {
 	Pinned, Title, Meeting, Location, Weekday, Language string
-	Attendees                                           []string
+	Attendees, Participants                             []string
 	Start, End                                          time.Time
 	Minutes                                             int
 	Part, Parts                                         int
@@ -214,16 +224,25 @@ type KBMinutesInput struct {
 func RenderKBMinutesInput(in KBMinutesInput) string { return render("kb/minutes_input", in) }
 
 // KBMinutesNote is an item of a part's notes: Line the transcript line it cites, or Photo the photo (Line 0 then); Who,
-// By and DueDate as the part said; Topic the title of the part's topic a point or decision is in ("" none, #6563).
+// By and DueDate as the part said; Topic the title of the part's topic a point or decision is in ("" none, #6563);
+// Speaker is the anonymous speaker marker of Line when a timeline is present ("" otherwise, #17674).
 type KBMinutesNote struct {
-	Line, Photo                   int
-	Text, Who, By, DueDate, Topic string
+	Line, Photo, Artifact                  int
+	Text, Who, By, DueDate, Topic, Speaker string
 }
 
-// KBMinutesDebatePosition is one side of a disagreement in a part's notes for the merging call (#16728).
+// KBMinutesDebateAlso is an additional supporting citation in a part's disagreement notes for the merging call (#17674).
+type KBMinutesDebateAlso struct {
+	Line            int
+	Speaker, Holder string
+}
+
+// KBMinutesDebatePosition is one side of a disagreement in a part's notes for the merging call (#16728, #17674).
 type KBMinutesDebatePosition struct {
-	Line        int
-	Stance, Who string
+	Line            int
+	Stance, Who     string
+	Speaker, Holder string
+	Also            []KBMinutesDebateAlso
 }
 
 // KBMinutesDebate is a disagreement in a part's notes for the merging call (#16728): each position and any outcome

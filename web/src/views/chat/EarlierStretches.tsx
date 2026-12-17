@@ -14,7 +14,7 @@ import { sessionLoadError } from "../../lib/session-link";
 import { buildTaskIndex } from "../../lib/tasks";
 import { chatLines, insideFold, mergeItems, type ChatLine } from "../../lib/turns";
 import type { Item, ItemsPage } from "../../lib/types";
-import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
+import { NO_WORKFLOW_CALLS } from "../../lib/workflow-reads";
 import { Button } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { DayLine } from "../assistant/Tasks";
@@ -100,6 +100,7 @@ export default memo(function EarlierStretches({
   waitForRetry,
   renderLine,
 }: EarlierStretchesProps) {
+  const { collaborationRoles } = useChatContext();
   const callbacks = useRef({ loadPage, loadFoldPage, isHistoryNotFound, waitForRetry });
   callbacks.current = { loadPage, loadFoldPage, isHistoryNotFound, waitForRetry };
   const windows = useMemo(() => stretchWindows(history, sid), [history, sid]);
@@ -156,30 +157,38 @@ export default memo(function EarlierStretches({
   lastSplit.current = split;
 
   const expandOther = useCallback(
-    async (s: string, fold: Item) => {
-      if (!fold.fold) return;
+    async (s: string, fold: Item): Promise<boolean> => {
+      if (!fold.fold) return true;
       const g = gen.current;
       let from = fold.seq;
       const out: Item[] = [];
+      let complete = false;
       for (let n = 0; n < 20; n++) {
         const p = await (callbacks.current.loadFoldPage ?? defaultLoadFoldPage)({ mid, sid: s, fromSeq: from, throughSeq: fold.fold.through_seq });
-        if (g !== gen.current) return;
-        out.push(...(p.items ?? []));
-        if (!p.more || !p.items?.length) break;
-        from = p.items[p.items.length - 1].seq + 1;
+        if (g !== gen.current) return false;
+        const batch = p.items ?? [];
+        out.push(...batch);
+        if (!p.more || !batch.length) {
+          complete = !p.more;
+          break;
+        }
+        from = batch[batch.length - 1].seq + 1;
       }
       const scoped = out.filter((i) => insideFold(i, fold));
-      setState((st) => {
-        const base = st.scope === scope ? st.stores : NO_STORES;
-        const cur = base[s];
-        return cur ? { scope, stores: { ...base, [s]: { ...cur, items: mergeItems(cur.items, scoped) } } } : st;
-      });
+      if (scoped.length) {
+        setState((st) => {
+          const base = st.scope === scope ? st.stores : NO_STORES;
+          const cur = base[s];
+          return cur ? { scope, stores: { ...base, [s]: { ...cur, items: mergeItems(cur.items, scoped) } } } : st;
+        });
+      }
+      return complete && scoped.length > 0;
     },
     [mid, scope],
   );
   // one function per session, the same while the conversation is (a stretch's lines keep their memo)
   const folds = useMemo(() => {
-    const out = new Map<string, (fold: Item) => Promise<void>>();
+    const out = new Map<string, (fold: Item) => Promise<boolean>>();
     for (const w of windows) if (w.sid !== sid && !out.has(w.sid)) out.set(w.sid, (fold) => expandOther(w.sid, fold));
     return out;
   }, [windows, sid, expandOther]);
@@ -281,12 +290,12 @@ export default memo(function EarlierStretches({
   const hasMore = plan.next !== undefined;
   // Use the days actually drawn in each stretch, so a folded-only day cannot suppress another divider.
   const stretchRows = useMemo(() => stretches.map((s) => {
-    const lines = chatLines(s.items).map((l) => ({ ...l, id: `${s.key}/${l.id}` }));
+    const lines = chatLines(s.items, { collaborationRoles: collaborationRoles === true }).map((l) => ({ ...l, id: `${s.key}/${l.id}` }));
     const days = withDayDividers(lines, Date.now(), { includeLeadingDay: true })
       .map(dayRowKey)
       .filter((d): d is string => d !== undefined);
     return { lines, days };
-  }), [stretches]);
+  }), [stretches, collaborationRoles]);
   const dayKeys = useMemo(() => [...new Set(stretchRows.flatMap((r) => r.days))], [stretchRows]);
   const projectedLivePage = live.earlierPage;
   const projectedOtherPage = state.scope === scope ? state.page : undefined;
@@ -330,8 +339,8 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
   }), [lines, skipDays]);
   const tasks = useMemo(() => buildTaskIndex(items), [items]);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ tasks, subagents: NO_SUBAGENTS, scope: `${mid}/${sid}:${key}:`, workflowCalls: NO_WORKFLOW_CALLS, lineStyle: base.lineStyle }),
-    [tasks, mid, sid, key, base.lineStyle],
+    () => ({ tasks, subagents: NO_SUBAGENTS, scope: `${mid}/${sid}:${key}:`, workflowCalls: NO_WORKFLOW_CALLS, lineStyle: base.lineStyle, collaborationRoles: base.collaborationRoles }),
+    [tasks, mid, sid, key, base.lineStyle, base.collaborationRoles],
   );
   const readOnly = useMemo<ChatActions | null>(
     () => (actions ? { ...actions, canCompose: false, forward: undefined, fork: undefined, rewind: undefined, images: () => items.filter((i) => i.kind === "image") } : null),

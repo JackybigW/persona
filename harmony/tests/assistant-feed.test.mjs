@@ -5,6 +5,9 @@ import {readFileSync} from 'node:fs';
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/ChatDiagnostics', '../core/TransportPolicy', '../core/SurfaceStream', '../core/ViewExpr', '../core/FeedTailProtocol'].includes(specifier)) {
+      return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
+    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return {url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true};
     }
@@ -601,6 +604,79 @@ test('only a real failed-start receipt with the server retry facts can be retrie
   assert.equal(feed.canRetryReceipt('not-the-clicked-receipt', failedTodo.id), false);
 });
 
+test('Retry and Continue index a snapshot once across 2,000 receipts with equal timestamps', async (t) => {
+  const {feed} = await opened(async () => feedPage(), {sessions: [listedSession()]});
+  const linked = [{machine_id: 'machine-receipt', session_id: 'session-receipt'}];
+  const failed = {done_at: timestamp, start_error: 'unavailable'};
+  for (const sharedTask of [false, true]) {
+    const rows = Array.from({length: 2000}, (_, i) => {
+      const todoId = sharedTask ? 'shared' : 'task-' + i;
+      return receipt('receipt-' + i, todoId, i % 2 === 0 ? 'failed' : 'interrupted');
+    });
+    feed.todos = rows.map((row, i) => receiptTodo({id: row.ref, ...(i % 2 === 0 ? failed : {agents: linked})}));
+    let reads = 0;
+    feed.items = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      }
+    });
+    for (const [i, row] of rows.entries()) {
+      assert.equal(feed.canRetryReceipt(row.id, row.ref), !sharedTask && i % 2 === 0);
+      assert.equal(feed.canContinueReceipt(row.id, row.ref), !sharedTask && i % 2 === 1);
+    }
+    t.diagnostic(rows.length + ' receipts, ' + (sharedTask ? 1 : rows.length) + ' tasks, ' + reads + ' feed row visits');
+    assert.ok(reads >= rows.length && reads <= 2 * rows.length, 'bounded feed row visits: ' + reads);
+  }
+});
+
+test('indexed feed helpers preserve blocked pinned views and dedupe task cards', () => {
+  const feed = new AssistantFeedModel();
+  feed.conversationId = conversationId;
+  feed.owner = managerId;
+  feed.items = [
+    {id: 'item-1', kind: 'task', title: 'Alpha', ref: 'todo-1', conversation: conversationId, manager: managerId},
+    {id: 'item-2', kind: 'task', title: 'Beta', ref: 'todo-2', conversation: conversationId, manager: managerId}
+  ];
+  feed.todos = [
+    {id: 'todo-1', title: 'First todo', origin: conversationId, manager: managerId},
+    {id: 'todo-2', title: 'Second todo', origin: conversationId, manager: managerId}
+  ];
+  feed.directoryTodos = [{id: 'todo-dir', title: 'Directory todo', conversation_id: conversationId}];
+  feed.viewBlocks = ['view-blocked'];
+  feed.views = {
+    'view-blocked': {id: 'view-blocked', pin: 'top', conversation: conversationId, version: 5},
+    'view-active': {id: 'view-active', pin: 'top', conversation: conversationId, version: 3}
+  };
+  assert.equal(feed.itemById('item-2')?.title, 'Beta');
+  assert.equal(feed.todo('todo-1')?.title, 'First todo');
+  assert.equal(feed.directoryTodoById('todo-dir')?.title, 'Directory todo');
+  assert.equal(feed.pinnedTopView()?.id, 'view-active');
+  feed.viewBlocks = [];
+  assert.equal(feed.pinnedTopView()?.id, 'view-blocked');
+  feed.taskCards = [
+    {id: 'card-1', todo_id: 'todo-1'},
+    {id: 'card-duplicate', todo_id: 'todo-1'}
+  ];
+  assert.deepEqual(feed.taskCardsForConversation().map(card => [card.id, card.todo_id]),
+    [['card-1', 'todo-1'], ['todo:todo-2', 'todo-2']]);
+});
+
+test('receipt recovery compares different IDs and selects the first receipt in scope', async () => {
+  const todo = receiptTodo({done_at: timestamp, start_error: 'unavailable'});
+  const current = receipt('receipt', todo.id, 'failed');
+  const {feed} = await opened(async call => call.path.includes('/feed') ? feedPage([current]) : {todos: [todo]});
+  const older = {...receipt('other', todo.id, 'failed'), at: '2026-11-10T10:00:00Z'};
+  const newerCopy = {...current, at: '2026-11-12T10:00:00Z'};
+  feed.items = [{...current, kind: 'message'}, {...current, ref: 'elsewhere'}, {...current, manager: 'elsewhere'},
+    {...current, conversation: 'elsewhere'}, current, newerCopy, older];
+  assert.equal(feed.canRetryReceipt(current.id, todo.id), true, 'a newer copy of the same receipt ID is not a competitor');
+  feed.items = [...feed.items, {...older, at: timestamp}];
+  assert.equal(feed.canRetryReceipt(current.id, todo.id), false, 'another ID now ties the first matching receipt');
+  feed.items = [{...current, manager: 'elsewhere'}];
+  assert.equal(feed.canRetryReceipt(current.id, todo.id), false);
+});
+
 test('receipt recovery admits retry and continue after their own pending journal but rejects an existing one', async () => {
   for (const action of ['retry', 'continue']) {
     let currentTodo = receiptTodo(action === 'retry' ? {done_at: '2026-11-12T09:00:00.000Z', start_error: 'Launcher unavailable'} : {
@@ -666,6 +742,20 @@ test('a missing listed session never qualifies as continued or as a manual conti
   });
   assert.deepEqual(feed.receiptLeadAgent(missingSessionTodo.id), {});
   assert.equal(feed.canContinueReceipt(interrupted.id, missingSessionTodo.id), false);
+});
+
+test('an interrupted receipt honors work card deferral when offering Continue', async () => {
+  const todo = receiptTodo({agents: [{machine_id: 'machine-receipt', session_id: 'session-receipt'}]});
+  const interrupted = receipt('receipt-deferred-work', todo.id, 'interrupted', 'pending');
+  for (const [work, canContinue] of [[{deferred: true}, false], [{deferred: false}, true], [{}, true]]) {
+    const session = listedSession({turn_error: 'overloaded', work: {phase: 'blocked', on: 'user', ...work}});
+    const {feed} = await opened(async (call) => {
+      if (call.path.includes('/feed')) return feedPage([interrupted]);
+      if (call.path.startsWith('/api/v1/todos')) return {todos: [todo]};
+      return {};
+    }, {sessions: [session]});
+    assert.equal(feed.canContinueReceipt(interrupted.id, todo.id), canContinue, `work.deferred = ${work.deferred}`);
+  }
 });
 
 test('an unrecognized recovery acknowledgment blocks another write while reconciling authoritative cards', async () => {
@@ -850,4 +940,72 @@ test('the task dock includes linked work from this supervising conversation even
   assert.equal(feed.openTodo('local-task').title,'Owned work');
   assert.equal(feed.openTodo('other-chat'),undefined);
   assert.equal(feed.openTodo('other-manager'),undefined);
+});
+
+test('starting a plan refused with plan_overlap preserves the localized message and existing to-do id', async () => {
+  const existingTodo = { id: 'todo_existing_1', title: 'Fix parser edge cases', origin: conversationId, manager: managerId, created_at: timestamp };
+  const plan = { id: 'plan_overlap', conversation: conversationId, state: 'open', tasks: [{ title: 'Follow up', machine: 'm1', cwd: '/app' }] };
+  const overlapMsg = 'This work is already covered by “Fix parser edge cases”.';
+  const { feed } = await opened(async (call) => {
+    if (call.path.includes('/feed?')) return feedPage([{ id: 'i1', kind: 'plan', ref: plan.id, body: { plan } }], { [plan.id]: plan });
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [existingTodo] };
+    if (call.path.startsWith('/api/v1/task-plans/' + plan.id + '/start') && call.method === 'POST') {
+      throw Object.assign(new Error('plan_overlap'), {
+        status: 409,
+        code: 'plan_overlap',
+        userMessage: overlapMsg,
+        todoId: existingTodo.id,
+        todoTitle: existingTodo.title,
+        todoUrl: 'https://hub.example.com/todos/' + existingTodo.id,
+      });
+    }
+    if (call.path.startsWith('/api/v1/task-plans/' + plan.id)) return { plan };
+    if (call.path.startsWith('/api/v1/task-plans')) return { plans: [plan] };
+    return {};
+  });
+  assert.equal(await feed.startPlan(plan.id, false, undefined, JSON.stringify(plan)), false);
+  assert.equal(feed.planActionError(plan.id), 'plan_overlap');
+  assert.equal(feed.planActionMessage(plan.id), overlapMsg);
+  assert.equal(feed.planActionTodoId(plan.id), existingTodo.id);
+  assert.equal(feed.openTodo(feed.planActionTodoId(plan.id))?.id, existingTodo.id);
+});
+
+test('AssistantFeedModel acceptVerifications posts conversation items, refreshes todos, and exposes partial detailCode', async () => {
+  const calls = [];
+  const { feed } = await opened(async (call) => {
+    calls.push(call);
+    if (call.path.includes('/feed?')) return feedPage([]);
+    if (call.path.startsWith('/api/v1/todos/accept-verifications')) {
+      return {
+        results: [
+          { todo_id: 'v1', result: 'accepted' },
+          { todo_id: 'v2', result: 'skipped', code: 'round_changed' }
+        ],
+        accepted: 1,
+        handled: 0,
+        skipped: 1,
+        failed: 0
+      };
+    }
+    if (call.path.startsWith('/api/v1/todos?')) return { todos: [] };
+    return {};
+  });
+
+  const reply = await feed.acceptVerifications([
+    { todo_id: 'v1', asked_at: '2026-11-27T09:00:00Z' },
+    { todo_id: 'v2' }
+  ]);
+  assert.equal(feed.acceptingVerifications, false);
+  assert.equal(reply?.accepted, 1);
+  assert.equal(reply?.skipped, 1);
+  assert.equal(reply?.detailCode, 'round_changed');
+  const post = calls.find((c) => c.path.startsWith('/api/v1/todos/accept-verifications'));
+  assert.equal(post?.method, 'POST');
+  assert.deepEqual(post?.body, {
+    conversation: conversationId,
+    items: [
+      { todo_id: 'v1', asked_at: '2026-11-27T09:00:00Z' },
+      { todo_id: 'v2' }
+    ]
+  });
 });

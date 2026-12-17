@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-# The Python suites take most of this lane; the other checks (about 70 s, most of it the Apple catalogs) run beside
+# The Python suites take most of this lane; the other checks, most of them the Apple catalogs, run beside
 # them, and their output follows the suites'. Every check runs even when another fails; the lane fails if any did.
 others="$(mktemp "${TMPDIR:-/tmp}/persona-ci-scripts.XXXXXX")"
 trap 'rm -f "$others"' EXIT
@@ -13,11 +13,14 @@ trap 'rm -f "$others"' EXIT
   ci_run 'Android token ratchet' 180 python3 scripts/app/android_token_baseline.py || rc=1
   ci_run 'Android motion ratchet' 180 python3 scripts/app/android_motion_baseline.py || rc=1
   ci_run 'Android design-system slot order' 180 python3 scripts/app/android_slot_order.py || rc=1
+  ci_run 'Android Compose size budget' 60 python3 scripts/app/android_compose_budget.py || rc=1
+  ci_run 'Android nested Throwable name rules' 60 python3 scripts/app/android_nested_throwables.py || rc=1
   ci_run 'Workflow syntax and shell lint' 180 actionlint || rc=1
   # One file per step: bash -n reads only its first file, the rest become that script's arguments.
   ci_run 'Site language check shell syntax' 30 bash -n scripts/release/site_language_check.sh || rc=1
   ci_run 'Publish script shell syntax' 30 bash -n scripts/release/publish.sh || rc=1
   ci_run 'Website worker, release and bilingual page tests' 180 node --test site/worker.test.mjs site/releases.test.mjs site/i18n.test.mjs site/home-layout.test.mjs || rc=1
+  ci_run 'Browser extension unit tests' 60 node --test browser-extension/test/*.test.mjs || rc=1
   exit "$rc"
 ) > "$others" 2>&1 &
 others_pid=$!

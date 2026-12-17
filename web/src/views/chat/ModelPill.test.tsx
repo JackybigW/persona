@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
+import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { PanelProvider } from "../../lib/model-panel";
 import { requestModelPicker } from "../../lib/model-switch";
 import { readModels, sessionSwitches } from "../../lib/session-models";
@@ -38,7 +39,8 @@ const { AgentModelPill, ModelPill, pillShortName } = await import("./ModelPill")
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const opus = { engine: "claude", provider: "gateway", model: "Opus 5.5", effort: "high" };
-const markup = (node: React.ReactElement) => renderToStaticMarkup(node);
+// React may prepend image preload hints; the pill's own markup starts after them.
+const markup = (node: React.ReactElement) => renderToStaticMarkup(node).replace(/^(?:<link rel="preload"[^>]*\/>)+/, "");
 const classOf = (html: string, attr: string) => new RegExp(`<[^>]*${attr}[^>]*class="([^"]*)"`).exec(html)?.[1] ?? new RegExp(`<[^>]*class="([^"]*)"[^>]*${attr}`).exec(html)?.[1] ?? "";
 
 describe("the pill's states", () => {
@@ -62,6 +64,8 @@ describe("the pill's states", () => {
 
   it.each([
     ["agy", "Gemini 4 Neon (Medium)", "medium", "Gemini 4 Neon", "Medium"],
+    // a variant named for people from its id (#26534): its effort said once
+    ["agy", "Gemini 3 Pro High", "high", "Gemini 3 Pro", "High"],
     ["codex", "GPT-5.5 (Minimal) [1m]", "xhigh", "GPT-5.5 [1m]", "XHigh"],
     ["claude", "Opus 5.5 (1M context) (Max)", "max", "Opus 5.5 (1M context)", "Max"],
     ["opencode", "Example (Ultra)", "ultra", "Example", "Ultra"],
@@ -234,6 +238,7 @@ let listAnswer: (url: string) => Response;
 let modesAnswer: (body: unknown) => Response;
 let forgetAnswer: () => Response;
 let quotaAnswer: () => Response;
+let usageAnswer: () => Response;
 // lists answer once this settles (a test that wants to see what shows while one is read holds it)
 let hold: Promise<unknown>;
 let machine = 0;
@@ -243,6 +248,7 @@ const agent = (x: Partial<Session> = {}): Session =>
   ({ machine_id: `mac-${machine}`, session_id: "s1", title: "整理发布说明", cwd: "/code", status: "idle", state: "idle", agent: "claude", launcher: "gateway", model: "claude-opus-5-5", effort: "high", pane_id: "p1", ...x }) as Session;
 
 beforeEach(() => {
+  openFirstScreenGateForRoute({ name: "agents" });
   resetManagerChoice();
   machine++;
   namedLauncher = false;
@@ -254,6 +260,7 @@ beforeEach(() => {
   modesAnswer = () => json({ ok: true });
   forgetAnswer = () => json({ ok: true });
   quotaAnswer = () => json({ unsupported: true });
+  usageAnswer = () => json({ accounts: [] });
   hold = Promise.resolve();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -261,9 +268,10 @@ beforeEach(() => {
     calls.push({ method: init?.method ?? "GET", url, body });
     if (url.includes("/models/custom")) return forgetAnswer();
     if (url.includes("/quota")) return quotaAnswer();
+    if (url.includes("/usage/windows")) return usageAnswer();
     if (url.includes("/models")) return hold.then(() => listAnswer(url));
     if (/\/launchers(\?|$)/.test(url)) return json({ launchers: [
-      { name: "claude" }, { name: "gateway" }, { name: "cx", agent: "codex" },
+      { name: "claude", source: "zshrc", base_url: "" }, { name: "gateway" }, { name: "cx", agent: "codex" },
       ...(namedLauncher ? [{ name: "team-relay", display_name: "Team Relay" }] : []),
     ] });
     if (url.endsWith("/modes")) return modesAnswer(body);
@@ -405,6 +413,30 @@ describe("an Agent's pill", () => {
     }
   });
 
+  it("fetches base-url-less plain claude and keeps its local subscription fallback when the server reports unsupported", async () => {
+    const sampledAt = new Date().toISOString();
+    const resetsAt = new Date(Date.now() + 3 * 86400_000).toISOString();
+    usageAnswer = () => json({ accounts: [{
+      id: "claude-local",
+      provider: "claude",
+      name: "Claude subscription",
+      local: true,
+      sampled_at: sampledAt,
+      windows: [{ label: "7d", window_minutes: 10080, used_percent: 25, resets_at: resetsAt }],
+    }] });
+    await show(agent());
+    await open();
+    expect(calls.some((c) => c.url.includes(`/launchers/claude/quota?machine=mac-${machine}`) && !c.url.includes("refresh="))).toBe(true);
+    expect(panel.props!.quotas?.claude).toMatchObject({
+      checked_at: sampledAt,
+      quota: {
+        gateway: "claude",
+        gateway_name: "Claude subscription",
+        budget: [{ label: "7d", used_ratio: 0.25, resets_at: resetsAt }],
+      },
+    });
+  });
+
   it("applies a pick the model first, then the effort, and stops at a failure", async () => {
     await show(agent());
     await open();
@@ -432,7 +464,7 @@ describe("an Agent's pill", () => {
     expect(provider("gateway").models!.some((m) => m.id === "vendor/model-x")).toBe(false);
     await flush();
     expect(provider("gateway").models!.some((m) => m.id === "vendor/model-x")).toBe(true);
-    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/没能忘记「vendor\/model-x」：.*只读设备不能改/), "error");
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/无法移除「vendor\/model-x」：.*只读设备不能改/), "error");
   });
 
   it("is busy while the agent works, and says why a launcher that fixes its model can't take a pick", async () => {
@@ -676,12 +708,14 @@ describe("an Agent's pill", () => {
     expect(modes()).toEqual([{ model: "gemini-4-neon-low" }]);
   });
 
-  it("is a label where nothing switches (offline), and nothing at all without a model", async () => {
-    await show(agent({ status: "offline", state: "offline" }));
+  it("is a label where nothing switches (non-terminal offline), and interactive for stopped Claude terminal sessions", async () => {
+    await show(agent({ status: "offline", state: "offline", agent_surface: "desktop" }));
     expect(pill()).toBeNull();
-    expect(host.querySelector('[data-model-pill="label"]')!.textContent).toContain("opus 5.5");
+    expect(host.querySelector('[data-model-pill="label"]')!.textContent).toContain("Opus 5.5");
     expect(calls.map((c) => c.url)).toEqual([expect.stringContaining("/launchers?")]); // a label needs only the launcher's title
-    await show(agent({ status: "offline", state: "offline", model: undefined }));
+    await show(agent({ status: "offline", state: "offline", agent_surface: "desktop", model: undefined }));
     expect(host.innerHTML).toBe("");
+    await show(agent({ status: "offline", state: "offline" }));
+    expect(pill()).not.toBeNull();
   });
 });

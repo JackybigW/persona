@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -30,11 +33,22 @@ func handoffTestNode() *Node {
 	return n
 }
 
+// skipWhereStagingIsRefused skips the calling test when err is the node's refusal of every hand-off on Windows
+// (secretStageCall: personad launch stays alive as claude's parent there and would hold the values), as the secret.run
+// tests skip there. Any other error is left to the caller; TestSecretStageRefusesOnlyWindows checks the refusal.
+func skipWhereStagingIsRefused(t *testing.T, err error) {
+	t.Helper()
+	if runtime.GOOS == "windows" && strings.Contains(err.Error(), "not handed to Agents on Windows") {
+		t.Skip("secret.stage refuses Windows: hand-offs are not given to Agents there yet")
+	}
+}
+
 // stageForTest does what the manager does: a check for a key, then the values sealed to it.
 func stageForTest(t *testing.T, n *Node, env ...proto.SecretEnvVar) (proto.SecretStageResult, error) {
 	t.Helper()
 	out, err := n.secretStageCall(json.RawMessage(`{"check":true}`))
 	if err != nil {
+		skipWhereStagingIsRefused(t, err)
 		t.Fatalf("check: %v", err)
 	}
 	k := out.(proto.SecretStageResult)
@@ -369,7 +383,7 @@ func TestSecretStartCommand(t *testing.T) {
 		"codex":                    n.secretStartProblem("codex", "codex", "", res.Ticket),
 		"a Codex managed launcher": n.secretStartProblem("claude", "cx", "", res.Ticket),
 		"a resume":                 n.secretStartProblem("claude", "gw", "11111111-2222-3333-4444-555555555555", res.Ticket),
-		"an rc function":           n.secretStartProblem("claude", "myclaude", "", res.Ticket),
+		"a launcher not listed":    n.secretStartProblem("claude", "myclaude", "", res.Ticket),
 		"not staged":               n.secretStartProblem("claude", "gw", "", "nope"),
 		"omp":                      n.secretStartProblem(ompAgent, ompAgent, "", res.Ticket),
 	} {
@@ -403,8 +417,98 @@ func TestSecretStartCommand(t *testing.T) {
 	if !strings.HasPrefix(line, `CLAUDE_CONFIG_DIR="$HOME"/.claude-work /opt/persona/personad launch --ticket `+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude with its directory: %s", line)
 	}
-	if err := LaunchWithSecrets(context.Background(), res.Ticket, []string{"sh", "-c", "env"}); err == nil || !strings.Contains(err.Error(), "only -- claude") {
+	if err := LaunchWithSecrets(context.Background(), res.Ticket, false, []string{"sh", "-c", "env"}); err == nil || !strings.Contains(err.Error(), "only -- claude") {
 		t.Fatalf("another command: %v", err)
+	}
+}
+
+// withListedLaunchers has the launcher list hold list, with scripts where they are, for one test.
+func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
+	t.Helper()
+	launcherCache.Lock()
+	oldList, oldScripts := launcherCache.list, launcherCache.scripts
+	launcherCache.list, launcherCache.scripts = list, scripts
+	launcherCache.Unlock()
+	t.Cleanup(func() {
+		launcherCache.Lock()
+		launcherCache.list, launcherCache.scripts = oldList, oldScripts
+		launcherCache.Unlock()
+	})
+}
+
+// A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
+// 2026-12-02): the script is exec'd by its path, a function or alias through the login shell; another agent's
+// launcher, a runtime's and one the computer does not list still do not.
+func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
+	launchKeyHome(t)
+	n := handoffTestNode()
+	n.bin = "/opt/persona/personad"
+	withListedLaunchers(t, []proto.Launcher{{Name: "claude-work", Source: "path", Path: "~/.local/bin/claude-work"},
+		{Name: "ca", ShellKind: proto.LauncherShellFunction}, {Name: "cb", Source: "zshrc", ShellKind: proto.LauncherShellAlias},
+		{Name: "cx-alias", Agent: "codex", Source: "zshrc"}, {Name: "rt", Source: "zshrc", External: &proto.ExternalLauncher{}},
+		{Name: "lost-script", Source: "path"}},
+		map[string]string{"claude-work": "/home/me/.local/bin/claude-work"})
+	for _, name := range []string{"claude-work", "ca", "cb"} {
+		res, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.secretStartProblem("claude", name, "", res.Ticket); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	res, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cx-alias", "rt", "lost-script", "not-listed", "ca;rm"} {
+		if err := n.secretStartProblem("claude", name, "", res.Ticket); err == nil {
+			t.Errorf("%s took a hand-off", name)
+		}
+	}
+	line := n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
+	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk -- /home/me/.local/bin/claude-work --session-id x") {
+		t.Fatalf("script: %s", line)
+	}
+	line = n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
+	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk --shell -- ca --session-id x") {
+		t.Fatalf("function: %s", line)
+	}
+}
+
+func TestSecretLaunchArgv(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "claude-work")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	login := func() string { return "sh" }
+	exe, argv, err := secretLaunchArgv(false, []string{script, "--session-id", "x y"}, login)
+	if err != nil || exe != script || !slices.Equal(argv, []string{script, "--session-id", "x y"}) {
+		t.Fatalf("script: %s %q %v", exe, argv, err)
+	}
+	exe, argv, err = secretLaunchArgv(true, []string{"ca", "--session-id", "x y; rm -rf ~"}, login)
+	if err != nil || filepath.Base(exe) != "sh" || !slices.Equal(argv, []string{"sh", shellFlag("sh"), `ca "$@"`, "ca", "--session-id", "x y; rm -rf ~"}) {
+		t.Fatalf("shell: %s %q %v", exe, argv, err)
+	}
+	for what, c := range map[string]struct {
+		shell bool
+		argv  []string
+	}{
+		"a relative command":       {false, []string{"sh", "-c", "env"}},
+		"a file that is not run":   {false, []string{plain}},
+		"a missing file":           {false, []string{filepath.Join(t.TempDir(), "gone")}},
+		"shell code as the name":   {true, []string{"ca; env"}},
+		"a path as a shell name":   {true, []string{script}},
+		"no command":               {false, nil},
+		"no command for the shell": {true, nil},
+	} {
+		if _, _, err := secretLaunchArgv(c.shell, c.argv, login); err == nil {
+			t.Errorf("%s: accepted", what)
+		}
 	}
 }
 
@@ -516,6 +620,25 @@ func TestSecretStageNeedsAResidentNode(t *testing.T) {
 	n.keeper = nil
 	if _, err := n.secretStageCall(json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node: %v", err)
+	}
+}
+
+// A resident node refuses hand-offs on Windows, Agent starts and fills alike (personad launch would hold the values
+// there); anywhere else it answers a check with a key. The tests that stage one skip on Windows
+// (skipWhereStagingIsRefused).
+func TestSecretStageRefusesOnlyWindows(t *testing.T) {
+	n := handoffTestNode()
+	for _, params := range []string{`{"check":true}`, `{"check":true,"fill":true}`} {
+		out, err := n.secretStageCall(json.RawMessage(params))
+		if runtime.GOOS == "windows" {
+			if err == nil || !strings.Contains(err.Error(), "not handed to Agents on Windows") {
+				t.Errorf("%s on Windows: %+v, %v; want the refusal", params, out, err)
+			}
+			continue
+		}
+		if k, ok := out.(proto.SecretStageResult); err != nil || !ok || k.Key == "" || k.KeyID == "" {
+			t.Errorf("%s: %+v, %v; want a key", params, out, err)
+		}
 	}
 }
 

@@ -58,7 +58,7 @@ WebSocket ──decode (background thread)──▶ AppModel.handle(_:) (main th
 
 | Property | Views reading it (files) | Changes on every push? |
 | --- | --- | --- |
-| `allSessions` | Agents list (via `AgentsFeed` after #215), chat page, assistant page, space page, machine's space page, Inbox actions, session panel (7 files) | Yes |
+| `allSessions` | Direct Agent-listing readers under `Persona/Views` and `Persona/Features`: a space's agents (`SpaceView`), a machine's spaces and agents (`MachineSpacesView`, `MachineDetailView`), Inbox actions, the to-do list / detail / calendar / hand-off sheet, and full search's Agents scope; their exact files, read counts and reasons are registered in `AllSessionsReadersTests.allowed`. The scan does not see indirect readers in `Persona/Recording`: the meeting attendee picker and the next-meeting attendee read it through `MeetingAttendees.candidates`, and Hand to Agent through `MeetingHandoff.agents` | Yes |
 | `sessionsByMachine` | Assistant profile, machine details, port presence (`PortPresence`), `AgentSync` | Yes |
 | `pendingInteractions` / `interactions` | Agents list, Inbox, shared root-tab badges, shell home page | When someone asks / answers |
 | `machines` | Settings, Machines page, new chat, Dynamic Island settings, assistant page | Connect / disconnect / `last_seen` |
@@ -123,8 +123,8 @@ Truthfulness: time updates on every push (`AgentTime` lands with `show()` and is
   Sessions in the list may therefore have old `updatedAt` values: the only row displaying this, an idle space (`QuietSpaceRow`, `QuietSpaceCardHead`, `CompactQuietSpaceRow`),
   gets the latest from per-row times (`AgentsFeed.time`, accessing feed through the environment);
 - badges computed in the model: `AppModel.badges` (`TabBadges`: Persona and Agents counts) recounts when pending items, sessions, or mutes change, publishing only when the numbers change;
-  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs` checks that the badge matches the hub,
-  adds one within 2 s of a question, and subtracts one when answered.
+  `RootView`, `MacRootView`, and the new shell's `WaitingBadge` read only these two numbers. `LiveUpdateTests.testTheAgentsBadgeIsTheHubs`
+  checks the number of Agents the hub says need the user (#22027). A question for a working Agent adds one within 2 s. Answering it subtracts one.
 - `AgentListOrder` stays a separate sorter that the projection calls; it is not part of `AgentsFeed`.
   Retained shell tabs can also re-evaluate the body on selection or environment changes without a structural revision;
   the projection below (#1231) separates its lifetime from those body evaluations.
@@ -227,9 +227,9 @@ After any push sequence combined with any actions ends, the screen returns to hu
 
 ### Snapshot refresh ownership (#1634)
 
-Todo and session invalidations use `apple/Persona/App/CoalescedRefresh.swift`: one active read and one latest dirty follow-up, without a fixed cooldown or a new freshness delay. The hub's session lists add one bound (#9487, the web's #9042): their hint reads go at most once per window (`apple/Persona/App/HintWindow.swift`), 2 s while no Agents list is in sight and 1 s while one is (#16758); the first hint after a quiet window reads at once, the hints inside a window share one read at its end (so the last change of a burst is always read), and a list coming into sight reads what waits at once (`RuntimeSessionLists.listInSight`, from `AgentsCoverWatch`). In sight a hint waits at most 1 s, about what a read already in flight cost before, so the timeliness table keeps its meaning for what is on screen. A busy hub sends about one hint a second per busy machine; before #16758 a list in sight read for each one, and out of sight before #9487 that was a list read and a counts read for each. Hints received during a read merge; the trailing read reconciles them. A fast read that finishes before the next hint may still produce one GET per hint. Single-flight is not a request-rate quota, and reducing full todo bodies further depends on a compatibility-preserving manager-side delta/conditional protocol.
+Todo and session invalidations use `apple/Persona/App/CoalescedRefresh.swift`: one active read and one latest dirty follow-up, without a fixed cooldown or a new freshness delay. The to-do pushes (`{"type":"todos"}`, and the assistant feed's task / receipt / review / report items) go through `TodoStore.pushed` first (#16760): a pushed read starts at once after a quiet spell, and the pushes during it and the wait after it end become one read after that wait; the wait starts at 2 s and doubles while pushes keep coming (2, 4, 8, at most 10 s), back to 2 s after a whole wait without a push, so a minute of reports reads the list about 9 times instead of 60; while the hello lists `todo_revision` it asks `GET /api/v1/todos/revision` with the revision the held rows are current at (the list's `X-Persona-Todos-Revision`) and reads nothing on 304; while the Persona tab is not in front a push waits for it, at most 30 s, so badges and widgets still catch up. Connecting, switching hubs, pull to refresh and a write's confirmation read at once as before. A busy Agent's progress reports used to read the whole list (megabytes on a big hub) once each. The direction tree's pushes re-read the assistant settings only for a conversation-backed direction id not read for before (`AppModel.directionsReadFor`): a direction whose conversation the settings never list (archived, on another computer, in another space) re-read them on every push. The hub's session lists add one bound (#9487, the web's #9042): their hint reads go at most once per window (`apple/Persona/App/HintWindow.swift`), 2 s while no Agents list is in sight and 1 s while one is (#16758); the first hint after a quiet window reads at once, the hints inside a window share one read at its end (so the last change of a burst is always read), and a list coming into sight reads what waits at once (`RuntimeSessionLists.listInSight`, from `AgentsCoverWatch`). In sight a hint waits at most 1 s, about what a read already in flight cost before, so the timeliness table keeps its meaning for what is on screen. A busy hub sends about one hint a second per busy machine; before #16758 a list in sight read for each one, and out of sight before #9487 that was a list read and a counts read for each. Hints received during a read merge; the trailing read reconciles them. A fast read that finishes before the next hint may still produce one GET per hint. Single-flight is not a request-rate quota, and reducing full todo bodies further depends on a compatibility-preserving manager-side delta/conditional protocol.
 
-Seen reconciliation has the same independent-read boundary (#12770). The first list that proves a mark recorded starts a 15-second settling window; `SeenOutbox` holds only rows with the pre-open `seen_at`, no send path resends it, and new activity ends it immediately. Expiry is evaluated by the existing landings and local actions, with no new timer. `SessionListPage.counts` is requested only for an unfiltered root or a filtered section on a `sessions_page_counts` hub, on first / initial `since` reads. `SessionListModel` publishes those counts with their row IDs and `keepSeen` adjusts only that coupled set; a filtered root keeps its separate all-state count read, and every standalone count remains unadjusted. Cursor continuations retain the first answer's coupled counts rather than replacing them with a separate read.
+Seen reconciliation has the same independent-read boundary (#12770). The first list that proves a mark recorded starts a 15-second settling window, no send path resends it, and new activity ends it immediately. Since #15397 P5b a mark changes no row: rows and counts stay as the hub sent them until its next list says they are seen (an optimistic update never invents a state, `docs/plans/plan-typed-core.md` 2.4); the app only keeps a read row in the place it was shown in. Expiry is evaluated by the existing landings and local actions, with no new timer. `SessionListPage.counts` is requested only for an unfiltered root or a filtered section on a `sessions_page_counts` hub, on first / initial `since` reads. `SessionListModel` publishes those counts with their row IDs and adjusts none of them; a filtered root keeps its separate all-state count read. Cursor continuations retain the first answer's coupled counts rather than replacing them with a separate read.
 
 Manual reads share an eligible active or queued read. Post-write confirmation cannot join a GET started before the write; todo publication is fenced by hub generation and local mutation revision. A cancelled UI waiter does not cancel another owner's shared read. Reset ends old waits and rejects late old-generation data. Session refresh preserves its frozen paging window and delta checkpoint; a manual refresh absorbs the existing short hint-merging task without swallowing its last invalidation.
 
@@ -271,7 +271,7 @@ App side: `apple/Persona/App/ScreenProbe.swift`, DEBUG, mounted only with `-prob
 - Fields:
   - `seq`: increments each time content changes;
   - `at`: last change time in milliseconds. The simulator and Mac share a clock, so tests compare it directly with their push time, including changes while a finger remains down;
-  - `page`: which page this region belongs to in the new shell. Both pages are built; tests select by it.
+  - `page`: which page this region belongs to in the new shell. Only the selected page is built at launch; a page is built once it is selected or a drag into it begins (Messages, when enabled, is the optional third), and stays built; tests select regions by it.
 - Regions:
   - `agents-list`: `{states, last, asks}`;
   - `agents-scroll`: position at the top of the Agents list, read from UIKit every frame (`AgentsScrollProbe`), in window coordinates:
@@ -369,22 +369,24 @@ rather than asking SwiftUI's `ScrollPosition`:
 
 The chat's other animated jumps to its newest end run the same way on iPhone and iPad (`ChatJumpRun`), not through
 SwiftUI's animated `ScrollPosition`, which drew every text on screen again on every frame (in a long Chinese answer,
-most of each frame: docs/lessons/ios.md「Animated jumps redraw every text they pass」):
+most of each frame: docs/lessons/ios.md "Animated jumps redraw every text they pass"):
 
 - To the newest end, animated (`scrollToEnd(animated: true)`): a message sent while reading the history, following
   catching up more than a screen away, a held row let go. As ↓: the position is forgotten first, the jump runs, the
   geometry is read once there and looked at again 0.3 s later.
 - To a line (the edge navigator's line, a quote's message, a call): SwiftUI's animated `scrollTo(id:anchor: .center)`
   as before. Run on the list, a far one cost a longer frame than SwiftUI's own worst there, and one partly on screen
-  moved where SwiftUI's did not (docs/lessons/ios.md「Animated jumps redraw every text they pass」).
+  moved where SwiftUI's did not (docs/lessons/ios.md "Animated jumps redraw every text they pass").
+  Except the navigator's pick that only an older page just brought in (#25685): it is put there without animation,
+  looked for again 0.3 s later once the rows around it are laid out, then lit up, as a chat opening on its saved
+  place lands (docs/lessons/ios.md "A jump to a row an older page just brought in lands off it").
 - Offsets stay on whole pixels on the way; the last frame is the exact target. Reduce Motion: there at once.
 - `-showSwiftUIJumps YES` (DEBUG) keeps SwiftUI's animated scroll for these too, to measure against in one build
-  (`-showJumpPerf`, `-showAutoScroll`'s sweep, which runs on the list by default; docs/operations/testing.md「Long Agent
-  answer (#4970)」). The Mac keeps SwiftUI's (frozen).
+  (`-showJumpPerf`, `-showAutoScroll`'s sweep, which runs on the list by default; docs/operations/testing.md "Long Agent answer (#4970)"). The Mac keeps SwiftUI's (frozen).
 
 ↓ acts the moment the finger lands, a glide or not: a UIKit view laid over the button takes the touch
 (`JumpArrowTouch`; a tap on the SwiftUI `Button` during a glide did nothing on phones,
-docs/lessons/ios.md「Jump to Latest during a glide: take the touch in UIKit, on touch-down」).
+docs/lessons/ios.md "Jump to Latest during a glide: take the touch in UIKit, on touch-down").
 The finger gets a light haptic, the arrow scales and fades away (`Theme.Motion.state`, following again) and the list
 stops and goes, all on that frame. ↓ also comes up with the same
 scale and fade, not at once. VoiceOver and the keyboard press the `Button` under the pad. The Mac keeps SwiftUI's

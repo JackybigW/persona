@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
@@ -64,7 +63,7 @@ func (s *Service) recordingWait(d time.Duration) {
 var recordingCapabilities = []string{assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation,
 	assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView, assistantwire.CapabilityMeetingHighlights,
 	assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription,
-	assistantwire.CapabilityRecordingDay}
+	assistantwire.CapabilityMeetingSpeakers, assistantwire.CapabilityRecordingDay}
 
 // withRecording is caps without the recording module's capabilities when svc has no recording layer (none yet: when
 // the build has no recording module), in their order.
@@ -84,10 +83,10 @@ func (s *Service) recordingOn() bool { return s.rec != nil }
 
 // Model purposes of meetings (models.go lists them).
 const (
-	purposeMeetingAnswer  = kb.PurposeMeetingAnswer
-	purposeMeetingMinutes = kb.PurposeMeetingMinutes
+	purposeMeetingAnswer  = recordingwire.PurposeMeetingAnswer
+	purposeMeetingMinutes = recordingwire.PurposeMeetingMinutes
 	purposeMeetingTitle   = recordingwire.PurposeMeetingTitle
-	purposeMeetingRoom    = kb.PurposeMeetingRoom
+	purposeMeetingRoom    = recordingwire.PurposeMeetingRoom
 )
 
 // Origins of a meeting's conversations (proto.Session.Origin): the room, and the follow-up made after the meeting.
@@ -116,12 +115,6 @@ func meetingSource(p map[string]any) bool {
 	return src != nil && src.Kind == proto.SourceMeeting
 }
 
-func (s *Service) recordingRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	if s.rec != nil {
-		s.rec.Routes(engine)
-	}
-}
-
 // recordingAudioSocket is the phone's audio socket; 404 without the module, as an unknown route.
 func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
 	if s.rec == nil {
@@ -131,16 +124,12 @@ func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
 	s.rec.AudioSocket(w, r)
 }
 
-func (s *Service) recordingHook(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.Hook(e, kb.RecordingCore(e))
+// RecordingCapture is the server-internal meeting capture port; nil without the module.
+func (s *Service) RecordingCapture() recordinghost.Capture {
+	if s == nil {
+		return nil
 	}
-}
-
-func (s *Service) attendResume(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.AttendResume(e)
-	}
+	return recordinghost.CaptureOf(s.rec)
 }
 
 func (s *Service) finalPasses(ctx context.Context) {
@@ -149,76 +138,53 @@ func (s *Service) finalPasses(ctx context.Context) {
 	}
 }
 
-func (s *Service) meetingRoomsSweep(ctx context.Context, e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.RoomsSweep(ctx, e)
-	}
-}
-
-func (s *Service) hubSweep(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.HubSweep(e)
-	}
-}
-
 func (s *Service) justMeNow(machine, session string) bool {
 	return s.rec != nil && s.rec.JustMeNow(machine, session)
 }
-
 func (s *Service) justMeSent(machine, session string) {
 	if s.rec != nil {
 		s.rec.JustMeSent(machine, session)
 	}
 }
-
 func (s *Service) justMeStarted(machine, session string, newTurn, woken bool) {
 	if s.rec != nil {
 		s.rec.JustMeStarted(machine, session, newTurn, woken)
 	}
 }
-
 func (s *Service) justMeEnded(machine, session string, held bool) {
 	if s.rec != nil {
 		s.rec.JustMeEnded(machine, session, held)
 	}
 }
-
 func (s *Service) meetingTurnNow(machine, session string) bool {
 	return s.rec != nil && s.rec.MeetingTurnNow(machine, session)
 }
-
 func (s *Service) meetingTurnStarted(machine, session string, newTurn bool) bool {
 	return s.rec != nil && s.rec.MeetingTurnStarted(machine, session, newTurn)
 }
-
 func (s *Service) meetingTurnEnded(machine, session string) bool {
 	return s.rec != nil && s.rec.MeetingTurnEnded(machine, session)
 }
-
 func (s *Service) meetingTurnStopped(machine, session string, row proto.Session, restarted bool) bool {
 	return s.rec != nil && s.rec.MeetingTurnStopped(machine, session, row, restarted)
 }
-
 func (s *Service) meetingTurnPrompt(machine, session string, p map[string]any) {
 	if s.rec != nil {
 		s.rec.MeetingTurnPrompt(machine, session, p)
 	}
 }
-
 func (s *Service) meetingTurnRunning(ctx context.Context, machine, session string) (bool, error) {
 	if s.rec == nil {
 		return false, nil
 	}
 	return s.rec.MeetingTurnRunning(ctx, machine, session)
 }
-
 func (s *Service) meetingTurnAgentRunning(ctx context.Context, machine string) (bool, error) {
 	if s.rec == nil {
 		return false, nil
 	}
 	return s.rec.MeetingTurnAgentRunning(ctx, machine)
 }
-
 func (s *Service) meetingTurnUserSpoke(machine, session string) {
 	if s.rec != nil {
 		s.rec.MeetingTurnUserSpoke(machine, session)

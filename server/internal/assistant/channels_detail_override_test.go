@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -130,4 +132,63 @@ func TestChannelDetailTargetOverride(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestChannelDetailRespectsPluginOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]*channel.TargetOverride
+		want      *channel.TargetOverride
+	}{
+		{name: "suppressed", overrides: map[string]*channel.TargetOverride{}},
+		{name: "active", overrides: map[string]*channel.TargetOverride{"topicchat": {Mode: channel.TargetOverrideThreads}},
+			want: &channel.TargetOverride{Mode: channel.TargetOverrideThreads}},
+		{name: "older hub", want: &channel.TargetOverride{Mode: channel.TargetOverrideThreads}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
+				res := map[string]any{"channels": []channel.View{{
+					ID: "topicchat", Name: "Topic Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
+					Installed: true, Enabled: true, State: channel.StateConnected,
+					Capabilities: channel.Capabilities{Threads: true},
+				}}}
+				if tc.overrides != nil {
+					res["target_overrides"] = tc.overrides
+				}
+				return res, nil
+			})
+			s := newTestService(t, f)
+			detail := getChannelDetail(t, s, "topicchat")
+			if detail.ThreadMode != channel.ThreadModePerTopic {
+				t.Fatalf("suggested thread mode = %q, want per_topic", detail.ThreadMode)
+			}
+			if got := detail.TargetOverride; (got == nil) != (tc.want == nil) || got != nil && got.Mode != tc.want.Mode {
+				t.Fatalf("target_override = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChannelSettingsLinksInAllDetailResponses(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
+		return map[string]any{"channels": []channel.View{
+			{ID: "examplechat", Kind: channel.KindIM, Source: channel.SourcePlugin, Plugin: "chat-extension", Installed: true},
+			{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true},
+		}}, nil
+	})
+	f.answerApp(AppChannels, ChannelsUnbind, func(json.RawMessage) (any, error) { return nil, nil })
+	s := newTestService(t, f)
+	for id, url := range map[string]string{"examplechat": "settings/plugins/chat-extension", channel.Feishu: "settings/connectors/feishu-bot"} {
+		path := "/api/v1/channels/" + id
+		for _, req := range []struct{ method, path, body string }{
+			{http.MethodGet, path, ""}, {http.MethodPut, path, "{}"}, {http.MethodDelete, path + "/binding", ""},
+		} {
+			rec := channelAPIRequest(t, s, req.method, req.path, "full", req.body)
+			if d := channelUpdateDetail(t, rec); d.SettingsURL != url {
+				t.Errorf("%s %s settings_url = %q, want %q", req.method, req.path, d.SettingsURL, url)
+			}
+		}
+	}
 }

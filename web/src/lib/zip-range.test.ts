@@ -122,4 +122,113 @@ describe("readZipEntry", () => {
     corrupt.fill(0xff, localStart, localStart + 12);
     await expect(readZipEntry(reader(corrupt).read, corrupt.length, IWORK_PREVIEWS)).resolves.toBeNull();
   });
+
+  it("falls back to a smaller preview when an earlier candidate exceeds maxSize or uses an unsupported method", async () => {
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 1, 2]);
+    const limit = 16 << 10;
+    const oversizedPdf = await pages({ "QuickLook/Preview.pdf": "x".repeat(limit * 3), "QuickLook/Thumbnail.jpg": jpg });
+    const got = await readZipEntry(reader(oversizedPdf).read, oversizedPdf.length, IWORK_PREVIEWS, limit);
+    expect(got?.name).toBe("QuickLook/Thumbnail.jpg");
+    expect([...got!.data]).toEqual([...jpg]);
+
+    const unsupportedMethod = await pages({ "preview.jpg": "bad", "preview-web.jpg": jpg });
+    const end = unsupportedMethod.length - 22;
+    const central = new DataView(unsupportedMethod.buffer).getUint32(end + 16, true);
+    new DataView(unsupportedMethod.buffer).setUint16(central + 10, 9, true); // Deflate64 on preview.jpg
+    const fallback = await readZipEntry(reader(unsupportedMethod).read, unsupportedMethod.length, IWORK_PREVIEWS);
+    expect(fallback?.name).toBe("preview-web.jpg");
+    expect([...fallback!.data]).toEqual([...jpg]);
+  });
+
+  it("reads an entry whose local header extra field exceeds 1024 bytes", async () => {
+    const nameBytes = new TextEncoder().encode("preview.jpg");
+    const extraLen = 2048;
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6, 7]);
+    const localLen = 30 + nameBytes.length + extraLen + jpg.length;
+    const centralLen = 46 + nameBytes.length;
+    const zip = new Uint8Array(localLen + centralLen + 22);
+    const view = new DataView(zip.buffer);
+    view.setUint32(0, 0x04034b50, true);
+    view.setUint16(8, 0, true);
+    view.setUint32(18, jpg.length, true);
+    view.setUint32(22, jpg.length, true);
+    view.setUint16(26, nameBytes.length, true);
+    view.setUint16(28, extraLen, true);
+    zip.set(nameBytes, 30);
+    zip.set(jpg, 30 + nameBytes.length + extraLen);
+    view.setUint32(localLen, 0x02014b50, true);
+    view.setUint16(localLen + 10, 0, true);
+    view.setUint32(localLen + 20, jpg.length, true);
+    view.setUint32(localLen + 24, jpg.length, true);
+    view.setUint16(localLen + 28, nameBytes.length, true);
+    view.setUint32(localLen + 42, 0, true);
+    zip.set(nameBytes, localLen + 46);
+    const eocd = localLen + centralLen;
+    view.setUint32(eocd, 0x06054b50, true);
+    view.setUint16(eocd + 10, 1, true);
+    view.setUint32(eocd + 12, centralLen, true);
+    view.setUint32(eocd + 16, localLen, true);
+
+    const got = await readZipEntry(reader(zip).read, zip.length, IWORK_PREVIEWS);
+    expect(got?.name).toBe("preview.jpg");
+    expect([...got!.data]).toEqual([...jpg]);
+  });
+
+  it("skips candidates with out-of-bounds offsets or mismatched stored sizes without issuing invalid ranges", async () => {
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 9, 8, 7]);
+    const strictRead = (bytes: Uint8Array) => {
+      const calls: [number, number][] = [];
+      return {
+        calls,
+        read: async (s: number, e: number) => {
+          if (!Number.isSafeInteger(s) || !Number.isSafeInteger(e) || s < 0 || e < s || e > bytes.length) {
+            throw new Error(`Invalid file range: [${s}, ${e})`);
+          }
+          calls.push([s, e]);
+          return bytes.slice(s, e);
+        },
+      };
+    };
+
+    // Corrupt local-header offset past EOF on preview.jpg must fall back to preview-web.jpg.
+    const badOffset = await pages({ "preview.jpg": "bad", "preview-web.jpg": jpg });
+    const badOffsetView = new DataView(badOffset.buffer, badOffset.byteOffset, badOffset.byteLength);
+    const badOffsetCentral = badOffsetView.getUint32(badOffset.length - 22 + 16, true);
+    badOffsetView.setUint32(badOffsetCentral + 42, badOffset.length + 100, true);
+    const gotFromBadOffset = await readZipEntry(strictRead(badOffset).read, badOffset.length, IWORK_PREVIEWS);
+    expect(gotFromBadOffset?.name).toBe("preview-web.jpg");
+    expect([...gotFromBadOffset!.data]).toEqual([...jpg]);
+
+    // Stored entry with compSize !== size must be rejected in favor of preview-web.jpg.
+    const badStoredSize = await pages({ "preview.jpg": "bad", "preview-web.jpg": jpg }, "STORE");
+    const badStoredView = new DataView(badStoredSize.buffer, badStoredSize.byteOffset, badStoredSize.byteLength);
+    const badStoredCentral = badStoredView.getUint32(badStoredSize.length - 22 + 16, true);
+    badStoredView.setUint32(badStoredCentral + 24, 999, true);
+    const gotFromBadStored = await readZipEntry(strictRead(badStoredSize).read, badStoredSize.length, IWORK_PREVIEWS);
+    expect(gotFromBadStored?.name).toBe("preview-web.jpg");
+    expect([...gotFromBadStored!.data]).toEqual([...jpg]);
+
+    // Invalid or too-small fileSize returns null immediately without calling read.
+    const empty = strictRead(new Uint8Array(0));
+    for (const size of [-1, 0, 21, Number.NaN]) {
+      expect(await readZipEntry(empty.read, size, IWORK_PREVIEWS)).toBeNull();
+    }
+    expect(empty.calls).toEqual([]);
+  });
+
+  it("reads the central directory from where.offset when the tail read is shorter than expected", async () => {
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    const bytes = await pages({ "preview.jpg": jpg });
+    const eocdOnly = bytes.slice(bytes.length - 22);
+    const calls: [number, number][] = [];
+    const read = async (s: number, e: number) => {
+      calls.push([s, e]);
+      // First call (tail) simulates a short response containing only the 22-byte EOCD.
+      if (calls.length === 1) return eocdOnly;
+      return bytes.slice(s, e);
+    };
+    const got = await readZipEntry(read, bytes.length, IWORK_PREVIEWS);
+    expect(got?.name).toBe("preview.jpg");
+    expect([...got!.data]).toEqual([...jpg]);
+  });
 });

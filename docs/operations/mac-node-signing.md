@@ -97,8 +97,8 @@ keychain is open: from an ssh session codesign fails with `errSecInternalCompone
   the program keeps the signature it has, which may still match the permissions given to it. Usual causes: the
   certificate's name is not exact, the keychain is locked or asks (codesign gets 15 seconds), the certificate expired.
 
-The node of the hub's own Mac runs under the hub's or the manager's agent, and macOS holds it to that agent's program
-([server.md](../server/server.md)); this setting does not sign those programs, nor the Persona Link app.
+On the Hub's own Mac, the hub or manager program can be responsible for the node's privacy access.
+Local source deploys and native builds from Settings → Updates also sign these programs (see “Builds” below).
 
 **The live-screen video helper (Persona Screen) uses the same setting.** Its Screen Recording grant is its own, so
 signing the node alone wouldn't keep it. With this setting the node runs its own copy, `~/.persona/bin/Persona
@@ -112,24 +112,93 @@ runs; Persona Link builds it the same way each time, so its grant lasts until th
 
 ## Builds
 
-`scripts/deploy/deploy.sh` and `scripts/release/publish.sh`, run on a Mac, sign their darwin builds ad hoc again as
-`com.nwverse.<program>` instead of `a.out`. That gives the builds a readable name and nothing more: their DR is still the
-cdhash. Builds made elsewhere (the Docker image, Linux release workers) keep `a.out`.
+On a Mac, a local source deploy (`scripts/deploy/deploy.sh`) and a Web development update (`server/internal/update/webdev.py`)
+sign all staged Darwin binaries (`darwin-arm64` and `darwin-amd64`, including `personad`, `persona-hub`, `persona-manager`,
+`persona-node`, and `persona-link`) before touching any live target, pushing to remote Mac nodes, publishing `bin/nodes/`,
+or computing manifest hashes. Both invoke `server/internal/update/macsign.py`, using `PERSONA_LINK_SIGNING_IDENTITY` when set,
+then the identity in the local `node-signing.json` (and optional `PERSONA_SIGNING_KEYCHAIN` for a dedicated unlocked keychain
+in headless/SSH sessions where `login.keychain-db` returns `errSecInternalComponent`). With neither identity configured, a
+certificate-backed installation reuses its signing key (and companion programs fall back to the installed Hub binary's key).
+An ad-hoc installation adopts the only valid identity when the keychain offers exactly one. With several keys, choose one in
+the signing setting. Every signed build is checked for a certificate-backed (non-`cdhash`) designated requirement, and already
+matching staged binaries are kept byte-identical so installed files and published node packages keep the same SHA-256. A
+signing failure or a candidate that fails the installed designated requirement stops the replacement in staging. Moving from
+ad-hoc signing to a certificate may need one final grant in System Settings.
+
+Release-channel Hub self-updates on macOS also preserve verified certificate-backed signatures when the release provides them;
+when an official release ships ad-hoc Darwin binaries, the Hub signs the staged Darwin binaries (and staged `nodes/` packages)
+with `node-signing.json` before swapping, and refuses to silently downgrade an already certificate-signed installation to
+ad-hoc if `node-signing.json` is absent. Similarly, resident-node startup signing (`SignInstalled`) leaves an already verified
+certificate-backed signature intact, matching `signedStage`.
+
+Non-Darwin cross-built packages retain their build signatures. Self-published release packaging on a Mac gives
+ad-hoc binaries a readable identifier; official release signing is described below.
+
+A self-built hub that builds its own node on Linux and redeploys that darwin binary to Mac nodes therefore always
+ships the Go linker's ad-hoc `a.out` signature: every overnight redeploy installs a program whose cdhash TCC has
+never seen, so Full Disk Access, Accessibility and folder grants are asked for again on every Mac without this
+setting. `node-signing.json` with a certificate from that Mac's login keychain is the only way such a Linux-built
+deployment keeps the grants across updates — the signing happens on the Mac node itself when it installs the new
+executable ([#21415](https://github.com/nwverse/persona/issues/21415)). The node reports the state in `node.info`'s
+optional `signing` field (`ad_hoc`, `configured`, `suggest`, `identities`; see
+[protocol.md](../protocol/protocol.md) "Mac code signing state") so the app can point the owner at this setting when
+a usable identity exists and the running build is still ad-hoc.
 
 ## Official releases: options for the maintainers
 
 The `darwin-cli-sign` job in `release.yml` signs `personad`, `persona-node`,
 `persona-link`, `persona-hub` and `persona-manager` for both darwin architectures
-under fixed `com.nwverse.<program>` identifiers on stable and prerelease version
-tags. It uses the existing Developer ID certificate in the protected
+under fixed `com.nwverse.<program>` identifiers on standalone stable and prerelease
+version tags. For formal release PRs (`release-pr.yml` → `release-publish.yml`),
+`release.yml`'s `publish` job synchronously resolves any merged `release:` PR owner via
+`scripts/operations/release_pr.py` (`find-release-pr`) so `darwin-cli-sign` never races.
+In `release-publish.yml`, `darwin-sign-gate` first checks boolean secret presence in
+`persona-desktop-release` for all five signing and notarization credentials (`MAC_CSC_LINK`,
+`MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`): when any
+secret is absent, `darwin-sign` is skipped with a notice and `cli-web` publishes the
+verified `release-pr-verified-...` artifacts unchanged; once all five are configured,
+`darwin-sign` runs fail-closed (`sign_darwin_cli.py --notarize`, rebuilt `SHA256SUMS` and
+`latest.json`, and `rebind-signed-darwin` auditing every unchanged non-Darwin digest)
+before `cli-web` attaches the signed `release-pr-signed-...` artifacts.
+On standalone tags, `darwin-cli-sign` uses the existing Developer ID certificate in the protected
 `persona-desktop-release` environment, never an ad-hoc signature. Its availability
 check needs only `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD`, independently of the
 desktop package version gate and its notarization credentials. If either is
-missing, the gate reports `Darwin CLI signing blocked` and the job does not build
-or upload. `sign_darwin_cli.py` verifies each signature and rejects a remaining
-ad-hoc `cdhash`; the downloads are then recompressed from the signed binaries and
-the manifest is rebuilt before upload, so a release feed never carries stale
-ad-hoc bytes or a mismatched binary digest. When this job is enabled, it produces
+missing, the gate reports `Darwin CLI signing blocked` with the missing secret
+names and the job does not build or upload. `sign_darwin_cli.py` signs with
+Hardened Runtime and a secure Apple timestamp (`--options runtime --timestamp`),
+verifies each signature and rejects a remaining ad-hoc `cdhash`, and runs
+`xcrun notarytool submit --wait` (`--notarize`) when `APPLE_API_KEY`,
+`APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` are supplied; the downloads are then
+recompressed from the signed binaries and the manifest is rebuilt before upload, so
+a release feed never carries stale ad-hoc bytes or a mismatched binary digest.
+
+On the same version tags, when the `Persona Link` secrets in `persona-desktop-release`
+(`PERSONA_LINK_BUNDLE_ID`, `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY`,
+`APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `SPARKLE_EDDSA_PRIVATE_KEY`,
+`SPARKLE_PUBLIC_ED_KEY`) are present, `.github/workflows/release.yml`'s
+`persona-link-mac` job runs `scripts/app/mac-link.sh` (`release` subcommand):
+
+1. **Inside-out Developer ID signing** (`--options runtime --timestamp`, never `--deep`):
+   nested `Sparkle.framework` XPC services (`Downloader.xpc`, `Installer.xpc` with
+   `--preserve-metadata=entitlements`), `Autoupdate` (re-signed without upstream
+   `org.sparkle-project.Sparkle.Autoupdate` entitlements), `Updater.app`, and
+   `Sparkle.framework` (verified with `codesign --verify --strict --verbose=2`),
+   followed by `Contents/Helpers/persona-link`, `Contents/Helpers/persona-node`,
+   `Persona Screen.app`, `Persona Input.app`, and finally `Persona Link.app` itself.
+2. **Notarization and stapling**: archives the `.app` with `ditto`, submits to `xcrun notarytool`,
+   staples and assesses via `xcrun stapler` and `spctl --assess --type execute`, then builds,
+   signs, notarizes, and staples the universal `.dmg`.
+3. **Sparkle 2 rolling feeds & appcast generation**: `persona-link-mac` embeds the rolling feed URL
+   in `Info.plist` (`releases/download/beta-channel/appcast-beta.xml` for `-beta.*`,
+   `releases/latest/download/appcast.xml` for stable) while pinning `<enclosure url>` downloads to
+   `$RELEASE_TAG`. `scripts/release/sparkle_appcast.py` signs the stapled universal `.zip` with
+   `SPARKLE_EDDSA_PRIVATE_KEY` (verified against `SPARKLE_PUBLIC_ED_KEY`) and emits `appcast.xml`
+   or `appcast-beta.xml`. `desktop-publish` uploads packages before tag appcast XML files, and
+   then runs `sparkle_appcast.py merge` to retain both the highest stable and highest beta item on
+   the `beta-channel` prerelease's `appcast-beta.xml` (verified by remote SHA-256 digest).
+
+When this job is enabled, it produces
 CI's artifact set: every non-Windows archive, `install.sh`, `VERSION` and the
 staging `ci-latest.json` and `ci-SHA256SUMS`, without `--clobber`. An existing asset with the same
 digest is skipped, a missing one is uploaded and read back for digest

@@ -75,7 +75,7 @@ func TestConcurrentLaunchersShareFailedShellScan(t *testing.T) {
 	stale := []proto.Launcher{{Name: "stale"}}
 	launcherCache.Lock()
 	oldAt, oldList, oldCodex, oldSettings, oldScripts := launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts
-	launcherCache.at, launcherCache.list = time.Now().Add(-2*time.Minute), stale
+	launcherCache.at, launcherCache.list = time.Now().Add(-launcherListTTL-time.Minute), stale
 	launcherCache.Unlock()
 	t.Cleanup(func() {
 		launcherCache.Lock()
@@ -166,7 +166,7 @@ exit 1
 	}
 	writeFile(t, rc, recordStart+"alias retry_test='claude --model model-a'\n")
 	launcherCache.Lock()
-	launcherCache.at = time.Now().Add(-2 * time.Minute)
+	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
 	launcherCache.Unlock()
 	for range 2 {
 		list, err := n.launchers(t.Context())
@@ -271,6 +271,7 @@ func TestBashrcAliasLaunchers(t *testing.T) {
 // sudo once (#6310), other rc files a greeting, and an exit trap prints after the script. None of it is a launcher,
 // and the last PATH entry (where a wrapper script is) stays whole.
 func TestRcFileOutputIsNotLaunchers(t *testing.T) {
+	skipPOSIXOnWindows(t, "launcher discovery in bash and zsh login shells")
 	defs := `cat <<'EOF'
 To run a command as administrator (user "root"), use "sudo <command>".
 See "man sudo_root" for details.

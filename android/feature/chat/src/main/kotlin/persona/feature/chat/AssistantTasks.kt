@@ -91,6 +91,10 @@ import persona.core.domain.tasks.InterruptLook
 import persona.core.domain.tasks.InterruptResolution
 import persona.core.domain.tasks.TaskNow
 import persona.core.domain.tasks.TaskState
+import persona.core.domain.tasks.indexPendingCards
+import persona.core.domain.tasks.isSupervisorHandling
+import persona.core.domain.tasks.ownerPendingCards
+import persona.core.domain.tasks.prerequisiteWait
 import persona.core.domain.tasks.receiptState
 import persona.core.domain.tasks.receiptTitle
 import persona.core.domain.lines.ApiErrorInfo
@@ -130,9 +134,19 @@ internal class AssistantTaskHost(
     val manager: String? = null,
     /** Opens the settings page a briefing's recommended mechanism is turned on at; null: its rows have no button. */
     val onOpenSetup: ((persona.core.contracts.BriefSetupPage) -> Unit)? = null,
+    /** Plan & decision second-opinion API for this hub group; null when read-only or unavailable. */
+    val review: persona.core.contracts.api.ReviewApi? = null,
+    val collaborationRolesEnabled: Boolean = false,
+    /** Opens an Agent session's terminal (e.g. from a blocked decision round); null when unavailable. */
+    val onOpenTerminal: ((SessionKey) -> Unit)? = null,
+    /**
+     * Quotes a decision into another assistant conversation's composer and opens it without sending (Ask in direction
+     * chat, #33365). The host resolves the target session's computer and navigation; null when the surface cannot.
+     */
+    val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
 ) {
     /** Each session's first card ([firstBySession]). */
-    val cards: Map<SessionKey, persona.core.contracts.Interaction> by lazy { pending.firstBySession() }
+    val cards: Map<SessionKey, persona.core.contracts.Interaction> by lazy { pending.ownerPendingCards().firstBySession() }
 }
 
 internal fun TaskState.status(): Status = when (this) {
@@ -213,7 +227,7 @@ private fun FeedLine(item: FeedItem, host: AssistantTaskHost) {
             "plan" -> (item.ref?.let { plans[it] } ?: item.plan)?.let { PlanCard(it, host) }
             "task" -> todos.firstOrNull { it.id == item.ref }?.let { todo ->
                 val today = AssistantLines.time(item.at)?.atZone(ZoneId.systemDefault())?.toLocalDate() == LocalDate.now()
-                if (today) TaskCard(todo, host) else TaskLine(todo, host)
+                if (today) TaskCard(todo, host, todos) else TaskLine(todo, host)
             }
             "answered" -> AnsweredLine(item, title, todos.firstOrNull { it.id == item.ref }?.let { todo -> { openTask(host, todo) } })
             "receipt" -> ReceiptCard(item, host, todos)
@@ -223,13 +237,17 @@ private fun FeedLine(item: FeedItem, host: AssistantTaskHost) {
                 todos.firstOrNull { it.id == item.ref }?.let { todo -> { openTask(host, todo) } })
             "report" -> if (glass) ReportExchange(item, title, openTodo) else ReportCard(item, title, openTodo)
             // Persona's own message to the task's agent is folded, never the user's bubble (#1542, #1623).
-            "routed" -> if (item.sentByPersona) { if (glass) RoutedExchange(item, title, openTodo) else SentLine(item, title, openTodo) }
-            else if (glass) UserRoutedExchange(item, title)
-            else Column(Modifier.fillMaxWidth().padding(start = Tokens.Space.xxl).testTag("routed-owner"), horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                Text(stringResource(R.string.chat_tasks_routed_to, title), style = PersonaTheme.type.caption, color = PersonaTheme.palette.accent, maxLines = 1)
-                Text(item.field("text").orEmpty(), Modifier.clip(PersonaTheme.shapes.controlShape).background(PersonaTheme.palette.surfaceStrong)
-                    .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink)
+            // Hub-relayed answers to decision/conclusion/acceptance cards render as a compact expandable capsule (#19825).
+            "routed" -> when {
+                item.sentByPersona -> if (glass) RoutedExchange(item, title, openTodo) else SentLine(item, title, openTodo)
+                item.relayedAnswer -> AnsweredLine(item, title, openTodo)
+                glass -> UserRoutedExchange(item, title)
+                else -> Column(Modifier.fillMaxWidth().padding(start = Tokens.Space.xxl).testTag("routed-owner"), horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                    Text(stringResource(R.string.chat_tasks_routed_to, title), style = PersonaTheme.type.caption, color = PersonaTheme.palette.accent, maxLines = 1)
+                    Text(item.field("text").orEmpty(), Modifier.clip(PersonaTheme.shapes.controlShape).background(PersonaTheme.palette.surfaceStrong)
+                        .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink)
+                }
             }
             "today" -> TodayCard(item, host, todos)
             "brief" -> BriefCard(item, host)
@@ -244,22 +262,34 @@ private fun FeedLine(item: FeedItem, host: AssistantTaskHost) {
 }
 
 /**
- * A card of a task's agent the user dealt with, kept as a line "✓ task · answer". Tap it for every question with its
- * answer in full (#1231), selectable, and again to fold it; the task's name opens the task.
+ * A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
+ * (`routed` with `relay == "answer"`, #19825), kept as a line "✓ task · answer". Tap it for the full details (every
+ * question with its answer for `answered`, or the full relayed prompt text for `routed`), selectable, and again to fold
+ * it; the task's name opens the task.
  */
 @Composable
 internal fun AnsweredLine(item: FeedItem, title: String, onOpenTask: (() -> Unit)?) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val edge = rememberOpenEdge(item.id)
     val revealing = edge.revealing(open)
-    val items = remember(item) { item.answeredItems() }
+    val relay = item.relayedAnswer
+    val (items, summary) = remember(item) {
+        if (relay) {
+            val detail = item.relayedAnswerDetail()?.let { listOf(persona.core.contracts.AnsweredItem(question = "", answer = it)) }.orEmpty()
+            detail to item.relayedAnswerSummary()
+        } else {
+            item.answeredItems() to item.field("answer")
+        }
+    }
     val expandable = items.isNotEmpty()
     val shape = if (open) PersonaTheme.shapes.cardShape else CircleShape
     val toggleLabel = stringResource(if (open) R.string.chat_tasks_collapse else R.string.chat_tasks_expand)
     val toggleState = stringResource(if (open) R.string.chat_tasks_expanded else R.string.chat_tasks_collapsed)
     val openTaskLabel = stringResource(R.string.chat_tasks_open_task)
     // Opened answers fade in place (iOS AnsweredLine, TaskViews.swift:587, ChatPin.swift:707-726). The same on iPhone and iPad.
-    Column(Modifier.then(if (open) Modifier.fillMaxWidth() else Modifier).clip(shape).background(PersonaTheme.palette.surfaceStrong)) {
+    Column(Modifier.then(if (open) Modifier.fillMaxWidth() else Modifier)
+        .then(if (relay) Modifier.testTag("relayed-answer-line") else Modifier)
+        .clip(shape).background(PersonaTheme.palette.surfaceStrong)) {
         Row(Modifier.then(if (expandable) Modifier.clickable(onClickLabel = toggleLabel) { open = !open } else Modifier)
             .semantics { if (expandable) stateDescription = toggleState }
             .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs),
@@ -268,7 +298,7 @@ internal fun AnsweredLine(item: FeedItem, title: String, onOpenTask: (() -> Unit
             Text(title, (if (onOpenTask != null) Modifier.clickable(onClickLabel = openTaskLabel, onClick = onOpenTask) else Modifier)
                 .weight(1f, fill = false), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("· ${item.field("answer") ?: stringResource(R.string.chat_tasks_answered_default)}", Modifier.weight(1f, fill = false), style = PersonaTheme.type.caption,
+            Text("· ${summary ?: stringResource(R.string.chat_tasks_answered_default)}", Modifier.weight(1f, fill = false), style = PersonaTheme.type.caption,
                 color = PersonaTheme.palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (expandable) JIcon(PhIcons.CaretRight, decorative = true, size = Tokens.Space.m, tint = PersonaTheme.palette.ink3,
                 modifier = Modifier.rotate(if (open) 90f else 0f))
@@ -477,7 +507,7 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
     // The rule the plan suggests after three Starts of its kind sits under the card (#4929).
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         if (glass) GlassPlanCard(plan, host, remember, { remember = it }, plan.id in busy) { editing = true }
-        else JCard {
+        else JCard(Modifier.testTag("plan-card-${plan.id}")) {
             Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                 Text(if (plan.tasks.size > 1) pluralStringResource(R.plurals.chat_tasks_plan_split, plan.tasks.size, plan.tasks.size)
                     else stringResource(R.string.chat_tasks_plan_single), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
@@ -508,6 +538,12 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
                     JButton(stringResource(R.string.chat_tasks_plan_dismiss), { host.tasks.dismissPlan(plan, host.onError, host.manager) }, kind = JButtonKind.Secondary, size = JButtonSize.Medium,
                         enabled = plan.id !in busy)
                 }
+                PlanSecondOpinionSection(
+                    plan = plan,
+                    manager = host.manager,
+                    reviewApi = host.review,
+                    enabled = plan.id !in busy,
+                )
             }
         }
         RuleSuggestionLine("plan:${plan.id}", plan.suggestion, host.tasks, host.onError, host.manager, enabled = plan.id !in busy)
@@ -521,9 +557,11 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
 // ── tasks ──
 
 @Composable
-private fun TaskCard(todo: Todo, host: AssistantTaskHost) {
-    val state = host.tasks.stateOf(todo, host.sessions)
-    val lead = host.tasks.lead(todo, host.sessions)
+private fun TaskCard(todo: Todo, host: AssistantTaskHost, todos: List<Todo>) {
+    val pendingCards = remember(host.pending) { indexPendingCards(host.pending) }
+    val state = host.tasks.stateOf(todo, host.sessions, host.pending)
+    val lead = host.tasks.lead(todo, host.sessions, host.pending)
+    val supervisorHandling = todo.isSupervisorHandling(state, pendingCards)
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     val cut = if (state == TaskState.Interrupted) Interruption.of(lead) else null
     val progress = TaskNow.of(lead, lead?.agentState == AgentState.Working)
@@ -531,13 +569,18 @@ private fun TaskCard(todo: Todo, host: AssistantTaskHost) {
     // what its agent's card asks while it waits for you (#3964)
     val card = if (state == TaskState.NeedsYou) todo.waitingCard(lead, host.cards) else null
     val asks = remember(card) { card?.askLine() }
+    val prerequisiteWait = if (state == TaskState.NotStarted && todo.agents.isEmpty()) {
+        todo.prerequisiteWait(remember(todos) { todos.associateBy { it.id } })
+    } else null
     val now = when {
         state == TaskState.NeedsYou -> asks?.text() ?: stringResource(R.string.chat_tasks_now_needs_you)
         cut != null -> if (cut.plain) cut.reason.text() else stringResource(R.string.chat_tasks_now_cut, cut.reason)
         state == TaskState.Failed -> stringResource(R.string.chat_tasks_now_failed, todo.startError.orEmpty().trim())
+        supervisorHandling -> stringResource(R.string.chat_tray_supervisor_handling)
         progress != null -> progress.text
         todo.agents.any { !it.startError.isNullOrBlank() } ->
             stringResource(R.string.chat_tasks_now_failed, todo.agents.first { !it.startError.isNullOrBlank() }.startError.orEmpty())
+        prerequisiteWait != null -> prerequisiteWait.displayText()
         state == TaskState.NotStarted -> stringResource(R.string.chat_tasks_now_starting)
         else -> stringResource(R.string.chat_tasks_now_quiet)
     }
@@ -572,21 +615,29 @@ private fun TaskCard(todo: Todo, host: AssistantTaskHost) {
             }
             // what Persona sent its agent (#1542, #1623): the hand-off sent with this card is drawn only here
             TaskSentList(todo.id, host)
-            if (state == TaskState.Done && todo.supervision != null) ReviewTag(todo)
+            if (state == TaskState.Done && todo.supervision != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+                ) {
+                    ReviewTag(todo)
+                    AutoReviewRunningBadge(todo)
+                }
+            }
             if (state != TaskState.Done) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 // nobody works on it (#3618): said in the state's place, unless its agent waits for the user
                 val orphaned = todo.orphanedLine.takeIf { state != TaskState.NeedsYou }
                 if (orphaned != null) Text(orphaned.text(), Modifier.weight(1f, fill = false).testTag("task-orphaned-${todo.id}"), style = PersonaTheme.type.caption,
                     color = PersonaTheme.palette.cautionText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else Text(state.label.text(), style = PersonaTheme.type.caption, color = PersonaTheme.palette.status(state.status()).text, maxLines = 1)
+                else if (prerequisiteWait == null) Text(state.label.text(), style = PersonaTheme.type.caption, color = PersonaTheme.palette.status(state.status()).text, maxLines = 1)
                 ReviewTag(todo, Modifier.weight(1f, fill = false))
+                AutoReviewRunningBadge(todo)
                 Spacer(Modifier.weight(1f))
                 if (state == TaskState.Failed) {
                     // Nothing to say a word to: the ways out are on the card — start it again as it was, or let it go.
                     JButton(stringResource(R.string.chat_tasks_retry), { host.tasks.retryTask(todo, host.onError) }, kind = JButtonKind.Quiet, size = JButtonSize.Small,
                         icon = PhIcons.ArrowClockwise, loading = TasksStore.retryKey(todo.id) in busy)
-                    JButton(stringResource(R.string.chat_tasks_remove), { host.tasks.removeTask(todo, host.onError) }, kind = JButtonKind.Destructive, size = JButtonSize.Small,
-                        icon = PhIcons.Trash)
+                    TaskRemoveButton(todo, host, icon = PhIcons.Trash)
                 } else {
                     // The model service cut its turn off: "Continue" tells its agent to go on, as the chat's "Retry" does (#1516).
                     if (cut?.canContinue == true) JButton(stringResource(R.string.chat_tasks_continue), { host.tasks.retryTask(todo, host.onError) }, kind = JButtonKind.Quiet,
@@ -942,11 +993,6 @@ internal fun MessageCard(item: FeedItem, host: AssistantTaskHost, todos: List<To
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     var draft by remember(item.id) { mutableStateOf(item.field("draft").orEmpty()) }
-    val sent = item.sent
-    val done = sent != null
-    // Dealt with elsewhere and not sent from here (#4797): nothing left to send, so no send / later and no blank warning.
-    val filed = item.filedAt != null
-    val dismissed = item.dismissedAt != null
     val blank = if (!item.canSend) null else draftPlaceholder(draft)
     val todo = todos.firstOrNull { it.id == item.field("todo_id") }
     val send = persona.core.designsystem.JAction(stringResource(R.string.chat_tasks_send),
@@ -960,41 +1006,8 @@ internal fun MessageCard(item: FeedItem, host: AssistantTaskHost, todos: List<To
                 })
         }
     }, enabled = enabled)
-    if (PersonaTheme.style == persona.core.designsystem.AppStyle.Glass) {
-        GlassMessageCard(item, host, todo, draft, { draft = it }, blank, item.id in busy, send, later, dismiss)
-        return
-    }
-    JCard {
-        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            Text(listOfNotNull(item.field("sender"), item.field("chat")).joinToString(" · "), style = PersonaTheme.type.caption,
-                color = PersonaTheme.palette.ink2, maxLines = 1)
-            Text(item.field("text").orEmpty(), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink, maxLines = 4, overflow = TextOverflow.Ellipsis)
-            if (todo != null) MessageTaskRow(todo, host)
-            // A filed card is no longer a draft to send (#5095): plain well, a read-only text and a title saying so.
-            Column(Modifier.fillMaxWidth().clip(PersonaTheme.shapes.controlShape)
-                .background(if (filed || dismissed) PersonaTheme.palette.sunken else PersonaTheme.palette.statusSurface)
-                .padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                Text(stringResource(when { done -> R.string.chat_tasks_message_replied; dismissed -> R.string.chat_tasks_draft_dismissed
-                    filed -> R.string.chat_tasks_message_filed_title; else -> R.string.chat_tasks_message_drafted }), style = PersonaTheme.type.caption,
-                    color = when { done -> PersonaTheme.palette.done.text; filed || dismissed -> PersonaTheme.palette.ink2; else -> PersonaTheme.palette.accent })
-                if (sent != null) {
-                    if (sent.text.isNotEmpty()) Text(sent.text, style = PersonaTheme.type.body, color = PersonaTheme.palette.ink)
-                } else if (filed || dismissed) Text(item.field("draft").orEmpty(), style = PersonaTheme.type.body, color = PersonaTheme.palette.ink2)
-                else BasicTextField(draft, { draft = it }, Modifier.fillMaxWidth(),
-                    textStyle = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink),
-                    cursorBrush = SolidColor(PersonaTheme.palette.accent))
-            }
-            if (blank != null) Text(stringResource(R.string.chat_tasks_message_blank, blank), style = PersonaTheme.type.caption,
-                color = PersonaTheme.palette.danger.text)
-            if (filed) Text(stringResource(R.string.chat_tasks_message_filed), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-            else if (item.canSend) persona.core.designsystem.DraftDecisionButtons(send = send, later = later, dismiss = dismiss,
-                busy = item.id in busy,
-                sendModifier = Modifier.testTag("assistant-draft-send-${item.id}"),
-                laterModifier = Modifier.testTag("assistant-draft-later-${item.id}"),
-                dismissModifier = Modifier.testTag("assistant-draft-dismiss-${item.id}"),
-            )
-        }
-    }
+    // Every style shares the read-only -> Edit -> Done draft flow so outgoing replies stay protected from accidental edits.
+    GlassMessageCard(item, host, todo, draft, { draft = it }, blank, item.id in busy, send, later, dismiss)
 }
 
 /** The task a message is about, live, in a well; a tap opens it. */
@@ -1060,10 +1073,11 @@ private fun GlassMessageCard(item: FeedItem, host: AssistantTaskHost, todo: Todo
                     Text(stringResource(heading), style = type.caption, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 // Sent: what the hub says went out, which may have been edited on another device.
+                // Dismissed/filed: keep the hub's draft text rather than any unsaved local edit.
                 if (editing && open) BasicTextField(draft, onDraft, Modifier.fillMaxWidth().testTag("message-card-field"),
                     textStyle = type.body.copy(color = palette.ink), cursorBrush = SolidColor(palette.accent))
                 else {
-                    val displayed = sent?.text ?: draft.ifEmpty { item.field("draft").orEmpty() }
+                    val displayed = sent?.text ?: if (filed || dismissed) item.field("draft").orEmpty() else draft.ifEmpty { item.field("draft").orEmpty() }
                     if (displayed.isNotEmpty()) Text(displayed, style = type.body,
                         color = if (filed || dismissed) palette.ink2 else palette.ink)
                 }

@@ -12,7 +12,8 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const apiOp = vi.hoisted(() => vi.fn(async (_path: string, _init?: unknown) => ({})));
-vi.mock("../lib/ops", () => ({ apiOp: (path: string, init?: unknown) => apiOp(path, init) }));
+// the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
+vi.mock("../lib/ops", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/ops")>(), apiOp: (path: string, init?: unknown) => apiOp(path, init) }));
 import { getState } from "../lib/store";
 import type { Interaction, Item, Session } from "../lib/types";
 import { AgentComposer } from "./agents/AgentsView";
@@ -167,9 +168,9 @@ describe("Safari's candidate Enter (isComposing false, keyCode 229)", () => {
 
   it("does not reject a plan with a half-typed reason", async () => {
     pending({ id: "ix_p", machine_id: "m", session_id: "s", kind: "plan", plan: "改一下" });
-    const open = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "打回修改")!;
+    const open = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "退回修改")!;
     act(() => open.click());
-    const input = host.querySelector<HTMLInputElement>('input[placeholder="要怎么改…"]')!;
+    const input = host.querySelector<HTMLInputElement>('input[placeholder="填写需要修改的内容…"]')!;
     type(input, "会議");
     await pressSafariIme(input);
     expect(resolves()).toHaveLength(0);

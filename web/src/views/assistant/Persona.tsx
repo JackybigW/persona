@@ -3,17 +3,18 @@
 // so every device shows it — and its face (a still avatar) and dot (the state's APNG, which the browser animates by itself). The default
 // dumpling (MochiFace) is drawn locally and also shows while a chosen package is not there. An older hub without /looks gets the packages
 // from /personas and the choice stays this browser's. The picker UI lives in PersonaPicker.tsx so it stays off the cold first screen.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { api, ApiError, errorText, getToken } from "../../lib/api";
+import { useEffect, useSyncExternalStore } from "react";
+import { api, ApiError, errorText } from "../../lib/api";
+import { signURL } from "../../lib/url-sign-reads";
+import { afterFirstMessages } from "../../lib/first-screen-gate";
 import {
-  avatarFile, BUILTIN_PERSONA, dotFile, isBuiltinPersona, localized, lookPackages, normalizePersonaChoice, personaFileURL,
+  BUILTIN_PERSONA, isBuiltinPersona, localized, lookPackages, normalizePersonaChoice, personaFileURL,
   personaFiles, usablePersonas, withChosenReady, type LookCurrent, type LookView, type PersonaInfo, type PersonaState,
 } from "../../lib/persona";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent } from "../../lib/store";
-import { cx } from "../../ui/atoms";
-import { MochiFace } from "./MochiFace";
-import { useReducedMotion } from "./face-motion";
+import { PackagePersonaAvatar, PackagePersonaDot } from "./PersonaFaces";
+import { loadFaceBlob } from "./face-cache";
 import { personaAccent, setPersonaAccent } from "../../ui/look";
 import { currentLanguage, t } from "../../i18n";
 import { setLookIcon } from "../../lib/look-icon";
@@ -32,6 +33,7 @@ export interface PersonaStoreState {
 let ps: PersonaStoreState = { list: [], looks: null, loaded: false, error: "", chosen: readChosen() };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
+let firstReadScheduled = false;
 /** Whether the hub keeps the choice (it answered /looks): then choosing goes there. */
 let synced = false;
 /** Counts the choices made on this page and pushed from other devices: a list read that left before one keeps it. */
@@ -150,19 +152,25 @@ export function readPersonasAgain() {
   else again();
 }
 
-/** Every file of the package in the browser's cache before it is shown; false when one did not come. */
+/** Every file of the package in the in-memory blob cache before it is shown; false when one did not come. */
 function preload(p: PersonaInfo): Promise<boolean> {
-  const token = getToken();
   return Promise.all(
-    personaFiles(p.manifest).map(
-      (f) =>
-        new Promise<boolean>((done) => {
-          const img = new Image();
-          img.onload = () => done(true);
-          img.onerror = () => done(false);
-          img.src = personaFileURL(p, f, token);
-        }),
-    ),
+    personaFiles(p.manifest).map((f) => {
+      const url = personaFileURL(p, f);
+      return loadFaceBlob(url)
+        .then((blobURL) => blobURL ?? signURL(url))
+        .then(
+          (resolved) =>
+            new Promise<boolean>((done) => {
+              if (!resolved) return done(false);
+              const img = new Image();
+              img.onload = () => done(true);
+              img.onerror = () => done(false);
+              img.src = resolved;
+            }),
+        )
+        .catch(() => false);
+    }),
   ).then((all) => all.every(Boolean));
 }
 
@@ -240,7 +248,16 @@ export function usePersonaStore(): PersonaStoreState {
   // useRoster); the module-level state is its stable value.
   const s = useSyncExternalStore(subscribe, () => ps, () => ps);
   useEffect(() => {
-    if (!ps.loaded && !loading) void refreshPersonas();
+    if (ps.loaded || loading) return;
+    if (!isBuiltinPersona(ps.chosen)) {
+      void refreshPersonas();
+    } else if (!firstReadScheduled) {
+      // Built-in looks draw locally while the first messages load.
+      firstReadScheduled = true;
+      void afterFirstMessages().then(() => {
+        if (!ps.loaded && !loading) void refreshPersonas();
+      });
+    }
   }, []);
   return s;
 }
@@ -265,45 +282,19 @@ export function usePersona(): CurrentPersona {
   return { info, builtin, mochi: builtin === BUILTIN_PERSONA, name, chosen: s.chosen };
 }
 
-/** Whether the page is dark now (the theme's class on <html>), for the dark avatar. */
-export function useDarkPage(): boolean {
-  const read = () => typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-  const [dark, setDark] = useState(read);
-  useEffect(() => {
-    if (typeof MutationObserver === "undefined") return;
-    const o = new MutationObserver(() => setDark(read()));
-    o.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-    return () => o.disconnect();
-  }, []);
-  return dark;
-}
-
-/**
+/** The look on screen: the chosen package once the hub listed it, else the built-in (named Persona). *//**
  * A still face in a circle: the package's avatar at the size it needs (its SVG, its dark one on a dark page), else the
  * built-in look on screen. With `persona` given (a card in the picker), that package's, or `fallback` when its file
  * does not load.
  */
-export function PersonaAvatar({ size, persona, fallback, className }: { size: number; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
+function useFacePersona(persona?: PersonaInfo | null) {
   const current = usePersona();
-  const dark = useDarkPage();
-  const p = persona === undefined ? current.info : persona;
-  const [broken, setBroken] = useState(false);
-  const file = p ? avatarFile(p.manifest, size * Math.max(2, Math.ceil(typeof devicePixelRatio === "number" ? devicePixelRatio : 2)), dark) : undefined;
-  useEffect(() => setBroken(false), [p?.id, p?.rev]);
-  if (!p || !file || broken) return persona === undefined ? <MochiFace size={size} className={className} /> : <>{fallback}</>;
-  return (
-    <img
-      src={personaFileURL(p, file, getToken())}
-      alt=""
-      aria-hidden
-      draggable={false}
-      onError={() => setBroken(true)}
-      width={size}
-      height={size}
-      className={cx("shrink-0 rounded-full object-cover", className)}
-      style={{ width: size, height: size }}
-    />
-  );
+  return { persona: persona === undefined ? current.info : persona, current: persona === undefined };
+}
+
+export function PersonaAvatar({ size, persona, fallback, className }: { size: number; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
+  const face = useFacePersona(persona);
+  return <PackagePersonaAvatar size={size} persona={face.persona} fallback={fallback} className={className} current={face.current} />;
 }
 
 /**
@@ -312,51 +303,6 @@ export function PersonaAvatar({ size, persona, fallback, className }: { size: nu
  * state when the look on screen is one; `fallback` for a given package whose frames do not load.
  */
 export function PersonaDot({ size, state, persona, fallback, className }: { size: number; state: PersonaState; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
-  const current = usePersona();
-  const p = persona === undefined ? current.info : persona;
-  const still = useReducedMotion();
-  const [broken, setBroken] = useState(false);
-  const file = p ? dotFile(p.manifest, state) : undefined;
-  const url = p && file ? personaFileURL(p, file, getToken()) : "";
-  useEffect(() => setBroken(false), [url]);
-  if (!p || !file || broken) return persona === undefined ? <MochiFace size={size} state={state} className={className} /> : <>{fallback}</>;
-  if (still) return <StillFrame url={url} size={size} className={className} onError={() => setBroken(true)} />;
-  return (
-    <img
-      src={url}
-      alt=""
-      aria-hidden
-      draggable={false}
-      onError={() => setBroken(true)}
-      width={size}
-      height={size}
-      className={cx("shrink-0 object-contain", className)}
-      style={{ width: size, height: size }}
-    />
-  );
-}
-
-function StillFrame({ url, size, className, onError }: { url: string; size: number; className?: string; onError: () => void }) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const img = new Image();
-    let live = true;
-    img.onload = () => {
-      const c = ref.current;
-      if (!live || !c) return;
-      const k = Math.max(1, Math.ceil(typeof devicePixelRatio === "number" ? devicePixelRatio : 1));
-      c.width = size * k;
-      c.height = size * k;
-      const g = c.getContext("2d");
-      g?.clearRect(0, 0, c.width, c.height);
-      g?.drawImage(img, 0, 0, c.width, c.height);
-    };
-    img.onerror = () => live && onError();
-    img.src = url;
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, size]);
-  return <canvas ref={ref} aria-hidden className={cx("shrink-0", className)} style={{ width: size, height: size }} />;
+  const face = useFacePersona(persona);
+  return <PackagePersonaDot size={size} state={state} persona={face.persona} fallback={fallback} className={className} current={face.current} />;
 }

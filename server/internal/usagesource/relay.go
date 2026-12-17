@@ -27,6 +27,8 @@ import (
 //
 // refresh is always false here: the gateway answers from its database and never calls an upstream (a refresh would
 // spend the pool's probe budget, and every probe leaves from the gateway's one address). No other route is used.
+// Some gateways count the usage call as a write (refresh=true would probe upstream) and answer a read-only key 403;
+// then the round goes on with the list's quota_summary alone (summaryEntry).
 // A scoped key (an "onboarder" or "operator" group key, gateway/docs/admin-access.md) lists and reads only its group's accounts,
 // so a dedicated group key is the recommended one.
 const (
@@ -45,10 +47,61 @@ type relayAccount struct {
 	Provider string `json:"provider"`
 	Status   string `json:"status"`
 	// Schedulable is nil from a gateway that does not say (taken as schedulable).
-	Schedulable   *bool          `json:"schedulable"`
-	CooldownUntil string         `json:"cooldown_until"`
-	LastError     string         `json:"last_error"`
-	QuotaSummary  []relaySummary `json:"quota_summary"`
+	Schedulable       *bool                    `json:"schedulable"`
+	CooldownUntil     string                   `json:"cooldown_until"`
+	LastError         string                   `json:"last_error"`
+	QuotaSummary      []relaySummary           `json:"quota_summary"`
+	ModelAvailability []relayModelAvailability `json:"model_availability"`
+}
+
+// relayText accepts a string, boolean or number where a model answer uses one, and turns any other shape into "".
+// A malformed optional model answer must not fail the whole account list. The zero relayText is "".
+type relayText struct {
+	text string
+}
+
+func (v *relayText) UnmarshalJSON(raw []byte) error {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		*v = relayText{}
+		return nil
+	}
+	var s string
+	if json.Unmarshal(t, &s) == nil {
+		*v = relayText{text: s}
+		return nil
+	}
+	var b bool
+	if json.Unmarshal(t, &b) == nil {
+		if b {
+			*v = relayText{text: "true"}
+		} else {
+			*v = relayText{text: "false"}
+		}
+		return nil
+	}
+	var n json.Number
+	if json.Unmarshal(t, &n) == nil {
+		*v = relayText{text: n.String()}
+		return nil
+	}
+	*v = relayText{}
+	return nil
+}
+
+// relayModelAvailability is the compact list's optional per-model answer. Times are text here so one malformed value
+// is dropped with that field instead of failing the list.
+type relayModelAvailability struct {
+	Model         relayText   `json:"model"`
+	Selectable    relayText   `json:"selectable"`
+	State         relayText   `json:"state"`
+	Capability    relayText   `json:"capability"`
+	Reason        relayText   `json:"reason"`
+	CooldownUntil relayText   `json:"cooldown_until"`
+	AvailableAt   relayText   `json:"available_at"`
+	CheckedAt     relayText   `json:"checked_at"`
+	Stale         relayText   `json:"stale"`
+	PublicModels  []relayText `json:"public_models"`
 }
 
 // relaySummary is the compact list's short form of one stored window: what a disabled account (never in the usage
@@ -86,7 +139,7 @@ type relayEntry struct {
 
 // fetchRelay reads the gateway once: the account list (paged), then the stored usage of the accounts that are not
 // disabled. One pass gives both the samples the sidebar's strip draws (Accounts, mapRelay) and the account list
-// the extensions read (Inventory, docs/server/usage-windows.md"Gateway account inventory"), disabled accounts included.
+// the extensions read (Inventory, docs/server/usage-windows.md"The gateway's account list"), disabled accounts included.
 func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 	list, complete, err := relayList(ctx, c)
 	if err != nil {
@@ -109,35 +162,66 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 		}
 		byID[a.ID] = a
 		order = append(order, a.ID)
-		if a.Status == "disabled" || len(ids) >= AccountsMost { // switched off on purpose: nothing to watch
+		if strings.ToLower(strings.TrimSpace(a.Status)) == "disabled" || len(ids) >= AccountsMost { // switched off on purpose: nothing to watch
 			continue
 		}
 		ids = append(ids, a.ID)
 	}
 	entries := map[string]relayEntry{}
+	sample := func(a relayAccount, e relayEntry) {
+		if acct, windows, ok := mapRelay(a, e, now); ok {
+			res.Accounts = append(res.Accounts, acct)
+			res.Seen.Accounts++
+			res.Seen.Windows += windows
+			res.Seen.Providers[acct.Provider]++
+		}
+	}
+	refused := -1 // the index in ids of the first account whose usage call was refused (403)
 	for start := 0; start < len(ids); start += relayBatch {
 		batch := ids[start:min(start+relayBatch, len(ids))]
+		batchSet := make(map[string]struct{}, len(batch))
+		for _, id := range batch {
+			batchSet[id] = struct{}{}
+		}
 		body, _ := json.Marshal(map[string]any{"ids": batch, "refresh": false})
 		var out struct {
 			Accounts []relayEntry `json:"accounts"`
 		}
 		if err := c.do(ctx, "POST", relayUsagePath, bytes.NewReader(body), &out); err != nil {
+			// A gateway that counts the usage call as a write (it can refresh) turns a read-only key away with 403
+			// while that key reads the list. The list's quota_summary still carries each account's stored windows, so
+			// the round goes on with those rather than failing. Any other error (401, 404, a timeout…) fails it as before.
+			if CodeOf(err) == CodeForbidden {
+				refused = start
+				break
+			}
 			return Result{}, err
 		}
 		for _, e := range out.Accounts {
-			a, ok := byID[e.AccountID]
-			if !ok { // an answer for an account we did not ask about is not used
+			id := strings.TrimSpace(e.AccountID)
+			if _, ok := batchSet[id]; !ok { // an answer for an account we did not ask about is not used
 				continue
 			}
-			if _, dup := entries[e.AccountID]; dup {
+			a, ok := byID[id]
+			if !ok {
 				continue
 			}
-			entries[e.AccountID] = e
-			if acct, windows, ok := mapRelay(a, e, now); ok {
-				res.Accounts = append(res.Accounts, acct)
-				res.Seen.Accounts++
-				res.Seen.Windows += windows
-				res.Seen.Providers[acct.Provider]++
+			if _, dup := entries[id]; dup {
+				continue
+			}
+			e.AccountID = id
+			entries[id] = e
+			sample(a, e)
+		}
+	}
+	if refused >= 0 {
+		// The accounts of the refused call and every call after it (all of them when the first was refused) are drawn
+		// from their summaries. An account an earlier call answered for, or left out of a successful answer, is treated
+		// as on the usual path. entries stays as it is: the inventory gives these accounts their summary, marked stale,
+		// the way it already does for an account the usage call did not read.
+		for _, id := range ids[refused:] {
+			if _, read := entries[id]; !read {
+				sample(byID[id], summaryEntry(byID[id]))
 			}
 		}
 	}
@@ -149,6 +233,40 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 		res.Inventory = append(res.Inventory, inventoryAccount(byID[id], e, read))
 	}
 	return res, nil
+}
+
+// summaryEntry is an account's compact-list quota_summary in the usage call's shape, for mapRelay when the usage call
+// was refused (fetchRelay). The summary has no plan and no check time. Its windows carry no checked_at, so mapRelay
+// stamps the sample with now, the time this round read the list: the summary is what the gateway had stored when it
+// answered, and that is the newest moment the numbers are known to hold. They can be older (the gateway updates them
+// from upstream's headers, and may cache the list), which the sample time cannot show; docs/server/usage-windows.md
+// "What is read and how it maps" says so. This bends proto.UsageAccount.SampledAt ("when the source wrote the
+// numbers"): the alternative, marking every such sample stale, would fade a read-only key's whole strip all the time,
+// while a gateway that stops answering still ages the last samples as usual. Windows past their reset are dropped by
+// the merge as any other. A summary kind with words beside its length and no scoped_model ("weekly_fable") is taken
+// as that model's window, as the usage call's scope would say, so it does not stand in for the account's own window of
+// the same length; a word that is only the account's provider ("codex_weekly") does not make it a model's.
+func summaryEntry(a relayAccount) relayEntry {
+	e := relayEntry{AccountID: a.ID, Windows: make([]relayWindow, 0, len(a.QuotaSummary))}
+	provider := strings.ToLower(strings.TrimSpace(a.Provider))
+	for _, w := range a.QuotaSummary {
+		scope := summaryWindowScope(w.Kind, w.ScopedModel, provider)
+		e.Windows = append(e.Windows, relayWindow{Kind: w.Kind, Scope: scope, ScopedModel: w.ScopedModel, UsedRatio: w.UsedRatio, ResetsAt: w.ResetsAt})
+	}
+	return e
+}
+
+// summaryWindowScope classifies a compact-list quota_summary window as "model" when it names a scoped_model or its
+// kind carries words beside its length other than the account's normalized provider (for example "weekly_fable", not
+// "codex_weekly"), matching what the usage endpoint's scope field reports.
+func summaryWindowScope(kind, scopedModel, provider string) string {
+	if strings.TrimSpace(scopedModel) != "" {
+		return "model"
+	}
+	if _, rest, _ := splitKind(kind); rest != "" && rest != provider {
+		return "model"
+	}
+	return "account"
 }
 
 // relayList reads the account list, page by page: {"accounts": [...], "next_after_id", "next_after_priority"}
@@ -260,6 +378,7 @@ func inventoryAccount(a relayAccount, e relayEntry, read bool) proto.GatewayAcco
 		t = t.UTC()
 		out.CooldownUntil = &t
 	}
+	out.ModelAvailability = modelAvailabilityOf(a.ModelAvailability)
 	var newest time.Time
 	if read {
 		out.Plan, out.PlanRaw, out.PlanDisplayName = clip(strings.TrimSpace(e.Plan), 40), clip(strings.TrimSpace(e.PlanRaw), 40), clip(strings.TrimSpace(e.PlanDisplayName), 40)
@@ -284,6 +403,7 @@ func inventoryAccount(a relayAccount, e relayEntry, read bool) proto.GatewayAcco
 		}
 	}
 	if !read || len(e.Windows) == 0 {
+		rawProvider := strings.ToLower(strings.TrimSpace(a.Provider))
 		summary := false
 		for _, w := range a.QuotaSummary {
 			if len(out.Windows) >= WindowsMost {
@@ -293,11 +413,8 @@ func inventoryAccount(a relayAccount, e relayEntry, read bool) proto.GatewayAcco
 			if kind == "" {
 				continue
 			}
-			scope := "account"
 			model := clip(strings.TrimSpace(w.ScopedModel), 80)
-			if model != "" {
-				scope = "model"
-			}
+			scope := summaryWindowScope(w.Kind, model, rawProvider)
 			out.Windows = append(out.Windows, proto.GatewayWindow{Kind: kind, Scope: scope, ScopedModel: model,
 				UsedRatio: finite(w.UsedRatio), ResetsAt: utc(w.ResetsAt)})
 			summary = true
@@ -309,6 +426,107 @@ func inventoryAccount(a relayAccount, e relayEntry, read bool) proto.GatewayAcco
 	if !newest.IsZero() {
 		t := newest.UTC()
 		out.CheckedAt = &t
+	}
+	return out
+}
+
+// modelAvailabilityOf keeps the optional per-model answer in the shape the scheduler and extensions read. An empty
+// or oversized raw list means "not reported", never "the account supports no models".
+func modelAvailabilityOf(in []relayModelAvailability) []proto.GatewayModelAvailability {
+	if len(in) == 0 || len(in) > ModelAvailabilityMost {
+		return nil
+	}
+	out := make([]proto.GatewayModelAvailability, 0, len(in))
+	for _, m := range in {
+		model := clip(strings.TrimSpace(m.Model.text), 128)
+		if model == "" {
+			continue
+		}
+		out = append(out, proto.GatewayModelAvailability{
+			Model:         model,
+			Selectable:    proto.GatewayModelSelectable(modelSelectableOf(m.Selectable)),
+			State:         proto.GatewayModelState(modelStateOf(m.State)),
+			Capability:    proto.GatewayModelCapability(modelCapabilityOf(m.Capability)),
+			Reason:        reasonOf(m.Reason.text),
+			CooldownUntil: relayModelTime(m.CooldownUntil),
+			AvailableAt:   relayModelTime(m.AvailableAt),
+			CheckedAt:     relayModelTime(m.CheckedAt),
+			Stale:         strings.EqualFold(strings.TrimSpace(m.Stale.text), "true"),
+			PublicModels:  publicModelNamesOf(m.PublicModels),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func modelSelectableOf(v relayText) string {
+	switch strings.ToLower(strings.TrimSpace(v.text)) {
+	case "":
+		return ""
+	case "yes", "true":
+		return "yes"
+	case "no", "false":
+		return "no"
+	case "unknown":
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}
+
+func modelStateOf(v relayText) string {
+	switch s := strings.ToLower(strings.TrimSpace(v.text)); s {
+	case "":
+		return ""
+	case "available", "cooldown", "exhausted", "restricted", "unsupported", "unavailable", "unknown":
+		return s
+	default:
+		return "unknown"
+	}
+}
+
+func modelCapabilityOf(v relayText) string {
+	switch s := strings.ToLower(strings.TrimSpace(v.text)); s {
+	case "":
+		return ""
+	case "supported", "unsupported", "unknown":
+		return s
+	default:
+		return "unknown"
+	}
+}
+
+func relayModelTime(v relayText) time.Time {
+	s := strings.TrimSpace(v.text)
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+func publicModelNamesOf(in []relayText) []string {
+	var out []string
+	for _, v := range in {
+		model := clip(strings.TrimSpace(v.text), 128)
+		if model == "" {
+			continue
+		}
+		duplicate := false
+		for _, kept := range out {
+			if strings.EqualFold(kept, model) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			out = append(out, model)
+		}
 	}
 	return out
 }

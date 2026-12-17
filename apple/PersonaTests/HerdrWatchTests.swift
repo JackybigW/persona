@@ -83,16 +83,18 @@ import Testing
 
     @Test func aFailedStartSaysWhyAndKeepsTheRow() async {
         let hub = FakeHub()
+        let diagnostic = "herdr server exited (status 1)"
         hub.on("GET", "/api/v1/machines/mac/herdr", json: answer(running: false))
         hub.on("POST", "/api/v1/machines/mac/herdr/start") { _ in
-            throw APIError(status: 502, message: "herdr server exited (status 1)")
+            throw APIError(status: 502, message: diagnostic)
         }
         let watch = HerdrWatch()
         let mac = machine("mac")
         await watch.refresh([mac]) { _ in hub.client }
         await watch.start(mac, api: hub.client)
         #expect(watch.stopped == [mac.ref])
-        #expect(watch.failures[mac.ref]?.text == "herdr server exited (status 1)", "an unknown failure keeps its words")
+        #expect(watch.failures[mac.ref]?.text == String(localized: "Couldn't restart the agent service (herdr). Try again."))
+        #expect(watch.failures[mac.ref]?.detail == "\(diagnostic)\nHTTP 502")
         #expect(watch.starting.isEmpty)
     }
 
@@ -140,20 +142,16 @@ import Testing
     }
 
     @Test func knownFailuresInWords() {
-        #expect(HerdrFailure.says("herdr server stopped right after starting: exit status 1") == "herdr 起来后马上退出了（退出码 1）")
-        #expect(HerdrFailure.says("herdr server stopped right after starting: signal: killed") == "herdr 起来后马上被结束了（killed）")
-        #expect(HerdrFailure.says("herdr server stopped right after starting: exited") == "herdr 起来后马上退出了")
-        #expect(HerdrFailure.says("herdr is not installed (no herdr command in PATH or the login shell)").hasPrefix("这台电脑上没装 herdr"))
-        #expect(HerdrFailure.says("herdr did not answer on /tmp/x.sock within 20s") == "herdr 启动了，但 20 秒内没有应答")
-        #expect(HerdrFailure.says("unknown method herdr.server.start").contains("版本太旧"))
-        #expect(HerdrFailure.says("MacBook: machine is offline") == "这台电脑现在离线")
-        #expect(HerdrFailure.says("context deadline exceeded").hasPrefix("等了很久"))
-        #expect(HerdrFailure.says("这台电脑没有 herdr") == "这台电脑没有 herdr")
+        #expect(HerdrFailure.says("herdr server stopped right after starting: exit status 1") == String(localized: "The agent service (herdr) closed right after starting."))
+        #expect(HerdrFailure.says("herdr is not installed") == String(localized: "The agent service (herdr) is missing on this computer."))
+        #expect(HerdrFailure.says("herdr did not answer on /tmp/demo.sock within 20s") == String(localized: "The agent service (herdr) didn't respond after starting."))
+        #expect(HerdrFailure.says("unknown method herdr.server.start") == String(localized: "Update Persona on this computer and try again."))
+        #expect(HerdrFailure.says("unknown herdr error") == String(localized: "Couldn't restart the agent service (herdr). Try again."))
     }
 
     @Test func theRequestIDIsInTheDetailNotTheRow() {
         let f = HerdrFailure(APIError(status: 502, message: "herdr server stopped right after starting: exit status 1", requestID: "r-1"))
-        #expect(f.text == "herdr 起来后马上退出了（退出码 1）")
+        #expect(f.text == String(localized: "The agent service (herdr) closed right after starting."))
         #expect(!f.text.contains("r-1"))
         #expect(f.detail.contains("exit status 1") && f.detail.contains("请求 r-1"))
     }

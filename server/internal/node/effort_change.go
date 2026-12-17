@@ -101,6 +101,15 @@ func (n *Node) setTerminalEffort(ctx context.Context, id, pane, effort string, p
 	share := n.switches()
 	if live && a.Agent == "claude" && a.PaneID == pane {
 		share.confirmTerminalEffort(id, pane, effort)
+		if n.state != nil {
+			n.state.update(id, func(st *sessionState) bool {
+				if st.AppEffort == "" || st.AppEffort == effort {
+					return false
+				}
+				st.AppEffort, st.ModelEffort = effort, effort
+				return true
+			})
+		}
 		if serving := share.serving(); serving != nil && serving != n {
 			serving.notifySessionsSoon()
 		}
@@ -121,7 +130,7 @@ func (n *Node) terminalModesRow(s *proto.Session, m quickMeta) {
 	if s.Agent != "claude" || s.PaneID != confirmed.pane {
 		confirmed = terminalEffort{}
 	}
-	s.PermissionMode, s.Effort = n.currentModesWithEffort(s.SessionID, m, confirmed)
+	s.PermissionMode, s.Effort = n.currentModesWithEffort(s.SessionID, m, confirmed.value, confirmed.at)
 }
 
 // Held sends use the cached pane when present, and verify a disappearance before lifting the barrier.
@@ -148,13 +157,13 @@ func (n *Node) wakeEffortChange(s *proto.Session) {
 }
 
 func (n *Node) tryEffortChange(id string) {
-	unlock, ok := n.typing.tryLock(id)
+	unlock, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return
 	}
 	defer unlock()
 	share := n.switches()
-	unlockEffort, ok := share.modesInput.tryLock(id)
+	unlockEffort, ok := share.modesInput.TryTake(id)
 	if !ok {
 		return
 	}
@@ -182,7 +191,7 @@ func (n *Node) tryEffortChange(id string) {
 		return
 	case change.failed || a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone:
 		return
-	case n.checkPaneFor(ctx, change.pane, "claude", sendOpts{readBox: true}) != nil:
+	case n.checkPaneFor(ctx, change.pane, "claude", sendOpts{readBox: true, boxByCaller: true}) != nil: // tuiSetEffort reads the box
 		err = fmt.Errorf("Claude Code's prompt is not available")
 	default:
 		err = n.driveTerminalEffort(ctx, id, change.pane, change.target)

@@ -133,8 +133,8 @@ func (h *Manager) extensionUpgrades() *extensionUpgrades {
 	return u
 }
 
-// extensionBusy is why plugin id is in use: a call or a request in flight, or the assistant working (it may call the
-// plugin's tools next).
+// extensionBusy is why plugin id is in use: a call or a request in flight, sessions it reported through host.busy, or
+// the assistant working (it may call the plugin's tools next).
 func (h *Manager) extensionBusy(id string) string {
 	if hp := h.extensions.get(id); hp != nil && hp.proc != nil && !hp.proc.Idle() {
 		return i18n.T(h.userLang(), "hub-extension_autoupgrade.busy_extension")
@@ -185,29 +185,37 @@ func (u *extensionUpgrades) check(ctx context.Context) {
 	if h.marketStore() == nil || !h.extensions.reg.HasStore() || h.marketsLoad(ctx) != nil {
 		return
 	}
-	u.load(ctx)
+	if err := u.load(ctx); err != nil {
+		h.logf("plugin upgrades: loading settings: %v", err)
+		return
+	}
 	u.readMarkets(ctx)
 	u.upgrade(ctx)
 }
 
 // load reads the settings once.
-func (u *extensionUpgrades) load(ctx context.Context) {
+func (u *extensionUpgrades) load(ctx context.Context) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.loaded {
-		return
+		return nil
 	}
 	if u.h.store != nil {
-		if _, err := u.h.store.Setting(ctx, extensionUpgradesKey, &u.settings); err != nil {
-			return // tried again at the next look
+		var s extensionUpgradeSettings
+		if _, err := u.h.store.Setting(ctx, extensionUpgradesKey, &s); err != nil {
+			return err // tried again at the next look
 		}
+		u.settings = s
 	}
 	u.loaded = true
+	return nil
 }
 
 // change changes the settings and keeps them.
 func (u *extensionUpgrades) change(ctx context.Context, f func(s *extensionUpgradeSettings)) error {
-	u.load(ctx)
+	if err := u.load(ctx); err != nil {
+		return err
+	}
 	u.mu.Lock()
 	f(&u.settings)
 	u.mu.Unlock()
@@ -245,16 +253,22 @@ func (u *extensionUpgrades) forget(ctx context.Context, id string) {
 	if u == nil {
 		return
 	}
-	u.load(ctx)
 	u.mu.Lock()
 	delete(u.waiting, id)
 	delete(u.failed, id)
 	delete(u.inflight, id)
+	u.mu.Unlock()
+	if err := u.load(ctx); err != nil {
+		u.h.logf("plugin %s: forgetting its upgrades: %v", id, err)
+		return
+	}
+	u.mu.Lock()
 	_, skipped := u.settings.Skipped[id]
+	_, skippedBy := u.settings.SkippedBy[id]
 	_, notified := u.settings.Notified[id]
 	_, last := u.settings.Last[id]
 	u.mu.Unlock()
-	if !skipped && !notified && !last {
+	if !skipped && !skippedBy && !notified && !last {
 		return
 	}
 	if err := u.change(ctx, func(s *extensionUpgradeSettings) {
@@ -275,7 +289,6 @@ func (u *extensionUpgrades) rolledBackByUser(ctx context.Context, id, version st
 	if u == nil || version == "" {
 		return
 	}
-	u.load(ctx)
 	key := u.storageKey(id)
 	if err := u.change(ctx, func(s *extensionUpgradeSettings) {
 		if s.Skipped == nil {
@@ -341,14 +354,6 @@ func (u *extensionUpgrades) readMarkets(ctx context.Context) {
 	}
 }
 
-// granted is the digest of what the user granted plugin p.
-func granted(p *extension.Extension) string {
-	if p.Record.GrantedDigest != "" {
-		return p.Record.GrantedDigest
-	}
-	return extension.Digest(p.Full)
-}
-
 // upgradesFrom is the market p upgrades itself from, "" for none: not installed from a market, or attached (it runs on
 // its own, so the manager has no program of it to replace).
 func upgradesFrom(p *extension.Extension) string {
@@ -369,17 +374,29 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		return up, rec, nil, false
 	}
 	rec, e, err := u.h.marketEntry(mid, p.Record.ID)
-	if err != nil || !extension.NewerVersion(e.Parsed.Version, p.Record.Version) {
+	if err != nil || p.Record.MarketKey != "" && !rec.HasTrustedSignature() {
 		return up, rec, nil, false
 	}
 	m := e.Parsed
+	version, engineProblem := m.Version, e.EngineProblem(u.h.build.Number)
+	if !extension.NewerVersion(version, p.Record.Version) {
+		// The active release is already installed. A later release can still explain how to get an update.
+		version, engineProblem = e.LatestIncompatible()
+		if engineProblem == nil || !extension.NewerVersion(version, p.Record.Version) {
+			return up, rec, nil, false
+		}
+	}
 	if m.ID != p.Record.ID && (e.Replaces != p.Record.ID || p.Record.Origin != "market:"+mid+"/"+p.Record.ID || u.h.extensions.reg.Get(m.ID) != nil) {
 		return up, rec, nil, false
 	}
 	id := p.Record.StorageKey()
-	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: m.Version}
+	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: version}
 	if m.ID != p.Record.ID {
 		up.RenameFrom, up.RenameTo = p.Record.ID, m.ID
+	}
+	if engineProblem != nil {
+		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engineProblem, l)
+		return up, rec, nil, true
 	}
 	bundleConsent := false
 	if len(m.Depends) > 0 || len(m.ExtensionPack) > 0 {
@@ -395,11 +412,9 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	s := u.settings
-	switch _, engines := extension.CheckEngines(m, u.h.build.Number); {
+	switch {
 	case e.PackageFor(extension.Platform()) == nil:
 		up.State, up.Detail = upgradeIncompatible, i18n.T(l, "hub-extension_autoupgrade.no_package", i18n.Args{"platform": extension.Platform()})
-	case engines != nil:
-		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engines, l)
 	case u.h.cantRunHere(m) != nil:
 		up.State, up.Detail = upgradeIncompatible, i18n.Localize(u.h.cantRunHere(m), l)
 	case s.Skipped[id] == m.Version:
@@ -413,8 +428,8 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		up.State = upgradeOff
 	case up.RenameFrom != "":
 		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "extension-identity.confirmation", i18n.Args{"from": up.RenameFrom, "to": up.RenameTo})
-	case extension.MorePermissions(p, m) || extension.Digest(m) != granted(p):
-		up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Manifest, m, saved)
+	case extension.AutoUpgradeNeedsConsent(p, m):
+		up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Full, m, saved)
 	case bundleConsent:
 		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "hub-extension_autoupgrade.bundle_confirmation")
 	case s.autoOff(id):
@@ -437,7 +452,7 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 // page (#1828): no note, no broadcast, no push, as for any other new version; the user is told once both are on again.
 func (u *extensionUpgrades) upgrade(ctx context.Context) {
 	h := u.h
-	for _, p := range h.extensions.reg.List() {
+	for _, p := range h.extensions.reg.Snapshots() {
 		id := p.Record.StorageKey()
 		up, rec, e, ok := u.candidate(p)
 		if !ok {
@@ -534,12 +549,14 @@ func (u *extensionUpgrades) install(ctx context.Context, p *extension.Extension,
 	if err == nil {
 		pv, err = reg.PreviewMarket(extension.WithProgress(ctx, h.progress(op)), mk, rec.ID, e, id)
 	}
-	if err == nil && (pv.RenameFrom != "" || pv.MorePermissions || len(pv.AddedPermissions) > 0 || pv.Digest != granted(p)) {
+	if err == nil && (pv.RenameFrom != "" || pv.MorePermissions || len(pv.AddedPermissions) > 0 || extension.AutoUpgradeNeedsConsent(p, pv.Manifest)) {
 		reg.Discard(pv.ID) // the index said the same as the package, so this does not happen
 		err = i18n.Err("hub-extension_autoupgrade.package_more_permissions")
 	}
 	backedUp := false
 	if err == nil { // its data is kept first (extension_upgrade_backup.go)
+		h.extensions.packageMu.Lock()
+		defer h.extensions.packageMu.Unlock()
 		if err = h.extensions.backupBeforeUpgrade(ctx, p, pv.Manifest, up.To); err != nil {
 			reg.Discard(pv.ID)
 		} else {
@@ -668,9 +685,7 @@ func (u *extensionUpgrades) decorate(ctx context.Context, v *ExtensionView, p *e
 	if u == nil || upgradesFrom(p) == "" {
 		return
 	}
-	u.load(ctx)
-	_, own := u.auto(p.Record.ID)
-	v.AutoUpgrade, v.Market = &own, upgradesFrom(p)
+	v.Market = upgradesFrom(p)
 	if !p.Record.Enabled {
 		v.AutoUpgradePaused = autoUpgradePausedDisabled
 	}
@@ -683,6 +698,11 @@ func (u *extensionUpgrades) decorate(ctx context.Context, v *ExtensionView, p *e
 		}
 		ms.mu.Unlock()
 	}
+	if u.load(ctx) != nil {
+		return
+	}
+	_, own := u.auto(p.Record.ID)
+	v.AutoUpgrade = &own
 	if up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx)); ok {
 		v.Upgrade = &up
 	}
@@ -701,8 +721,10 @@ type upgradesView struct {
 	Last     map[string]ExtensionUpgradeNote `json:"last"`
 }
 
-func (u *extensionUpgrades) view(ctx context.Context) upgradesView {
-	u.load(ctx)
+func (u *extensionUpgrades) view(ctx context.Context) (upgradesView, error) {
+	if err := u.load(ctx); err != nil {
+		return upgradesView{}, err
+	}
 	v := upgradesView{Upgrades: []ExtensionUpgrade{}}
 	for _, p := range u.h.extensions.reg.List() {
 		if up, _, _, ok := u.candidateIn(p, u.h.contextLang(ctx)); ok {
@@ -720,7 +742,7 @@ func (u *extensionUpgrades) view(ctx context.Context) upgradesView {
 	for id, n := range u.settings.Last {
 		v.Last[u.h.extensions.reg.CanonicalID(id)] = n
 	}
-	return v
+	return v, nil
 }
 
 // upgradeRoutes are the auto-upgrade's switches and list (a device with full rights).
@@ -739,7 +761,12 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 		}
 	}
 	api.HandleFunc("GET /api/v1/extensions/-/upgrades", gate(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.extensionUpgrades().view(r.Context()))
+		v, err := h.extensionUpgrades().view(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, v)
 	}))
 	api.HandleFunc("PUT /api/v1/extensions/-/upgrades", gate(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -757,7 +784,12 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, u.view(r.Context()))
+		v, err := u.view(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, v)
 	}))
 	api.HandleFunc("PUT /api/v1/extensions/{id}/-/auto-upgrade", gate(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -771,7 +803,7 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			return
 		}
 		id := r.PathValue("id")
-		p := h.extensions.reg.Get(id)
+		p := h.extensions.reg.Snapshot(id)
 		if p == nil {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
 			return
@@ -791,6 +823,11 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, detailOut(r, h.extensions.detail(r.Context(), h.extensions.reg.Get(id))))
+		d, ok := h.extensions.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 }

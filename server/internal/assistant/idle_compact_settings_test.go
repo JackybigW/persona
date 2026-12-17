@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -39,6 +41,7 @@ func TestIdleCompactSettingsToolApprovalAndValidation(t *testing.T) {
 	}
 	for _, c := range []struct{ key, want string }{
 		{"assistant.idle_auto_compact", "true"}, {"assistant.idle_auto_compact_minutes", "30"}, {"assistant.idle_auto_compact_tokens", "300000"},
+		{"assistant.agent_notes_dispatch_bytes", "8192"},
 	} {
 		if got, _ := tool(fmt.Sprintf(`{"action":"get","key":%q}`, c.key)); got != c.want {
 			t.Fatalf("%s default: got %q want %q", c.key, got, c.want)
@@ -50,6 +53,7 @@ func TestIdleCompactSettingsToolApprovalAndValidation(t *testing.T) {
 	for _, c := range []struct{ key, value string }{
 		{"assistant.idle_auto_compact", `"yes"`}, {"assistant.idle_auto_compact_minutes", "0"}, {"assistant.idle_auto_compact_minutes", "1441"},
 		{"assistant.idle_auto_compact_tokens", "9999"}, {"assistant.idle_auto_compact_tokens", "10000001"},
+		{"assistant.agent_notes_dispatch_bytes", "1023"}, {"assistant.agent_notes_dispatch_bytes", "32769"},
 	} {
 		if out, isErr := tool(fmt.Sprintf(`{"action":"set","key":%q,"value":%s}`, c.key, c.value)); !isErr || strings.TrimSpace(out) == "" {
 			t.Fatalf("invalid %s=%s: %q error=%v", c.key, c.value, out, isErr)
@@ -69,7 +73,7 @@ func TestIdleCompactSettingsToolApprovalAndValidation(t *testing.T) {
 		}
 		allowed := true
 		answer, _ := json.Marshal(proto.Resolution{Allow: &allowed})
-		if q.Summary != card {
+		if cardChange(q.Summary) != card {
 			t.Errorf("approval card: %q want %q", q.Summary, card)
 		}
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: answer}); err != nil {
@@ -82,13 +86,19 @@ func TestIdleCompactSettingsToolApprovalAndValidation(t *testing.T) {
 	if got, _ := tool(`{"action":"get","key":"assistant.idle_auto_compact"}`); got != "false" {
 		t.Fatalf("approved value was not persisted: %q", got)
 	}
-	for _, c := range []struct{ key, value, want string }{
-		{"assistant.idle_auto_compact_minutes", "45", "45"}, {"assistant.idle_auto_compact_tokens", "400000", "400000"},
+	// The card says token counts as every client does (300K, not 300000; docs/design/DESIGN_SYSTEM.md "Token counts").
+	for _, c := range []struct{ key, value, want, card string }{
+		{"assistant.idle_auto_compact_minutes", "45", "45", "30 → 45"}, {"assistant.idle_auto_compact_tokens", "400000", "400000", "300K → 400K"},
+		{"assistant.agent_notes_dispatch_bytes", "1024", "1024", "8192 → 1024"},
+		{"assistant.agent_notes_dispatch_bytes", "32768", "32768", "1024 → 32768"},
 	} {
 		go func() {
 			q, ok := awaitCard(s)
 			if !ok {
 				return
+			}
+			if !strings.Contains(q.Summary, c.card) {
+				t.Errorf("%s card: %q, want %q in it", c.key, q.Summary, c.card)
 			}
 			allowed := true
 			answer, _ := json.Marshal(proto.Resolution{Allow: &allowed})

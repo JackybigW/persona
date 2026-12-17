@@ -38,6 +38,13 @@ const (
 	// DialectFake: no service at all, for development (fake.go; hub.json only, never the settings form): what the app
 	// types is handed over as it is, and what the model would be told comes back as its words.
 	DialectFake = "fake"
+	// DialectVolc: Volcengine's realtime dialogue, Seeduplex (volc_wire.go, #1229): session.create, the key as
+	// X-Api-Key, input_audio_buffer.append, conversation.item.create, response.function_call_arguments.done. Its upstream
+	// comes from the Volcengine Speech extension's key (VolcProvider), not from the settings form.
+	DialectVolc = "volc"
+	// DialectPipeline: cascaded OpenAI-compatible STT (/v1/audio/transcriptions) + streaming Chat Completions
+	// (/v1/chat/completions) + streaming TTS (tts_url) over HTTP/HTTPS (pipeline_wire.go, pipeline_link.go, #32085).
+	DialectPipeline = "pipeline"
 )
 
 // Config is the plugin's configuration: the upstreams of the hub.json entry the hub took over and of the settings
@@ -54,19 +61,60 @@ type Config struct {
 	// call ends, into ArchiveDir there (default DefaultArchiveDir); empty: calls are not archived (archive.go, #13249).
 	ArchiveMachine string `json:"archive_machine,omitempty"`
 	ArchiveDir     string `json:"archive_dir,omitempty"`
+	// STT endpoint settings for DialectPipeline (#32085): OpenAI-compatible /v1/audio/transcriptions.
+	// STTKey comes only from extension secrets (never JSON).
+	STTURL   string `json:"stt_url,omitempty"`
+	STTModel string `json:"stt_model,omitempty"`
+	STTKey   string `json:"-"`
+	// Streaming TTS endpoint settings (#17843, tts_config.go): empty TTSURL leaves calls on the upstream's own audio.
+	// TTSKey comes only from extension secrets (never JSON).
+	TTSURL          string `json:"tts_url,omitempty"`
+	TTSModel        string `json:"tts_model,omitempty"`
+	TTSDefaultVoice string `json:"tts_default_voice,omitempty"`
+	TTSSampleRate   int    `json:"tts_sample_rate,omitempty"`
+	TTSSendLanguage *bool  `json:"tts_send_language,omitempty"`
+	TTSKey          string `json:"-"`
+	// The avatar stage's settings (#29340, avatar_config.go): empty AvatarURL leaves calls without an avatar. The
+	// service's key and the room's API key and secret come only from extension secrets (never JSON).
+	AvatarURL           string `json:"avatar_url,omitempty"`
+	AvatarDialect       string `json:"avatar_dialect,omitempty"`
+	AvatarID            string `json:"avatar_id,omitempty"`
+	AvatarRoomURL       string `json:"avatar_room_url,omitempty"`
+	AvatarVideo         string `json:"avatar_video,omitempty"`
+	AvatarKey           string `json:"-"`
+	AvatarRoomAPIKey    string `json:"-"`
+	AvatarRoomAPISecret string `json:"-"`
+	// Hybrid listening (#33626, avatar_listen.go): AvatarListen turns on a second, listen-only session on avatar calls
+	// (off by default: it is billed by wall-clock time); it opens only for a model in AvatarListenModels, the models
+	// verified to stay silent as listeners ("<model>" or "<provider>/<model>"; empty: none, so the switch alone opens
+	// nothing). Both are the form's only, as the rest of the avatar's settings.
+	AvatarListen       bool     `json:"avatar_listen,omitempty"`
+	AvatarListenModels []string `json:"avatar_listen_models,omitempty"`
 
+	// DataDir is the extension's own data directory (PERSONA_EXTENSION_DATA, which the host makes for it), where it
+	// keeps what the avatar service last declared across restarts (avatar_controls_kept.go); "" keeps nothing.
+	DataDir string `json:"-"`
 	// Setup is what is missing before a conversation can start when no upstream is usable (SetupURLAndKey, SetupKey,
-	// SetupURL); "" when one is. The plugin runs either way.
+	// SetupURL, SetupPipelineSTT, SetupPipelineTTS, SetupPipelineSTTAndTTS); "" when one is. The plugin runs either way.
 	Setup string `json:"-"`
-	// Warnings are settings that were not taken (WarnFormIDTaken, WarnFormNoKey, WarnDefaultUnknown, WarnArchiveDir).
+	// Warnings are settings that were not taken (WarnFormIDTaken, WarnFormNoKey, WarnDefaultUnknown, WarnArchiveDir,
+	// WarnSTTURL, WarnSTTModel, WarnPipelineNoSTT, WarnPipelineNoTTS, WarnTTSURL, WarnTTSModel, WarnTTSDefaultVoice,
+	// WarnTTSSampleRate, and the avatar's WarnAvatar…).
 	Warnings []string `json:"-"`
+
+	stt    STTEndpoint
+	tts    TTSEndpoint
+	avatar AvatarEndpoint
 }
 
 // What a configuration without a usable upstream lacks (Config.Setup).
 const (
-	SetupURLAndKey = "url_and_key" // the form has neither the service's address nor its key
-	SetupKey       = "key"         // the form has the address, not its key
-	SetupURL       = "url"         // the form has a key but no address
+	SetupURLAndKey         = "url_and_key"          // the form has neither the service's address nor its key
+	SetupKey               = "key"                  // the form has the address, not its key
+	SetupURL               = "url"                  // the form has a key (or pipeline dialect) but no address
+	SetupPipelineSTT       = "pipeline_stt"         // pipeline dialect needs stt_url
+	SetupPipelineTTS       = "pipeline_tts"         // pipeline dialect needs tts_url
+	SetupPipelineSTTAndTTS = "pipeline_stt_and_tts" // pipeline dialect needs both stt_url and tts_url
 )
 
 // Settings that were not taken (Config.Warnings).
@@ -75,6 +123,10 @@ const (
 	WarnFormNoKey      = "form_no_key"     // the form has an address without its key while hub.json's upstreams serve
 	WarnDefaultUnknown = "default_unknown" // hub.json's default names no upstream: the first upstream's default instead
 	WarnArchiveDir     = "archive_dir"     // archive_dir is neither ~/… nor absolute: calls are not archived
+	WarnSTTURL         = "stt_url"         // stt_url is not a valid http(s) URL: pipeline STT is disabled
+	WarnSTTModel       = "stt_model"       // stt_model is malformed: "whisper-1" is used instead
+	WarnPipelineNoSTT  = "pipeline_no_stt" // pipeline dialect lacks a valid stt_url
+	WarnPipelineNoTTS  = "pipeline_no_tts" // pipeline dialect lacks a valid tts_url
 )
 
 // FormProvider is the id of the settings form's upstream: its models are "custom/<model>".
@@ -97,19 +149,43 @@ type Form struct {
 	// ArchiveMachine, ArchiveDir: Config's (archive.go).
 	ArchiveMachine string `json:"archive_machine"`
 	ArchiveDir     string `json:"archive_dir"`
+	// STT endpoint settings for DialectPipeline (#32085).
+	STTURL   string `json:"stt_url"`
+	STTModel string `json:"stt_model"`
+	// Streaming TTS endpoint settings (#17843, tts_config.go).
+	TTSURL          string `json:"tts_url"`
+	TTSModel        string `json:"tts_model"`
+	TTSDefaultVoice string `json:"tts_default_voice"`
+	TTSSampleRate   int    `json:"tts_sample_rate"`
+	TTSSendLanguage *bool  `json:"tts_send_language,omitempty"`
+	// The avatar stage's settings (#29340, avatar_config.go).
+	AvatarURL     string `json:"avatar_url"`
+	AvatarDialect string `json:"avatar_dialect"`
+	AvatarID      string `json:"avatar_id"`
+	AvatarRoomURL string `json:"avatar_room_url"`
+	AvatarVideo   string `json:"avatar_video"`
+	// Hybrid listening's switch and its verified models (#33626, avatar_listen.go).
+	AvatarListen       bool     `json:"avatar_listen"`
+	AvatarListenModels []string `json:"avatar_listen_models"`
 }
 
 // Sources are where the built-in extension's settings come from (docs/assistant/voice.md "How the extension receives config").
 type Sources struct {
-	// Form is the settings form (PERSONA_EXTENSION_CONFIG), Key its secret key (PERSONA_EXTENSION_SECRETS).
-	Form json.RawMessage
-	Key  string
+	// Form is the settings form (PERSONA_EXTENSION_CONFIG), Key, STTKey and TTSKey its secrets (PERSONA_EXTENSION_SECRETS).
+	Form   json.RawMessage
+	Key    string
+	STTKey string
+	TTSKey string
+	// The avatar's secrets (#29340): the service's key and the room's API key and secret.
+	AvatarKey, AvatarRoomAPIKey, AvatarRoomAPISecret string
 	// HubJSON is the config of the hub.json entry the hub took over (PERSONA_VOICE_HUB_CONFIG): providers, default,
-	// owner, notes.
+	// owner, notes, archive, and TTS settings (never secrets).
 	HubJSON json.RawMessage
 	// Gateway is an upstream provider derived from a quota gateway extension's settings
 	// (PERSONA_VOICE_GATEWAY_CONFIG) when the extension has a gateway_url and an API key.
 	Gateway json.RawMessage
+	// Volc is the upstream the Volcengine Speech extension's key gives (PERSONA_VOICE_VOLC_CONFIG, VolcProvider).
+	Volc json.RawMessage
 }
 
 // Merge makes one configuration of the sources: hub.json's upstreams first, then the form's (id custom) once it has
@@ -128,6 +204,13 @@ func Merge(s Sources) (Config, error) {
 			if err := json.Unmarshal(form, &c); err != nil {
 				return Config{}, fmt.Errorf("config: %w", err)
 			}
+			if strings.TrimSpace(c.STTURL) != "" {
+				c.STTKey = strings.TrimSpace(s.STTKey)
+			}
+			if strings.TrimSpace(c.TTSURL) != "" {
+				c.TTSKey = strings.TrimSpace(s.TTSKey)
+			}
+			c.AvatarKey, c.AvatarRoomAPIKey, c.AvatarRoomAPISecret = s.AvatarKey, s.AvatarRoomAPIKey, s.AvatarRoomAPISecret
 			return c, c.validate()
 		}
 	}
@@ -150,33 +233,88 @@ func Merge(s Sources) (Config, error) {
 	if err := c.validateArchive(); err != nil {
 		return Config{}, err
 	}
+	formSTTURL := strings.TrimSpace(f.STTURL)
+	c.STTURL = firstNonEmpty(formSTTURL, strings.TrimSpace(c.STTURL))
+	c.STTModel = firstNonEmpty(strings.TrimSpace(f.STTModel), strings.TrimSpace(c.STTModel))
+	// The stt_key secret is bound to the settings form's stt_url origin; only attach it when the form supplies stt_url.
+	if formSTTURL != "" {
+		c.STTKey = strings.TrimSpace(s.STTKey)
+	}
+	c.validateSTT()
+	formTTSURL := strings.TrimSpace(f.TTSURL)
+	c.TTSURL = firstNonEmpty(formTTSURL, strings.TrimSpace(c.TTSURL))
+	c.TTSModel = firstNonEmpty(strings.TrimSpace(f.TTSModel), strings.TrimSpace(c.TTSModel))
+	c.TTSDefaultVoice = firstNonEmpty(strings.TrimSpace(f.TTSDefaultVoice), strings.TrimSpace(c.TTSDefaultVoice))
+	if f.TTSSampleRate != 0 {
+		c.TTSSampleRate = f.TTSSampleRate
+	}
+	if f.TTSSendLanguage != nil {
+		v := *f.TTSSendLanguage
+		c.TTSSendLanguage = &v
+	}
+	// The tts_key secret is bound to the settings form's tts_url origin; only attach it when the form supplies tts_url.
+	if formTTSURL != "" {
+		c.TTSKey = strings.TrimSpace(s.TTSKey)
+	}
+	c.validateTTS()
+	// The avatar is the form's only: its secrets are the extension's, and nothing of it comes from hub.json.
+	c.AvatarURL, c.AvatarDialect, c.AvatarID, c.AvatarRoomURL, c.AvatarVideo = f.AvatarURL, f.AvatarDialect, f.AvatarID, f.AvatarRoomURL, f.AvatarVideo
+	c.AvatarKey, c.AvatarRoomAPIKey, c.AvatarRoomAPISecret = s.AvatarKey, s.AvatarRoomAPIKey, s.AvatarRoomAPISecret
+	c.AvatarListen, c.AvatarListenModels = f.AvatarListen, f.AvatarListenModels
+	c.validateAvatar()
+	c.attachPipelineEndpoints()
 	fromHubJSON := len(c.Providers) > 0
+	var pipelineMissingSTT, pipelineMissingTTS bool
 	switch {
 	case f.URL == "":
 	case slices.ContainsFunc(c.Providers, func(p Provider) bool { return p.ID == FormProvider }):
 		c.Warnings = append(c.Warnings, WarnFormIDTaken)
-	case s.Key == "":
+	case s.Key == "" && !allowsKeylessForm(f.Dialect, f.URL):
 		if fromHubJSON {
 			c.Warnings = append(c.Warnings, WarnFormNoKey)
 		}
 	default:
 		p := Provider{ID: FormProvider, Name: f.Name, URL: f.URL, Dialect: f.Dialect, Key: s.Key, Models: f.Models,
 			DefaultModel: f.DefaultModel, InputRate: f.InputRate}
+		if f.Dialect == DialectPipeline && c.HasSTT() {
+			stt := c.STT()
+			p.STTURL, p.STTModel, p.STTKey = stt.URL(), stt.Model(), stt.Key()
+		}
 		if err := p.validate(); err != nil {
 			return Config{}, fmt.Errorf("settings form: %w", err)
 		}
-		c.Providers = append(c.Providers, p)
+		if p.Dialect == DialectPipeline && (!c.HasSTT() || !c.HasTTS()) {
+			pipelineMissingSTT = !c.HasSTT()
+			pipelineMissingTTS = !c.HasTTS()
+		} else {
+			c.Providers = append(c.Providers, p)
+		}
 	}
-	if raw := bytes.TrimSpace(s.Gateway); len(raw) > 0 {
-		var gw Provider
-		if err := json.Unmarshal(raw, &gw); err != nil {
-			return Config{}, fmt.Errorf("gateway config: %w", err)
+	for _, given := range []struct {
+		what string
+		raw  json.RawMessage
+	}{{"gateway", s.Gateway}, {"volc", s.Volc}} {
+		raw := bytes.TrimSpace(given.raw)
+		if len(raw) == 0 {
+			continue
 		}
-		if err := gw.validate(); err != nil {
-			return Config{}, fmt.Errorf("gateway %w", err)
+		var up Provider
+		if err := json.Unmarshal(raw, &up); err != nil {
+			return Config{}, fmt.Errorf("%s config: %w", given.what, err)
 		}
-		if !slices.ContainsFunc(c.Providers, func(p Provider) bool { return p.ID == gw.ID }) {
-			c.Providers = append(c.Providers, gw)
+		if err := up.validate(); err != nil {
+			return Config{}, fmt.Errorf("%s %w", given.what, err)
+		}
+		if !slices.ContainsFunc(c.Providers, func(p Provider) bool { return p.ID == up.ID }) {
+			c.Providers = append(c.Providers, up)
+		}
+	}
+	if len(c.Providers) > 0 {
+		if pipelineMissingSTT && !slices.Contains(c.Warnings, WarnPipelineNoSTT) {
+			c.Warnings = append(c.Warnings, WarnPipelineNoSTT)
+		}
+		if pipelineMissingTTS && !slices.Contains(c.Warnings, WarnPipelineNoTTS) {
+			c.Warnings = append(c.Warnings, WarnPipelineNoTTS)
 		}
 	}
 	if c.Default != "" {
@@ -189,7 +327,13 @@ func Merge(s Sources) (Config, error) {
 	}
 	if len(c.Providers) == 0 {
 		switch {
-		case f.URL == "" && s.Key != "":
+		case pipelineMissingSTT && pipelineMissingTTS:
+			c.Setup = SetupPipelineSTTAndTTS
+		case pipelineMissingSTT:
+			c.Setup = SetupPipelineSTT
+		case pipelineMissingTTS:
+			c.Setup = SetupPipelineTTS
+		case f.URL == "" && (s.Key != "" || f.Dialect == DialectPipeline):
 			c.Setup = SetupURL
 		case f.URL != "":
 			c.Setup = SetupKey
@@ -226,6 +370,10 @@ type Provider struct {
 	Tools *bool `json:"tools,omitempty"`
 	// InputRate is the microphone's sample rate (16000 or 24000); 0 is the dialect's (live 16000, codex 24000).
 	InputRate int `json:"input_rate,omitempty"`
+	// STTURL, STTModel and STTKey (secret only) configure the OpenAI-compatible transcription endpoint for DialectPipeline.
+	STTURL   string `json:"stt_url,omitempty"`
+	STTModel string `json:"stt_model,omitempty"`
+	STTKey   string `json:"-"`
 }
 
 var (
@@ -244,9 +392,14 @@ func LoadConfig() (Config, error) {
 			return Config{}, errors.New("PERSONA_EXTENSION_SECRETS is not a JSON object of strings")
 		}
 	}
-	return Merge(Sources{Form: json.RawMessage(extensionEnv("CONFIG")), Key: secrets["key"],
-		HubJSON: json.RawMessage(identity.Getenv("PERSONA_VOICE_HUB_CONFIG")),
-		Gateway: json.RawMessage(identity.Getenv("PERSONA_VOICE_GATEWAY_CONFIG"))})
+	cfg, err := Merge(Sources{Form: json.RawMessage(extensionEnv("CONFIG")), Key: secrets["key"], STTKey: secrets["stt_key"], TTSKey: secrets["tts_key"],
+		AvatarKey: secrets["avatar_key"], AvatarRoomAPIKey: secrets["avatar_room_api_key"],
+		AvatarRoomAPISecret: secrets["avatar_room_api_secret"],
+		HubJSON:             json.RawMessage(identity.Getenv("PERSONA_VOICE_HUB_CONFIG")),
+		Gateway:             json.RawMessage(identity.Getenv("PERSONA_VOICE_GATEWAY_CONFIG")),
+		Volc:                json.RawMessage(identity.Getenv("PERSONA_VOICE_VOLC_CONFIG"))})
+	cfg.DataDir = extensionEnv("DATA")
+	return cfg, err
 }
 
 // isLoopbackHost reports whether h is a loopback host on this machine (127.0.0.1, localhost or ::1).
@@ -336,17 +489,98 @@ func (c *Config) validate() error {
 	if err := c.validateArchive(); err != nil {
 		return err
 	}
-	return c.validateProviders()
+	c.validateSTT()
+	c.validateTTS()
+	c.validateAvatar()
+	if err := c.validateProviders(); err != nil {
+		return err
+	}
+	c.attachPipelineEndpoints()
+	return nil
 }
 
-// validateArchive: the archive's folder is in the home (~/…) or absolute, as the computer's file writes take it; any
-// other turns the archive off (WarnArchiveDir) and leaves the rest of the configuration as it is.
+// attachPipelineEndpoints inherits top-level STT settings onto DialectPipeline providers that do not declare their own
+// stt_url, and records warnings when a configured pipeline provider lacks STT or streaming TTS.
+func (c *Config) attachPipelineEndpoints() {
+	var missingSTT, missingTTS bool
+	for i := range c.Providers {
+		p := &c.Providers[i]
+		if p.Dialect != DialectPipeline {
+			continue
+		}
+		if p.STTURL == "" && c.HasSTT() {
+			stt := c.STT()
+			p.STTURL = stt.URL()
+			if p.STTModel == "" {
+				p.STTModel = stt.Model()
+			}
+			p.STTKey = stt.Key()
+		}
+		if p.STTURL == "" {
+			missingSTT = true
+		}
+		if !c.HasTTS() {
+			missingTTS = true
+		}
+	}
+	if missingSTT && !slices.Contains(c.Warnings, WarnPipelineNoSTT) {
+		c.Warnings = append(c.Warnings, WarnPipelineNoSTT)
+	}
+	if missingTTS && !slices.Contains(c.Warnings, WarnPipelineNoTTS) {
+		c.Warnings = append(c.Warnings, WarnPipelineNoTTS)
+	}
+}
+
+// cleanArchiveDir normalizes a non-empty archive_dir (~, ~/…, or /…) for remote file writes.
+// It returns "", false when d is relative or contains any ".." path segment.
+func cleanArchiveDir(d string) (string, bool) {
+	d = strings.TrimSpace(d)
+	var root, rest string
+	switch {
+	case d == "~":
+		return "~", true
+	case strings.HasPrefix(d, "~/"):
+		root, rest = "~", d[2:]
+	case strings.HasPrefix(d, "/"):
+		root, rest = "/", d[1:]
+	default:
+		return "", false
+	}
+	var parts []string
+	for _, seg := range strings.Split(rest, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			return "", false
+		default:
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return root, true
+	}
+	if root == "/" {
+		return "/" + strings.Join(parts, "/"), true
+	}
+	return "~/" + strings.Join(parts, "/"), true
+}
+
+// validateArchive: the archive's folder is in the home (~ or ~/…) or absolute, with no ".." segments, as the
+// computer's file writes take it; any other turns the archive off (WarnArchiveDir) and leaves the rest of the
+// configuration as it is.
 func (c *Config) validateArchive() error {
 	c.ArchiveMachine, c.ArchiveDir = strings.TrimSpace(c.ArchiveMachine), strings.TrimSpace(c.ArchiveDir)
-	if d := c.ArchiveDir; d != "" && !strings.HasPrefix(d, "~/") && !strings.HasPrefix(d, "/") {
+	if c.ArchiveDir == "" {
+		return nil
+	}
+	clean, ok := cleanArchiveDir(c.ArchiveDir)
+	if !ok {
 		c.ArchiveMachine, c.ArchiveDir = "", ""
 		c.Warnings = append(c.Warnings, WarnArchiveDir)
+		return nil
 	}
+	c.ArchiveDir = clean
 	return nil
 }
 
@@ -378,15 +612,39 @@ func (p *Provider) validate() error {
 			p.Dialect = DialectLive
 		}
 	}
-	if p.Dialect != DialectLive && p.Dialect != DialectCodex && p.Dialect != DialectRealtime && p.Dialect != DialectFake {
-		return fmt.Errorf("config: provider %s: dialect %q (live, codex, realtime or fake)", p.ID, p.Dialect)
+	if p.Dialect != DialectLive && p.Dialect != DialectCodex && p.Dialect != DialectRealtime && p.Dialect != DialectFake && p.Dialect != DialectVolc && p.Dialect != DialectPipeline {
+		return fmt.Errorf("config: provider %s: dialect %q (live, codex, realtime, volc, pipeline or fake)", p.ID, p.Dialect)
 	}
-	if p.Dialect == DialectFake {
+	switch p.Dialect {
+	case DialectFake:
 		if p.URL != "" || p.SSH != "" {
 			return fmt.Errorf("config: provider %s: the fake dialect connects nowhere (no url, no ssh)", p.ID)
 		}
-	} else if !strings.HasPrefix(p.URL, "wss://") && !strings.HasPrefix(p.URL, "ws://") {
-		return fmt.Errorf("config: provider %s: url must be ws:// or wss://", p.ID)
+	case DialectPipeline:
+		chatURL, _, ok := DerivePipelineChatURL(p.URL)
+		if !ok {
+			return fmt.Errorf("config: provider %s: url must be http:// or https://", p.ID)
+		}
+		p.URL = chatURL
+		if p.STTURL != "" {
+			sttURL, ok := DeriveSTTURL(p.STTURL)
+			if !ok {
+				return fmt.Errorf("config: provider %s: stt_url must be http:// or https://", p.ID)
+			}
+			p.STTURL = sttURL
+		}
+		if p.STTModel != "" && !validTTSModel(p.STTModel) {
+			return fmt.Errorf("config: provider %s: stt_model %q", p.ID, p.STTModel)
+		}
+	default:
+		if !strings.HasPrefix(p.URL, "wss://") && !strings.HasPrefix(p.URL, "ws://") {
+			return fmt.Errorf("config: provider %s: url must be ws:// or wss://", p.ID)
+		}
+	}
+	if p.SSH != "" {
+		if err := validateSSHTarget(p.SSH); err != nil {
+			return fmt.Errorf("config: provider %s: %w", p.ID, err)
+		}
 	}
 	if p.InputRate != 0 && p.InputRate != 16000 && p.InputRate != 24000 {
 		return fmt.Errorf("config: provider %s: input_rate is 16000 or 24000", p.ID)
@@ -410,7 +668,7 @@ func (p *Provider) name() string {
 // unset): only then does a session the service refuses them on start again without them (connect).
 func (p *Provider) toolsMode() (declare, auto bool) {
 	switch {
-	case p.Dialect != DialectLive && p.Dialect != DialectRealtime:
+	case p.Dialect != DialectLive && p.Dialect != DialectRealtime && p.Dialect != DialectVolc && p.Dialect != DialectPipeline:
 		return false, false
 	case p.Tools == nil:
 		return true, true
@@ -440,6 +698,8 @@ func (p *Provider) defaultModel() string {
 		return "gpt-live-1-codex"
 	case p.Dialect == DialectRealtime:
 		return "gpt-realtime"
+	case p.Dialect == DialectVolc:
+		return volcModel
 	case p.Dialect == DialectFake:
 		return "fake"
 	}

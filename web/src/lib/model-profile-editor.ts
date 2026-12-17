@@ -1,11 +1,15 @@
 // Pure draft state, validation, and payload serialization for editing a ModelProfile
-// (server/internal/assistant/model_profiles_edit.go). Kept separate from lib/model-profiles.ts
+// (server/internal/assistant/models/model_profiles_edit.go). Kept separate from lib/model-profiles.ts
 // so only the lazy-loaded editor chunk carries it.
 import { t } from "../i18n";
+import { agentId } from "./agent-kind";
 import { EFFORT_LEVELS } from "./providers";
-import { PERMISSION_MODES } from "./session-actions";
+import { CODEX_EFFORT_IDS, PERMISSION_MODE_IDS } from "./session-actions";
 import { validModelId } from "./model-id";
-import type { ModelBinding } from "./model-config";
+import type { OrchestratorConfig } from "./launcher-models";
+import { providerAgent, type ModelBinding, type ModelProvider, type ModelPurpose } from "./model-config";
+import { permissionModesForLauncher, permissionModesForProvider } from "./model-config-execution";
+import { isOrchestratorModelId, normalizeOrchestratorConfig } from "./orchestrator-models";
 import {
   LAUNCHER_MODEL_FIELDS,
   MAX_MODEL_TIERS,
@@ -29,6 +33,7 @@ export interface PurposeDraftEntry {
   provider: string;
   model: string;
   effort: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode: string;
 }
 
@@ -43,8 +48,12 @@ export interface CandidateDraftEntry {
   launcher: string;
   model: string;
   effort: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode: string;
   speed: string;
+  /** The four dimensions' runtime and channel (PUT /model-profiles/{id} keeps them beside the launcher alias). */
+  runtime?: string;
+  channel?: string;
 }
 
 export interface TierDraftEntry {
@@ -54,6 +63,10 @@ export interface TierDraftEntry {
   originalName?: string;
   name: string;
   description: string;
+  displayName?: string;
+  prompt?: string;
+  host?: string;
+  candidatePolicy?: string;
   /** Read-only aliases preserved across round-trips. */
   aliases?: string[];
   candidates: CandidateDraftEntry[];
@@ -65,6 +78,8 @@ export interface ProfileDraft {
   purposes: Record<string, PurposeDraftEntry>;
   launchers: Record<string, LauncherDraftEntry>;
   tiers: TierDraftEntry[];
+  /** A historical supervise preset can coexist with the full custom role catalog. */
+  hasSavedSuperviseTier: boolean;
   /** Tier names the hub returned with a `candidates` list when this profile was loaded. */
   listedTierNames?: string[];
 }
@@ -89,7 +104,8 @@ export function profileToDraft(profile: ModelProfile, catalogPurposeIds?: readon
       included: has,
       provider: b?.provider ?? "",
       model: b?.model ?? "",
-      effort: b?.effort ?? "",
+      effort: isOrchestratorModelId(b?.model) ? "" : (b?.effort ?? ""),
+      orchestrator: normalizeOrchestratorConfig(b?.orchestrator),
       permission_mode: b?.permission_mode ?? "",
     };
   }
@@ -115,8 +131,11 @@ export function profileToDraft(profile: ModelProfile, catalogPurposeIds?: readon
           : [
               {
                 launcher: tier.launcher ?? "",
+                ...(tier.runtime ? { runtime: tier.runtime } : {}),
+                ...(tier.channel ? { channel: tier.channel } : {}),
                 model: tier.model,
                 effort: tier.effort,
+                orchestrator: tier.orchestrator,
                 permission_mode: tier.permission_mode,
                 speed: tier.speed,
               },
@@ -126,21 +145,29 @@ export function profileToDraft(profile: ModelProfile, catalogPurposeIds?: readon
         originalName: name,
         name,
         description: tier.description ?? "",
+        displayName: tier.display_name,
+        prompt: tier.prompt,
+        host: tier.host,
+        candidatePolicy: tier.candidate_policy,
         aliases: tier.aliases?.length ? [...tier.aliases] : undefined,
         candidates: sourceCandidates.map((c, ci) => ({
           key: `tier-${index}-${name}-cand-${ci}`,
           originalModel: c.model ?? "",
           launcher: c.launcher ?? "",
           model: c.model ?? "",
-          effort: c.effort ?? "",
+          effort: isOrchestratorModelId(c.model) ? "" : (c.effort ?? ""),
+          orchestrator: normalizeOrchestratorConfig(c.orchestrator),
           permission_mode: c.permission_mode ?? "",
           speed: c.speed ?? "",
+          ...(c.runtime ? { runtime: c.runtime } : {}),
+          ...(c.channel ? { channel: c.channel } : {}),
         })),
       };
     });
   return {
     name: profile.name ?? "",
     description: profile.description ?? "",
+    hasSavedSuperviseTier: profile.tiers?.supervise !== undefined,
     purposes,
     launchers,
     tiers,
@@ -157,11 +184,63 @@ function validProfileValue(value: string): boolean {
 }
 
 const VALID_SPEEDS = new Set(["", "standard", "fast", "ultrafast"]);
-const VALID_PERMISSION_MODES = new Set<string>(PERMISSION_MODES.map((m) => m.id));
+const VALID_PERMISSION_MODES = new Set<string>(PERMISSION_MODE_IDS);
+const CODEX_PROFILE_EFFORTS = CODEX_EFFORT_IDS;
 
-/** Client-side checks mirroring server/internal/assistant/model_profiles_edit.go so users see clear inline reasons before saving. */
-export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readonly<Record<string, "launcher" | "api" | undefined>>): string[] {
+/** An unlisted custom launcher needs reported metadata to establish its Agent type. */
+export function profileLauncherAgent(providerId: string, agent?: string): string | undefined {
+  if (agent?.trim()) return agentId(agent);
+  const builtin = providerAgent(undefined, providerId);
+  return builtin !== "claude" || providerId === "launcher.claude" ? builtin : undefined;
+}
+
+export function profileLauncherEfforts(agent?: string, allowTrae = false): readonly string[] {
+  return agent === "codex" || (agent === "traex" && allowTrae) ? CODEX_PROFILE_EFFORTS : EFFORT_LEVELS;
+}
+
+export function profilePurposeEfforts(kind: ModelPurpose["kind"] | undefined, provider: ModelProvider | undefined, agent?: string): readonly string[] {
+  if (provider && (provider.kind !== "launcher" ||
+    (kind === "api" && provider.source === "persona" && (!provider.api || provider.api === "messages")))) {
+    return EFFORT_LEVELS;
+  }
+  return profileLauncherEfforts(agent, kind !== "api");
+}
+
+function validProfileEffort(effort: string, agent?: string): boolean {
+  // Keep a recognized value when launcher metadata is missing. The hub validates the actual Agent on save.
+  return profileLauncherEfforts(agent ?? "codex").includes(effort);
+}
+
+function providerSupportsPermission(providerId: string, mode: string, providers: ModelProvider[], purpose?: ModelPurpose): boolean {
+  // API-only purposes reject this field as launcher-only. A launcher purpose using a Messages API provider remains valid.
+  if (purpose?.kind === "api") return false;
+  const provider = providers.find((item) => item.id === providerId);
+  const agent = providerAgent(provider, providerId);
+  // The hub always offers all five modes for Claude, regardless of a narrowed advertised list.
+  if (agent === "claude") return permissionModesForLauncher(undefined, agent).some((item) => item.id === mode);
+  if (purpose && (purpose.id === "inbox.agent" || agent === "traex")) return permissionModesForProvider(purpose, provider, agent).some((item) => item.id === mode);
+  if (provider?.permission_modes?.length) return provider.permission_modes.includes(mode);
+  return permissionModesForLauncher(provider, providerAgent(provider, providerId)).some((item) => item.id === mode);
+}
+
+export function profileDraftTierCount(draft: ProfileDraft): number {
+  const retainsSupervise = draft.hasSavedSuperviseTier && draft.tiers.some((tier) => tier.name.trim() === "supervise");
+  return draft.tiers.length - Number(retainsSupervise);
+}
+
+/** Client-side checks mirroring server/internal/assistant/models/model_profiles_edit.go so users see clear inline reasons before saving. */
+export function profileDraftProblems(
+  draft: ProfileDraft,
+  launcherKinds?: Readonly<Record<string, "launcher" | "api" | undefined>>,
+  providers: ModelProvider[] = [],
+  purposes: ModelPurpose[] = [],
+  managedAgents?: ReadonlyMap<string, string | undefined>,
+): string[] {
   const problems: string[] = [];
+  const agentFor = (id: string) => {
+    const managed = id.startsWith("launcher.") ? managedAgents?.get(id.slice("launcher.".length)) : undefined;
+    return profileLauncherAgent(id, managed ?? providers.find((item) => item.id === id)?.agent);
+  };
   const name = draft.name.trim();
   if (!name || runeLength(name) > MAX_PROFILE_NAME || /[\r\n\0]/.test(name)) {
     problems.push(t("settings-modelprofiles.err_name", { max: MAX_PROFILE_NAME }));
@@ -179,8 +258,35 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
       }
     }
     const permissionMode = p.permission_mode.trim();
+    const purpose = purposes.find((item) => item.id === id);
+    const provider = p.provider || purpose?.effective_resolved?.provider || purpose?.effective?.provider || "";
     if (permissionMode && (!validProfileValue(permissionMode) || !VALID_PERMISSION_MODES.has(permissionMode))) {
       problems.push(t("settings-modelprofiles.err_value", { where: id, field: "permission_mode" }));
+    } else if (permissionMode && (provider || purpose?.kind === "api") && !providerSupportsPermission(provider, permissionMode, providers, purpose)) {
+      problems.push(t("settings-modelprofiles.err_permission_provider", { where: id }));
+    }
+    const pModel = p.model.trim();
+    const pOrch = normalizeOrchestratorConfig(p.orchestrator);
+    const effort = p.effort.trim();
+    const allowOff = purpose?.kind !== "launcher" || id === "inbox.triage";
+    const off = allowOff && (effort === "off" || effort === "none");
+    // An empty binding provider can inherit from another binding when the profile is applied.
+    const providerId = p.provider.trim();
+    const chosen = providers.find((item) => item.id === providerId);
+    const allowed = profilePurposeEfforts(purpose?.kind, chosen, agentFor(providerId) ?? "codex");
+    if (effort && (isOrchestratorModelId(pModel) || (!off && !allowed.includes(effort)))) {
+      problems.push(t("settings-modelprofiles.err_effort", { where: id, effort }));
+    }
+    if (pOrch) {
+      if (pModel && !isOrchestratorModelId(pModel)) {
+        problems.push(t("settings-modelprofiles.err_orchestrator_model", { where: id }));
+      }
+      for (const roleVal of [pOrch.planner, pOrch.executor]) {
+        if (!roleVal) continue;
+        if (!validProfileValue(roleVal) || roleVal.includes(" ") || !validModelId(roleVal) || isOrchestratorModelId(roleVal)) {
+          problems.push(t("settings-modelprofiles.err_orchestrator_role", { where: id, model: roleVal }));
+        }
+      }
     }
   }
   for (const [launcherName, fields] of Object.entries(draft.launchers)) {
@@ -197,7 +303,7 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
         problems.push(t("settings-modelprofiles.err_value", { where: launcherName, field }));
         continue;
       }
-      if (field === "effort" && value && !EFFORT_LEVELS.includes(value)) {
+      if (field === "effort" && value && !validProfileEffort(value, agentFor(`launcher.${launcherName}`))) {
         problems.push(t("settings-modelprofiles.err_effort", { where: launcherName, effort: value }));
       }
       if (isApi && field !== "model" && value) {
@@ -205,7 +311,7 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
       }
     }
   }
-  if (draft.tiers.length > MAX_MODEL_TIERS) {
+  if (profileDraftTierCount(draft) > MAX_MODEL_TIERS) {
     problems.push(t("settings-modelprofiles.err_tiers_limit", { max: MAX_MODEL_TIERS }));
   }
   const seenTiers = new Set<string>();
@@ -227,9 +333,10 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
     tier.candidates.forEach((cand, index) => {
       const where = t("settings-modelprofiles.tier_candidate_where", { tier: tierLabel, index: index + 1 });
       const launcher = cand.launcher.trim();
-      if (!launcher) {
+      // a candidate given by its runtime and channel alone gets its launcher alias from the hub on save
+      if (!launcher && !cand.runtime?.trim() && !cand.channel?.trim()) {
         problems.push(t("settings-modelprofiles.err_tier_candidate_launcher", { tier: tierLabel, index: index + 1 }));
-      } else if (!validProfileValue(launcher) || launcher.includes(" ")) {
+      } else if (launcher && (!validProfileValue(launcher) || launcher.includes(" "))) {
         problems.push(t("settings-modelprofiles.err_value", { where, field: "launcher" }));
       }
       const model = cand.model.trim();
@@ -240,16 +347,30 @@ export function profileDraftProblems(draft: ProfileDraft, launcherKinds?: Readon
         }
       }
       const effort = cand.effort.trim();
-      if (effort && !EFFORT_LEVELS.includes(effort)) {
+      if (effort && (isOrchestratorModelId(model) || !validProfileEffort(effort, agentFor(`launcher.${launcher}`)))) {
         problems.push(t("settings-modelprofiles.err_effort", { where, effort }));
       }
       const permissionMode = cand.permission_mode.trim();
       if (permissionMode && (!validProfileValue(permissionMode) || !VALID_PERMISSION_MODES.has(permissionMode))) {
         problems.push(t("settings-modelprofiles.err_value", { where, field: "permission_mode" }));
+      } else if (permissionMode && cand.launcher && !providerSupportsPermission(`launcher.${cand.launcher}`, permissionMode, providers)) {
+        problems.push(t("settings-modelprofiles.err_permission_provider", { where }));
       }
       const speed = cand.speed.trim();
       if (!VALID_SPEEDS.has(speed)) {
         problems.push(t("settings-modelprofiles.err_tier_candidate_speed", { tier: tierLabel, index: index + 1, speed }));
+      }
+      const candOrch = normalizeOrchestratorConfig(cand.orchestrator);
+      if (candOrch) {
+        if (model && !isOrchestratorModelId(model)) {
+          problems.push(t("settings-modelprofiles.err_orchestrator_model", { where }));
+        }
+        for (const roleVal of [candOrch.planner, candOrch.executor]) {
+          if (!roleVal) continue;
+          if (!validProfileValue(roleVal) || roleVal.includes(" ") || !validModelId(roleVal) || isOrchestratorModelId(roleVal)) {
+            problems.push(t("settings-modelprofiles.err_orchestrator_role", { where, model: roleVal }));
+          }
+        }
       }
     });
     const tierDesc = tier.description.trim();
@@ -268,11 +389,13 @@ export function draftToProfileInput(draft: ProfileDraft, revision: number): Mode
     const binding: ModelBinding = {};
     const provider = entry.provider.trim();
     const model = entry.model.trim();
-    const effort = entry.effort.trim();
+    const effort = isOrchestratorModelId(model) ? "" : entry.effort.trim();
+    const orchestrator = !model || isOrchestratorModelId(model) ? normalizeOrchestratorConfig(entry.orchestrator) : undefined;
     const permissionMode = entry.permission_mode.trim();
     if (provider) binding.provider = provider;
     if (model) binding.model = model;
     if (effort) binding.effort = effort;
+    if (orchestrator) binding.orchestrator = orchestrator;
     if (permissionMode) binding.permission_mode = permissionMode;
     purposes[id] = binding;
   }
@@ -296,12 +419,18 @@ export function draftToProfileInput(draft: ProfileDraft, revision: number): Mode
     if (!tierName) continue;
     const candidates: ModelProfileTierCandidate[] = entry.candidates.map((cand) => {
       const item: ModelProfileTierCandidate = { launcher: cand.launcher.trim() };
+      const runtime = cand.runtime?.trim();
+      const channel = cand.channel?.trim();
+      if (runtime) item.runtime = runtime;
+      if (channel) item.channel = channel;
       const model = cand.model.trim();
-      const effort = cand.effort.trim();
+      const effort = isOrchestratorModelId(model) ? "" : cand.effort.trim();
+      const orchestrator = !model || isOrchestratorModelId(model) ? normalizeOrchestratorConfig(cand.orchestrator) : undefined;
       const permissionMode = cand.permission_mode.trim();
       const speed = cand.speed.trim();
       if (model) item.model = model;
       if (effort) item.effort = effort;
+      if (orchestrator) item.orchestrator = orchestrator;
       if (permissionMode) item.permission_mode = permissionMode;
       // Omit default/standard speed so older hubs using strict JSON decoding accept saves without newer optional fields.
       if (speed && speed !== "standard") item.speed = speed;
@@ -309,12 +438,19 @@ export function draftToProfileInput(draft: ProfileDraft, revision: number): Mode
     });
     const primary = candidates[0] ?? { launcher: "" };
     const out: ModelProfileTier = { launcher: primary.launcher };
+    if (primary.runtime) out.runtime = primary.runtime;
+    if (primary.channel) out.channel = primary.channel;
     if (primary.model) out.model = primary.model;
     if (primary.effort) out.effort = primary.effort;
+    if (primary.orchestrator) out.orchestrator = primary.orchestrator;
     if (primary.permission_mode) out.permission_mode = primary.permission_mode;
     if (primary.speed) out.speed = primary.speed;
     const description = entry.description.trim();
     if (description) out.description = description;
+    if (entry.displayName) out.display_name = entry.displayName;
+    if (entry.prompt) out.prompt = entry.prompt;
+    if (entry.host !== undefined) out.host = entry.host;
+    if (entry.candidatePolicy) out.candidate_policy = entry.candidatePolicy;
     // State `candidates` when there is more than one or the submitted tier name was listed with candidates by the hub,
     // so cutting a tier down to one (including delete-and-recreate or name swaps) sends `[the one]` rather than the
     // flat-only shape that causes the hub to keep stored candidates. Never emit `[]`.

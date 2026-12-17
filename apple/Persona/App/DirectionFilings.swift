@@ -160,8 +160,8 @@ import Observation
                      moving: moving, choices: leaders.map { Choice(id: $0.id, name: name($0)) })
     }
 
-    /// Whether `key` is an Agent of an open supervised to-do, or a session under one (its `parent_session_id`s, or a
-    /// running sub-agent's `<parent>@<id>`), as the hub's `taskFollowers.follows` walks it: at most eight levels.
+    /// Whether `key` is an Agent of an open supervised to-do, or a session under one (its `parent_session_id`s, or an
+    /// in-session sub-agent's `<parent>@<id>`), as the hub's `taskFollowers.follows` walks it: at most eight levels.
     nonisolated static func follows(_ key: SessionKey, followers: Set<String>,
                                     parent: (SessionKey) -> String?) -> Bool {
         guard !followers.isEmpty else { return false }
@@ -197,10 +197,11 @@ import Observation
         return Self.stripped(tree)
     }
 
-    /// The tree without its filed sessions.
+    /// Clear only the pinned sessions moved to their own observable boxes. The sidebar draws the secretary and
+    /// ordinary conversation sessions from their tree homes.
     nonisolated static func stripped(_ tree: DirectionTree) -> DirectionTree {
         var t = tree
-        for i in t.directions.indices { t.directions[i].sessions = [] }
+        for i in t.directions.indices where !t.directions[i].secretary { t.directions[i].sessions = [] }
         return t
     }
 

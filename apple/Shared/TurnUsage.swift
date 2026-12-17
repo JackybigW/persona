@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// What a finished exchange used and what it cost (#5470, the web's `lib/turn-usage.ts` and `lib/turn-cost.ts` from #5426).
 /// A price is the hub's built-in catalog, USD per million tokens. An exchange has a cost only when every model that
@@ -233,17 +234,6 @@ func usageDuration(_ ms: Int64, text: UsageDurationText = .english) -> String {
     return rest != 0 ? "\(minutes)m \(rest)s" : "\(minutes)m"
 }
 
-/// "23.4k", "950", "1.2M": the web's `compactTokens`, in every language.
-func compactTokens(_ count: Int64) -> String {
-    let v = max(Int64(0), count)
-    if v < 1000 { return String(v) }
-    let steps: [(Double, String)] = [(1e3, "k"), (1e6, "M"), (1e9, "B")]
-    for (div, unit) in steps where Double(v) / div < 999.95 || unit == "B" {
-        return String(format: "%.1f", locale: posix, Double(v) / div) + unit
-    }
-    return String(v)
-}
-
 /// The numbers the card's lines are filled with. `cost` is set only when the price is above zero.
 nonisolated struct ReplyUsageCard: Equatable, Sendable {
     var cost: String?
@@ -275,8 +265,8 @@ func usageCard(_ usage: UsageSummary, cost: TurnCost?, ms: Int64? = nil, text: U
     return ReplyUsageCard(
         cost: priced.map { formatCost($0.total) },
         modelCosts: breakdown ? (priced?.models.map { (replyModelName($0.model), formatCost($0.cost)) } ?? []) : [],
-        total: compactTokens(totals.total), input: compactTokens(totals.input), output: compactTokens(totals.output),
-        cacheRead: compactTokens(totals.cacheRead), cacheWrite: compactTokens(totals.cacheWrite),
+        total: TokenFormat.count(totals.total), input: TokenFormat.count(totals.input), output: TokenFormat.count(totals.output),
+        cacheRead: TokenFormat.count(totals.cacheRead), cacheWrite: TokenFormat.count(totals.cacheWrite),
         rate: formatPercent(totals.hit),
         duration: (ms != nil && (ms ?? 0) > 0) ? usageDuration(ms ?? 0, text: text) : nil,
         singleModel: !breakdown && names.count == 1 ? names[0] : nil,
@@ -334,7 +324,7 @@ func replyLabel(persona: Bool, usage: UsageSummary, cost: TurnCost?) -> ReplyLab
     let total = usageTotals(usage.models).total
     if priced == nil && total <= 0 { return nil }
     if let priced { return ReplyLabel(kind: persona ? .approx : .worth, amount: formatCost(priced.total)) }
-    return ReplyLabel(kind: .tokens, amount: compactTokens(total))
+    return ReplyLabel(kind: .tokens, amount: TokenFormat.count(total))
 }
 
 /// Model ids worth asking the catalog about. Empty when a model has no name or ran at the fast speed.
@@ -544,9 +534,16 @@ private func viewFeedbackOnly(_ it: Item) -> Bool {
     return rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 }
 
+private let launchedTaskIDRegex = try! NSRegularExpression(
+    pattern: #"(?:running in background with ID:?|agentId:|Monitor started \(task:?|moved to the background \(ID:?)\s*([A-Za-z0-9_-]+)"#
+)
+
 private func launchedTaskID(_ text: String?) -> String? {
     guard let text else { return nil }
-    return firstMatch(text, #"(?:running in background with ID:?|agentId:|Monitor started \(task:?|moved to the background \(ID:?)\s*([A-Za-z0-9_-]+)"#)?[1]
+    let range = NSRange(text.startIndex..., in: text)
+    guard let match = launchedTaskIDRegex.firstMatch(in: text, range: range),
+          let capture = Range(match.range(at: 1), in: text) else { return nil }
+    return String(text[capture])
 }
 
 private func taskCalls(_ items: [Item]) -> [String: String] {
@@ -769,23 +766,27 @@ final class PriceBook: @unchecked Sendable {
 
 // MARK: - Names
 
+nonisolated private let bareAnthropicRegex = try! NSRegularExpression(pattern: #"^(?:[a-z]+\.)?anthropic\."#, options: .caseInsensitive)
+nonisolated private let bareVertexRegex = try! NSRegularExpression(pattern: #"@[^@]*$"#)
+nonisolated private let bareBedrockVersionRegex = try! NSRegularExpression(pattern: #"-v\d+:\d+(?=(?:\[[^\]]*])?$)"#, options: .caseInsensitive)
+nonisolated private let bareDateRegex = try! NSRegularExpression(pattern: #"-\d{8}(?=(?:\[[^\]]*])?$)"#)
+
 /// A model id without the gateway prefix or the snapshot date, as the web compares it.
-func bareModel(_ id: String) -> String {
+nonisolated func bareModel(_ id: String) -> String {
     let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
     var s = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
-    s = replace(s, #"^(?:[a-z]+\.)?anthropic\."#, caseInsensitive: true)
-    s = replace(s, #"@[^@]*$"#)
-    s = replace(s, #"-v\d+:\d+(?=(?:\[[^\]]*])?$)"#, caseInsensitive: true)
-    s = replace(s, #"-\d{8}(?=(?:\[[^\]]*])?$)"#)
+    s = replace(s, bareAnthropicRegex)
+    s = replace(s, bareVertexRegex)
+    s = replace(s, bareBedrockVersionRegex)
+    s = replace(s, bareDateRegex)
     return s.isEmpty ? trimmed : s
 }
 
-/// How a reply's model is named ("claude-opus-5-5" is "Opus 5.5").
-func replyModelName(_ id: String) -> String {
-    let bare = bareModel(id)
-    let short = claudeShort(bare)
-    if !short.isEmpty, short != bare { return short.prefix(1).uppercased() + short.dropFirst() }
-    return gptName(bare)
+/// How a reply's model is named for people (#26534, `ModelNames.displayName`): "claude-opus-5-5" is "Opus 5.5",
+/// "model_api/seed-serving-dev-test-20261128" is "Seed Serving Dev Test". Falls back to `bareModel` when empty.
+nonisolated func replyModelName(_ id: String) -> String {
+    let name = ModelNames.displayName(id)
+    return name.isEmpty ? bareModel(id) : name
 }
 
 private func modelNames(_ models: [ModelTokens]) -> [String] {
@@ -797,37 +798,9 @@ private func modelNames(_ models: [ModelTokens]) -> [String] {
     return names
 }
 
-private func claudeShort(_ id: String) -> String {
-    let raw = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let m = firstMatch(raw, #"^claude-([a-z]+)((?:-\d{1,2})*)(?:-\d{8})?(\[1m])?$"#, caseInsensitive: true) else { return raw }
-    let version = m[2].split(separator: "-").filter { !$0.isEmpty }.joined(separator: ".")
-    let window = m[3].isEmpty ? "" : "1M"
-    return [m[1].lowercased(), version, window].filter { !$0.isEmpty }.joined(separator: " ")
-}
-
-private func gptName(_ label: String) -> String {
-    guard let m = firstMatch(label, #"^gpt-([a-z0-9]+(?:\.[a-z0-9]+)*(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*)$"#, caseInsensitive: true) else {
-        return label
-    }
-    return "GPT-" + m[1].split(separator: "-").enumerated().map { index, part in
-        let text = String(part)
-        guard index > 0, let first = text.first, first.isLetter else { return text }
-        return String(first).uppercased() + text.dropFirst().lowercased()
-    }.joined(separator: " ")
-}
-
 private let posix = Locale(identifier: "en_US_POSIX")
 
-private func replace(_ text: String, _ pattern: String, caseInsensitive: Bool = false) -> String {
-    text.replacingOccurrences(of: pattern, with: "", options: caseInsensitive ? [.regularExpression, .caseInsensitive] : .regularExpression)
-}
-
-private func firstMatch(_ text: String, _ pattern: String, caseInsensitive: Bool = false) -> [String]? {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: caseInsensitive ? .caseInsensitive : []) else { return nil }
+nonisolated private func replace(_ text: String, _ regex: NSRegularExpression) -> String {
     let range = NSRange(text.startIndex..., in: text)
-    guard let match = re.firstMatch(in: text, range: range) else { return nil }
-    return (0..<match.numberOfRanges).map { i in
-        guard let r = Range(match.range(at: i), in: text) else { return "" }
-        return String(text[r])
-    }
+    return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -31,9 +32,10 @@ const roleExtension = "extension"
 const extTokenPrefix = "pext_"
 
 type extToken struct {
-	extension string
-	name      string
-	scopes    []string
+	notifyInstallation string
+	extension          string
+	name               string
+	scopes             []string
 	// all: every scope (an extension of a manager other than the built-in, or an attached one, granted the hub's full
 	// token the old way, hub_api or manager.json's extensions: it gets this instead, hub_relay.go), as
 	// extension.EveryScope has them. Never a route open to full credentials only.
@@ -247,8 +249,15 @@ func (t *extTokens) issueToken(e extToken) string {
 
 // revoke drops id's token; why (db.ExtensionToken…) goes to the record.
 func (t *extTokens) revoke(id, why string) {
+	t.drop(id, "", why)
+	t.flush()
+}
+
+// drop revokes only the given token when match is set, and queues its audit write.
+func (t *extTokens) drop(id, match, why string) bool {
 	t.mu.Lock()
 	hash, ok := t.byExt[id]
+	ok = ok && (match == "" || hash == match)
 	if ok {
 		delete(t.byHash, hash)
 		delete(t.byExt, id)
@@ -261,7 +270,7 @@ func (t *extTokens) revoke(id, why string) {
 	if ok && dropped != nil {
 		dropped(hash)
 	}
-	t.flush()
+	return ok
 }
 
 // lookup is the principal of tok, an extension's token.
@@ -318,7 +327,11 @@ func (t *startToken) renew(ps *extensions, p *extension.Extension, all bool) str
 	if all {
 		tok = ps.h.extTokens.issueAll(p.Record.ID, p.Manifest.Name)
 	} else {
-		tok = ps.h.extTokens.issue(p.Record.ID, p.Manifest.Name, p.Record.Granted.Hub)
+		entry := extToken{extension: p.Record.ID, name: p.Manifest.Name, scopes: slices.Clone(p.Record.Granted.Hub)}
+		if p.Record.UsesPublicRuntime() && !p.Record.InstalledAt.IsZero() && slices.Contains(entry.scopes, extension.ScopeNotify) {
+			entry.notifyInstallation = hashToken(p.Record.StorageKey() + "\x00" + p.Record.InstalledAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano))
+		}
+		tok = ps.h.extTokens.issueToken(entry)
 	}
 	t.mu.Lock()
 	t.tok = tok
@@ -330,4 +343,45 @@ func (t *startToken) current() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.tok
+}
+
+func (t *startToken) release(ps *extensions, id string) {
+	t.mu.Lock()
+	tok := t.tok
+	t.tok = ""
+	t.mu.Unlock()
+	if tok != "" && ps.h.extTokens.drop(id, hashToken(tok), tokenStopReason(ps.reg.SnapshotExact(id))) {
+		go ps.h.extTokens.flush()
+	}
+}
+
+// runtimeObserver also releases credentials on ready local runs' exits and idle stops.
+type runtimeObserver struct {
+	host.Observer
+	release func()
+	onRun   func(event, detail string)
+}
+
+func (o *runtimeObserver) Call(method string, took time.Duration, code string) {
+	if o.Observer != nil {
+		o.Observer.Call(method, took, code)
+	}
+}
+
+func (o *runtimeObserver) Log(source, line string) {
+	if o.Observer != nil {
+		o.Observer.Log(source, line)
+	}
+}
+
+func (o *runtimeObserver) Run(event, detail string) {
+	if event == host.RunExit || event == host.RunStop {
+		o.release()
+	}
+	if o.onRun != nil {
+		o.onRun(event, detail)
+	}
+	if o.Observer != nil {
+		o.Observer.Run(event, detail)
+	}
 }

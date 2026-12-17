@@ -36,9 +36,11 @@ type engine struct {
 	// all; Model is always nil here (the writers ask "is there any model" of the two together).
 	Model    Model
 	ModelFor func(string) Model
-	// MinutesWritten is told when a recording's minutes for its current revision are written; DayRecapWritten once a
-	// day of the recap the day's push goes with (took: the push ids it took; an error leaves the push due).
+	// MinutesWritten is told when a recording's minutes for its current revision are written; MinutesFailed when
+	// minutes reach MinutesFailed; DayRecapWritten once a day of the recap the day's push goes with (took: the push
+	// ids it took; an error leaves the push due).
 	MinutesWritten  func(ctx context.Context, r Recording, m Minutes)
+	MinutesFailed   func(ctx context.Context, r Recording)
 	DayRecapWritten func(ctx context.Context, r Recording, d DayRecap) (took []string, err error)
 	// DayRecapClock is the evening routine's time of day (recordingwire.Writer.DayRecapClock).
 	DayRecapClock func() (hour, minute int)
@@ -46,6 +48,7 @@ type engine struct {
 	// module's, OnLive); TranscriptionReady whether the hub can transcribe a meeting now and EarlierMeetingsInAnswers
 	// the owner's setting, as the port has them (recordingwire.Reader).
 	LiveChanged              func(id string)
+	SpeakersChanged          func(id string)
 	TranscriptionReady       func() bool
 	EarlierMeetingsInAnswers bool
 
@@ -106,39 +109,76 @@ func newStore(core recordingwire.Core, state *storeState) *store {
 
 // The types the writers name, under the names they had.
 type (
-	Model                 = recordingwire.Model
-	Tagging               = kbwire.Tagging
-	RecordingSegment      = kbwire.RecordingSegment
-	Recording             = recordingwire.Recording
-	RecapTarget           = recordingwire.RecapTarget
-	RecapSpan             = recordingwire.RecapSpan
-	RecapTodo             = recordingwire.RecapTodo
-	DayRecap              = recordingwire.DayRecap
-	DayRecapEntry         = recordingwire.DayRecapEntry
-	Minutes               = recordingwire.Minutes
-	MinutesItem           = recordingwire.MinutesItem
-	MinutesPoint          = recordingwire.MinutesPoint
-	MinutesAction         = recordingwire.MinutesAction
-	Meeting               = recordingwire.Meeting
-	MeetingTranscription  = recordingwire.MeetingTranscription
-	MeetingRoom           = recordingwire.MeetingRoom
-	Timeline              = recordingwire.Timeline
-	HubTranscript         = recordingwire.HubTranscript
-	Photo                 = recordingwire.Photo
-	PhotoRef              = recordingwire.PhotoRef
-	PhotoText             = recordingwire.PhotoText
-	PhotoUpload           = recordingwire.PhotoUpload
-	MinutesOverview       = recordingwire.MinutesOverview
-	MinutesConclusion     = recordingwire.MinutesConclusion
-	MinutesGroup          = recordingwire.MinutesGroup
-	MinutesTopic          = recordingwire.MinutesTopic
-	MinutesBullet         = recordingwire.MinutesBullet
-	DebateStatus          = recordingwire.DebateStatus
-	MinutesDebate         = recordingwire.MinutesDebate
-	MinutesDebatePosition = recordingwire.MinutesDebatePosition
-	MinutesDebateOutcome  = recordingwire.MinutesDebateOutcome
-	photoBook             = recordingwire.PhotoBook
-	storedPhoto           = recordingwire.StoredPhoto
+	Model                      = recordingwire.Model
+	Tagging                    = kbwire.Tagging
+	RecordingSegment           = kbwire.RecordingSegment
+	Recording                  = recordingwire.Recording
+	RecapTarget                = recordingwire.RecapTarget
+	RecapSpan                  = recordingwire.RecapSpan
+	RecapTodo                  = recordingwire.RecapTodo
+	DayRecap                   = recordingwire.DayRecap
+	DayRecapEntry              = recordingwire.DayRecapEntry
+	Minutes                    = recordingwire.Minutes
+	MinutesFailReason          = recordingwire.MinutesFailReason
+	MinutesItem                = recordingwire.MinutesItem
+	MinutesPoint               = recordingwire.MinutesPoint
+	MinutesAction              = recordingwire.MinutesAction
+	Meeting                    = recordingwire.Meeting
+	MeetingTranscription       = recordingwire.MeetingTranscription
+	MeetingRoom                = recordingwire.MeetingRoom
+	Timeline                   = recordingwire.Timeline
+	HubTranscript              = recordingwire.HubTranscript
+	Photo                      = recordingwire.Photo
+	PhotoRef                   = recordingwire.PhotoRef
+	PhotoText                  = recordingwire.PhotoText
+	PhotoUpload                = recordingwire.PhotoUpload
+	Artifact                   = recordingwire.Artifact
+	ArtifactID                 = recordingwire.ArtifactID
+	ArtifactKind               = recordingwire.ArtifactKind
+	ArtifactSource             = recordingwire.ArtifactSource
+	ArtifactText               = recordingwire.ArtifactText
+	ArtifactUpsert             = recordingwire.ArtifactUpsert
+	MinutesReference           = recordingwire.MinutesReference
+	artifactBook               = recordingwire.ArtifactBook
+	storedArtifact             = recordingwire.StoredArtifact
+	MinutesOverview            = recordingwire.MinutesOverview
+	MinutesConclusion          = recordingwire.MinutesConclusion
+	MinutesGroup               = recordingwire.MinutesGroup
+	MinutesTopic               = recordingwire.MinutesTopic
+	MinutesBullet              = recordingwire.MinutesBullet
+	DebateStatus               = recordingwire.DebateStatus
+	MinutesDebate              = recordingwire.MinutesDebate
+	MinutesDebatePosition      = recordingwire.MinutesDebatePosition
+	MinutesDebateAlso          = recordingwire.MinutesDebateAlso
+	MinutesDebateOutcome       = recordingwire.MinutesDebateOutcome
+	SpeakerID                  = recordingwire.SpeakerID
+	SpeakerState               = recordingwire.SpeakerState
+	SpeakerFailReason          = recordingwire.SpeakerFailReason
+	SpeakerQuality             = recordingwire.SpeakerQuality
+	SpeakerQualityReason       = recordingwire.SpeakerQualityReason
+	SpeakerSource              = recordingwire.SpeakerSource
+	SpeakerRunID               = recordingwire.SpeakerRunID
+	SpeakerClusterID           = recordingwire.SpeakerClusterID
+	TranscriptTiming           = recordingwire.TranscriptTiming
+	SpeakerSpan                = recordingwire.SpeakerSpan
+	SpeakerTurn                = recordingwire.SpeakerTurn
+	RawSpeakerTurn             = recordingwire.RawSpeakerTurn
+	SpeakerStat                = recordingwire.SpeakerStat
+	SpeakerPerson              = recordingwire.SpeakerPerson
+	SpeakerEdits               = recordingwire.SpeakerEdits
+	MeetingSpeakers            = recordingwire.MeetingSpeakers
+	SpeakerSignal              = recordingwire.SpeakerSignal
+	SpeakerTurnsFile           = recordingwire.SpeakerTurnsFile
+	SpeakerEditOpKind          = recordingwire.SpeakerEditOpKind
+	SpeakerEditOp              = recordingwire.SpeakerEditOp
+	SpeakerEditRequest         = recordingwire.SpeakerEditRequest
+	SpeakerEditResponse        = recordingwire.SpeakerEditResponse
+	SpeakerTurnsImportRequest  = recordingwire.SpeakerTurnsImportRequest
+	SpeakerTurnsImportResponse = recordingwire.SpeakerTurnsImportResponse
+	DetailSpeakers             = recordingwire.DetailSpeakers
+	DetailSpeakerPerson        = recordingwire.DetailSpeakerPerson
+	photoBook                  = recordingwire.PhotoBook
+	storedPhoto                = recordingwire.StoredPhoto
 )
 
 // calendarEntry is a calendar entry as the writers read it (recordingwire.CalendarItem, its kind and id as the text
@@ -146,6 +186,7 @@ type (
 type calendarEntry struct {
 	Kind, ID, Title string
 	At              time.Time
+	Folded          bool // another join entry of a meeting a recording's row stands for (recordingwire.CalendarItem)
 }
 
 type Item = calendarEntry
@@ -156,20 +197,43 @@ const (
 	KindMeeting   = recordingwire.KindMeeting
 	KindEvent     = recordingwire.KindEvent
 
-	RecordingDay     = recordingwire.RecordingDay
-	RecordingMeeting = recordingwire.RecordingMeeting
-	MinutesPending   = recordingwire.MinutesPending
-	MinutesReady     = recordingwire.MinutesReady
-	MinutesFailed    = recordingwire.MinutesFailed
-	DebateOpen       = recordingwire.DebateOpen
-	DebateSettled    = recordingwire.DebateSettled
-	PartPhotos       = recordingwire.PartPhotos
-	PartLines        = recordingwire.PartLines
-	PartAsks         = recordingwire.PartAsks
-	PartTopics       = recordingwire.PartTopics
-	PartHighlights   = recordingwire.PartHighlights
-	RecordingNote    = recordingwire.RecordingNote
-	RoomNone         = recordingwire.RoomNone
+	RecordingDay         = recordingwire.RecordingDay
+	RecordingMeeting     = recordingwire.RecordingMeeting
+	MinutesPending       = recordingwire.MinutesPending
+	MinutesReady         = recordingwire.MinutesReady
+	MinutesFailed        = recordingwire.MinutesFailed
+	MinutesFailTruncated = recordingwire.MinutesFailTruncated
+	MinutesFailTimeout   = recordingwire.MinutesFailTimeout
+	MinutesFailRefused   = recordingwire.MinutesFailRefused
+	MinutesFailUnusable  = recordingwire.MinutesFailUnusable
+	DebateOpen           = recordingwire.DebateOpen
+	DebateSettled        = recordingwire.DebateSettled
+	PartPhotos           = recordingwire.PartPhotos
+	PartArtifacts        = recordingwire.PartArtifacts
+	PartLines            = recordingwire.PartLines
+	PartAsks             = recordingwire.PartAsks
+	PartTopics           = recordingwire.PartTopics
+	PartHighlights       = recordingwire.PartHighlights
+	PartSpeakers         = recordingwire.PartSpeakers
+	RecordingNote        = recordingwire.RecordingNote
+	RoomNone             = recordingwire.RoomNone
+
+	SpeakerStateWaiting = recordingwire.SpeakerStateWaiting
+	SpeakerStateReady   = recordingwire.SpeakerStateReady
+	SpeakerStateFailed  = recordingwire.SpeakerStateFailed
+	SpeakerStateCleared = recordingwire.SpeakerStateCleared
+	SpeakerFailTimeout  = recordingwire.SpeakerFailTimeout
+	SpeakerQualityOk    = recordingwire.SpeakerQualityOk
+	SpeakerQualityLow   = recordingwire.SpeakerQualityLow
+	SpeakerSourceHub    = recordingwire.SpeakerSourceHub
+	TimingExact         = recordingwire.TimingExact
+	TimingTurn          = recordingwire.TimingTurn
+	TimingSpread        = recordingwire.TimingSpread
+	SpeakerOpName       = recordingwire.SpeakerOpName
+	SpeakerOpMerge      = recordingwire.SpeakerOpMerge
+	SpeakerOpUnmerge    = recordingwire.SpeakerOpUnmerge
+	SpeakerOpClear      = recordingwire.SpeakerOpClear
+	MaxSpeakerTurns     = recordingwire.MaxSpeakerTurns
 
 	RecapDueEvening  = recordingwire.RecapDueEvening
 	RecapDueComplete = recordingwire.RecapDueComplete
@@ -185,17 +249,29 @@ const (
 	recapMarkdown  = recordingwire.RecapMarkdown
 	recapNotesFile = recordingwire.RecapNotesFile
 
-	photosDir       = string(recordingwire.DirAttachments)
-	hubSegmentsFile = string(recordingwire.FileHubSegments)
-	meetingFile     = string(recordingwire.FileMeeting)
-	liveFile        = string(recordingwire.FileLive)
+	photosDir        = string(recordingwire.DirAttachments)
+	audioDir         = recordingwire.DirAudio
+	hubSegmentsFile  = string(recordingwire.FileHubSegments)
+	speakerTurnsFile = string(recordingwire.FileSpeakerTurns)
+	meetingFile      = string(recordingwire.FileMeeting)
+	liveFile         = string(recordingwire.FileLive)
 
-	MaxPhotos       = recordingwire.MaxPhotos
-	MaxPhotoText    = recordingwire.MaxPhotoText
-	MaxPhotoCaption = recordingwire.MaxPhotoCaption
-	MaxPhotoNote    = recordingwire.MaxPhotoNote
-	PhotoJPEG       = recordingwire.PhotoJPEG
-	PhotoPNG        = recordingwire.PhotoPNG
+	MaxPhotos             = recordingwire.MaxPhotos
+	MaxPhotoText          = recordingwire.MaxPhotoText
+	MaxPhotoCaption       = recordingwire.MaxPhotoCaption
+	MaxPhotoNote          = recordingwire.MaxPhotoNote
+	PhotoJPEG             = recordingwire.PhotoJPEG
+	PhotoPNG              = recordingwire.PhotoPNG
+	MaxArtifacts          = recordingwire.MaxArtifacts
+	MaxArtifactTitle      = recordingwire.MaxArtifactTitle
+	MaxArtifactSharer     = recordingwire.MaxArtifactSharer
+	MaxArtifactURL        = recordingwire.MaxArtifactURL
+	MaxArtifactContent    = recordingwire.MaxArtifactContent
+	MaxArtifactCaption    = recordingwire.MaxArtifactCaption
+	MaxArtifactNote       = recordingwire.MaxArtifactNote
+	MaxArtifactReason     = recordingwire.MaxArtifactReason
+	MaxArtifactImageBytes = recordingwire.MaxArtifactImageBytes
+	MaxArtifactImageSide  = recordingwire.MaxArtifactImageSide
 
 	TranscriptionHub         = recordingwire.TranscriptionHub
 	TranscriptionDevice      = recordingwire.TranscriptionDevice
@@ -229,6 +305,13 @@ var (
 	ErrPhotosFull         = recordingwire.ErrPhotosFull
 	ErrOpIDReused         = recordingwire.ErrOpIDReused
 	ErrBadPhoto           = recordingwire.ErrBadPhoto
+	ErrArtifactNotFound   = recordingwire.ErrArtifactNotFound
+	ErrArtifactsFull      = recordingwire.ErrArtifactsFull
+	ErrBadArtifact        = recordingwire.ErrBadArtifact
+	ErrSpeakersStale      = recordingwire.ErrSpeakersStale
+	ErrSpeakersCleared    = recordingwire.ErrSpeakersCleared
+	ErrBadSpeakers        = recordingwire.ErrBadSpeakers
+	ErrSpeakersTooLarge   = recordingwire.ErrSpeakersTooLarge
 )
 
 // The rules of a recording's stored state, which the knowledge base applies too (recordingwire/rules.go).
@@ -241,14 +324,17 @@ var (
 	dayStart            = recordingwire.DayStart
 	isMeeting           = recordingwire.GetsMinutes
 	minutesPhotos       = recordingwire.MinutesPhotos
+	minutesArtifacts    = recordingwire.MinutesArtifacts
 	minutesSpan         = recordingwire.MinutesSpan
 	photoLine           = recordingwire.PhotoLine
+	artifactLine        = recordingwire.ArtifactLine
 	planMinutes         = recordingwire.PlanMinutes
 	planRecap           = recordingwire.PlanRecap
 	recapFailed         = recordingwire.RecapFailed
 	recordingEnd        = recordingwire.RecordingEnd
 	transcriptionDone   = recordingwire.TranscriptionDone
 	transcriptionHolds  = recordingwire.TranscriptionHolds
+	speakersHolds       = recordingwire.SpeakersHolds
 	hubTranscription    = recordingwire.HubTranscription
 	settleTranscription = recordingwire.SettleTranscription
 	meetingSame         = recordingwire.MeetingSame
@@ -374,7 +460,7 @@ func (s *store) Items(kind string) []*Item {
 	items := s.core.CalendarItems(known(recordingwire.CalendarKind(kind)))
 	out := make([]*Item, len(items))
 	for i, it := range items {
-		out[i] = &Item{Kind: string(it.Kind), ID: string(it.ID), Title: it.Title, At: it.At}
+		out[i] = &Item{Kind: string(it.Kind), ID: string(it.ID), Title: it.Title, At: it.At, Folded: it.Folded}
 	}
 	return out
 }
@@ -387,11 +473,18 @@ func (s *store) readRecap(id string) (*DayRecap, error) {
 func (s *store) readPhotos(id string) (photoBook, error) {
 	return s.core.PhotoBook(recordingwire.ID(id))
 }
+func (s *store) readArtifacts(id string) (artifactBook, error) {
+	return s.core.ArtifactBook(recordingwire.ID(id))
+}
 
 // citedPhotos are the photos recording id's current minutes cite; hasMinutes: it has minutes that can be read.
 func (s *store) citedPhotos(id string) map[int]bool {
 	m, _ := s.ReadMinutes(id)
 	return minutesPhotos(m)
+}
+func (s *store) citedArtifacts(id string) map[int]bool {
+	m, _ := s.ReadMinutes(id)
+	return minutesArtifacts(m)
 }
 func (s *store) hasMinutes(id string) bool {
 	_, err := s.ReadMinutes(id)
@@ -454,12 +547,23 @@ func (s *store) putPhotosLocked(id string, b *photoBook, start time.Time, zone *
 func (s *store) putPhotosTextLocked(id string, b *photoBook, start time.Time, zone *time.Location) (bool, error) {
 	return s.core.PutPhotoText(recordingwire.ID(id), b, start, zone)
 }
+func (s *store) putArtifactsLocked(id string, b *artifactBook, start time.Time, zone *time.Location) error {
+	return s.core.PutArtifactBook(recordingwire.ID(id), b, start, zone)
+}
 func (s *store) SearchIndexPurge() { s.core.PurgeSearch() }
 func (s *store) writeRecordingFile(p string, data []byte) error {
 	return s.core.WriteDurable(p, data)
 }
 func (s *store) readHubLocked(id string) (HubTranscript, error) {
 	return s.core.HubTranscriptLocked(recordingwire.ID(id))
+}
+func (s *store) readSpeakerTurnsLocked(id string) (*SpeakerTurnsFile, error) {
+	return s.core.SpeakerTurnsLocked(recordingwire.ID(id))
+}
+func (s *store) speakerTurns(id string) (*SpeakerTurnsFile, error) {
+	s.recFilesMu.RLock()
+	defer s.recFilesMu.RUnlock()
+	return s.readSpeakerTurnsLocked(id)
 }
 func (s *store) renderTranscript(r *Recording, segs []RecordingSegment) string {
 	return s.core.RenderTranscript(r, segs)
@@ -471,7 +575,7 @@ func (s *store) recordLocked(r *Recording, device []RecordingSegment) []Recordin
 	if !r.HubTranscribed() {
 		return device
 	}
-	h, _ := s.readHubLocked(r.ID)
+	h, _ := s.readHubLocked(string(r.ID))
 	return s.TranscriptOfRecord(true, device, h.Segments)
 }
 
@@ -491,9 +595,15 @@ func (s *store) recoverRecordingLocked(id string) error {
 func (s *store) bumpPhotosRev(id string, start time.Time) error {
 	return s.core.BumpPhotosRev(recordingwire.ID(id), start)
 }
+func (s *store) bumpArtifactsRev(id string, start time.Time) error {
+	return s.core.BumpArtifactsRev(recordingwire.ID(id), start)
+}
 func (s *store) writeFile(p string, data []byte) error { return s.core.WriteFile(p, data) }
 func (s *store) photoWords(p recordingwire.PhotoText, clipped bool) string {
 	return s.core.PhotoWords(p, clipped)
+}
+func (s *store) artifactWords(a recordingwire.ArtifactText, clipped bool) string {
+	return s.core.ArtifactWords(a, clipped)
 }
 func (s *store) TranscriptOfRecord(hubMode bool, device, hub []RecordingSegment) []RecordingSegment {
 	return recordingwire.TranscriptOfRecord(hubMode, device, hub)

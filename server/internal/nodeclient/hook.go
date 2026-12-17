@@ -13,7 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/procinfo"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // The environment the engines give a pane's processes, naming the pane (node/host*.go set and read the same names).
@@ -33,7 +35,7 @@ const (
 const GlobalHookFlag = "--persona-global"
 
 // HomeFlag names the data directory, and so the node, of a hook in exec form (`<binary> hook --persona-home <dir>`,
-// the live replies plugin's: node/doctor.go displayHooks). Claude Code starts that one without a shell, so it cannot
+// the live replies plugin's: node/generated.go displayHooks). Claude Code starts that one without a shell, so it cannot
 // have PERSONA_HOME in front as the shell-form hooks do.
 const HomeFlag = "--persona-home"
 
@@ -65,7 +67,7 @@ func HookPane(getenv func(string) string) string {
 
 // RunHook is `<binary> hook [--persona-home <dir>] [--persona-global]`: a Claude Code hook's input on stdin, what the
 // hook prints on stdout (nothing: let the TUI decide). The node writes that command into the settings of the Agents it
-// starts and, with GlobalHookFlag, into the user's own (node/doctor.go, node/globalhooks.go).
+// starts and, with GlobalHookFlag, into the user's own (node/generated.go, node/globalhooks.go).
 func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) {
 	if len(args) >= 2 && args[0] == HomeFlag {
 		if args[1] != "" {
@@ -77,6 +79,10 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		RunAgyHook(ctx, args[1:], stdin, stdout, os.Getenv)
 		return
 	}
+	if len(args) > 0 && args[0] == CursorFlag { // an entry in the Cursor CLI's user hooks: report only, prints {}
+		RunCursorHook(ctx, args[1:], stdin, stdout, os.Getenv)
+		return
+	}
 	input, err := io.ReadAll(stdin)
 	if err != nil || !json.Valid(input) {
 		return
@@ -85,6 +91,17 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		ReportHook(ctx, input, HookPane(os.Getenv))
 		return
 	}
+	if err := persistAssistantShellPATH(input, os.Getenv); err != nil {
+		out, _ := json.Marshal(map[string]any{
+			"continue":   false,
+			"stopReason": i18n.T(i18n.From(ctx), "node-larkgate.shell_env_unavailable"),
+		})
+		_, _ = stdout.Write(append(out, '\n'))
+		return
+	}
+	if len(args) >= 2 && args[0] == GateWordsFlag && !mentionsGateWord(input, args[1]) {
+		return // an Agent's Bash command mentioning none of the gate's words: nothing to ask the node
+	}
 	if len(args) > 0 && args[0] == CuaOnlyFlag && !runsCua(input) {
 		return // an Agent's Bash command that does not run cua-driver: nothing to ask the node
 	}
@@ -92,17 +109,109 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		Display(ctx, input)
 		return
 	}
-	out := Hook(ctx, input, HookPane(os.Getenv))
+	out := runHookRequest(ctx, input, HookPane(os.Getenv), len(args) > 0 && args[0] == ResultContextFlag)
 	if len(out) == 0 {
 		return
+	}
+	// PreCompact consumes plain stdout. Unwrap only this event's JSON
+	// transport string, leaving every structured hook response unchanged.
+	if out[0] == '"' {
+		var event struct {
+			Name string `json:"hook_event_name"`
+		}
+		var evidence string
+		if json.Unmarshal(input, &event) == nil && event.Name == "PreCompact" && json.Unmarshal(out, &evidence) == nil {
+			out = []byte(evidence)
+		}
 	}
 	_, _ = stdout.Write(append(out, '\n'))
 }
 
-// CuaOnlyFlag marks the Bash hook of the Agents Persona starts on a Mac (node/doctor.go): only a command that
-// mentions cua-driver goes to the node's gate (node/cua_gate.go, #4349); any other returns at once, so the Agent's
-// Bash never waits on the node, not even while it restarts.
+// GateWordsFlag marks the Bash hook of the Agents Persona starts on a Mac (node/generated.go): only a Bash command
+// that mentions one of its words (comma-separated) goes to the node's gates (node/cua_gate.go, node/op_gate.go); any
+// other returns at once, so the Agent's Bash never waits on the node, not even while it restarts. The words are
+// matched as whole words, so "open" and "grep op" do not count as an `op` call.
+const GateWordsFlag = "--gate-words"
+
+// CuaOnlyFlag is the older spelling of GateWordsFlag with the one word "cua-driver" (#4349). Settings written by an
+// earlier node still carry it; generated.go now writes GateWordsFlag so the op gate is reached too.
 const CuaOnlyFlag = "--cua-only"
+
+// mentionsGateWord: the hook is a Bash PreToolUse whose command mentions one of the words.
+func mentionsGateWord(input json.RawMessage, words string) bool {
+	var in struct {
+		Event     string `json:"hook_event_name"`
+		Tool      string `json:"tool_name"`
+		ToolInput struct {
+			Command string `json:"command"`
+		} `json:"tool_input"`
+	}
+	if json.Unmarshal(input, &in) != nil || in.Event != "PreToolUse" || in.Tool != "Bash" {
+		return false
+	}
+	for _, w := range strings.Split(words, ",") {
+		if w != "" && mentionsWord(in.ToolInput.Command, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// mentionsWord checks a shell command after its quotes and escapes are removed: `o'p'` runs the same program as `op`.
+func mentionsWord(s, word string) bool {
+	if containsWord(s, word) {
+		return true
+	}
+	cleaned := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(s)
+	if containsWord(cleaned, word) {
+		return true
+	}
+	segs, ok := shellcmd.Split(s)
+	if !ok {
+		return false
+	}
+	for _, seg := range segs {
+		for _, w := range seg.Words {
+			if w == word || filepath.Base(w) == word {
+				return true
+			}
+		}
+		for _, nested := range seg.Nested {
+			if mentionsWord(nested, word) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containsWord: word appears in s between boundaries that are not letters, digits or underscores ("op" in "op vault",
+// not in "open"; "cua-driver" in "cua-driver call").
+func containsWord(s, word string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], word)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		before := byte(0)
+		if at > 0 {
+			before = s[at-1]
+		}
+		after := byte(0)
+		if end := at + len(word); end < len(s) {
+			after = s[end]
+		}
+		if !wordByte(before) && !wordByte(after) {
+			return true
+		}
+		i = at + 1
+	}
+}
+
+func wordByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z'
+}
 
 // runsCua: the hook is a Bash PreToolUse whose command mentions cua-driver.
 func runsCua(input json.RawMessage) bool {
@@ -114,31 +223,81 @@ func runsCua(input json.RawMessage) bool {
 		} `json:"tool_input"`
 	}
 	return json.Unmarshal(input, &in) == nil && in.Event == "PreToolUse" && in.Tool == "Bash" &&
-		strings.Contains(in.ToolInput.Command, "cua-driver")
+		mentionsWord(in.ToolInput.Command, "cua-driver")
 }
 
 // Hook hands a Claude Code hook's input to the node and returns what the hook should print (nil: let the TUI decide).
 // When the node goes away while the phone is deciding (a hub or node restart) it reconnects to the next node with the
 // same request for up to ResumeWait: the interaction keeps its id, and the hub keeps it pending through the gap.
-// No node at all: nil at once, the TUI asks as usual.
+// Without a node, opted-in write checks deny and ordinary hooks leave the decision to the TUI. So do they when a resident
+// node answers from standby (its manager is away), since nothing checked the write.
 func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessage {
-	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt()}
+	return runHookRequest(ctx, input, pane, false)
+}
+
+// ResultContextFlag is present only in settings that also install both result hooks.
+const ResultContextFlag = "--result-context"
+
+func runHookRequest(ctx context.Context, input json.RawMessage, pane string, resultContext bool) json.RawMessage {
+	var cached struct {
+		HookEventName string `json:"hook_event_name"`
+		ToolName      string `json:"tool_name"`
+	}
+	parsed := json.Unmarshal(input, &cached) == nil
+	writeBoundary := cached.HookEventName == "PreToolUse" && os.Getenv("PERSONA_MAIN_WRITE_BOUNDARY") == "1"
+	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary {
+		return json.RawMessage(`{"continue":true}`)
+	}
+	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, ResultContext: resultContext}
 	req.AgentPID, req.AgentStart = AgentOf(input)
-	// A live node answers by the interaction's expiry; a socket that is there but never answers must not hold Claude.
-	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
-	defer cancel()
-	line, err := DialResumable(ctx, Dial, req)
+	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
+		if writeBoundary {
+			return writeBoundaryUnavailable(ctx, cached.ToolName)
+		}
 		return nil
 	}
 	var resp struct {
-		Output json.RawMessage `json:"output"`
+		Output  json.RawMessage `json:"output"`
+		Standby bool            `json:"standby"`
 	}
 	_ = json.Unmarshal(line, &resp)
+	if resp.Standby && writeBoundary {
+		if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
+			return out
+		}
+	}
 	if len(resp.Output) == 0 || string(resp.Output) == "null" {
 		return nil
 	}
 	return resp.Output
+}
+
+// Result hooks have no waiter to resume after a restart. Bound the one
+// attempt while allowing the node's one-second event notification to finish.
+func dialHook(ctx context.Context, event string, req Request, dial Dialer) ([]byte, error) {
+	if event == "SubagentStop" || event == "PreCompact" || event == "PostToolUse" || event == "PostToolUseFailure" {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return dial(ctx, req)
+	}
+	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
+	defer cancel()
+	return DialResumable(ctx, dial, req)
+}
+
+// writeBoundaryUnavailable is the write boundary's refusal of a write tool that no node could check; nil for any
+// other tool, which the TUI decides.
+func writeBoundaryUnavailable(ctx context.Context, tool string) json.RawMessage {
+	switch tool {
+	case "Bash", "PowerShell", "Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file":
+		out, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
+			"hookEventName": "PreToolUse", "permissionDecision": "deny",
+			"permissionDecisionReason": i18n.T(i18n.From(ctx), "node-write-boundary.unavailable"),
+		}})
+		return out
+	}
+	return nil
 }
 
 // reportTimeout is how long a report-only hook waits for the node; it asks for nothing, so a node that does not
@@ -151,7 +310,7 @@ func ReportHook(ctx context.Context, input json.RawMessage, pane string) {
 	if pane == "" {
 		return
 	}
-	if _, err := os.Stat(SocketPath()); err != nil {
+	if !hasNodeSocket() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
@@ -186,7 +345,7 @@ func isDisplay(input json.RawMessage) bool {
 // the hook prints would replace the lines on the terminal. No node, or one that does not answer in displayWait: the
 // lines are not streamed, nothing else changes.
 func Display(ctx context.Context, input json.RawMessage) {
-	if _, err := os.Stat(SocketPath()); err != nil {
+	if !hasNodeSocket() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, displayWait)

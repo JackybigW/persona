@@ -106,6 +106,10 @@ describe("SubagentPanel", () => {
     );
 
     const back = host.querySelector<HTMLButtonElement>("[data-subagent-back]")!;
+    const header = back.closest("header")!;
+    expect(header.classList.contains("h-14")).toBe(true);
+    expect(header.querySelector(":scope > h2")?.getAttribute("title")).toContain("Workstation · Codex");
+    expect(header.querySelector(":scope > [data-subagent-panel-status]")).not.toBeNull();
     expect(back.textContent).toContain("会话概览");
     expect(host.querySelector("[data-subagent-provenance]")?.textContent).toBe("Workstation · Codex");
     expect(host.querySelector('[data-mock-embedded-chat="workstation/c-remote"]')).not.toBeNull();
@@ -159,7 +163,7 @@ describe("SubagentPanel", () => {
       const moreBtn = host.querySelector<HTMLButtonElement>('button[aria-label="更多操作"]')!;
       act(() => moreBtn.click());
       const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-      expect(items.map((el) => el.textContent?.trim())).toEqual(["定位到调用处", "在独立页面打开"]);
+      expect(items.map((el) => el.textContent?.trim())).toEqual(["定位到调用处", "在独立页面中打开"]);
 
       // Clicking "定位到调用处" calls jumpToCall("tool-1")
       act(() => items[0]!.click());
@@ -169,7 +173,7 @@ describe("SubagentPanel", () => {
       hasCallAnswer = false;
       act(() => moreBtn.click());
       const itemsNoCall = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-      expect(itemsNoCall.map((el) => el.textContent?.trim())).toEqual(["在独立页面打开"]);
+      expect(itemsNoCall.map((el) => el.textContent?.trim())).toEqual(["在独立页面中打开"]);
 
       // Clicking "在独立页面打开" navigates to ?standalone=1 and closes panel
       act(() => itemsNoCall[0]!.click());

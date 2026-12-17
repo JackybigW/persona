@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -87,7 +89,7 @@ func TestLogicalNavigationProjectsCompactIndexAndScopedPreviews(t *testing.T) {
 	raw, _, err = s.logicalCall(ctx, "server", DeviceSessionItems, json.RawMessage(`{"session_id":"side-chat","user_inputs":true,"meta_only":true}`))
 	var index proto.UserInputIndex
 	wantKeys := []proto.UserInputPosition{{ID: "question#0", Seq: 5}, {ID: secondID, Seq: 7}}
-	if err != nil || json.Unmarshal(raw, &index) != nil || index.Total != 2 || index.History != c.History || !slices.Equal(index.Inputs, wantKeys) {
+	if err != nil || json.Unmarshal(raw, &index) != nil || index.Total != 2 || index.History != c.History || !slices.EqualFunc(index.Inputs, wantKeys, proto.UserInputPosition.Equal) {
 		t.Fatalf("logical compact index %s, %v", raw, err)
 	}
 	got := preview(c.History)
@@ -95,7 +97,7 @@ func TestLogicalNavigationProjectsCompactIndexAndScopedPreviews(t *testing.T) {
 		{ID: "question#0", Seq: 5, Preview: "First question", Answer: "Visible reply"},
 		{ID: secondID, Seq: 7, Attachments: 1, Answer: "I can see the photo."},
 	}
-	if !slices.Equal(got.Inputs, want) || !slices.Equal(previewed, []string{"side-chat", "target-chat"}) {
+	if !slices.EqualFunc(got.Inputs, want, proto.UserInputPosition.Equal) || !slices.Equal(previewed, []string{"side-chat", "target-chat"}) {
 		t.Fatalf("previewed %v, got %+v, want %+v", previewed, got, want)
 	}
 }
@@ -179,12 +181,12 @@ func TestLogicalNavigationWindowContinuationFromRetiredSource(t *testing.T) {
 		return proto.ItemsWindow{History: "h1", Items: []proto.Item{{ID: "older", Seq: p.ThroughSeq}},
 			FromSeq: p.FromSeq - 1, ToSeq: p.ThroughSeq, HasMore: true, MoreAfter: p.ThroughSeq < 6}, nil
 	})
-	raw, err := s.logicalHistoryCall(ctx, d, c, proto.MethodSessionItemsWindow, json.RawMessage(`{"from_seq":3,"through_seq":4}`))
+	raw, err := s.logicalHistory().Call(ctx, d, c, proto.MethodSessionItemsWindow, json.RawMessage(`{"from_seq":3,"through_seq":4}`))
 	var window proto.ItemsWindow
 	if err != nil || json.Unmarshal(raw, &window) != nil || window.ToSeq != 4 || !window.MoreAfter {
 		t.Fatalf("targeted window: %s, %v", raw, err)
 	}
-	page, err := s.logicalHistoryPage(ctx, d, c, historyParams{After: &window.ToSeq, LazyImages: true})
+	page, err := s.logicalHistory().Page(ctx, d, c, historyParams{After: &window.ToSeq, LazyImages: true})
 	if err != nil || page.Partial || page.MoreAfter || intValue(page.FromSeq) != 4 || intValue(page.ToSeq) != 7 ||
 		len(page.Items) != 2 || page.Items[0].Seq != 6 || page.Items[1].Seq != 7 ||
 		!slices.Equal(bounds, [][2]int{{3, 4}, {5, 6}}) {
@@ -244,7 +246,7 @@ func TestLogicalNavigationRejectsReadThatRacesPreparingFreeze(t *testing.T) {
 		if json.Unmarshal(raw, &req) != nil || req.BeforeSeq != 0 {
 			t.Fatalf("source was already frozen: %s", raw)
 		}
-		if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "switch", logicalFixtureTarget("pi"), 6); err != nil {
+		if err := d.PrepareConversationSegment(ctx, "server", "side-chat", "switch", logicalFixtureTarget("pi"), db.SegmentRoute{}, 6); err != nil {
 			t.Fatal(err)
 		}
 		return proto.InputPreviews{History: "h1", Inputs: []proto.UserInputPosition{{ID: "question", Seq: 5, Answer: "After the freeze"}}}, nil

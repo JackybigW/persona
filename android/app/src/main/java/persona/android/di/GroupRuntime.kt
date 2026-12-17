@@ -75,6 +75,7 @@ class GroupRuntime internal constructor(
     private var reconciliationJob: Job? = null
     /** Installed by this group's repositories before exposing its chat services. */
     internal var adoptSession: (suspend (SessionKey, Session) -> Unit)? = null
+    internal var showUndelivered: (suspend (SessionKey, HeldAgentMessage) -> Unit)? = null
     internal var heldActions: ((SessionKey) -> HeldAgentActions)? = null
     private val mutableEndpointSettings = MutableStateFlow<HubEndpointSettings?>(null)
     val endpointSettings = mutableEndpointSettings.asStateFlow()
@@ -85,6 +86,12 @@ class GroupRuntime internal constructor(
     private val mutableHello = MutableStateFlow<Hello?>(null)
     /** The last hello: which hub the connection runs through, its name and its mesh. */
     val hello = mutableHello.asStateFlow()
+    private val mutableCurrentHello = MutableStateFlow<SocketHello?>(null)
+    /** The live identity-checked socket hello for this group; null immediately on loss/reconnect. */
+    val currentHello: StateFlow<SocketHello?> = mutableCurrentHello.asStateFlow()
+    private val mutableCompatibility = MutableStateFlow(HubCompat.Ok)
+    /** Compatibility verdict from admission checks or hello for this group; retained after disconnect. */
+    val compatibility: StateFlow<HubCompat> = mutableCompatibility.asStateFlow()
     private val mutableTunnel = MutableStateFlow<HubTunnel?>(null)
     /** The tunnel the connection goes through now (Settings › Hubs). */
     val tunnel = mutableTunnel.asStateFlow()
@@ -158,6 +165,10 @@ class GroupRuntime internal constructor(
             if (live === connection) {
                 adoptSession?.invoke(previous, session)
             }
+        }, onUndelivered = { session, kept ->
+            if (live === connection) {
+                showUndelivered?.invoke(session, kept)
+            }
         }) {
             if (live === connection) connection.revoke()
         }
@@ -194,13 +205,19 @@ class GroupRuntime internal constructor(
                 if (state == ConnectionState.Online && syncing && !connection.resumed) ConnectionState.Updating else state
             }.collect { state ->
                 if (live !== connection) return@collect
-                if (state !in setOf(ConnectionState.Online, ConnectionState.Updating, ConnectionState.Connecting)) {
+                if (shouldCancelReconciliation(state)) {
                     reconciliationJob?.cancel()
                     reconciling.value = false
                 }
                 mutableState.value = state
                 if (state == ConnectionState.Revoked) listener.onRevoked(this@GroupRuntime)
             }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.currentHello.collect { if (live === connection) mutableCurrentHello.value = it }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            connection.compatibility.collect { if (live === connection) mutableCompatibility.value = it }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.diagnostics.collect { if (live === connection) mutableDiagnostics.value = it }
@@ -251,12 +268,19 @@ class GroupRuntime internal constructor(
         live = null
         heldActions = null
         adoptSession = null
+        showUndelivered = null
         job.cancel()
         mutableTunnel.value = null
+        mutableCurrentHello.value = null
+        mutableCompatibility.value = HubCompat.Ok
         mutableDiagnostics.value = ConnectionDiagnostics()
         mutableState.value = ConnectionState.WaitingForNetwork
     }
 }
+
+/** States that stop active sync/reconciliation, including incompatible admission stops. */
+internal fun shouldCancelReconciliation(state: ConnectionState): Boolean =
+    state !in setOf(ConnectionState.Online, ConnectionState.Updating, ConnectionState.Connecting)
 
 /** The pairing's own candidates (the pairing address and its alternatives), before the hub sends its list. */
 internal fun pairingEndpoints(credentials: HubCredentials) =

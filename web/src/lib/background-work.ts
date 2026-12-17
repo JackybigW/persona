@@ -1,9 +1,11 @@
 import { t } from "../i18n";
 import { stateOf } from "./format";
+import { isBlockingBackground } from "./types";
 import type { Session, Subagent, Workflow } from "./types";
 import type { SessionLookup, Todo } from "./todos";
-import { backgroundCommandLine, backgroundWaitLine, waitingOnWorkflow, workflowCounts, type WaitLine } from "./workflows";
+import { backgroundCommandLine, backgroundWaitLine, waitingOnWorkflow, workflowCounts, type WaitLine } from "./workflow-reads";
 import { runningChildren } from "./child-sessions";
+import { timeOrNaN } from "./times";
 
 /** Live work, not a waiting label: summary counts win over omitted detail arrays. */
 export interface BackgroundWork {
@@ -15,7 +17,7 @@ export interface BackgroundWork {
 
 export function backgroundWork(session: Session | undefined): BackgroundWork | undefined {
   if (!session) return undefined;
-  const background = session.background ?? [];
+  const background = session.background?.filter(isBlockingBackground) ?? [];
   const summary = typeof session.waiting === "boolean";
   const workflow = summary ? session.workflow_progress : session.workflows?.find((w) => w.running);
   const workflows = summary ? session.running_workflows ?? 0 : session.workflows?.filter((w) => w.running).length
@@ -50,7 +52,7 @@ export function backgroundStall(s: Session | undefined, now = Date.now()): Backg
 
 /** "Background commands quiet for 3 hr" from the time they went quiet; "" when there is none (or it is Go's zero time). */
 export function stalledText(since: string | undefined, now = Date.now()): string {
-  const at = since ? Date.parse(since) : NaN;
+  const at = timeOrNaN(since);
   if (!Number.isFinite(at) || at < 86400_000) return "";
   const minutes = Math.max(1, Math.floor((now - at) / 60_000));
   if (minutes < 60) return t("lib-state-labels.bg_stalled_minutes", { count: minutes });
@@ -85,7 +87,7 @@ export function backgroundTurn(s: Session | undefined, subagents: Subagent[] | u
   if (wait) return { kind: "waiting", line: wait };
   // Some runtimes list delegated work only as background agents / workflows, without the detail arrays above. Those
   // are not a shell-command fallback, and a runtime that sends only background_working still gets the label alone.
-  if (s.background?.some((b) => b.kind === "agent" || b.kind === "workflow")) return null;
+  if (s.background?.some((b) => isBlockingBackground(b) && (b.kind === "agent" || b.kind === "workflow"))) return null;
   const command = backgroundCommandLine(s);
   return command ? { kind: "command", line: command } : null;
 }

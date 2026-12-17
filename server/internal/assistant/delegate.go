@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // An agent's question comes here before the user (fleet_delegate.go, docs/assistant/assistant.md "Assistant answers questions first"): a model
@@ -47,24 +49,84 @@ type delegateOut struct {
 // delegateDeadline is how long the user has for a question left to them (the card's expiry when that is sooner).
 const delegateDeadline = 24 * time.Hour
 
+func delegateRulesConfigured(hello Hello) bool {
+	return hello.Agents.Delegate.On() && strings.TrimSpace(hello.Agents.Delegate.Rules) != ""
+}
+
+func delegateBlockedInteraction(ix proto.Interaction) bool {
+	return cardpolicy.DelegateBlockedInteraction(ix)
+}
+
+func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interaction, session *proto.Session) bool {
+	if pol := s.ixPolicy(ctx, ix); pol.ConfirmOutbound || pol.Redact {
+		return true
+	}
+	if session != nil {
+		if pol := s.trackPolicy(ctx, runSpace(*session)); pol.ConfirmOutbound || pol.Redact {
+			return true
+		}
+		if session.Assistant {
+			if pol := s.selfPolicy(ctx, session.SessionID); pol.ConfirmOutbound || pol.Redact {
+				return true
+			}
+		}
+	}
+	if ix.SessionID != "" {
+		noted, err := s.readNotedSpaces(ctx, []string{ix.SessionID})
+		if err != nil {
+			return true
+		}
+		if sp := noted[ix.SessionID]; sp != "" {
+			if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+				return true
+			}
+		}
+	}
+	if s.ensureTodosLoaded(ctx) != nil {
+		return true
+	}
+	machine := s.canonical(ix.MachineID)
+	if t, open := s.openTodoOfAgent(machine, ix.SessionID); open && s.todoPolicyBlocked(ctx, machine, t) {
+		return true
+	}
+	if ix.MachineID != "" && ix.MachineID != machine {
+		if t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
+			return true
+		}
+	}
+	if s.justMeNow(ix.MachineID, ix.SessionID) || (machine != ix.MachineID && s.justMeNow(machine, ix.SessionID)) {
+		return true
+	}
+	if _, guest, err := s.guestOf(ctx, ix.MachineID, ix.SessionID); err != nil || guest {
+		return true
+	}
+	return false
+}
+
 // Delegate is assistant.delegate: answer ix for the user, or say what the user should know to answer it.
 func (s *Service) Delegate(ctx context.Context, p DelegateParams) (DelegateResult, error) {
 	ix := p.Interaction
 	asIs := DelegateResult{}
-	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.ToolName == "ask_user" {
+	if delegateBlockedInteraction(ix) {
 		return asIs, nil
 	}
 	c, ok := s.session(ctx, ix.MachineID, ix.SessionID)
-	if !ok || c.Assistant {
-		return asIs, nil // an assistant conversation's question is the user's (interaction_answer refuses it too)
+	if !ok {
+		return asIs, nil
+	}
+	hello := s.hello(ctx)
+	if s.delegatePolicyBlocked(ctx, ix, &c) {
+		return asIs, nil
+	}
+	if (ix.ToolName == "ask_user" || c.Assistant) && !delegateRulesConfigured(hello) {
+		return asIs, nil // assistant/agy or ask_user delegation requires explicit agents.delegate.rules
 	}
 	if ix.ToolName == workCardTool && !s.workCardDelegable(ix) {
 		return asIs, nil
 	}
 	in := s.delegateInput(ctx, ix, c)
-	hello := s.hello(ctx)
 	sys := prompts.AgentDelegate{Language: answerLanguage(hello.Locale), Owner: strings.TrimSpace(hello.Owner), Rules: strings.TrimSpace(hello.Agents.Delegate.Rules)}
-	res, err := judgeDelegateWith(ctx, s.purposeModel("agent.delegate"), sys, in, ix)
+	res, err := judgeDelegateWith(ctx, s.models().PurposeModel("agent.delegate"), sys, in, ix, cardanswer.Text(s.lang(ctx), "answer_sep"))
 	if err != nil {
 		s.workEvent(ix.MachineID, ix.SessionID, "delegate_failed", map[string]any{"error": clip(err.Error(), 200)})
 		return asIs, err
@@ -78,20 +140,20 @@ func (s *Service) Delegate(ctx context.Context, p DelegateParams) (DelegateResul
 }
 
 // judgeDelegateWith asks m whether the assistant answers ix for the user, with sys (the user's rules) and in (what was
-// read around the question), and applies the hub's rules to what it answers (delegateResult). It reads nothing else,
-// so a behaviour check can run it on written-out questions (#2586, delegate_judge_live_test.go).
-func judgeDelegateWith(ctx context.Context, m jsonModel, sys prompts.AgentDelegate, in prompts.AgentDelegateInput, ix proto.Interaction) (DelegateResult, error) {
+// read around the question), and applies the hub's rules to what it answers (delegateResult, sep its answer separator).
+// It reads nothing else, so a behaviour check can run it on written-out questions (#2586, delegate_judge_live_test.go).
+func judgeDelegateWith(ctx context.Context, m jsonModel, sys prompts.AgentDelegate, in prompts.AgentDelegateInput, ix proto.Interaction, sep string) (DelegateResult, error) {
 	in.Language = sys.Language // System and data wrappers use the same captured locale.
 	var out delegateOut
 	if err := m.JSON(ctx, prompts.RenderAgentDelegate(sys), prompts.RenderAgentDelegateInput(in), &out); err != nil {
 		return DelegateResult{}, err
 	}
-	return delegateResult(ix, out, time.Now()), nil
+	return delegateResult(ix, out, time.Now(), sep), nil
 }
 
 // delegateResult turns the model's answer into the hub's: an answer only when it is a full, valid one that sets off
-// nothing on a red line; anything else is left to the user, with the context the model gave.
-func delegateResult(ix proto.Interaction, out delegateOut, now time.Time) DelegateResult {
+// nothing on a red line; anything else is left to the user, with the context the model gave (picks joined by sep).
+func delegateResult(ix proto.Interaction, out delegateOut, now time.Time, sep string) DelegateResult {
 	ask := &proto.Delegate{What: clip(oneLine(out.What), 120), WhyNow: clip(oneLine(out.WhyNow), 120),
 		Recommend: clip(oneLine(out.Rec), 120), Cost: clip(oneLine(out.Cost), 120), Reason: clip(oneLine(out.Reason), 120)}
 	deadline := now.Add(delegateDeadline).UTC()
@@ -102,50 +164,24 @@ func delegateResult(ix proto.Interaction, out delegateOut, now time.Time) Delega
 	if out.Decision != "answer" {
 		return DelegateResult{Ask: ask}
 	}
+	// Unattended delegation still chooses offered options only. Free text is
+	// available to the authorized supervisor through interaction_answer.
+	for _, q := range ix.Questions {
+		if len(q.Options) == 0 {
+			return DelegateResult{Ask: ask}
+		}
+	}
 	raw, _ := json.Marshal(out.Answers)
 	answers, err := interactionAnswers(ix, raw)
 	if err != nil {
 		return DelegateResult{Ask: ask}
 	}
-	if picksRisky(ix, answers) {
+	if cardpolicy.PicksRisky(ix, answers, risky) {
 		// It would have the agent do something on a red line: the user's, with what the model picked recommended.
-		ask.Reason, ask.Recommend = "", answerLine(ix, answers)
+		ask.Reason, ask.Recommend = "", cardpolicy.AnswerLine(ix, answers, sep, clip)
 		return DelegateResult{Ask: ask}
 	}
 	return DelegateResult{Answer: true, Answers: answers, Reason: clip(oneLine(out.Reason), 120)}
-}
-
-// picksRisky: one of the options picked, by its label or its description, is a step the assistant must not set off
-// (riskyWords: push, deploy, merge, a message to someone…). Holding off ("Don't merge yet", "Don't send") sets off nothing.
-func picksRisky(ix proto.Interaction, answers map[string]string) bool {
-	for _, q := range ix.Questions {
-		for _, label := range strings.Split(answers[q.Question], ", ") {
-			if holdsOff(label) {
-				continue
-			}
-			texts := []string{label}
-			for _, o := range q.Options {
-				if o.Label == label {
-					texts = append(texts, o.Description)
-				}
-			}
-			if risky(texts...) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// answerLine is answers in a line, the questions' order ("A; B" with a full-width semicolon).
-func answerLine(ix proto.Interaction, answers map[string]string) string {
-	var parts []string
-	for _, q := range ix.Questions {
-		if a := answers[q.Question]; a != "" {
-			parts = append(parts, a)
-		}
-	}
-	return clip(strings.Join(parts, "；"), 120)
 }
 
 // workCardDelegable: one of the manager's own cards may be answered for the user. Not one that asks to open a link
@@ -166,7 +202,7 @@ func (s *Service) delegateInput(ctx context.Context, ix proto.Interaction, c pro
 	}
 	in := prompts.AgentDelegateInput{
 		Now: time.Now().In(s.location(ctx)).Format("2006-01-02 15:04 Mon"), Agent: agentLabel(c), Machine: name, Cwd: c.Cwd,
-		Project: strings.Join(first(s.projectsFor(ctx, ix.MachineID, c.Cwd), 3), "、"),
+		Project: strings.Join(first(s.projectsFor(ctx, ix.MachineID, c.SessionID, c.Cwd), 3), "、"),
 	}
 	if t, ok := s.todoOfSession(ctx, ix.MachineID, ix.SessionID); ok {
 		in.Task = clip(strings.TrimSpace(t.Title+"\n"+t.Notes), 600)
@@ -176,18 +212,12 @@ func (s *Service) delegateInput(ctx context.Context, ix proto.Interaction, c pro
 	}
 	in.Asks, in.Reply = s.recentTurns(ctx, ix.MachineID, ix.SessionID)
 	if in.Reply == "" {
-		in.Reply = clipMiddleRunes(strings.TrimSpace(c.LastText), 800)
+		in.Reply = textfmt.ClipMiddle(strings.TrimSpace(c.LastText), 800)
 	}
-	if ix.ToolName == workCardTool && ix.Summary != "" && in.Reply == "" {
+	if (ix.ToolName == workCardTool || ix.ToolName == "ask_user") && ix.Summary != "" && in.Reply == "" {
 		in.Reply = ix.Summary
 	}
-	for _, q := range ix.Questions {
-		dq := prompts.DelegateQuestion{Question: q.Question, MultiSelect: q.MultiSelect}
-		for _, o := range q.Options {
-			dq.Options = append(dq.Options, prompts.DelegateOption{Label: o.Label, Description: o.Description})
-		}
-		in.Questions = append(in.Questions, dq)
-	}
+	in.Questions = cardpolicy.DelegateQuestions(ix.Questions)
 	return in
 }
 
@@ -201,21 +231,7 @@ func (s *Service) recentTurns(ctx context.Context, machine, sid string) (asks []
 	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 3, "fold_work": true}, &res); err != nil {
 		return nil, ""
 	}
-	for _, it := range res.Items {
-		if it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" {
-			continue
-		}
-		switch it.Role {
-		case "user":
-			asks = append(asks, clipMiddleRunes(strings.TrimSpace(it.Text), 400))
-		case "assistant":
-			reply = it.Text
-		}
-	}
-	if len(asks) > 3 {
-		asks = asks[len(asks)-3:]
-	}
-	return asks, clipMiddleRunes(strings.TrimSpace(reply), 1200)
+	return cardpolicy.RecentTurnsSummary(res.Items, textfmt.ClipMiddle)
 }
 
 // todoOfSession is the open todo the agent machine/sid works for, a task or not.
@@ -230,22 +246,4 @@ func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo,
 		return Todo{}, false
 	}
 	return copyTodoLocked(t), true
-}
-
-// holdOffWords start an option that has the agent not do something.
-var holdOffWords = []string{"先不", "暂不", "不要", "不用", "别", "先别", "不", "skip", "don't", "do not", "not now", "hold"}
-
-// holdsOff: label is a short option that starts with not doing something ("Don't merge yet", "Not now"). A longer one may go
-// on to something else ("no need to wait for tests, just release"): it is not taken for one.
-func holdsOff(label string) bool {
-	l := strings.ToLower(strings.TrimSpace(label))
-	if utf8.RuneCountInString(l) > 10 {
-		return false
-	}
-	for _, w := range holdOffWords {
-		if strings.HasPrefix(l, w) {
-			return true
-		}
-	}
-	return false
 }

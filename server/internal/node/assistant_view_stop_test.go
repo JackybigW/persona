@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -18,7 +19,7 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 		name                  string
 		owned, active, report bool
 		agent, reason         string
-		fail                  bool
+		fail, badReply        bool
 		checks, stops         int64
 		block                 bool
 	}{
@@ -29,6 +30,7 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 		{name: "report-only", owned: true, report: true, reason: "修正 fallback"},
 		{name: "accepted", owned: true, checks: 1, stops: 1},
 		{name: "unavailable", owned: true, fail: true, checks: 1, stops: 1},
+		{name: "wrong-reply-type", owned: true, badReply: true, checks: 1, stops: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -42,7 +44,7 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 			const sid = "11111111-1111-4111-8111-111111111111"
 			if tc.owned {
 				n.mu.Lock()
-				n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
+				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
 				n.mu.Unlock()
 			}
 			var checks, stops atomic.Int64
@@ -54,6 +56,9 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 				}
 				if tc.fail {
 					return nil, errors.New("check unavailable")
+				}
+				if tc.badReply {
+					return json.RawMessage(`{"reason":42}`), nil
 				}
 				return assistantwire.ViewCheckResponse{Reason: tc.reason}, nil
 			}
@@ -67,7 +72,7 @@ func TestAssistantViewStopRepairsOnlyOnceAndBeforeReportingCompletion(t *testing
 			}
 			go hub.Serve(ctx, n2hR)
 			go n.peer.Serve(ctx, h2nR)
-			input, _ := json.Marshal(hookInput{HookEventName: "Stop", SessionID: sid, AgentID: tc.agent, StopHookActive: tc.active, LastAssistantMessage: "```persona-view\ninvalid\n```"})
+			input, _ := json.Marshal(hookInput{HookEventName: "Stop", SessionID: sid, AgentID: hookwire.AgentID(tc.agent), StopHookActive: tc.active, LastAssistantMessage: "```persona-view\ninvalid\n```"})
 			callCtx, done := context.WithTimeout(ctx, 2*time.Second)
 			defer done()
 			out, err := n.handleHook(callCtx, sockRequest{Kind: "hook", Input: input, ReportOnly: tc.report})

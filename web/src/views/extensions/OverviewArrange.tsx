@@ -11,7 +11,6 @@ import type { UIPlace } from "../../lib/extension-ui";
 import { ALWAYS_SHOWN, cardKey, getOverviewPrefs, overviewRevision, saveOverview, sectionKey, useOverviewKept, useOverviewPrefs, useSectionsLocal, type ArrangedItem, type CardSpan, type OverviewEntry, type SectionId } from "../../lib/overview-cards";
 import { changeEntry, dropEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import { useStartPageSynced } from "../../lib/start-page";
-import { stateName } from "../../lib/state-labels";
 import { Button, cx, IconButton, Switch, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
@@ -23,12 +22,10 @@ type Items = readonly ArrangedItem<UIPlace>[];
 
 /** Each section's name, as its heading on Overview has it (views/Home.tsx). */
 const TITLE: Record<SectionId, () => string> = {
-  needs_you: () => stateName("needs_you"),
-  waiting_on_computer: () => t("home.waiting_on_computer"),
-  in_progress: () => t("home.tasks"),
-  working: () => stateName("working"),
-  unread: () => stateName("unread"),
-  computers: () => t("home.computers"),
+  computers: () => t("overview-morning.computers"),
+  tokens: () => t("overview-morning.tokens"),
+  knowledge: () => t("overview-morning.knowledge"),
+  persona: () => t("overview-morning.persona"),
 };
 
 /** The heading over Overview being arranged (`onDone`), one card's controls (`card`) or a section's bar (`section`). */
@@ -61,12 +58,14 @@ function EditHead({ onDone }: { onDone: () => void }) {
           {t("extensions-overviewarrange.line", { hint: t("extensions-overviewarrange.hint"), where: !synced ? t("settings.start_page_footer_local") : sectionsHere ? t("extensions-overviewarrange.sections_local") : t("settings.start_page_footer_synced") })}
         </p>
       </div>
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex items-center gap-2" data-ui-protected="true">
         {prefs.length > 0 && (
+          // resets the host-protected Overview card arrangement editor
           <Button tone="quiet" size="sm" onClick={reset}>
             {t("extensions-overviewarrange.reset")}
           </Button>
         )}
+        {/* exits the host-protected Overview card arrangement editor */}
         <Button tone="primary" size="sm" onClick={onDone}>
           {t("extensions-overviewarrange.done")}
         </Button>
@@ -143,7 +142,9 @@ function Arrows({ items, at, name }: { items: Items; at: number; name: string })
   const key = items[at]?.key ?? "";
   return (
     <>
+      {/* reorders cards inside the host-protected Overview arrangement editor */}
       <IconButton icon="up" label={t("extensions-overviewarrange.earlier", { name })} disabled={at <= 0} onClick={() => change(items, (l) => moveEntry(l, key, -1))} size={26} iconSize={13} />
+      {/* reorders cards inside the host-protected Overview arrangement editor */}
       <IconButton icon="arrowDown" label={t("extensions-overviewarrange.later", { name })} disabled={at === items.length - 1} onClick={() => change(items, (l) => moveEntry(l, key, 1))} size={26} iconSize={13} />
     </>
   );

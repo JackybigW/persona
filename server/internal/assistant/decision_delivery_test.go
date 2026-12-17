@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -17,10 +19,11 @@ import (
 )
 
 // Drive the real ask-answer route: the card must describe the relay result, not guess it from the answer's spelling.
-func TestCheckDecisionWordsCardDelivery(t *testing.T) {
+func TestDecisionTextCardDelivery(t *testing.T) {
 	needsLarkLayer(t)
 	for _, tc := range []struct {
 		name, kind, supervisor string
+		check                  bool
 		stop                   func(*fakeHub)
 		status                 int
 	}{
@@ -33,25 +36,31 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 			f.failSend = &rpc.Error{Code: proto.CodeAgentStopped, Message: "the agent has stopped"}
 			f.mu.Unlock()
 		}, status: http.StatusOK},
-		{name: "retryable refusal", stop: func(f *fakeHub) { f.mu.Lock(); f.failSend = errors.New("temporary network break"); f.mu.Unlock() }, status: http.StatusBadGateway},
+		{name: "retryable refusal", stop: func(f *fakeHub) { f.mu.Lock(); f.failSend = errors.New("temporary network break"); f.mu.Unlock() }, status: http.StatusOK},
 		{name: "words equal an option", kind: "label", status: http.StatusOK},
-		{name: "recommended option", kind: "recommended", status: http.StatusOK},
-		{name: "other option", kind: "option", status: http.StatusOK},
+		{name: "check words", check: true, status: http.StatusOK},
+		{name: "recommended option", kind: "recommended", check: true, status: http.StatusOK},
+		{name: "other option", kind: "option", check: true, status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			database := todoTestDB(t)
 			s, f, todo, _, _ := conclusionServiceOn(t, database, false)
 			ctx := context.Background()
-			s.todoAskAfter = time.Nanosecond
 			s.superviseTimes.gather = time.Hour
-			task := todoProgressTask(todo.ID)
-			setTasks(s, task)
-			assessTodoBaseline(t, s, task.ID)
-			assessTodoRun(t, s, task.ID, nil)
-			assessTodoRun(t, s, task.ID, nil)
+			if tc.check {
+				s.todoAskAfter = time.Nanosecond
+				task := todoProgressTask(todo.ID)
+				setTasks(s, task)
+				assessTodoBaseline(t, s, task.ID)
+				assessTodoRun(t, s, task.ID, nil)
+				assessTodoRun(t, s, task.ID, nil)
+			} else {
+				waitsForReview(t, s, f, todo.ID, "The owner needs to choose.")
+				reviewTask(t, s, todo.ID, rolloutDecision())
+			}
 			a := askOf(s, todo.ID)
-			if a == nil || a.Check != task.ID {
-				t.Fatalf("check ask: %+v", a)
+			if a == nil || (a.Check != "") != tc.check {
+				t.Fatalf("ask: %+v, want check = %v", a, tc.check)
 			}
 			agentAtWork(f, todo)
 			if tc.supervisor != "" {
@@ -71,6 +80,13 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 			words := "Run only the unit tests first, then look again"
 			input := map[string]string{"text": words}
 			wantKey, delivered, sends := "assistant-reports.decision_chosen_noted", "", 1
+			if tc.name == "retryable refusal" {
+				delivered = "pending"
+				wantKey = "assistant-reports.decision_chosen_pending_delivery"
+			}
+			if tc.check {
+				wantKey, sends = "assistant-reports.decision_chosen_for_supervisor", 0
+			}
 			switch tc.kind {
 			case "label":
 				words = a.Options[1].Label
@@ -90,6 +106,11 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 				delivered = "none"
 				sends = 0
 			}
+			if tc.name == "retryable refusal" {
+				wantKey = "assistant-reports.decision_chosen_pending_delivery"
+				delivered = "pending"
+				sends = 0
+			}
 			var mu sync.Mutex
 			var cards []string
 			f.answerApp(AppFeishu, FeishuUpdateCard, func(raw json.RawMessage) (any, error) {
@@ -102,6 +123,9 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 				mu.Unlock()
 				return map[string]any{}, nil
 			})
+			// An undelivered decision's handoff skips the gather (#17099), so the hour above no longer keeps it
+			// pending for the checks below: hold the digest timer itself. The explicit sendDigest below still runs.
+			s.stopSuperviseTimers()
 			before := len(sentToAgent(f))
 			raw, _ := json.Marshal(input)
 			rec := answerTodoAsk(s, todo.ID, askDecisionPrefix+a.AskedAt.Format(timeKeyLayout), string(raw))
@@ -130,6 +154,9 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 			if got.AcceptedAt.IsZero() || todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
 				t.Fatalf("still waits: %+v", got)
 			}
+			if tc.name == "retryable refusal" && (got.Answer == nil || got.Answer.Delivery != decisionAnswerPending) {
+				t.Fatalf("retryable failure did not leave a pending receipt: %+v", got)
+			}
 			rows, err := database.ListTodoDecisions(ctx, todo.ID, true)
 			if err != nil || len(rows) != 1 || rows[0].Choice != words {
 				t.Fatalf("decisions: %+v, %v", rows, err)
@@ -154,7 +181,7 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 					t.Fatal("the unreachable supervisor was marked told")
 				}
 			}
-			if tc.stop != nil {
+			if tc.stop != nil && tc.name != "retryable refusal" {
 				found := false
 				for _, g := range pendingFor(s, todo.ID) {
 					if g.Kind == sigIdle && strings.Contains(g.Key, "undelivered|") && strings.Contains(g.Detail, words) {
@@ -176,10 +203,18 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 				t.Errorf("updated card lacks %q: %v", want, updated)
 			}
 			// Reload through the acceptance book's normal reader, as a restarted service does.
-			s.accept.mu.Lock()
-			s.accept.asks = nil
-			s.accept.loaded = false
-			s.accept.mu.Unlock()
+			if a.Check == "" {
+				s.accept.mu.Lock()
+				var rawSettings map[string]acceptAsk
+				_, _ = database.Setting(ctx, acceptanceKey, &rawSettings)
+				persisted := rawSettings[todo.ID]
+				s.accept.asks = nil
+				s.accept.loaded = false
+				s.accept.mu.Unlock()
+				if persisted.Answer == nil {
+					t.Fatalf("persisted ask lost answer_receipt: %+v", persisted)
+				}
+			}
 			restored, ok := s.askCopy(todo.ID)
 			if !ok {
 				t.Fatal("stored ask was lost")
@@ -187,9 +222,12 @@ func TestCheckDecisionWordsCardDelivery(t *testing.T) {
 			if card := s.conclusionCard(ctx, todo, restored).JSON(); !strings.Contains(card, want) {
 				t.Errorf("restored card lacks %q: %s", want, card)
 			}
-			again := answerTodoAsk(s, todo.ID, askDecisionPrefix+a.AskedAt.Format(timeKeyLayout), string(raw))
-			if again.Code != http.StatusConflict || len(sentToAgent(f)) != before+sends {
-				t.Fatalf("duplicate answer: %d %s", again.Code, again.Body)
+			if again := answerTodoAsk(s, todo.ID, askDecisionPrefix+a.AskedAt.Format(timeKeyLayout), string(raw)); a.Check == "" {
+				if again.Code != http.StatusOK || len(sentToAgent(f)) != before+sends {
+					t.Fatalf("duplicate answer did not replay its receipt without another send: %d %s", again.Code, again.Body)
+				}
+			} else if again.Code != http.StatusConflict {
+				t.Fatalf("recurring-check duplicate changed behavior: %d %s", again.Code, again.Body)
 			}
 			s.waitWorkEvents()
 		})

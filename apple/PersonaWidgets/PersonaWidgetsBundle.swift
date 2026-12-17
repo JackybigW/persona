@@ -15,6 +15,7 @@ struct PersonaWidgetsBundle: WidgetBundle {
         MeetingRecordingControl()
         AskPersonaControl()
         PersonaAgentsControl()
+        MessagePersonaControl()
         DictatePersonaControl()
         CallPersonaControl()
         CompatibleAssistantControl()
@@ -40,6 +41,7 @@ struct LiveActivityBundle: WidgetBundle {
 /// a widget bundle's builder takes.
 struct HomeWidgetBundle: WidgetBundle {
     var body: some Widget {
+        AttentionHomeWidget()
         AgentsHomeWidget()
         TodayHomeWidget()
         TodosHomeWidget()

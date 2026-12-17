@@ -7,9 +7,7 @@ final class EngineChoiceTests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        guard let value = ProcessInfo.processInfo.environment["PERSONA_ENGINE_HUB"] else {
-            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_ENGINE_HUB)")
-        }
+        let value = try UITestHub.url("PERSONA_ENGINE_HUB")
         hub = value
         _ = try Data(contentsOf: URL(string: hub + "/mock/reset")!)
     }
@@ -117,7 +115,7 @@ final class EngineChoiceTests: XCTestCase {
         XCTAssertTrue(row.label.contains("Herdr App"), row.label)
         XCTAssertEqual(try current("server"), "herdr-core")
     }
-    /// Also Show botmux Sessions (#2575): on by default under the engine picker, saved at once when flipped.
+    /// Also show chat app sessions (BotMux) (#2575): on by default under the engine picker, saved at once when flipped.
     @MainActor func testBotmuxSwitchUnderEngine() throws {
         app = XCUIApplication()
         app.launchArguments = ["-pairURL", pair, "-tab", "settings", "-openMachines", "YES", "-openMachineDetail", "server"]
@@ -131,6 +129,7 @@ final class EngineChoiceTests: XCTestCase {
         row.tap()
         let toggle = app.switches["engine.botmux"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+        XCTAssertTrue(toggle.label.contains("BotMux"))
         if !toggle.isHittable { app.swipeUp() }
         XCTAssertEqual(toggle.value as? String, "1", "on by default")
         try shot("botmux")
@@ -194,9 +193,7 @@ final class EngineChoiceTests: XCTestCase {
     }
 
     @MainActor func testPairingFailureStaysOnTheStep() throws {
-        guard let errorHub = ProcessInfo.processInfo.environment["PERSONA_ENGINE_ERROR_HUB"] else {
-            throw XCTSkip("needs MOCK_ENGINE_ERROR=1 hub")
-        }
+        let errorHub = try UITestHub.url("PERSONA_ENGINE_ERROR_HUB", flags: "MOCK_ENGINE_ERROR=1")
         hub = errorHub
         app = XCUIApplication()
         app.launchArguments = ["-openWelcome", "YES", "-pairURL", ""]
@@ -207,9 +204,12 @@ final class EngineChoiceTests: XCTestCase {
         app.buttons["engine.save"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "保存失败")).firstMatch.waitForExistence(timeout: 10))
         try shot("pairing-error")
-        // No way around choosing: the step stays, with no skip, until a save succeeds.
+        // No way around choosing: the step stays, with no skip, until a save succeeds. Confirm is under the error, past
+        // the screen's foot on a phone, and the list draws only the rows on screen: scrolled to first.
+        let save = app.buttons["engine.save"]
+        for _ in 0..<4 where !save.exists { app.swipeUp() }
+        XCTAssertTrue(save.exists && save.isEnabled, "Confirm is gone after a failed save")
         XCTAssertFalse(app.buttons["engine.skip"].exists)
-        XCTAssertTrue(app.buttons["engine.save"].exists)
     }
 
 }

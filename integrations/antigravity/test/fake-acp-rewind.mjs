@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
@@ -85,6 +86,14 @@ const server = createServer(async (req, res) => {
     }
     if (snapshot.stepsUnavailable) {
       res.writeHead(503).end('{"message":"Native service unavailable"}')
+      return
+    }
+    if (snapshot.stepsTimeout) {
+      res.writeHead(504).end('{"message":"Antigravity conversation operation timed out"}')
+      return
+    }
+    if (snapshot.stepsNotFoundAlways || (snapshot.stepsNotFoundUnlessLoaded && !loaded.has(params.cascadeId))) {
+      res.writeHead(404).end('{"code":"not_found","message":"not_found: trajectory not found (error ID: test-id)"}')
       return
     }
     // Like agy for a conversation another process created: no steps until it is loaded.
@@ -181,6 +190,10 @@ input.on('line', (line) => {
     send({ id: req.id, error: { code: -32000, message: `Unknown model ID: ${req.params.modelId}` } })
     return
   }
+  if (req.method === 'session/set_mode' && snapshot.rejectAutoMode && req.params?.modeId === 'auto') {
+    send({ id: req.id, error: { code: -32602, message: 'Auto mode is not available' } })
+    return
+  }
   if (req.method === 'session/set_config_option' && snapshot.invalidSessionOnConfigOnce) {
     delete snapshot.invalidSessionOnConfigOnce
     writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
@@ -196,7 +209,24 @@ input.on('line', (line) => {
     send({ id: req.id, error: { code: -32000, message: `Unsupported config option: ${req.params.configId}` } })
     return
   }
+  if (req.method === 'session/resume' && Array.isArray(snapshot.resumePlan) && snapshot.resumePlan.length) {
+    const step = snapshot.resumePlan.shift()
+    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    if (step?.error) {
+      send({ id: req.id, error: { code: -32603, message: step.error } })
+      return
+    }
+  }
+  if (req.method === 'session/resume' && snapshot.resumeError) {
+    send({ id: req.id, error: { code: -32603, message: snapshot.resumeError } })
+    return
+  }
   if (req.method === 'session/resume' || req.method === 'session/load') {
+    if (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId)) {
+      const args = req.params.mcpServers?.[0]?.args ?? []
+      // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.
+      if (args[1] === '--receipt') writeFileSync(join(process.env.PERSONA_AGY_RECEIPT_DIR, args[2]), `${process.pid}\n`)
+    }
     loaded.add(req.params.sessionId)
     if (snapshot.resumeDefaults) {
       const def = snapshot.resumeDefaults
@@ -226,8 +256,14 @@ input.on('line', (line) => {
     })
     return
   }
-  if (req.method === 'session/prompt' && snapshot.promptPlan) {
-    const plan = snapshot.promptPlan[prompts++] || {}
+  if (req.method === 'session/prompt' && (snapshot.promptQueue || snapshot.promptPlan)) {
+    let plan
+    if (Array.isArray(snapshot.promptQueue)) {
+      plan = snapshot.promptQueue.shift() || {}
+      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    } else {
+      plan = snapshot.promptPlan[prompts++] || {}
+    }
     const sessionId = req.params.sessionId
     const update = (value) => send({ method: 'session/update', params: { sessionId, update: value } })
     if (plan.thinking) update({ sessionUpdate: 'agent_thought_chunk', content: { text: plan.thinking } })
@@ -261,17 +297,18 @@ input.on('line', (line) => {
         append('PLANNER_RESPONSE', { content: plan.flushReply.reply })
       }
       if (plan.export) {
-        append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + req.params.prompt[0].text })
+        if (!plan.skipInput) append('USER_INPUT', { content: (plan.planMode ? '/plan ' : '') + req.params.prompt[0].text })
         if (plan.undatedStep) appendFileSync(transcript,
           JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'System notice.', step_index: index++, status: 'DONE' }) + '\n')
+        if (plan.checkpoint) append('CHECKPOINT', { source: 'SYSTEM' })
         if (plan.error) append('ERROR_MESSAGE', { content: plan.error })
         if ((plan.reply !== undefined && !plan.streamOnly) || plan.thinking || plan.calls) {
-          let content = plan.reply
+          let content = plan.streamOnly ? undefined : plan.reply
           const extra = {}
           if (plan.reply && plan.truncateReply) {
             const { head, tail } = plan.truncateReply
             const omitted = Buffer.byteLength(plan.reply) - Buffer.byteLength(head) - Buffer.byteLength(tail)
-            content = `${head}<truncated ${omitted} bytes>${tail}`
+            content = `${head}\n<truncated ${omitted} bytes>\n${tail}`
             extra.truncated_fields = ['content']
           }
           append('PLANNER_RESPONSE', { content, thinking: plan.thinking, tool_calls: plan.calls, ...extra })

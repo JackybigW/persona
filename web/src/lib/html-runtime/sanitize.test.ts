@@ -6,7 +6,7 @@ import { frameMessageFits, guestEvent } from "./host";
 import { cardHeight, FRAME_MIN, frameHeight, HEIGHT_DEFAULT, HEIGHT_MAX } from "./height";
 import { CSS_BYTES_MOST, NODES_MOST } from "./limits";
 import { BODY_ID, HEAD_ID } from "./protocol";
-import { drawnAttr, FRAME_SANDBOX, frameCsp, frameNonce, frameShell, LimitError, safeCss, Sanitizer } from "./sanitize";
+import { drawnAttr, drawnTag, FRAME_SANDBOX, frameCsp, frameNonce, frameShell, LimitError, safeCss, Sanitizer } from "./sanitize";
 
 describe("the display frame", () => {
   it("is sandboxed with allow-scripts and nothing else", () => {
@@ -204,6 +204,25 @@ describe("the sanitizer", () => {
     expect(safeCss("color: red; background: url(#g)", true)).toBe("color: red; background: url(#g)");
     // an inline style can't close its declaration block and open a rule
     expect(safeCss("color:red}b{color:blue", true)).toBe("color:redbcolor:blue");
+    // braces removed from inline styles must not re-form banned CSS functions or properties
+    expect(safeCss("background: u{rl(https://example.com/x)}", true)).not.toMatch(/url\s*\(/i);
+    expect(safeCss("-webkit-text-{security}: disc", true)).not.toContain("text-security");
+    expect(safeCss("background-image: image-{set}('https://example.com/x' 1x)", true)).not.toMatch(/image-set/i);
+    expect(safeCss("@name@import;space x 'https://example.com/ns';", false)).not.toMatch(/@namespace/i);
+  });
+
+  it("blocks CSS-escaped URLs and forbidden SMIL attributeName targets on SVG elements", () => {
+    expect(drawnAttr("rect", "svg", "fill", "\\75 rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("rect", "svg", "filter", "u\\rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("set", "svg", "to", "\\75 rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("rect", "svg", "fill", "url(#grad)")).toBe("url(#grad)");
+
+    for (const target of ["href", "xlink:href", "style", "onclick", "onbegin", "attributeName"]) {
+      expect(drawnAttr("set", "svg", "attributeName", target), target).toBeNull();
+    }
+    expect(drawnAttr("animate", "svg", "attributeName", "opacity")).toBe("opacity");
+    expect(drawnAttr("animateTransform", "svg", "attributeName", "transform")).toBe("transform");
+    expect(drawnAttr("set", "svg", "attributeName", "fill")).toBe("fill");
   });
 
   it("checks a style element's sheet as a whole, whenever its text changes", () => {
@@ -217,6 +236,25 @@ describe("the sanitizer", () => {
     expect(s.clean([["d", 11, "b{background:url(https://example.com/x)}"]])).toEqual([["s", 10, "b{background:none}"]]);
   });
 
+  it("preserves insertBefore and replaceChild order for text nodes inside a style element", () => {
+    const s = new Sanitizer();
+    s.clean([insert(el(10, "style", [], [text(11, "a{color:blue}")]), HEAD_ID), insert(el(90, "div"))]);
+    // insertBefore(newText, firstChild) puts the new rule ahead of the existing one
+    expect(s.clean([["t", 10, 11, text(12, "a{color:red}")]])).toEqual([["s", 10, "a{color:red}a{color:blue}"]]);
+    // replaceChild(replacement, firstChild) emits insertBefore + removeChild and keeps the replacement first
+    expect(s.clean([["t", 10, 12, text(13, "a{color:green}")], ["r", 12]])).toEqual([
+      ["s", 10, "a{color:green}a{color:red}a{color:blue}"],
+      ["s", 10, "a{color:green}a{color:blue}"],
+    ]);
+    // a reference id outside this style element appends at the end
+    expect(s.clean([["t", 10, 90, text(14, "p{margin:0}")]])).toEqual([["s", 10, "a{color:green}a{color:blue}p{margin:0}"]]);
+
+    // split url() completed via insertBefore in front of an existing text node is sanitized in DOM order
+    const split = new Sanitizer();
+    split.clean([insert(el(20, "style", [], [text(21, "rl(https://example.com/x)}")]), HEAD_ID)]);
+    expect(split.clean([["t", 20, 21, text(22, "a{background:u")]])).toEqual([["s", 20, "a{background:none}"]]);
+  });
+
   it("sets only the controls' own state, and only on the elements that have it", () => {
     const s = new Sanitizer();
     s.clean([insert(el(10, "input", [["type", "checkbox"]])), insert(el(11, "div"))]);
@@ -224,6 +262,27 @@ describe("the sanitizer", () => {
       ["p", 10, "checked", true],
       ["p", 10, "value", "5"],
     ]);
+  });
+
+  it("rejects prototype-chain tag, attribute, and property names without bypassing allowlists or throwing", () => {
+    for (const protoTag of ["constructor", "CONSTRUCTOR", "__proto__", "toString", "valueOf"]) {
+      expect(drawnTag(protoTag, ""), protoTag).toBeNull();
+      expect(drawnAttr(protoTag, "", "custom", "1"), protoTag).toBeNull();
+    }
+    const s = new Sanitizer();
+    expect(s.clean([insert(el(10, "constructor")), insert(el(11, "__proto__"))])).toEqual([]);
+    expect(s.has(10)).toBe(false);
+    expect(s.has(11)).toBe(false);
+
+    s.clean([insert(el(20, "input", [], [], "", { constructor: 1, toString: "x", value: "ok" }))]);
+    expect(s.has(20)).toBe(true);
+    expect(s.clean([
+      ["p", 20, "constructor", 1],
+      ["p", 20, "toString", "x"],
+      ["p", 20, "valueOf", 1],
+      ["p", 20, "hasOwnProperty", true],
+      ["p", 20, "__proto__", {}],
+    ])).toEqual([]);
   });
 
   it("stops a card that draws past its bounds", () => {

@@ -4,7 +4,7 @@ Persona Link connects this Mac to your Persona hub so the hub can use Agents run
 
 The independent helper package also contains **Persona Screen**, which owns the Screen Recording permission for live-screen capture, and **Persona Input**, which owns the Accessibility permission for scrolling the live screen by the point ([computer-use.md](../extensions/computer-use.md) "Pixel scrolling (#7775)"). See [link.md](link.md) for connection modes and protocol, and its "Tray and menu bar App" for what the menu shows.
 
-There is no signed distribution package yet. Build from source for local use; this guide does not claim Developer ID signing or notarization.
+Local installs reuse the configured or installed certificate, or select the only usable identity in the login keychain. An installation with no unambiguous signer can still use an ad-hoc build. Release builds use `./scripts/app/mac-link.sh release <out-dir>` with Developer ID inside-out signing, `notarytool` notarization, stapling, and a Sparkle 2 EdDSA-signed `appcast.xml` / `appcast-beta.xml` feed when the release secrets are configured.
 
 ## Prerequisites
 
@@ -24,24 +24,38 @@ git clone <repository-url> persona && cd persona
 ./scripts/app/mac-link.sh install
 ```
 
-The command builds the menu bar App (`apple/PersonaLink/App`) with persona-link, persona-node, Persona Screen and Persona Input under `/Applications/Persona Link.app/Contents/Helpers/`, registers two independent launchd agents, then opens the App:
+The command builds the menu bar App (`apple/PersonaLink/App`) with persona-link, persona-node, Persona Screen and Persona Input under `/Applications/Persona Link.app/Contents/Helpers/`, bundles `SMAppService` LaunchAgent property lists (`com.persona.link.agent.plist` for `com.persona.link.connector` and `com.persona.node.agent.plist` for `com.persona.link.node`) under `Contents/Library/LaunchAgents/`, installs/migrates the background agents, and then opens the App.
 
-- `com.persona.link` runs the connector copied to `~/.persona/bin/persona-link`. The menu bar App runs this same program for its actions.
-- `com.persona.node` runs the resident node. An existing node service is preserved, including its program and data directory.
+When running via bundled `SMAppService` agents (`--mac-service`):
 
-Both start after installation and at login, and restart on exit, whether or not the App runs. The App is the Persona helper in the menu bar: it reads the connector's state files every 1.5 seconds and runs `persona-link` for each action; quitting it leaves the Mac connected. Its **Launch at login** shows the App at login (`SMAppService`, off by default; if macOS wants approval, the menu points to System Settings › General › Login Items). On first LAN use, macOS may ask for local-network permission; allow it if this Mac connects to the hub over the LAN.
+- `com.persona.link.connector` runs `Contents/Helpers/persona-link run --mac-service` directly from the app bundle and writes rotated logs to `<PERSONA_HOME>/link.log`.
+- `com.persona.link.node` runs `Contents/Helpers/persona-node node --attach --mac-service` directly from the app bundle (`ProcessType=Interactive`) and writes rotated logs to `<PERSONA_HOME>/node-attach.log`.
+- Custom `PERSONA_HOME`, `PATH`, and extra environment overrides live outside the sealed app bundle in `~/.config/persona/mac-service.json` (`0600`), respecting `XDG_CONFIG_HOME`.
+
+For direct CLI/scripted installs (`persona-link install` outside an active `SMAppService` session), loose `~/Library/LaunchAgents/` plists continue to use the labels `com.persona.link` and `com.persona.node`. On Macs where `SMAppService` agents are active, `persona-link install`, `persona-link node install`, `persona-link status`, `persona-link node status`, and `personad node doctor` recognize `com.persona.link.connector` / `com.persona.link.node` without overwriting them with conflicting loose plists, and maintain symlinks in `~/.persona/bin/` back to `/Applications/Persona Link.app/Contents/Helpers/`. If macOS holds an agent in Login Items pending approval, System Settings › General › Login Items shows the approval toggle, and the menu bar App offers an **Open Login Items Settings…** shortcut.
+
+### Safe migration from legacy LaunchAgents
+
+When `Persona Link.app` starts (or runs background service setup) with bundled `SMAppService` plists while loose `~/Library/LaunchAgents/com.persona.{node,link}.plist` agents exist (skipped when the app bundle has no configured Sparkle update feed, such as local source builds, so standalone LaunchAgents keep receiving Hub node updates):
+
+1. Hub and Manager hosts (`<PERSONA_HOME>/hub.json` or `<PERSONA_HOME>/managers/*/manager.json`) are left on their existing `personad` setup instead of silently replacing `personad`.
+2. Multiple active node LaunchAgents pointing to distinct `PERSONA_HOME` directories pause migration rather than silently overwriting one profile.
+3. For a single client profile, extracted `PERSONA_HOME`, `PATH`, and safe custom environment variables are written atomically to `~/.config/persona/mac-service.json`, originals are backed up to `<PERSONA_HOME>/migration-backup/<timestamp>/`, legacy plists are booted out and removed, stale `.node-update-*` staging files in `<PERSONA_HOME>/bin/` are cleaned, `<PERSONA_HOME>/bin/persona-{node,link}` become symlinks to `Contents/Helpers/`, and `SMAppService` registration runs with automatic rollback if registration or startup fails.
+4. When `Persona Screen.app` and `Persona Input.app` carry an official certificate signature, the node runs them directly from the app bundle and removes legacy re-signed copies from `<PERSONA_HOME>/bin/`; ad-hoc local builds keep the existing helper copy fallback.
+
+All services start after installation and at login, and restart on exit, whether or not the App runs. The App is the Persona helper in the menu bar: it reads the connector's state files every 1.5 seconds and launches `persona-link` for each action (preferring `Contents/Helpers/persona-link` when bundled `SMAppService` agents are registered); quitting it leaves the Mac connected. Its **Launch at login** shows the App at login (`SMAppService`, off by default; if macOS wants approval, the menu points to System Settings › General › Login Items). On first LAN use, macOS may ask for local-network permission; allow it if this Mac connects to the hub over the LAN.
 
 Build without installing: `./scripts/app/mac-link.sh build`; output is `apple/PersonaLink/build/Persona Link.app`. `./scripts/app/mac-link.sh snapshot <directory>` renders every menu state, the pairing window and the icons offscreen, light and dark, without Screen Recording permission. Use `UNIVERSAL=1` for Apple silicon and Intel. `mac.link_bundle_id` or `PERSONA_LINK_BUNDLE_ID` controls Persona Screen's bundle-id prefix, defaulting to `app.bundle_id` + `.link`; without either the build stops and says what to set. Keep it the same from build to build: macOS keeps Persona Screen's Screen Recording grant per bundle id, so a Mac that ran a build with another id (such as an earlier `com.example.persona.link` placeholder build) asks for Screen Recording again once (#7569).
 
 ### Keeping the helpers' permissions across updates
 
-Persona Screen (Screen Recording) and Persona Input (Accessibility) are signed ad hoc by default, and macOS keeps an ad-hoc program's permission only while its bytes stay the same. `mac-link.sh` keeps each helper by a hash of its own sources and the one narrow kit it is built from (`PersonaScreenCore`, `PersonaInputKit`). It reuses the same build for every later Persona Link build until those sources change, so most updates leave both permissions alone (#7927). A change to a helper's own code still means allowing its permission again once.
+When signed ad hoc, Persona Screen (Screen Recording) and Persona Input (Accessibility) keep their privacy grants only while their bytes stay the same. `mac-link.sh` keeps each helper by a hash of its own sources and the one narrow kit it is built from (`PersonaScreenCore`, `PersonaInputKit`). It reuses the same build for every later Persona Link build until those sources change, so most updates leave both permissions alone (#7927). A change to a helper's own code still means allowing its permission again once.
 
 To keep the permissions across any change, sign the helpers with a code signing certificate of your own, once per Mac:
 
 1. Have a code signing certificate in the login keychain. An Apple Development certificate works; Xcode › Settings › Accounts › Manage Certificates makes one for any Apple ID. `security find-identity -v -p codesigning` lists them.
 2. Put its name, exactly as that list prints it between the quotes, in `~/.config/persona/config.json` as `mac.link_signing_identity`, or export it as `PERSONA_LINK_SIGNING_IDENTITY`. It stays on this Mac: never in the repository.
-3. Build in a Terminal window of your login session: from ssh, codesign can't reach the login keychain. The first time, macOS asks whether codesign may use the key. Answer with your login password and **Always Allow**.
+3. Build in a Terminal window of your login session: from ssh, or a terminal started outside the Mac's graphical login session, codesign can't reach the login keychain, even unlocked, and fails with `errSecInternalComponent`; `mac-link.sh` then says so and prints the command to run in Terminal.app (#29818). The first time, macOS asks whether codesign may use the key. Answer with your login password and **Always Allow**.
 4. Install or copy the new `Persona Link.app`, then allow Screen Recording for Persona Screen and Accessibility for Persona Input once more: the certificate's signature is a new program to macOS.
 
 From then on, macOS matches the helpers by their bundle ids and the certificate, so later builds keep both permissions, even ones that change the helpers' code. A renewed certificate with the same name keeps them too. A different certificate means allowing both once more. Without the setting, builds are signed ad hoc as before.
@@ -98,7 +112,17 @@ Human-readable command output follows the terminal locale (`PERSONA_LANG`, then 
 
 ## Upgrade and uninstall
 
-Upgrade by building and running `./scripts/app/mac-link.sh install` again. The connector executable is replaced at its stable path and its launchd agent is restarted. Existing pairing and node-service files stay. Reinstalling Link does **not** replace an already installed resident-node binary; see [node-update.md](node-update.md).
+A local `mac-link.sh install` stages the new app beside the installed copy and verifies its helpers before replacing
+the bundle atomically. The app, connector, node, Screen and Input helpers share the configured signing identity.
+With no Link identity configured, installation uses the local node signing preference, the already installed
+certificate, or the sole available certificate, in that order. Subsequent builds must satisfy the installed certificate-backed requirements to replace them.
+An incomplete bundle at that path (no `Info.plist` or no menu bar App, such as a `Contents/Helpers` folder an
+interrupted install left) has no signature to keep: it is replaced like a first install, while each helper it still
+holds is checked against its own signature (#29818).
+
+Signed release installs of `Persona Link.app` embed Sparkle 2 (`apple/PersonaLink/App/Sources/PersonaLink/AppUpdater.swift`) with automatic background updates enabled by default (`SUAllowsAutomaticUpdates` and `SUAutomaticallyUpdate` in `apple/PersonaLink/App/Info.plist`) and an **Install Updates Automatically** menu opt-out toggle. Updates also trigger manually via **Check for Updates…** or `persona://check-updates?channel=stable|beta` from `persona-node`; `feedURLString(for:)` resolves only the rolling `/releases/latest/download/appcast.xml` or `/releases/download/beta-channel/appcast-beta.xml` feed within the signed GitHub repository. Before Sparkle swaps `/Applications/Persona Link.app`, the updater coordinates over `node.sock` (`bundle_update.prepare` with a 60 s park TTL), retrying with bounded backoff while active turns finish (zero `SIGKILL`, never dropping the install handler unless aborted). After launch, if a fresh handoff exists, `LinkModel` runs `reconcileAfterLaunch` before legacy `SMAppService` migration (`apple/PersonaLink/App/Sources/PersonaLink/LegacyMigration.swift`), retrying/re-parking if needed for `bundle_update.commit_exit` and verifying a new live PID plus matching `Contents/Helpers/persona-node version`. Legacy `SMAppService` migration itself excludes pre-migration live PIDs within a 20 s startup readiness window before rolling back. Existing pairing, `mac-service.json`, and TCC permissions tied to the Developer ID bundle identity are preserved across upgrades.
+
+For local source builds, upgrade by running `./scripts/app/mac-link.sh install` again. The app and helpers are replaced at their stable paths and services are reconciled cleanly. Existing pairing and node-service files stay. Reinstalling Link via CLI alone does **not** replace an already installed standalone resident-node binary; see [node-update.md](node-update.md).
 
 To remove the connector while keeping its pairing and resident node:
 
@@ -110,7 +134,7 @@ To take the Persona plugin out of Claude Code too, run `~/.persona/bin/persona-l
 
 ## Troubleshooting
 
-- **Connector not running**: `launchctl print gui/$(id -u)/com.persona.link` and `persona-link logs -f`.
+- **Connector not running**: `launchctl print gui/$(id -u)/com.persona.link.connector` (or `com.persona.link` for loose plist installs) and `persona-link logs -f`.
 - **Hub cannot reach the local node**: `persona-link node status`; logs are in `~/.persona/node-attach.log`.
 - **LAN unreachable**: check macOS local-network permission for the connector. Other routes and TLS errors are explained by `persona-link status`.
 - **Persona Input permission**: `Contents/Helpers/Persona Input.app`; its Accessibility grant is its own. `mac-link.sh` rebuilds it only when its sources change (it keeps the built helper in `~/.persona/cache/persona-input`), so an update leaves the grant alone; `./scripts/app/mac-link.sh verify-input` checks that two clean builds are the same.

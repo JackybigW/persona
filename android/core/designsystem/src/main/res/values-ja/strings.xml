@@ -9,6 +9,7 @@
     <string name="designsystem_status_unknown">不明</string>
     <string name="designsystem_status_waiting">待機中</string>
     <string name="designsystem_status_muted">ミュート中</string>
+    <string name="designsystem_status_error">エラー</string>
     <string name="designsystem_density_standard">標準</string>
     <string name="designsystem_density_compact">コンパクト</string>
     <string name="designsystem_style_glass">ガラス</string>
@@ -20,7 +21,7 @@
     <string name="designsystem_glass_auto">自動</string>
     <string name="designsystem_glass_reduced">透明度を下げる</string>
     <string name="designsystem_persona_idle">待機中</string>
-    <string name="designsystem_persona_thinking">考え中</string>
+    <string name="designsystem_persona_thinking">思考中</string>
     <string name="designsystem_persona_working">作業中</string>
     <string name="designsystem_persona_needs_you">要対応</string>
     <string name="designsystem_persona_offline">オフライン</string>
@@ -131,7 +132,7 @@
         <item quantity="other">%1$d件のセッション</item>
     </plurals>
     <!-- A herdr tab of several agents (#2320) -->
-    <string name="designsystem_tab_launcher">起点</string>
+    <string name="designsystem_tab_launcher">起動元</string>
     <!-- An Agents row's third line on Glass (#4338 A9): the to-do chip and the muted bell, for TalkBack -->
     <string name="designsystem_row_todo">ToDo：%1$s</string>
     <string name="designsystem_row_muted">通知はミュート中</string>
@@ -190,6 +191,7 @@
     <string name="designsystem_attachment_remove">これを削除</string>
     <string name="designsystem_attachment_edit">編集</string>
     <string name="designsystem_brand_lark">Lark</string>
+    <string name="designsystem_brand_github">GitHub</string>
     <!-- An agent's mark (#6390): the agent, and the client it runs in. -->
     <string name="designsystem_agent_mark_cli">%1$s（コマンドライン版）</string>
     <string name="designsystem_agent_mark_desktop">%1$s（デスクトップ版）</string>
@@ -198,7 +200,7 @@
     <string name="designsystem_plan_spoken">プラン、%2$dステップ中%1$dステップ目、%3$s</string>
     <string name="designsystem_count_spoken">%1$s、%2$d</string>
     <string name="designsystem_plan_all_done">すべて完了</string>
-    <string name="designsystem_plan_step">ステップ%1$d/%2$d</string>
+    <string name="designsystem_plan_step">ステップ %1$d/%2$d</string>
     <string name="designsystem_plan_item_done">完了</string>
     <string name="designsystem_plan_item_active">進行中</string>
     <string name="designsystem_plan_item_pending">未着手</string>
@@ -266,6 +268,7 @@
     <string name="designsystem_model_search">名前またはIDで検索</string>
     <string name="designsystem_model_refresh_failed">更新できませんでした：%1$s</string>
     <string name="designsystem_model_default">デフォルト</string>
+    <string name="designsystem_model_current_default">現在のデフォルト</string>
     <string name="designsystem_model_unlisted">現在の設定（一覧にありません）</string>
     <string name="designsystem_model_all">すべてのモデル</string>
     <string name="designsystem_model_results">検索結果</string>
@@ -274,6 +277,8 @@
     <string name="designsystem_model_none_detail">別の名前またはIDで試してください。</string>
     <string name="designsystem_model_use">「%1$s」を使用</string>
     <string name="designsystem_model_use_detail">一覧にないため、このIDで保存します</string>
+    <string name="designsystem_model_invalid_id">モデル ID を入力してください（空白や記号は使えません）。</string>
+    <string name="designsystem_model_suggestion_detail">このモデル ID を使いますか？</string>
     <string name="designsystem_selected">選択済み</string>
     <string name="designsystem_greeting_summary">%1$s。%2$s</string>
     <string name="designsystem_greeting_morning">おはようございます</string>
@@ -303,6 +308,8 @@
     <string name="designsystem_connection_local_network">ローカルネットワークの許可が必要</string>
     <string name="designsystem_connection_certificate">ハブの証明書が変わりました</string>
     <string name="designsystem_connection_revoked">ペアリングが無効になりました</string>
+    <string name="designsystem_connection_app_too_old">アプリのアップデートが必要</string>
+    <string name="designsystem_connection_hub_too_old">サーバーのアップデートが必要</string>
     <string name="designsystem_connection_online_text">メッセージと状態は最新です。</string>
     <string name="designsystem_connection_connecting_text">ネットワークはありますが、ハブにつながりません（ハブのコンピューターが電源オフ、スリープ、オフラインの可能性があります）。自動で再試行を続けます。</string>
     <string name="designsystem_connection_updating_text">再接続しました。切断中のメッセージと保留中のリクエストを取り込んでいます。</string>
@@ -310,6 +317,8 @@
     <string name="designsystem_connection_local_network_text">同じネットワークのハブに接続するには、ローカルネットワークの許可が必要です。接続設定で許可してください。</string>
     <string name="designsystem_connection_certificate_text">ハブの証明書がペアリング時と一致しないため、安全のため接続しません。接続設定で確認してください。</string>
     <string name="designsystem_connection_revoked_text">この端末のペアリングは取り消されました。接続設定で再度ペアリングしてください。</string>
+    <string name="designsystem_connection_app_too_old_text">このアプリのバージョンが古いためサーバーに接続できず、再接続を停止しました。Android アプリをアップデートしてください。</string>
+    <string name="designsystem_connection_hub_too_old_text">サーバーのバージョンが古いためこのアプリと互換性がなく、再接続を停止しました。サーバーをアップデートしてください。</string>
     <string name="designsystem_connection_retry">今すぐ再試行</string>
     <string name="designsystem_connection_settings">接続設定</string>
     <string name="designsystem_connection_last_failure">前回の失敗：%1$s</string>
@@ -395,4 +404,6 @@
     <string name="designsystem_shortcuts_terminal">ターミナルが優先するキー</string>
     <string name="designsystem_shortcuts_terminal_keys">Esc、Tab、Shift + Tab、Ctrl + C、矢印キー</string>
     <string name="designsystem_load_image">画像を読み込む</string>
+    <string name="designsystem_show_full_text">全文を表示</string>
+    <string name="designsystem_show_less">折りたたむ</string>
 </resources>

@@ -5,14 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // What the terminal browser's and the sidebar's context menus change on a computer (docs/integrations/terminal.md "Node menus"):
@@ -38,7 +39,7 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 			}
 		}
 	}
-	return host.Agent{}, fmt.Errorf("pane %s is not running", pane)
+	return host.Agent{}, failure("pane_gone", fmt.Sprintf("pane %s is not running", pane), nil)
 }
 
 // spaceHostKind is the kind of host a space action names (git, a shell, a worktree in a workspace): a terminal host's or
@@ -81,7 +82,7 @@ func (n *Node) listedTab(ctx context.Context, h host.Host, tab string) error {
 	if err := n.refreshHosts(ctx, h); err == nil && has() {
 		return nil
 	}
-	return fmt.Errorf("tab %s is not running", tab)
+	return failure("tab_gone", fmt.Sprintf("tab %s is not running", tab), nil)
 }
 
 // closeTab closes a tab with every pane in it.
@@ -98,7 +99,7 @@ func (n *Node) closeTab(ctx context.Context, kind, tab string) error {
 		return err
 	}
 	if err := c.CloseSlot(ctx, tab); err != nil {
-		return fmt.Errorf("关闭标签页失败：%w", err)
+		return hostFailure(ctx, "tab_close_failed", err)
 	}
 	_ = n.refreshHosts(ctx, h)
 	return nil
@@ -108,7 +109,8 @@ func (n *Node) closeTab(ctx context.Context, kind, tab string) error {
 func (n *Node) renameTab(ctx context.Context, kind, tab, label string) error {
 	label = strings.Join(strings.Fields(label), " ")
 	if label == "" || utf8.RuneCountInString(label) > maxLabel {
-		return fmt.Errorf("标签页名称要 1 到 %d 个字", maxLabel)
+		return failure("tab_name_invalid", i18n.T(i18n.From(ctx), "rpc-errors.tab_name_invalid", i18n.Args{"max": maxLabel}),
+			map[string]any{"max": maxLabel})
 	}
 	h, err := n.hostOfKind(kind)
 	if err != nil {
@@ -136,26 +138,29 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return err
 	}
 	if id := n.sessionOfPane(pane); id != "" {
-		release := n.recovery.lock(id)
+		release := n.execution().Recovery().Take(id)
 		defer release()
-		unlock := n.typing.lock(id)
+		unlock := n.execution().Writes().Take(id)
 		defer unlock()
 		return n.close(ctx, id)
 	}
-	if id := p.Tokens[personaTabToken]; validID(id) {
-		release := n.recovery.lock(id)
+	n.mu.Lock()
+	mark := n.personaTabLocked(p)
+	n.mu.Unlock()
+	if validID(mark) {
+		release := n.execution().Recovery().Take(mark)
 		defer release()
-		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
+		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
 		}
-		defer n.state.stopped(id, proto.StopUser)
+		defer n.state.stopped(mark, proto.StopUser)
 	}
 	org, ref, err := paneCap[host.Organizer](n, pane)
 	if err != nil {
 		return err
 	}
 	if err := org.Close(ctx, ref, p.WorkspaceID, p.TabID); err != nil {
-		return fmt.Errorf("关闭窗格失败：%w", err)
+		return hostFailure(ctx, "pane_close_failed", err)
 	}
 	_ = n.refreshHosts(ctx)
 	return nil
@@ -198,7 +203,7 @@ func (n *Node) splitPane(ctx context.Context, pane, direction string) (proto.Pan
 	}
 	created, err := sp.Split(ctx, ref, direction, paneDir(p))
 	if err != nil {
-		return proto.PaneSplitResult{}, fmt.Errorf("新建窗格失败：%w", err)
+		return proto.PaneSplitResult{}, hostFailure(ctx, "pane_split_failed", err)
 	}
 	id := created.String()
 	_ = n.refreshHosts(ctx) // the new pane is in the layout the terminal call checks
@@ -268,14 +273,14 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	// Serialize the whole start with any other work-agent start or abandoned-start cleanup for this pane. The first
 	// listedPane was only a cheap lookup; read it again after the wait before trusting the occupancy checks below.
-	unlock := n.typing.lock(workAgentPaneLockPrefix + p.PaneID)
+	unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + p.PaneID)
 	defer unlock()
 	p, err = n.listedPane(ctx, pane)
 	if err != nil {
 		return nil, err
 	}
 	if p.Agent != "" || n.sessionOfPane(pane) != "" {
-		return nil, errors.New("这个窗格里已经有 Agent 在运行")
+		return nil, refusal("pane_has_agent", i18n.T(i18n.From(ctx), "rpc-errors.pane_has_agent"), nil)
 	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
@@ -292,21 +297,29 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	if !ok {
 		return nil, unsupported(h)
 	}
-	names, err := f.PaneForeground(ctx, ref)
+	// herdr on Windows names only the pane's own shell: what runs inside it comes from this machine's processes, and
+	// its PowerShell is a shell at its prompt (panefront.go, #9854).
+	read, atPrompt := f.PaneForeground, shellProgram
+	if hh, ok := h.(*herdrHost); ok && windowsHerdrFront {
+		read, atPrompt = hh.paneFront, windowsPromptShell
+	}
+	names, err := read(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("读不到窗格里运行的程序：%w", err)
+		return nil, host.Mark(refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unreadable", i18n.Args{"detail": err.Error()}),
+			map[string]any{"reason": "unreadable", "detail": err.Error()}), err)
 	}
 	if len(names) == 0 {
-		return nil, errors.New("读不到窗格里运行的程序")
+		return nil, refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unknown"), nil)
 	}
 	for _, name := range names {
-		if !shellProgram(name) {
-			return nil, fmt.Errorf("窗格里正在运行 %s，不在 shell 提示符下", name)
+		if !atPrompt(name) {
+			return nil, refusal("pane_not_at_prompt", i18n.T(i18n.From(ctx), "rpc-errors.pane_not_at_prompt", i18n.Args{"program": name}),
+				map[string]any{"program": name})
 		}
 	}
 	cwd := paneDir(p)
 	if cwd == "" {
-		return nil, errors.New("不知道这个窗格的目录")
+		return nil, refusal("pane_directory_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_directory_unknown"), nil)
 	}
 	created := &host.Created{SlotID: p.TabID, SpaceID: p.WorkspaceID, Pane: ref}
 	return n.start(withAdoptedPane(ctx, created, names), cwd, launcher, "", "", p.WorkspaceID, "", "", "", "", "")
@@ -316,7 +329,6 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 
 const (
 	gitOpTimeout = 60 * time.Second
-	maxGitOutput = 2 << 10
 )
 
 // gitDirOf is the directory a git menu item works in: a pane's, or a workspace's own.
@@ -350,10 +362,7 @@ func (n *Node) gitDirOf(ctx context.Context, pane, workspace, kind string) (stri
 func gitRun(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.quotepath=off", "--no-pager"}, args...)...)
-	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C",
-		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false", "GCM_INTERACTIVE=never")
-	cmd.WaitDelay = time.Second
+	cmd := gitCmd(ctx, dir, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -370,17 +379,7 @@ func gitRun(ctx context.Context, dir string, timeout time.Duration, args ...stri
 	return text, nil
 }
 
-// clip keeps the end of long output (where git says why it stopped).
-func clip(s string) string {
-	if len(s) <= maxGitOutput {
-		return s
-	}
-	s = s[len(s)-maxGitOutput:]
-	for !utf8.ValidString(s) && len(s) > 0 {
-		s = s[1:]
-	}
-	return "…" + s
-}
+func clip(s string) string { return localws.ClipGitOutput(s) }
 
 // The refusals of panes.git and git.pull (#1888). The hub says each in the client's language (apierr rpcFailureKeys,
 // i18n rpc-errors) and keeps the node's words, git's included, as the detail; the *_failed ones are said with git's own

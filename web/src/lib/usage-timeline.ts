@@ -1,8 +1,9 @@
 // Popover-only timeline, prefix-stripping, and pause helpers: kept out of usage-windows.ts so the
 // cold first screen (UsageBars) never pays for popover logic (src/startup-preload.ts FIRST_SCREEN_BUDGET).
-import { providerTitle, sortedWindows, timelinePosition, type ProviderGroup } from "./usage-popover";
+import { providerTitle, sortedWindows, timelinePosition, type PopoverAccount, type ProviderGroup } from "./usage-popover";
 import {
   canonicalUsageProvider,
+  isHistoricalCodexReading,
   protectReserve,
   remainingPercent,
   windowMinutes,
@@ -78,8 +79,10 @@ export interface TimelineLane {
   paused: boolean;
 }
 export interface TimelineRow {
-  account: UsageAccount;
-  /** Window-type lanes with a reset time still ahead, 5h first. */
+  account: PopoverAccount;
+  /** Only shown for accounts with more than one pool. An empty name is the plan's own pool. */
+  pool?: { key: string; name: string };
+  /** Window-type lanes in this pool with a reset time still ahead, 5h first. */
   lanes: TimelineLane[];
 }
 export interface UnifiedTimelineRow extends TimelineRow {
@@ -90,9 +93,8 @@ export interface UnifiedTimelineRow extends TimelineRow {
   paused: boolean;
 }
 
-/** Build merged reset-timeline lanes for one account: windows of the same window kind (e.g. multiple 5h models)
- *  collapse into a single lane taking the earliest reset time while preserving every model in `models`. */
-export function accountTimelineLanes(account: UsageAccount, now: number): TimelineLane[] {
+/** Build the lanes of one pool, taking the earliest reset for each window duration. */
+function poolTimelineLanes(windows: readonly UsageWindow[], now: number): TimelineLane[] {
   interface Bucket {
     key: string;
     label: string;
@@ -107,7 +109,7 @@ export function accountTimelineLanes(account: UsageAccount, now: number): Timeli
     paused: boolean;
   }
   const byKind = new Map<string, Bucket>();
-  for (const w of sortedWindows(account)) {
+  for (const w of windows) {
     const at = w.resets_at ? Date.parse(w.resets_at) : NaN;
     if (!Number.isFinite(at) || at <= now) continue;
     const mins = windowMinutes(w);
@@ -170,30 +172,44 @@ export function accountTimelineLanes(account: UsageAccount, now: number): Timeli
     });
 }
 
-/** The rows of one provider's reset timeline: one per account in the order given, merging multi-model entries of the
- *  same window type into one lane taking the earliest reset time. Accounts with no lane have no row. */
-export function providerTimeline(accounts: UsageAccount[], now = Date.now()): TimelineRow[] {
+function accountTimelineRows(account: PopoverAccount, now: number): TimelineRow[] {
+  if (isHistoricalCodexReading(account)) return [];
+  const pools = new Map<string, { name: string; windows: UsageWindow[] }>();
+  for (const w of sortedWindows(account)) {
+    const group = w.group?.trim() || "";
+    const model = w.model?.trim() || "";
+    const primary = group || model;
+    const secondary = group && model.toLowerCase() !== group.toLowerCase() ? model : "";
+    const name = secondary ? `${primary} · ${secondary}` : primary;
+    const key = JSON.stringify([primary.toLowerCase(), secondary.toLowerCase()]);
+    const pool = pools.get(key);
+    if (pool) pool.windows.push(w);
+    else pools.set(key, { name, windows: [w] });
+  }
   const rows: TimelineRow[] = [];
-  for (const account of accounts) {
-    const lanes = accountTimelineLanes(account, now);
-    if (lanes.length) rows.push({ account, lanes });
+  for (const [key, { name, windows }] of pools) {
+    const lanes = poolTimelineLanes(windows, now);
+    if (lanes.length) rows.push({ account, lanes, pool: pools.size > 1 ? { key, name } : undefined });
   }
   return rows;
+}
+
+/** The rows of one provider's reset timeline, in account order and then pool order. */
+export function providerTimeline(accounts: UsageAccount[], now = Date.now()): TimelineRow[] {
+  return accounts.flatMap((account) => accountTimelineRows(account, now));
 }
 
 /** Unified reset timeline across all provider groups in card order + account order within each provider. */
 export function unifiedTimeline(groups: readonly ProviderGroup[], now = Date.now()): UnifiedTimelineRow[] {
   const rows: UnifiedTimelineRow[] = [];
   for (const g of groups) {
-    for (const account of g.accounts) {
-      const lanes = accountTimelineLanes(account, now);
-      if (!lanes.length) continue;
+    for (const row of providerTimeline(g.accounts, now)) {
+      const { account } = row;
       rows.push({
+        ...row,
         provider: g.provider,
-        account,
-        displayName: stripProviderPrefix(account.name, g.provider),
+        displayName: account.alias ?? stripProviderPrefix(account.name, g.provider),
         paused: isAccountPaused(account),
-        lanes,
       });
     }
   }

@@ -1,9 +1,11 @@
 import SwiftUI
 import VisionKit
 
-// Settings › Devices › Scan Browser Sign-in Code (#10293): one sheet that scans the web sign-in page's code, then asks
-// whether that browser may sign in, then shows the number to type there, then says how it ended. Every step leaves by
-// the ✕ at the top leading corner; until the number is typed, leaving declines the request (the browser is told).
+// The browser sign-in scanner (#10293), titled "Scan to sign in on the web" since #26595: one sheet that scans the
+// web sign-in page's code, then asks whether that browser may sign in, then shows the number to type there, then
+// says how it ended. It is presented by the Settings-root shortcut and by the Devices page's same-named entry. Every
+// step leaves by the ✕ at the top leading corner; until the number is typed, leaving declines the request (the
+// browser is told).
 
 struct BrowserLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -60,7 +62,7 @@ struct BrowserLoginSheet: View {
             }
         }
         .themedPage()
-        .navigationTitle("Scan Browser Sign-in Code")
+        .navigationTitle("Scan to sign in on the web")
         .task { canScan = DataScannerViewController.isSupported && DataScannerViewController.isAvailable }
     }
 
@@ -136,7 +138,7 @@ private struct BrowserLoginApprovalPage: View {
                      tint: r.network == .internet ? Theme.caution : nil)
                 fact(String(localized: "Requested"), r.requestedAt.formatted(.relative(presentation: .named)))
                 fact(String(localized: "Gets"), String(localized: "The same full access as this iPhone"),
-                     note: String(localized: "You can revoke it any time in Settings › Devices"))
+                     note: String(localized: "You can revoke it any time in Settings › Advanced › Devices & Pairing › Devices"))
             }
         }
         .floatingFooter(over: Theme.groupedPage) {
@@ -276,7 +278,7 @@ private struct BrowserLoginApprovalPage: View {
         switch o {
         case .signedIn(let name):
             (Theme.Icon.successFilled, Theme.positive, String(localized: "Browser Signed In"),
-             String(localized: "“\(name)” is now in Settings › Devices."))
+             String(localized: "“\(name)” is now in Settings › Advanced › Devices & Pairing › Devices."))
         case .voided:
             (Theme.Icon.error, Theme.danger, String(localized: "The number didn't match, so this sign-in was cancelled"),
              String(localized: "Refresh the code in the browser to try again."))

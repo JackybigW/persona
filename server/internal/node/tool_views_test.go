@@ -141,7 +141,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 		if err := os.MkdirAll(cwd, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		n.procs[cliSess] = &assistantProc{id: cliSess, cwd: cwd, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}
+		n.processes.Register(cliSess, "", &assistantProc{id: cliSess, cwd: cwd, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
 		n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {connectors: []string{"amap"}}}
 		line := sockAsk(map[string]any{"kind": "cli.call", "name": "amap_route", "args": map[string]any{}})
 		if strings.Contains(line, `"tool_views"`) {
@@ -153,7 +153,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 	}
 
 	// 3. scopedA2AMCP: ToolViews zeroed while tracked for session.
-	provider, err := helloAt(t, n.runtimeSock, withInstance(dshHello(), "tv-provider"))
+	provider, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "tv-provider"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestToolViewsAttachCorrelateAcrossTranscriptPagesFoldsAndWatches(t *testing
 
 	const sid = "s-tv"
 	n := &Node{home: dir, paths: map[string]string{}, files: map[string]*transcript.File{sid: transcript.NewFile(path)},
-		procs: map[string]*assistantProc{}, agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}}
+		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}}
 
 	// Queue two views (route + cli), then verify BeforeSeq > 0 (allowBind=false) never steals them onto old history!
 	routeRes := proto.ToolResult{ToolViews: []wire.View{testMapView("v-drive", "Drive")}}
@@ -410,7 +410,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 
 func TestToolViewsRuntimeEventsCallsAndAgyPane(t *testing.T) {
 	n, hub := runtimeNode(t)
-	rt, err := helloAt(t, n.runtimeSock, dshHello())
+	rt, err := helloAt(t, n.runtimeHost.path, dshHello())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,14 +17,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.isShiftPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
@@ -39,15 +31,17 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.ComposerDropTargetFrame
 import persona.core.designsystem.ComposerHardwareActions
+import persona.core.designsystem.Haptic
 import persona.core.designsystem.LocalComposerHardware
 import persona.core.designsystem.LocalHubImageLimits
 import persona.core.designsystem.LocalLargeWindowInput
 import persona.core.designsystem.ModelPillWidth
-import persona.core.designsystem.hardwareShortcutTextInput
+import persona.core.designsystem.rememberHaptics
 
 /**
- * The production chat composer with large-window input integrations. Compact windows disable every integration but keep
- * the same neutral composition identity, so resizing cannot cancel an upload or move the composer to another parent.
+ * The production chat composer with hardware-keyboard send/escape actions at every window size and large-window file drop.
+ * Compact windows disable the file drop target but keep the same neutral composition identity, so resizing cannot cancel
+ * an upload or move the composer to another parent.
  */
 @Composable
 fun LargeWindowComposer(
@@ -84,12 +78,15 @@ fun LargeWindowComposer(
     loop: Boolean = false,
     blockedLabel: String? = null,
     onBlocked: () -> Unit = {},
+    keepToolbar: Boolean = false,
     useShellSurface: Boolean = false,
     modelPill: (@Composable (ModelPillWidth) -> Unit)? = null,
     upload: ComposerAttachmentUpload? = null,
     wrapPlaceholder: Boolean = false,
     covered: Boolean = false,
     imageLimits: ImageLimits = LocalHubImageLimits.current.forAgent(null),
+    trailingAction: persona.core.moduleapi.ComposerStarterAction? = null,
+    willQueue: Boolean = working,
 ) {
     val largeWindow = LocalLargeWindowInput.current
     val dictate = rememberComposerDictation(session, state, visible && enabled, onNotice)
@@ -102,14 +99,20 @@ fun LargeWindowComposer(
             accessory = accessory, hintChips = hintChips, modeHint = modeHint, onOverlay = onOverlay, visible = visible, dictate = dictate.takeUnless { covered },
             agentName = agentName, canInterrupt = canInterrupt, mentions = mentions, onMention = onMention,
             onMentionTask = onMentionTask, onMentionOpen = onMentionOpen, onModel = onModel, onPermissions = onPermissions, onWorkflows = onWorkflows, loop = loop,
-            blockedLabel = blockedLabel, onBlocked = onBlocked, useShellSurface = useShellSurface, modelPill = modelPill, wrapPlaceholder = wrapPlaceholder,
-            imageLimits = imageLimits,
+            blockedLabel = blockedLabel, onBlocked = onBlocked, keepToolbar = keepToolbar, useShellSurface = useShellSurface, modelPill = modelPill, wrapPlaceholder = wrapPlaceholder,
+            imageLimits = imageLimits, covered = covered, trailingAction = trailingAction,
+            willQueue = willQueue,
         )
     }
 
+    val haptics = rememberHaptics()
     val mainClear = LocalMainChatClear.current?.takeIf { enabled }
     val currentSubmit by rememberUpdatedState {
-        if (!covered && dictate?.active != true) dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, onSend)
+        if (!covered && dictate?.active != true) {
+            // Hardware keyboard send bypasses SendButtonBody's haptics.tapped(onClick), so play the same Tap haptic here.
+            haptics(Haptic.Tap)
+            dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, onSend)
+        }
     }
     val sendAction = remember { { currentSubmit() } }
     val hasContent = state.hasContent || extraContent
@@ -190,30 +193,7 @@ fun LargeWindowComposer(
         if (state.attachments.any { isDropUri(it.uri, context.packageName) }) ComposerDropCleanup.track(state, context)
     }
 
-    val integrationModifier = if (largeWindow) Modifier.onPreviewKeyEvent { event ->
-        val action = composerKeyAction(ComposerKeyInput(
-            key = when (event.key) {
-                Key.Enter, Key.NumPadEnter -> ComposerKey.Enter
-                Key.Escape -> ComposerKey.Escape
-                else -> ComposerKey.Other
-            },
-            press = if (event.type == KeyEventType.KeyDown) ComposerKeyPress.Down else ComposerKeyPress.Up,
-            repeatCount = event.nativeKeyEvent.repeatCount,
-            ctrlPressed = event.isCtrlPressed,
-            metaPressed = event.isMetaPressed,
-            shiftPressed = event.isShiftPressed,
-            composing = state.value.composition != null,
-            canSend = canSend,
-            hasContent = hasContent,
-            blocked = blockedLabel != null,
-        ))
-        when (action) {
-            ComposerKeyAction.Send -> { sendAction(); true }
-            ComposerKeyAction.Consume -> true
-            ComposerKeyAction.Collapse,
-            ComposerKeyAction.PassThrough -> false
-        }
-    }.hardwareShortcutTextInput { state.value.composition == null }.dragAndDropTarget(
+    val integrationModifier = if (largeWindow) Modifier.dragAndDropTarget(
         shouldStartDragAndDrop = { event ->
             currentCanDrop && composerDropAccepts(event.toAndroidDragEvent().clipDescription)
         },
@@ -228,7 +208,7 @@ fun LargeWindowComposer(
         modifier = integrationModifier,
         enabled = largeWindow,
     ) {
-        CompositionLocalProvider(LocalComposerHardware provides (if (largeWindow) hardware else null)) {
+        CompositionLocalProvider(LocalComposerHardware provides hardware) {
             composer()
         }
     }

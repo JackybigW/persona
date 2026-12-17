@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 
@@ -14,6 +15,14 @@ import (
 const agyRFC3339Pattern = `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})`
 
 var agyToolResultHeaderRe = lazyre.New(`^(?:Created At: ` + agyRFC3339Pattern + `\r?\nCompleted At: ` + agyRFC3339Pattern + `(?:\r?\n|$))+`)
+
+// legacyStandaloneChainEscalateRe matches pre-JSON escalateChainAskLocked results persisted in
+// historical transcripts (exact single-line format with a non-empty target conversation ID).
+var legacyStandaloneChainEscalateRe = lazyre.New(`^The card went one level up its custody chain, to [^\s.]+\.$`)
+
+// legacySpaceChainEscalateRe matches pre-JSON climbTaskAsks tool results persisted in
+// historical transcripts (exact fixed format with non-empty task and target IDs).
+var legacySpaceChainEscalateRe = lazyre.New(`^[1-9]\d* card\(s\) of task [^\s,]+ went one level up, to [^\s,]+, with your reason; the owner is not asked\. Tell the main conversation how it ends with conversation_send when that matters\.$`)
 
 // StripToolResultTimestampHeaders removes one or more leading Antigravity
 // Created At / Completed At RFC3339 wrapper header pairs (and an immediately
@@ -63,12 +72,15 @@ func CompletedSilentSupervisionRound(items []proto.Item) bool {
 	if len(items) == 0 {
 		return false
 	}
-	source := prompts.ItemSource(items[0])
+	source := supervisionRoundSource(supervisionRoundOpeningInput(items))
+	if source == nil {
+		source = prompts.ItemSource(items[0])
+	}
 	if source == nil || source.Kind != proto.SourceSupervision {
 		return false
 	}
 	uses := pairedToolUses(items)
-	if supervisionUserAction(items, uses) {
+	if promotedSupervisionRound(items, uses) {
 		return false
 	}
 	silent := false
@@ -76,38 +88,68 @@ func CompletedSilentSupervisionRound(items []proto.Item) bool {
 		if it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
 			return false
 		}
+		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
+			continue
+		}
+		if use, ok := uses[it.ToolUseID]; ok {
+			name, _ := supervisionToolCall(use)
+			silent = silent || silentSupervisionFinish(name, it)
+		}
+	}
+	return silent
+}
+
+func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bool {
+	if supervisionUserAction(items, uses) {
+		return true
+	}
+	for _, it := range items {
 		if it.SupervisionUser || it.Fold != nil && it.Fold.SupervisionUser {
-			return false
+			return true
 		}
 		in := it.Injected
 		if in == nil {
 			in = prompts.ParseInjected(it.Text)
 		}
 		if in != nil && in.State == "supervise" && in.Level == "user" {
-			return false
-		}
-		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
-			continue
-		}
-		use, ok := uses[it.ToolUseID]
-		if ok && silentSupervisionFinish(use.ToolName, it) {
-			silent = true
+			return true
 		}
 	}
-	return silent
+	return false
 }
 
-var supervisionMCPTools = compat.MCPToolNames([]string{"notify_user", "ask_user", "supervision_finish", "task_review"})
+var supervisionTools = []string{"notify_user", "ask_user", "supervision_finish", "task_review", "ask_escalate"}
+
+// ToolUseMayAffectSupervision reports whether a call can affect a supervision
+// round's visibility, including a dispatcher call with an incomplete stored item.
+func ToolUseMayAffectSupervision(use proto.Item) bool {
+	if use.Stored != nil && !use.Stored.Complete && compat.IsFoldMetaTool(use.ToolName) {
+		return true
+	}
+	name, _ := supervisionToolCall(use)
+	return slices.Contains(supervisionTools, name)
+}
+
+func supervisionToolCall(use proto.Item) (string, json.RawMessage) {
+	if name, input, ok := compat.FoldInnerCall(use.ToolName, use.ToolInput); ok {
+		if slices.Contains(supervisionTools, name) {
+			return name, input
+		}
+		return "", nil
+	}
+	return supervisionToolName(use.ToolName), use.ToolInput
+}
 
 func supervisionToolName(name string) string {
 	name = compat.CanonicalMCPToolName(name)
 	if !strings.HasPrefix(name, "mcp__") {
 		return name
 	}
-	if !slices.Contains(supervisionMCPTools, name) {
+	server, tool, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__")
+	if !ok || tool == "" || !compat.IsMCPServer(strings.TrimPrefix(server, "plugin_")) || !slices.Contains(supervisionTools, tool) {
 		return "" // A similarly named tool on another MCP server is not Persona's user action.
 	}
-	return name[strings.LastIndex(name, "__")+2:]
+	return tool
 }
 
 func supervisionFinishVisibility(result proto.Item) string {
@@ -121,8 +163,77 @@ func supervisionFinishVisibility(result proto.Item) string {
 }
 
 func silentSupervisionFinish(toolName string, result proto.Item) bool {
-	return !result.IsError && supervisionToolName(toolName) == "supervision_finish" &&
+	return !result.IsError && toolName == "supervision_finish" &&
 		supervisionFinishVisibility(result) == "silent"
+}
+
+// internalAskEscalateResult reports whether a successful ask_escalate tool result stayed
+// inside an internal custody chain (either standalone chain climb or space-chain task climb)
+// without contacting the owner. New results carry a strict structured JSON object with
+// {"background":true} (and optional string "message", rejecting any extra/error/duplicate keys
+// or trailing tokens); historical plain-text custody-chain results remain recognized only when
+// matching the exact full legacy format. Any unrecognized, mixed, or owner-bound result returns
+// false (fail-closed, staying user-visible).
+func internalAskEscalateResult(result proto.Item) bool {
+	raw := StripToolResultTimestampHeaders(result.Text)
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return parseInternalAskEscalateJSON(trimmed)
+	}
+	return legacyStandaloneChainEscalateRe.MatchString(raw) || legacySpaceChainEscalateRe.MatchString(raw)
+}
+
+func parseInternalAskEscalateJSON(body string) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return false
+	}
+	seen := make(map[string]bool, 2)
+	backgroundOK := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyTok.(string)
+		if !ok || seen[key] {
+			return false
+		}
+		seen[key] = true
+		valTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch key {
+		case "background":
+			b, ok := valTok.(bool)
+			if !ok || !b {
+				return false
+			}
+			backgroundOK = true
+		case "message":
+			if _, ok := valTok.(string); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return backgroundOK
 }
 
 // supervisionUserAction keeps successful explicit user actions visible even when
@@ -136,29 +247,35 @@ func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
 		if !ok {
 			continue
 		}
-		switch supervisionToolName(use.ToolName) {
+		name, input := supervisionToolCall(use)
+		switch name {
 		case "notify_user", "ask_user":
 			return true
+		case "ask_escalate":
+			// Escalating up an internal custody chain stays internal; escalating to the owner is user-visible.
+			if !internalAskEscalateResult(result) {
+				return true
+			}
 		case "supervision_finish":
 			if supervisionFinishVisibility(result) == "user" {
 				return true
 			}
 		case "task_review":
-			var input struct {
+			var review struct {
 				Verdict   string `json:"verdict"`
 				UserCheck bool   `json:"user_check"`
 			}
-			if json.Unmarshal(use.ToolInput, &input) != nil {
+			if json.Unmarshal(input, &review) != nil {
 				continue
 			}
 			internalAccepted := false
-			if input.Verdict == "accepted" && !input.UserCheck {
+			if review.Verdict == "accepted" && !review.UserCheck {
 				var disposition struct {
 					Background bool `json:"background"`
 				}
 				internalAccepted = json.Unmarshal([]byte(StripToolResultTimestampHeaders(result.Text)), &disposition) == nil && disposition.Background
 			}
-			if (input.Verdict == "accepted" || input.Verdict == "needs_user") && !internalAccepted {
+			if (review.Verdict == "accepted" || review.Verdict == "needs_user") && !internalAccepted {
 				return true
 			}
 		}

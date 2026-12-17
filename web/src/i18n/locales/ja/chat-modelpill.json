@@ -15,5 +15,7 @@
   "follow_default": "デフォルトに戻す",
   "undo_pick": "選択を取り消す",
   "provider_gone": "このプロバイダーはもうこのコンピューターにありません",
-  "pick_dropped": "「{launcher}」では Persona のチャットを実行できないため、デフォルトに戻しました"
+  "pick_dropped": "「{launcher}」では Persona のチャットを実行できないため、デフォルトに戻しました",
+  "draft_launcher_unavailable": "「{launcher}」では選択したモデルを使えません。別のモデルを選んでから送信してください。",
+  "restore_last_good": "最後に動いた設定に戻す"
 }

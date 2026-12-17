@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -77,8 +79,9 @@ func (h *Manager) extensionCall(ctx context.Context, id, method string, params, 
 	return err
 }
 
-// channelSendPiece sends one piece to channel id's owner (channels.send): again on a failure, with the same ref.
-func (h *Manager) channelSendPiece(ctx context.Context, id string, p channel.SendParams) (channel.SendResult, error) {
+// channelSendPiece sends one piece to channel id's owner (channels.send): again on a failure, with the same ref. card is
+// the tone card the piece was written with, which a mention channel's ledger row names.
+func (h *Manager) channelSendPiece(ctx context.Context, id string, p channel.SendParams, card proto.ToneCardRef) (channel.SendResult, error) {
 	pc, ok := h.extensionChannel(id)
 	if !ok && h.channels.call == nil {
 		return channel.SendResult{}, fmt.Errorf("no channel %s", id)
@@ -103,12 +106,15 @@ func (h *Manager) channelSendPiece(ctx context.Context, id string, p channel.Sen
 	if errors.Is(err, errCannotSend) {
 		return out, &rpc.Error{Code: assistantwire.CodeCannotSend, Message: err.Error()}
 	}
+	if err == nil && ok && pc.item.Kind == channel.KindMention {
+		h.recordMentionSent(ctx, pc, p, out, card) // a mention channel answers as the owner (#28305)
+	}
 	return out, err
 }
 
 // channelTell sends a line to channel id's owner, logging a failure (never the text): what the hub says itself.
 func (h *Manager) channelTell(ctx context.Context, id, replyTo, text, kind string) {
-	if _, err := h.channelSendPiece(ctx, id, channel.SendParams{Ref: "hub-" + randomHex(8), Text: text, Kind: kind, ReplyTo: replyTo}); err != nil {
+	if _, err := h.channelSendPiece(ctx, id, channel.SendParams{Ref: "hub-" + randomHex(8), Text: text, Kind: kind, ReplyTo: replyTo}, proto.ToneCardRef{}); err != nil {
 		h.logf("channels: %s: send: %v", id, err)
 	}
 }
@@ -130,6 +136,18 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 	}
 	switch method {
 	case channel.MReceive:
+		if id == guestdm.Channel && guestdm.HasGuestMarker(params) {
+			var envelope struct {
+				Message json.RawMessage `json:"message"`
+			}
+			if err := json.Unmarshal(params, &envelope); err != nil {
+				return nil, err
+			}
+			handled, err := h.receiveLarkxDM(context.Background(), envelope.Message)
+			if handled {
+				return struct{}{}, err
+			}
+		}
 		var in channel.ReceiveParams
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, err
@@ -138,7 +156,9 @@ func (h *Manager) extensionChannelCall(extensionID, method string, params json.R
 			return nil, errors.New("a message without an id")
 		}
 		in.Message.ChatKind = in.Message.ChatKind.Known()
-		go h.channelReceive(id, in.Message)
+		if err := h.channelReceive(id, in.Message); err != nil {
+			return nil, err
+		}
 		return struct{}{}, nil
 	case channel.MStatus:
 		var in channel.StatusParams
@@ -169,10 +189,9 @@ func (h *Manager) channelStatus(id string) *channel.StatusParams {
 // bus carries a message of at most 64 MiB, the data as base64 in it.
 const channelMessageMost = 40 << 20
 
-// channelReceive hands one of the owner's messages to the assistant (channels.receive), which takes it from there:
-// it waits while the assistant is not connected (toAssistant), and only then is the owner told it can't be reached,
-// once per message.
-func (h *Manager) channelReceive(id string, m channel.Message) {
+// channelReceive waits for the assistant's admission receipt before replying to
+// the plugin. The assistant delivers the committed message in the background.
+func (h *Manager) channelReceive(id string, m channel.Message) error {
 	total := 0
 	keep := func(kind string) func(channel.Blob) bool {
 		return func(b channel.Blob) bool {
@@ -188,24 +207,31 @@ func (h *Manager) channelReceive(id string, m channel.Message) {
 	m.Files = slices.DeleteFunc(m.Files, keep("文件"))
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return
+		return err
 	}
 	// The owner wrote it (the channel's program only hands over the owner's): what it answers, it answers once, in
 	// this channel, and only a card the channel takes a typed answer for.
 	action := h.issueMessageAction(id, channel.TypedAnswerKinds...)
 	err = h.toAssistant(assistantwire.MethodChannelReceive, assistantwire.ChannelReceive{Channel: id, Message: raw, Action: action})
 	if err == nil {
-		return
+		return nil
 	}
 	if !errors.Is(err, errAssistantOffline) {
 		h.logf("channels: %s: hand the message to the assistant: %v", id, err)
 	}
-	if !h.claimOfflineNote(id + "-" + m.ID) {
-		return // told once: the chat app delivered it again
+	if h.claimOfflineNote(id + "-" + m.ID) {
+		// The plugin can finish the request before it has to handle channel.send.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			h.channelTell(ctx, id, m.ID, i18n.T(h.userLang(), "hub-channels_extension.not_sent",
+				i18n.Args{"error": clip(oneLine(err.Error()), 200)}), channel.OutNote)
+		}()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	h.channelTell(ctx, id, m.ID, i18n.T(h.userLang(), "hub-channels_extension.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}), channel.OutNote)
+	if errors.Is(err, errAssistantOffline) {
+		return &rpc.Error{Code: assistantwire.CodeTryAgain, Message: err.Error()}
+	}
+	return err
 }
 
 // claimOfflineNote: the first time the hub tells the owner about this message (a chat app delivers some again).
@@ -221,4 +247,37 @@ func (h *Manager) claimOfflineNote(key string) bool {
 		b.seen = b.seen[len(b.seen)-botSeenKeep:]
 	}
 	return true
+}
+
+type larkxDMManagerHost struct{ h *Manager }
+
+func (h larkxDMManagerHost) ConfigRaw() json.RawMessage {
+	m := h.h
+	if m.extensions == nil || m.extensions.reg == nil {
+		return nil
+	}
+	p := m.extensions.reg.Get(guestdm.Channel)
+	if p == nil || p.Manifest == nil {
+		return nil
+	}
+	return m.extensions.reg.Config(p)
+}
+
+func (h larkxDMManagerHost) Audit(action, reason string, fields map[string]any) {
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	if reason != "" {
+		fields["reason"] = reason
+	}
+	h.h.audit(context.Background(), guestdm.Channel, "larkx_dm_"+action, "", fields)
+}
+
+func (h larkxDMManagerHost) CallAssistant(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
+	return h.h.callAssistantWaitingCtx(ctx, assistantwire.MethodLarkxDMGuest, turn, nil,
+		time.Now().Add(20*time.Second), 20*time.Second)
+}
+
+func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool, error) {
+	return h.guestDM.Receive(ctx, larkxDMManagerHost{h: h}, raw)
 }

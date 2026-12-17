@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -36,6 +37,7 @@ type pageProcess interface {
 	Call(context.Context, string, any, any) error
 	Hold() func()
 	Generation() uint64
+	Result() (extension.InitializeResult, bool)
 }
 type pageNative struct {
 	Generation string          `json:"generation"`
@@ -106,6 +108,7 @@ type pageSessions struct {
 	mu          sync.Mutex
 	sessions    map[string]*pageSession
 	renderSlots chan struct{} // bounded manager-wide background fitting, not guest service work
+	authorize   func(context.Context, *pageSession) error
 }
 
 func pageError(code string) error { return i18n.Err("extension-stream." + code) }
@@ -127,6 +130,8 @@ func pageFailureCode(err error) string {
 			return "quota"
 		case "extension-stream.negotiation":
 			return "negotiation"
+		case "hub-extension_ui.unsupported_client":
+			return "unsupported_client"
 		}
 	}
 	return "rejected"
@@ -296,13 +301,16 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		}()
 		// Reauthorize context/contribution/grants before asking for confirmation and
 		// again after it. No session lock is held over host RPC or the source reader.
-		_, err = h.withUI(ctx, s.extension, s.contribution, uiRequestFromParams(s.params), func(_ *extension.Extension, hp *hubExtension, _ extension.UIItem, _ extension.UISlot, _ extension.UIParams) (extension.ActionResult, error) {
-			if hp.proc != s.process || s.process.Generation() != s.run {
+		_, err = h.withUI(ctx, s.extension, s.contribution, uiRequestFromParams(s.params), func(p *extension.Extension, hp *hubExtension, item extension.UIItem, _ extension.UISlot, _ extension.UIParams) (extension.ActionResult, error) {
+			if item.ID != s.contribution || hp.proc != s.process || s.process.Generation() != s.run {
 				return extension.ActionResult{}, pageError("expired")
+			}
+			if err := onePasswordUIActionGate(p.Record.ID, item.ID, event.Action, p.Record.Version); err != nil {
+				return extension.ActionResult{}, err
 			}
 			if action.Confirm != "" {
 				input, _ := json.Marshal(action)
-				resolution, askErr := h.waitInteraction(ctx, proto.Interaction{ID: "ix_" + randomHex(12), Kind: proto.IxPermission, ToolName: "extension.ui", Summary: action.Confirm, ToolInput: input, SessionID: s.id, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(uiTimeout)})
+				resolution, askErr := h.waitInteraction(ctx, proto.Interaction{ID: "ix_" + randomHex(12), Kind: proto.IxPermission, ToolName: UIConfirmTool, Summary: action.Confirm, ToolInput: input, SessionID: s.id, DecisionClass: proto.DecisionInPerson, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(uiTimeout)})
 				if askErr != nil || resolution.Allow == nil || !*resolution.Allow || resolution.AnsweredBy != "" {
 					return extension.ActionResult{}, pageError("confirmation")
 				}
@@ -330,19 +338,17 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 			return nil, pageError("stale")
 		}
 		ps.mu.Unlock()
-		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
-		var result struct {
-			Snapshot pageNative      `json:"snapshot"`
-			Status   string          `json:"status"`
-			Result   json.RawMessage `json:"result"`
-		}
+		initialized, _ := s.process.Result()
+		cctx, cancel := context.WithTimeout(ctx, uiActionCallBudget(s.extension, s.contribution, event.Action, initialized.HostCapabilities))
 		// The native render revision is independent of the emitted wire revision.
-		err = s.process.Call(cctx, "ui.page.event", map[string]any{"session": s.id, "ticket": randomHex(16), "interaction": map[string]any{"generation": nativeGeneration, "version": nativeVersion, "eventId": event.EventID, "key": pressKey, "actionId": event.Action, "values": event.Value}}, &result)
+		var result uiPageEventReply
+		result, err = buswire.Call(cctx, s.process, uiPageEventMethod, uiPageEventParams{Session: s.id, Ticket: randomHex(16), Interaction: uiPageInteraction{
+			Generation: nativeGeneration, Version: nativeVersion, EventID: event.EventID, Key: pressKey, ActionID: event.Action, Values: event.Value}})
 		cancel()
 		callErr := err
 		var presentation json.RawMessage
 		if err == nil && result.Status == "accepted" {
-			presentation, err = pageResult(s, result.Result)
+			presentation, err = h.pageResult(s, result.Result)
 		}
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
@@ -387,9 +393,10 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		s.recovering = false
 		s.suspended = true
 		s.expires = time.Now().Add(5 * time.Minute)
-		s.pauseDone = make(chan struct{})
+		done := make(chan struct{})
+		s.pauseDone = done
 		ps.mu.Unlock()
-		if err := h.pagePause(s); err != nil {
+		if err := h.pagePause(s, done); err != nil {
 			return nil, err
 		}
 		return streamFrame("suspended", req.RequestID, s.id), nil
@@ -405,6 +412,7 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 	s.busy = true
 	s.recovering = true
 	visibility := s.visibility
+	prevWho := s.who
 	if req.Request == "resume" {
 		s.who = call.Who
 	}
@@ -419,32 +427,102 @@ func (h *Manager) uiStream(ctx context.Context, call extwire.UIStreamCall) (json
 		ps.mu.Unlock()
 		return nil, pageError("invalid")
 	}
-	if req.Request != "suspend" {
-		if err = h.pageAuthorize(ctx, s); err != nil {
-			ps.mu.Lock()
-			s.busy = false
-			s.recovering = false
-			ps.mu.Unlock()
-			return nil, err
+	if err = h.pageAuthorize(ctx, s); err != nil {
+		ps.mu.Lock()
+		s.busy = false
+		s.recovering = false
+		if !s.closed && req.Request == "resume" && s.visibility == visibility {
+			s.who = prevWho
 		}
+		ps.mu.Unlock()
+		return nil, err
 	}
-	var native pageNative
-	cctx, cancel := context.WithTimeout(ctx, uiTimeout)
-	err = s.process.Call(cctx, "ui.page."+method, map[string]any{"session": s.id}, &native)
-	cancel()
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	s.busy = false
-	s.recovering = false
-	if !s.closed && s.visibility != visibility {
+	if s.closed || s.process.Generation() != s.run {
+		s.busy = false
+		s.recovering = false
 		s.latest = nil
-		return nil, pageError("inactive")
-	}
-	if s.closed || err != nil || s.process.Generation() != s.run {
 		if !s.closed {
 			h.pageRemoveLocked(s)
 			go h.pageDispose(s)
 		}
+		ps.mu.Unlock()
+		return nil, pageError("expired")
+	}
+	if s.visibility != visibility {
+		s.busy = false
+		s.recovering = false
+		s.latest = nil
+		ps.mu.Unlock()
+		return nil, pageError("inactive")
+	}
+	ps.mu.Unlock()
+	page := uiPageSnapMethod
+	if method == "resume" {
+		page = uiPageResumeMethod
+	}
+	cctx, cancel := context.WithTimeout(ctx, uiTimeout)
+	var native pageNative
+	native, err = buswire.Call(cctx, s.process, page, extwire.UIPageSessionParams{Session: s.id})
+	cancel()
+	ps.mu.Lock()
+	if s.closed || s.process.Generation() != s.run {
+		s.busy = false
+		s.recovering = false
+		s.latest = nil
+		if !s.closed {
+			h.pageRemoveLocked(s)
+			go h.pageDispose(s)
+		}
+		ps.mu.Unlock()
+		return nil, pageError("expired")
+	}
+	if s.visibility != visibility {
+		s.busy = false
+		s.recovering = false
+		s.latest = nil
+		// A concurrent suspend/disconnect/bus-reset may have reached the guest
+		// before ui.page.resume executed. Chain a compensating ui.page.suspend
+		// behind any in-flight pause so guest effects cannot stay active while
+		// the manager considers the session suspended.
+		if method == "resume" && s.suspended && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			prev := s.pauseDone
+			done := make(chan struct{})
+			s.pauseDone = done
+			ps.mu.Unlock()
+			if prev != nil {
+				<-prev
+			}
+			ps.mu.Lock()
+			if s.closed || !s.suspended || s.process.Generation() != s.run {
+				if s.pauseDone == done {
+					s.pauseDone = nil
+				}
+				expired := s.closed || s.process.Generation() != s.run
+				if !s.closed && s.process.Generation() != s.run {
+					h.pageRemoveLocked(s)
+					go h.pageDispose(s)
+				}
+				ps.mu.Unlock()
+				close(done)
+				if expired {
+					return nil, pageError("expired")
+				}
+				return nil, pageError("inactive")
+			}
+			ps.mu.Unlock()
+			_ = h.pagePause(s, done)
+			return nil, pageError("inactive")
+		}
+		ps.mu.Unlock()
+		return nil, pageError("inactive")
+	}
+	defer ps.mu.Unlock()
+	s.busy = false
+	s.recovering = false
+	if err != nil {
+		h.pageRemoveLocked(s)
+		go h.pageDispose(s)
 		return nil, pageError("expired")
 	}
 	s.suspended = true // suppress deltas until the recovery snapshot is queued

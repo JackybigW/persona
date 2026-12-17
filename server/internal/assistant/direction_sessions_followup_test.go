@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -184,13 +186,14 @@ func TestDirectionStandingTellsStoppedOfflineAndRemovedApart(t *testing.T) {
 	}
 }
 
-// An Agent on a supervised task that is not done, but shelved or accepted (the To-dos open count leaves both out), follows
+// An Agent on a supervised task that is not done, but shelved or accepted, follows
 // its task in the read, the write and the tree, and so does a sub-agent session under it (points 4 and 5). Seen alone no
 // longer files a supervised task: it remains awaiting review under #5732, so the second case uses standing acceptance.
 func TestDirectionRuleOneHoldsShelvedAndAcceptedTasks(t *testing.T) {
 	for _, state := range []string{"shelved", "accepted"} {
 		t.Run(state, func(t *testing.T) {
 			e := directionFilingEnv(t, nil)
+			setTodosV2Enabled(t, e.s, false)
 			ctx := context.Background()
 			now := time.Now()
 			old := now.Add(-72 * time.Hour)
@@ -220,9 +223,9 @@ func TestDirectionRuleOneHoldsShelvedAndAcceptedTasks(t *testing.T) {
 
 			tb, _, _ := e.s.directionTreeParts(ctx, time.Now())
 			placed := tb.placed[taskID]
-			wantSection := map[string]string{"shelved": triageShelved, "accepted": triageDone}[state]
-			if tb.isOpen(taskID) || todoNow(e.s, taskID).DoneAt != nil || placed.Section != wantSection {
-				t.Fatalf("precondition: a task not done that the open count leaves out (%s): open=%v placed=%+v", state, tb.isOpen(taskID), placed)
+			wantSection := map[string]string{"shelved": triageShelved, "accepted": triageJustDone}[state]
+			if todoNow(e.s, taskID).DoneAt != nil || placed.Section != wantSection {
+				t.Fatalf("precondition: an open task in section %s, placed=%+v", wantSection, placed)
 			}
 			if got := directionMustRead(t, e.s, "", "conv_lead_b"); len(got.Sessions) != 0 {
 				t.Fatalf("read: the task's Agent stayed under its old filing: %+v", got.Sessions)
@@ -277,6 +280,7 @@ func TestDirectionTreeListsATaskAgentsSubAgentOnce(t *testing.T) {
 	e.f.setSessions("box", lead, kid)
 	directionFilingMustPut(t, e.s, "box", "agent-kid", "conv_lead_b")
 	taskID := e.task("Supervised work", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-lead", Agent: "codex"}}
 	})
@@ -634,6 +638,7 @@ func TestDirectionReadKeepsEndedTasksWhenSessionsCannotBeChecked(t *testing.T) {
 	e.s.originSet(ctx, "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
 	now := time.Now().UTC()
 	taskID := e.task("Ended under A", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
 		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &now
 	})

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/imessageport"
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +38,7 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 	} {
 		oldOut, oldErr := pluginCall(t, n, c.old, c.params)
 		raw, _ := json.Marshal(c.params)
-		newOut, newErr := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: c.id, Method: c.method, Params: raw})
+		newOut, newErr := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(c.id), Method: c.method, Params: proto.PluginNodeCallParams(raw)})
 		if (oldErr == nil) != (newErr == nil) || (oldErr != nil && oldErr.Error() != newErr.Error()) {
 			t.Errorf("%s: errors %v / %v", c.old, oldErr, newErr)
 			continue
@@ -74,38 +75,27 @@ func sameIgnoringChecked(t *testing.T, a, b []byte) bool {
 	return string(ja) == string(jb)
 }
 
-// Every old name the node answers is one of the built-in programs' methods (the hub may send either).
 func TestEveryOldNameIsABuiltinMethod(t *testing.T) {
-	src, err := os.ReadFile("node.go")
+	src, err := os.ReadFile("builtin.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(src)
-	i := strings.Index(s, `case "computer.status", "computer.call"`)
-	j := strings.Index(s[i:], "return legacyBuiltinCall")
-	if i < 0 || j < 0 {
-		t.Fatal("the old names' case in node.go")
-	}
-	var names []string
-	for _, f := range strings.Split(s[i+len("case "):i+j], ",") {
-		if name := strings.Trim(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(f), ":")), `"`); name != "" {
-			names = append(names, name)
-		}
-	}
-	if len(names) != 19 {
-		t.Fatalf("%d old names: %v", len(names), names)
-	}
-	builtinSrc, _ := os.ReadFile("builtin.go")
-	for _, name := range names {
-		prefix, short, _ := strings.Cut(name, ".")
-		id := ""
-		for i, pre := range builtinPrograms {
-			if pre == prefix+"." {
-				id = i
+	for _, row := range []struct{ prefix, id, methods string }{
+		{"computer.", "cua", "status call install grant cancel clipboard cursor nolock lock"},
+		{"browser.", "ego", "status install open cancel call download_info download_chunk cookies.list cookies.import cookies.clear"},
+		{"", "imessage", "connector.list connector.chats connector.older connector.changes connector.search"},
+	} {
+		for _, method := range strings.Fields(row.methods) {
+			name := row.prefix + method
+			id, short := legacyBuiltinMethod(name)
+			if id != row.id || short != method || !strings.Contains(string(src), `"`+method+`"`) {
+				t.Errorf("%s mapped to %q %q", name, id, short)
 			}
 		}
-		if id == "" || !strings.Contains(string(builtinSrc), `"`+short+`"`) {
-			t.Errorf("%s: no method %q of a built-in program", name, short)
+	}
+	for _, name := range []string{"iphone.status", "connector.call", "computer.nope", "browser.cookies"} {
+		if id, _ := legacyBuiltinMethod(name); id != "" {
+			t.Errorf("unexpected direct method %s", name)
 		}
 	}
 }
@@ -117,8 +107,10 @@ func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 	if !slices.Equal(builtinProgramIDs, []string{"cua", "ego", "imessage", "iphone"}) {
 		t.Fatalf("builtin_programs %v", builtinProgramIDs)
 	}
-	// node.info lists iphone only with the phone-extra module (internal/node/iphoneport).
-	want := []string{"cua", "ego", "imessage"}
+	want := []string{"cua", "ego"}
+	if imessageport.Serve(moduleswitch.Set{}) != nil {
+		want = append(want, "imessage")
+	}
 	if iphoneport.Get(moduleswitch.Set{}) != nil {
 		want = append(want, "iphone")
 	}
@@ -126,7 +118,19 @@ func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 		t.Fatalf("node.info's builtin_programs %v, want %v", got, want)
 	}
 	for _, id := range builtinProgramIDs {
-		s := proto.PluginNodeStart{ID: id, Version: "1.0.0", Command: "x", RPC: true, Keep: extension.KeepLease}
+		s := proto.PluginNodeStart{ID: proto.PluginNodeExtensionID(id), Version: "1.0.0", Command: "x", RPC: true, Keep: extension.KeepLease}
+		if builtinHandoffs[id] {
+			// A hand-off id (imessage, #16271) is not refused as a package: without an uploaded package the start
+			// reports "missing", and plugins_handoff_test.go covers the successful start and routing.
+			res, err := pluginCall(t, n, "plugin.node.start", s)
+			if err != nil {
+				t.Errorf("handoff id %s start: %v", id, err)
+			}
+			if st := res.(proto.PluginNodeState); st.State != pluginStateMissing {
+				t.Errorf("handoff id %s without a package: %+v", id, st)
+			}
+			continue
+		}
 		if _, err := pluginCall(t, n, "plugin.node.start", s); err == nil || !strings.Contains(err.Error(), "built into") {
 			t.Errorf("start %s: %v", id, err)
 		}

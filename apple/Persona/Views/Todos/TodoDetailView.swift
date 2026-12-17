@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 struct TodoDetailView: View {
@@ -45,9 +46,10 @@ struct TodoDetailView: View {
         // no restores read (UserDefaults, P2): a restore only takes a to-do out of Shelved, never into Just finished; the
         // sessions as they are now, not watched (an action, AllSessionsReadersTests)
         let lookup = TodosLogic.makeSessionLookup(model.sessionsNow)
+        let superseded = TodoTriageLogic.supersededFailedStarts(store.todos, now: .now, views: store.views).contains(todo.id)
         let t = TodoTriageLogic.triage(todo, lookup: lookup, now: .now,
-                                       superseded: TodoTriageLogic.supersededFailedStarts(store.todos).contains(todo.id),
-                                       calendar: TodoCalendar.userCalendar)
+                                       superseded: superseded,
+                                       calendar: TodoCalendar.userCalendar, view: store.views[todo.id])
         guard t.section == .justDone else { return }
         try? await store.setSeen(id: todo.id, true, after: t.last)
     }
@@ -110,7 +112,7 @@ struct TodoDetailView: View {
         .sheet(item: $link) { target in
             LinkSheet(target: target, key: model.assistantMain ?? model.assistantCurrent)
         }
-        .alert("Delete To-Do", isPresented: $showDeleteConfirm) {
+        .accessibleConfirmationDialog("Delete To-Do", isPresented: $showDeleteConfirm, titleVisibility: .visible, hasCancel: true) {
             Button("Delete", role: .destructive) {
                 Task { await deleteTodo() }
             }
@@ -185,13 +187,34 @@ struct TodoDetailView: View {
 
     /// Shows a failed write's error, from a plain method rather than inside the async block.
     private func report(_ failure: any Error) {
-        AppModel.shared.show(failure)
+        TodoStore.reportWriteFailure(failure)
     }
 
     private func content(_ todo: TodoItem) -> some View {
         let sessions = model.allSessions(inFront: inFront)
         let lookup = TodosLogic.makeSessionLookup(sessions)
-        let status = TodosLogic.todoStatus(todo, lookup: lookup)
+        let activeSubtasks = TodosLogic.activeSubtasks(for: todo.id, in: store.todos, lookup: lookup, views: store.views)
+        let viewStepState = store.views[todo.id]?.activeStepTaskState
+        let rolledSubtaskState: TaskState? = {
+            guard !todo.isDone, !todo.isCancelled else { return nil }
+            if activeSubtasks.first?.state == .working || viewStepState == .working { return .working }
+            if activeSubtasks.first?.state == .waiting || viewStepState == .waiting { return .waiting }
+            return nil
+        }()
+        let hasActiveSubtasks = rolledSubtaskState != nil
+        let view = store.views[todo.id]
+        let supersededTarget: TodoSupersededTarget? = (todo.failedToStart || view?.isSuperseded == true)
+            ? TodoTriageLogic.supersededFailedStartTargets(store.todos, now: .now, views: store.views)[todo.id]
+            : nil
+        let supersededInfo = TodoTriageLogic.supersededSummary(
+            view: view,
+            superseded: supersededTarget != nil,
+            target: supersededTarget,
+            titleOf: { store.byID[$0]?.title }
+        )
+        let rawStatus = TodosLogic.todoStatus(todo, lookup: lookup)
+        let computedStatus: TaskState = (rawStatus == .notStarted && hasActiveSubtasks) ? (rolledSubtaskState ?? .working) : rawStatus
+        let status: TaskState = supersededInfo != nil ? .done : computedStatus
         let activeAgents = todo.agents.filter { $0.releasedAt == nil }
         let releasedAgents = todo.agents.filter { $0.releasedAt != nil }
 
@@ -206,16 +229,18 @@ struct TodoDetailView: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.sm) {
                             Chip(text: todo.statusLabel(status), look: .tone(todo.shownState(status).todoTone))
-                            Text("·")
-                                .foregroundStyle(.secondary)
-                            Text("\(activeAgents.count) agents")
-                                .font(Theme.Font.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            if !activeAgents.isEmpty || !hasActiveSubtasks {
+                                Text("·")
+                                    .foregroundStyle(.secondary)
+                                Text("\(activeAgents.count) agents")
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             if let d = todo.createdAt {
                                 Text("·")
                                     .foregroundStyle(.secondary)
-                                Text("Created \(Fmt.relative(d))")
+                                Text("Created \(WhenText.text(of: d))")
                                     .font(Theme.Font.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -224,11 +249,13 @@ struct TodoDetailView: View {
                         .fixedSize()
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             Chip(text: todo.statusLabel(status), look: .tone(todo.shownState(status).todoTone))
-                            Text("\(activeAgents.count) agents")
-                                .font(Theme.Font.caption)
-                                .foregroundStyle(.secondary)
+                            if !activeAgents.isEmpty || !hasActiveSubtasks {
+                                Text("\(activeAgents.count) agents")
+                                    .font(Theme.Font.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             if let d = todo.createdAt {
-                                Text("Created \(Fmt.relative(d))")
+                                Text("Created \(WhenText.text(of: d))")
                                     .font(Theme.Font.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -276,7 +303,38 @@ struct TodoDetailView: View {
 
             stageSection(todo)
 
-            if let failure = tasks.startFailure(todo) {
+            if let supersededInfo {
+                Section {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        Text(supersededInfo.text)
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let targetID = supersededInfo.todoID {
+                            let route = TodoDetailRoute(id: targetID)
+                            if let openDetail {
+                                Button { openDetail(route) } label: {
+                                    Label(String(localized: "View Task [To-dos Superseded]"), systemImage: Theme.Icon.open)
+                                        .font(Theme.Font.captionStrong)
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("todo.superseded.open.\(targetID)")
+                            } else {
+                                NavigationLink(value: route) {
+                                    Label(String(localized: "View Task [To-dos Superseded]"), systemImage: Theme.Icon.open)
+                                        .font(Theme.Font.captionStrong)
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("todo.superseded.open.\(targetID)")
+                            }
+                        }
+                    }
+                    .padding(.vertical, Theme.Space.xs)
+                }
+                .accessibilityIdentifier("todo.superseded")
+            } else if let failure = tasks.startFailure(todo) {
                 Section {
                     let summary = tasks.startFailureSummary(todo) ?? failure
                     ReadinessCard(title: String(localized: "The agent didn't start"), detail: summary, tone: .danger,
@@ -339,6 +397,8 @@ struct TodoDetailView: View {
                             .readingContent()
                             .font(Theme.Font.body)
                             .foregroundStyle(Color.primary)
+                            .lookUpWords(plain: text.notes)
+                            .textLookupSurface("todo") // a tap on a word looks it up (#10977); the field above never does
                     } else {
                         Text("No notes yet")
                             .font(Theme.Font.body)
@@ -353,30 +413,41 @@ struct TodoDetailView: View {
 
             TodoDecisionsSection(todo: todo, lookup: lookup, decisions: decisions)
 
+            AgentCommunicationGrantsSection(
+                filter: .task(todoID: todo.id),
+                api: model.api
+            )
+
             TodoSpacesSection(todo: todo, sessions: sessions, machineName: machineName, hubGroup: model.hub?.group,
                               machineOnline: { model.machine(model.hubRef($0), inFront: inFront)?.online ?? false })
 
-            Section {
-                if activeAgents.isEmpty {
-                    Text(todo.isDone ? String(localized: "No agents on it now. Reopen it to hand it to an agent.")
-                                     : String(localized: "No agents are running. Tap “Hand to Agent” below to assign one."))
-                        .font(Theme.Font.secondary)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, Theme.Space.xs)
-                } else {
-                    ForEach(activeAgents, id: \.sessionID) { a in
-                        agentRow(a, todo: todo, isReleased: false, lookup: lookup)
+            if !activeSubtasks.isEmpty {
+                activeSubtasksSection(activeSubtasks, lookup: lookup)
+            }
+
+            if !activeAgents.isEmpty || !hasActiveSubtasks {
+                Section {
+                    if activeAgents.isEmpty {
+                        Text(todo.isDone ? String(localized: "No agents on it now. Reopen it to hand it to an agent.")
+                                         : String(localized: "No agents are running. Tap “Hand to Agent” below to assign one."))
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, Theme.Space.xs)
+                    } else {
+                        ForEach(activeAgents, id: \.sessionID) { a in
+                            agentRow(a, todo: todo, isReleased: false, lookup: lookup)
+                        }
                     }
+                } header: {
+                    Text("Agents · \(activeAgents.count)")
+                        .font(Theme.Font.sectionHeader)
+                        .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Agents · \(activeAgents.count)")
-                    .font(Theme.Font.sectionHeader)
-                    .foregroundStyle(.secondary)
             }
 
             if !releasedAgents.isEmpty {
                 Section {
-                    DisclosureGroup(isExpanded: $showReleased) {
+                    DisclosureSection(isExpanded: $showReleased) {
                         ForEach(releasedAgents, id: \.sessionID) { a in
                             agentRow(a, todo: todo, isReleased: true, lookup: lookup)
                         }
@@ -392,7 +463,7 @@ struct TodoDetailView: View {
         // The buttons float over the notes, which scroll on behind them and blur under them, with no band of page
         // color (on one they sat on a white strip, #9008).
         .floatingFooter(over: Theme.groupedPage) {
-            bottomBar(todo, lookup: lookup)
+            bottomBar(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
         }
         #if DEBUG
         // `-showDecisionHistory YES` also scrolls the notes to the top once the decisions are read, so the whole
@@ -478,7 +549,7 @@ struct TodoDetailView: View {
                             .lineLimit(1)
                         Spacer()
                         if let d = a.linkedAt {
-                            Text(Fmt.relative(d))
+                            Text(WhenText.text(of: d))
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
                         }
@@ -527,7 +598,69 @@ struct TodoDetailView: View {
         }
     }
 
-    private func bottomBar(_ todo: TodoItem, lookup: @escaping TodosLogic.SessionLookup) -> some View {
+    @ViewBuilder private func activeSubtasksSection(_ subtasks: [(todo: TodoItem, state: TaskState)],
+                                                    lookup: @escaping TodosLogic.SessionLookup) -> some View {
+        Section {
+            ForEach(subtasks, id: \.todo.id) { item in
+                activeSubtaskRow(item.todo, state: item.state, lookup: lookup)
+            }
+        } header: {
+            Text("Subtasks (\(subtasks.count))")
+                .font(Theme.Font.sectionHeader)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func activeSubtaskRow(_ child: TodoItem, state: TaskState,
+                                               lookup: @escaping TodosLogic.SessionLookup) -> some View {
+        let route = TodoDetailRoute(id: child.id)
+        let rowBody = activeSubtaskRowBody(child, state: state, lookup: lookup, showsDisclosure: openDetail != nil)
+        if let openDetail {
+            Button { openDetail(route) } label: { rowBody }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("todo.subtask.\(child.id)")
+        } else {
+            NavigationLink(value: route) { rowBody }
+                .accessibilityIdentifier("todo.subtask.\(child.id)")
+        }
+    }
+
+    private func activeSubtaskRowBody(_ child: TodoItem, state: TaskState, lookup: @escaping TodosLogic.SessionLookup,
+                                      showsDisclosure: Bool) -> some View {
+        let lead = TodosLogic.taskLeadAgent(child, lookup: lookup)
+        let preview = lead?.lastText.map(Fmt.plain)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(alignment: .top, spacing: Theme.Space.m) {
+            StatusDot(state: .working, size: Theme.Size.dotL, waiting: state == .waiting)
+                .padding(.top, Theme.Space.xs)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(child.title)
+                    .font(Theme.Font.bodyStrong)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                Text(child.statusLabel(state))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(child.shownState(state).todoTone.text)
+                    .lineLimit(1)
+                if let preview, !preview.isEmpty {
+                    Text(preview)
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: Theme.Space.xs)
+            if showsDisclosure {
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, Theme.Space.xs)
+            }
+        }
+        .padding(.vertical, Theme.Space.xs)
+        .contentShape(.rect)
+    }
+
+    private func bottomBar(_ todo: TodoItem, lookup: @escaping TodosLogic.SessionLookup, hasActiveSubtasks: Bool) -> some View {
         // Side by side while both labels fit whole, else one above the other, Hand to Agent first (#6151): side by side
         // they were cut to "Hand to A…" from xxLarge.
         // Two pills floating over the notes, the Sidebar layout's foot's (`floatingPill`, #4206): 46 pt as its New
@@ -535,7 +668,7 @@ struct TodoDetailView: View {
         // is no wider than a readable page, centered, as the Inbox's hand-off bar. At the large control size across
         // the whole page they were 61 pt tall and on an iPad 380 pt wide each, on a white strip (#9008).
         StackingButtonRow(spacing: Theme.Space.m, stackedSpacing: Theme.Space.s) {
-            bottomButtons(todo, lookup: lookup)
+            bottomButtons(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
         }
         .frame(maxWidth: Theme.Size.readable)
         .frame(maxWidth: .infinity)
@@ -543,15 +676,30 @@ struct TodoDetailView: View {
         .padding(.vertical, Theme.Space.s)
     }
 
-    /// Hand to Agent the Theme Color's pill, the one solid button; Done / Reopen the glass one. Each label is measured
-    /// at its full size (`minimumScale: 1`): with the row's 0.8 allowance "Hand to Agent" stayed beside Done at
-    /// xxxLarge, cut to "Hand to Age…" instead of shrunk (#9008).
-    @ViewBuilder private func bottomButtons(_ todo: TodoItem, lookup: @escaping TodosLogic.SessionLookup) -> some View {
+    /// Whether "Hand to Agent" takes primary accent styling: demoted to secondary when a retry, active subtasks, or a
+    /// stopped task's direct completion takes focus.
+    nonisolated static func handToAgentProminent(canRetry: Bool, hasActiveSubtasks: Bool, completionProminent: Bool = false) -> Bool {
+        !canRetry && !hasActiveSubtasks && !completionProminent
+    }
+
+    /// A stopped or unread task's Done is an available action, not a disabled-looking secondary pill. Other states and
+    /// tasks with a retry or active subtasks keep their existing hierarchy.
+    nonisolated static func completionProminent(open: Bool, state: TaskState, canRetry: Bool, hasActiveSubtasks: Bool) -> Bool {
+        open && !canRetry && !hasActiveSubtasks && (state == .followup || state == .unread)
+    }
+
+    /// Hand to Agent and Done share the one solid pill: stopped tasks emphasize Done, others keep Hand to Agent primary.
+    /// Each label is measured at its full size (`minimumScale: 1`): with the row's 0.8 allowance "Hand to Agent" stayed
+    /// beside Done at xxxLarge, cut to "Hand to Age…" instead of shrunk (#9008).
+    @ViewBuilder private func bottomButtons(_ todo: TodoItem, lookup: @escaping TodosLogic.SessionLookup, hasActiveSubtasks: Bool) -> some View {
         // A failed start can carry done_at while it still checks open and waits for its owner (#3713). The page's own
         // lookup (`content`), not a second read of every Agent (AllSessionsReadersTests).
-        let open = TodoTriageLogic.checksAsOpen(todo, among: { store.todos }, lookup: { lookup }, now: .now)
-        let canRetry = open && tasks.state(todo) == .failed && !(todo.origin ?? "").isEmpty
+        let open = TodoTriageLogic.checksAsOpen(todo, among: { store.todos }, lookup: { lookup }, now: .now,
+                                                views: store.views)
+        let state = tasks.state(todo)
+        let canRetry = open && state == .failed && !(todo.origin ?? "").isEmpty
         let instead = canRetry ? tasks.retryLauncher(todo, features: model.hubFeatures) : nil
+        let doneProminent = Self.completionProminent(open: open, state: state, canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks)
         let busy = tasks.busyRetries.contains(todo.id)
         if let instead {
             Button { Task { await tasks.retry(todo, launcher: instead, features: model.hubFeatures) } } label: {
@@ -591,7 +739,8 @@ struct TodoDetailView: View {
                     // Its own string (#6151): the sheet's title keeps the longer Japanese, which the half-width button cut off.
                     Text("Hand to Agent [To-do Page Button]").buttonLabelLine(minimumScale: 1)
                 }
-                .floatingPill(prominent: !canRetry)
+                .floatingPill(prominent: Self.handToAgentProminent(canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks,
+                                                                    completionProminent: doneProminent))
             }
             .buttonStyle(.plain)
             .accessibilityShowsLargeContentViewer()
@@ -605,7 +754,7 @@ struct TodoDetailView: View {
                 ThemedIcon(open ? Theme.Icon.done : Theme.Icon.undo)
                 Text(open ? String(localized: "Done [Extension System Presentation c0b3fb]") : String(localized: "Reopen")).buttonLabelLine(minimumScale: 1)
             }
-            .floatingPill(prominent: false)
+            .floatingPill(prominent: doneProminent)
         }
         .buttonStyle(.plain)
         .accessibilityShowsLargeContentViewer()
@@ -700,7 +849,7 @@ extension TodoDetailView {
 
 /// Opens an Agent's chat from a todo. On Mac the todos section gives way first, as it does for every other way into a
 /// chat (`MacShellState.willOpen`); the hand-off sheet and the todo's Agent rows share this. `push`: the stack of the page
-/// it is opened from, which it goes on top of (`AppModel.openInPage`); nil from the sidebar.
+/// it is opened from, which it goes on top of (`AppModel.openInPage`); nil for entry points that open the Agent as a root.
 @MainActor func openTodoAgentChat(_ key: SessionKey, in model: AppModel, push: ((SessionKey) -> Void)? = nil) {
     model.openInPage(key, push: push)
 }

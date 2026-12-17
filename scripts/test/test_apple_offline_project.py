@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -18,6 +19,41 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/ci/apple_offline_project.py'
 sys.path.insert(0, str(ROOT / 'scripts/ci'))
 import apple_offline_project
+
+# What a built checkout keeps under apple/ besides its sources (#19107): Xcode's DerivedData in apple/build (gigabytes
+# after one build), SwiftPM's .build, the Rust core's XCFramework in Packages/PersonaCore/build, test results and caches.
+# xcodegen needs none of it; staged with the sources, it filled a Mac's disk. The project files are left out as before.
+STAGING_IGNORE = shutil.ignore_patterns('*.xcodeproj', 'Config.xcconfig', 'build', '.build', 'DerivedData',
+                                        '*.xcresult', 'xcuserdata', '__pycache__')
+# What staged apple/ may weigh: its tracked files are tens of megabytes, so past this build output came along under a
+# name STAGING_IGNORE does not know yet.
+STAGING_LIMIT = 512 * 1024 * 1024
+
+
+def staged_weight(source, ignore=STAGING_IGNORE):
+    """The bytes copytree(source, …, ignore=ignore) would copy, and the heaviest top-level entries, heaviest first."""
+    source = Path(source)
+    by_entry = {}
+    for directory, names, files in os.walk(source):
+        skipped = ignore(directory, [*names, *files])
+        names[:] = [name for name in names if name not in skipped]
+        for name in files:
+            if name in skipped:
+                continue
+            path = Path(directory) / name
+            top = path.relative_to(source).parts[0]
+            by_entry[top] = by_entry.get(top, 0) + path.stat().st_size
+    return sum(by_entry.values()), sorted(by_entry.items(), key=lambda entry: -entry[1])[:5]
+
+
+def stage_apple(destination, source=ROOT / 'apple', limit=STAGING_LIMIT):
+    """Copies source to destination without build output, after checking what it would copy is no more than limit."""
+    total, heaviest = staged_weight(source)
+    if total > limit:
+        listed = ', '.join(f'{name} {size >> 20} MB' for name, size in heaviest)
+        raise AssertionError(f'staging {source} would copy {total >> 20} MB (limit {limit >> 20} MB): {listed}; '
+                             'leave the build output out in STAGING_IGNORE')
+    shutil.copytree(source, destination, ignore=STAGING_IGNORE)
 
 
 class AppleOfflineProjectTests(unittest.TestCase):
@@ -53,7 +89,7 @@ class AppleOfflineProjectTests(unittest.TestCase):
         self.assertEqual(dependencies, expected)
         self.assertIn({'target': 'PersonaWidgets'}, dependencies)
         self.assertIn({'target': 'PersonaNotify'}, dependencies)
-        self.assertTrue(any('package' in dependency for dependency in dependencies))
+        self.assertIn({'package': 'PersonaTerminalVT'}, dependencies)
         self.assertEqual(set(self.result['targets']), {
             'Persona', 'PersonaTests', 'PersonaWidgets', 'PersonaNotify',
         })
@@ -68,6 +104,7 @@ class AppleOfflineProjectTests(unittest.TestCase):
         tests = self.result['targets']['PersonaTests']
         self.assertEqual(tests, self.base['targets']['PersonaTests'])
         self.assertIn({'target': 'Persona'}, tests['dependencies'])
+        self.assertIn({'package': 'PersonaTerminalVT'}, tests['dependencies'])
         self.assertEqual(tests['settings']['base']['TEST_HOST'], '$(BUILT_PRODUCTS_DIR)/Persona.app/Persona')
         self.assertEqual(tests['settings']['base']['BUNDLE_LOADER'], '$(TEST_HOST)')
         self.assertEqual(self.result['packages'], self.project['packages'])
@@ -180,6 +217,21 @@ class AppleOfflineProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unknown offline test source profile'):
             apple_offline_project.filtered(self.project, profile='ios')
 
+    def test_terminal_feed_profile_changes_only_the_test_source_membership(self):
+        terminal = apple_offline_project.filtered(self.project, profile='terminal-feed')
+        tests = terminal['targets']['PersonaTests']
+        self.assertEqual(tests['sources'], [{'path': 'PersonaTests', 'includes': ['TerminalGridTests.swift']}])
+        tests['sources'] = self.base['targets']['PersonaTests']['sources']
+        self.assertEqual(terminal, self.result)
+
+    def test_terminal_feed_profile_requires_the_source_and_suite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, 'TerminalGridTests.swift is missing'):
+                apple_offline_project.filtered(self.project, profile='terminal-feed', source_root=directory)
+            (Path(directory) / 'TerminalGridTests.swift').write_text('struct TerminalGridTests {}\n')
+            with self.assertRaisesRegex(ValueError, 'TerminalFeedTests is missing from TerminalGridTests.swift'):
+                apple_offline_project.filtered(self.project, profile='terminal-feed', source_root=directory)
+
     def test_focused_sources_fail_closed_when_a_suite_or_helper_drifts(self):
         root = ROOT / 'apple/PersonaTests'
         with tempfile.TemporaryDirectory() as directory:
@@ -205,7 +257,7 @@ class AppleOfflineProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             dump = Path(directory) / 'dump.json'
             dump.write_text(json.dumps(self.project))
-            for profile in ('focused', 'ipad-diagnostic'):
+            for profile in ('focused', 'ipad-diagnostic', 'terminal-feed'):
                 with self.subTest(profile=profile):
                     output = Path(directory) / f'{profile}.json'
                     subprocess.run([sys.executable, '-I', str(SCRIPT), str(dump), str(output), '--profile', profile],
@@ -213,16 +265,49 @@ class AppleOfflineProjectTests(unittest.TestCase):
                     self.assertEqual(json.loads(output.read_text()),
                                      apple_offline_project.filtered(self.project, profile=profile))
 
+    def test_staging_leaves_build_output_behind_and_stops_past_its_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'apple'
+            for path, size in (('Persona/App.swift', 10), ('project.yml', 5), ('Persona.xcodeproj/project.pbxproj', 7),
+                               ('Config.xcconfig', 3), ('build/DerivedData/Build/Persona.o', 4000),
+                               ('build/dev/PersonaDev.xcodeproj/project.pbxproj', 9),
+                               ('Packages/PersonaCore/build/PersonaCoreC.xcframework/Info.plist', 900),
+                               ('Packages/PersonaSSH/.build/debug.yaml', 800), ('DerivedData/info.plist', 700),
+                               ('PersonaTests/__pycache__/x.pyc', 600), ('PersonaTests/Fake.swift', 20),
+                               ('Run.xcresult/Info.plist', 500), ('Persona.xcworkspace/xcuserdata/me.plist', 400)):
+                (source / path).parent.mkdir(parents=True, exist_ok=True)
+                (source / path).write_bytes(b'x' * size)
+            total, heaviest = staged_weight(source)
+            self.assertEqual(total, 10 + 5 + 20)
+            self.assertEqual(heaviest, [('PersonaTests', 20), ('Persona', 10), ('project.yml', 5)])
+            staged = Path(directory) / 'staged'
+            stage_apple(staged, source=source)
+            self.assertEqual(sorted(p.relative_to(staged).as_posix() for p in staged.rglob('*') if p.is_file()),
+                             ['Persona/App.swift', 'PersonaTests/Fake.swift', 'project.yml'])
+            with self.assertRaisesRegex(AssertionError, r'would copy 0 MB \(limit 0 MB\): PersonaTests 0 MB'):
+                stage_apple(Path(directory) / 'again', source=source, limit=34)
+            self.assertFalse((Path(directory) / 'again').exists(), 'it copied before it checked')
+        # The real tree, built or not, stays far under the limit once its build output is left out.
+        self.assertLess(staged_weight(ROOT / 'apple')[0], STAGING_LIMIT)
+
     @unittest.skipUnless(shutil.which('xcodegen'), 'needs xcodegen')
     def test_xcodegen_materializes_only_the_real_host_and_its_two_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            shutil.copytree(ROOT / 'apple', root / 'source/apple',
-                            ignore=shutil.ignore_patterns('*.xcodeproj', 'Config.xcconfig'))
+            stage_apple(root / 'source/apple')
             about = ROOT / 'android/refract/about/AboutVersionRow.swift'
             (root / 'source/android/refract/about').mkdir(parents=True)
             shutil.copy2(about, root / 'source/android/refract/about/AboutVersionRow.swift')
             (root / 'source/apple/Config.xcconfig').write_text('')
+            # Exercise the XcodeGen header preparation without staging binaries or running a native build.
+            framework = root / 'source/apple/Packages/PersonaTerminalVT/build/PersonaTerminalVTC.xcframework'
+            vt_headers = framework / 'ios-arm64-simulator/Headers'
+            vt_headers.mkdir(parents=True)
+            (framework / 'Info.plist').write_bytes(plistlib.dumps({
+                'AvailableLibraries': [{'LibraryIdentifier': 'ios-arm64-simulator', 'HeadersPath': 'Headers'}],
+            }))
+            (vt_headers / 'persona_terminal_vt.h').write_text('')
+            (vt_headers / 'module.modulemap').write_text('module PersonaTerminalVTC {}\n')
             environment = dict(os.environ, USER='fixture', PERSONA_CONFIG=str(root / 'config.json'))
             whole = root / 'whole.json'
             with whole.open('w') as output:
@@ -244,10 +329,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
             })
             subprocess.run([sys.executable, '-I', str(SCRIPT), str(whole), str(spec)],
                            env=environment, check=True, capture_output=True, text=True, timeout=30)
-            generated = subprocess.run(['xcodegen', 'generate', '--spec', str(spec), '--project-root',
-                                       str(root / 'source/apple'), '--project', str(root / 'source/apple')],
+            generate_offline = ['xcodegen', 'generate', '--spec', str(spec), '--project-root',
+                                str(root / 'source/apple'), '--project', str(root / 'source/apple')]
+            generated = subprocess.run(generate_offline,
                                       env=environment, capture_output=True, text=True, timeout=60)
             self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+            self.assertTrue((vt_headers / 'PersonaTerminalVTC/persona_terminal_vt.h').is_file())
+            self.assertTrue((vt_headers / 'PersonaTerminalVTC/module.modulemap').is_file())
+            self.assertFalse((vt_headers / 'module.modulemap').exists())
             project = root / 'source/apple/PersonaOfflineUnitTests.xcodeproj'
             pbx = (project / 'project.pbxproj').read_text()
             native = pbx.split('/* Begin PBXNativeTarget section */', 1)[1].split(
@@ -267,6 +356,21 @@ class AppleOfflineProjectTests(unittest.TestCase):
             self.assertIn('BuildableName = "PersonaTests.xctest"', scheme)
             self.assertNotIn('PersonaWatch', scheme)
             self.assertNotIn('PersonaUITests', scheme)
+            subprocess.run([sys.executable, '-I', str(SCRIPT), str(whole), str(spec), '--profile', 'terminal-feed',
+                            '--source-root', str(root / 'source/apple/PersonaTests')],
+                           env=environment, check=True, capture_output=True, text=True, timeout=30)
+            generated_terminal = subprocess.run(generate_offline, env=environment, capture_output=True,
+                                                text=True, timeout=60)
+            self.assertEqual(generated_terminal.returncode, 0, generated_terminal.stdout + generated_terminal.stderr)
+            project_json = subprocess.check_output(['plutil', '-convert', 'json', '-o', '-',
+                                                    str(project / 'project.pbxproj')], text=True, timeout=30)
+            objects = json.loads(project_json)['objects']
+            test_target = next(obj for obj in objects.values() if obj['isa'] == 'PBXNativeTarget'
+                               and obj['name'] == 'PersonaTests')
+            source_phase = next(objects[ref] for ref in test_target['buildPhases']
+                                if objects[ref]['isa'] == 'PBXSourcesBuildPhase')
+            compiled = [objects[objects[ref]['fileRef']]['path'] for ref in source_phase['files']]
+            self.assertEqual(compiled, ['TerminalGridTests.swift'])
             whole_project = root / 'source/apple/Persona.xcodeproj'
             generated_whole = subprocess.run(['xcodegen', 'generate', '--spec',
                                               str(root / 'source/apple/project.yml'), '--project-root',

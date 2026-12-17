@@ -1,6 +1,9 @@
 package persona.feature.agents
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -20,6 +23,9 @@ import persona.core.contracts.generated.TodoWait
 import persona.core.contracts.generated.TodoWaitContact
 import persona.core.contracts.generated.TodoWaitKind
 import persona.core.contracts.generated.TodoWaitPRBlocker
+import persona.core.contracts.generated.TodoWaitWatch
+import persona.core.contracts.generated.TodoWaitWatchRisk
+import persona.core.contracts.generated.TodoWaitWatchTrigger
 import persona.core.designsystem.PersonaTheme
 
 /** Android renders the hub's typed `wait` directly on To-dos rows and the detail page (#16170). */
@@ -216,7 +222,7 @@ class TodoWaitScreenTest {
     }
 
     @Test
-    fun handoffWithOnlyIdFallsBackToTheIdAndOpensTheLinkedTodo() {
+    fun handoffWithOnlyIdNeverExposesRawIdAndOpensTheLinkedTodo() {
         var opened: String? = null
         val wait = TodoWait(
             kind = TodoWaitKind.TodoHandoff,
@@ -225,7 +231,43 @@ class TodoWaitScreenTest {
         )
         showDetail(todo(wait), onOpenTodo = { opened = it })
 
-        rule.onNodeWithText("todo_api_schema", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("todo_api_schema", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Deleted task", useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("todo-wait-handoff", useUnmergedTree = true).performClick()
+        assertEquals("todo_api_schema", opened)
+    }
+
+    @Test
+    fun handoffResolvesTitleFromLoadedTodosWhenWaitingOnIsAbsent() {
+        var opened: String? = null
+        val prereq = Todo(id = "todo_api_schema", title = "Migrate API schema")
+        val waiting = todo(
+            TodoWait(
+                kind = TodoWaitKind.TodoHandoff,
+                reason = "Waiting for integration tests",
+                handoffTodoId = TodoID("todo_api_schema"),
+            ),
+        )
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                TodoDetailScreen(
+                    waiting.id,
+                    listOf(waiting, prereq),
+                    machines = emptyList(),
+                    sessions = emptyList(),
+                    tasks = null,
+                    onBack = {},
+                    onOpenSession = {},
+                    onHandOff = {},
+                    onOpenTodo = { opened = it },
+                    now = now,
+                )
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("todo_api_schema", substring = true, useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Migrate API schema", useUnmergedTree = true).assertExists()
         rule.onNodeWithTag("todo-wait-handoff", useUnmergedTree = true).performClick()
         assertEquals("todo_api_schema", opened)
     }
@@ -240,5 +282,43 @@ class TodoWaitScreenTest {
     fun noWaitDrawsNoDetailSection() {
         showDetail(todo(null))
         rule.onNodeWithTag("todo-wait-section", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun rowRendersNaturalDatePersonPrAndWatchSummariesWithoutMechanicalPrefixes() {
+        var current by mutableStateOf<TodoWait?>(TodoWait(kind = TodoWaitKind.Date, waitingOn = "2026-12-08 00:06"))
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                TodosScreen(listOf(todo(current)), emptyList(), null, onBack = {}, onOpenTodo = {}, now = now)
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Auto-recheck Dec 8, 00:06", useUnmergedTree = true).assertExists()
+
+        current = TodoWait(kind = TodoWaitKind.PersonReply, waitingOn = "Alex")
+        rule.waitForIdle()
+        rule.onNodeWithText("Waiting on Alex to reply", useUnmergedTree = true).assertExists()
+
+        current = TodoWait(kind = TodoWaitKind.PrMerge, waitingOn = "PR #123")
+        rule.waitForIdle()
+        rule.onNodeWithText("Waiting for PR #123 to merge", useUnmergedTree = true).assertExists()
+
+        current = TodoWait(kind = TodoWaitKind.ExternalEvent, waitingOn = "Waiting for CI")
+        rule.waitForIdle()
+        rule.onNodeWithText("Waiting for CI", useUnmergedTree = true).assertExists()
+
+        val watch = TodoWaitWatch(
+            parkAt = "2026-11-18T09:00:00Z",
+            machine = "box-1",
+            command = "gh pr view 123",
+            intervalS = 60,
+            timeoutS = 10,
+            trigger = TodoWaitWatchTrigger.ExitCode,
+            exitCode = 0,
+            risk = TodoWaitWatchRisk.Low,
+        )
+        current = TodoWait(kind = TodoWaitKind.ExternalEvent, watch = watch)
+        rule.waitForIdle()
+        rule.onNodeWithText("Watching for a change", useUnmergedTree = true).assertExists()
     }
 }

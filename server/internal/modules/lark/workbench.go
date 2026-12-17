@@ -80,27 +80,19 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 			return toast("error", i18n.T(l, "assistant-feishu_cards.agents_off_short"))
 		}
 	case "refresh":
-		go func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s.workbenchRefresh(cctx)
-		}()
+		s.goWorker(30*time.Second, s.workbenchRefresh)
 		return toast("success", wbT(l, "refreshed"))
 	case "ix":
 		id := a.Str("id")
-		go func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
+		s.goWorker(30*time.Second, func(cctx context.Context) {
 			s.workbenchBringCard(cctx, id)
-		}()
+		})
 		return toast("info", wbT(l, "opening"))
-	case "today", "inbox", "tasks", "home", "list":
+	case "today", "inbox", "tasks", "decisions", "home", "list":
 	default:
 		return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
 	}
-	go func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+	s.goWorker(30*time.Second, func(cctx context.Context) {
 		post := func(c *botcard.Card, fallback string) {
 			if _, err := s.botPostTo(cctx, feishuTarget{}, "", c, fallback, ""); err != nil {
 				s.logf("bots: workbench %s: %v", to, err)
@@ -118,6 +110,11 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 			for i, c := range cards {
 				post(c, fallbacks[i])
 			}
+		case "decisions":
+			cards, fallbacks := s.h.DecisionGroupsCards(cctx)
+			for i, c := range cards {
+				post(c, fallbacks[i])
+			}
 		case "today":
 			post(s.todayCard(cctx))
 		case "inbox":
@@ -125,7 +122,7 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 		case "home":
 			s.summonWorkbench(cctx)
 		}
-	}()
+	})
 	return toast("info", wbT(l, "opening"))
 }
 
@@ -134,14 +131,15 @@ func wbNavButton(label, style, to string) botcard.Button {
 }
 
 // homeCard is the workbench: where messages go (its subtitle), what waits for the owner (each a row that brings its card
-// down), the agents at work (each a row that switches the chat to it), the Inbox and the day, the week's tokens, and one
-// row of buttons with a "more" menu for every other card and companion bot. said is the card without its "updated at"
-// note, to tell a redraw that would change nothing (boardPut).
+// down), the agents at work (each a row that switches the chat to it), the Inbox and the day, the week's tokens, one
+// row of buttons with a callback-only "more" menu for the other workbench views, and open_url link buttons for any
+// non-inbox companion bots. said is the card without its "updated at" note, to tell a redraw that would change nothing
+// (boardPut).
 func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (card *botcard.Card, fallback, said string) {
 	l, web := s.botLang(ctx), s.h.WebBase(ctx)
 	loc := s.h.Location(ctx)
 	now := s.t.board.clock()
-	c, busy := s.workbenchCount(ctx, now)
+	c, busy := s.workbenchCount(ctx, l, now)
 	rows := s.h.WorkbenchBoard(ctx, l, web, now)
 	title := wbT(l, "home_title")
 	target := s.h.TargetLabel(ctx, s.botTargetFor("", ""))
@@ -234,7 +232,7 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 	nav := func(key, to string) botcard.MenuItem {
 		return botcard.MenuItem{Label: wbT(l, key), Value: map[string]any{"to": to}}
 	}
-	menu := []botcard.MenuItem{nav("btn_today", "today")}
+	menu := []botcard.MenuItem{nav("btn_today", "today"), nav("btn_decisions", "decisions")}
 	if f.Agents {
 		menu = append(menu, nav("btn_agents", "agents"), nav("btn_start", "start"))
 	}
@@ -242,12 +240,12 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 		menu = append(menu, nav("btn_main", "main"), nav("btn_new", "new"))
 	}
 	menu = append(menu, nav("btn_refresh", "refresh"))
+	card.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "nav"}, menu...))...)
 	for i, b := range companions {
 		if i != inboxBot {
-			menu = append(menu, botcard.MenuItem{Label: strings.TrimSpace(b.Name), URL: b.Link})
+			card.Link(strings.TrimSpace(b.Name), b.Link)
 		}
 	}
-	card.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "nav"}, menu...))...)
 	said = card.JSON()
 	card.Note(wbT(l, "home_note_pinned", i18n.Args{"time": now.In(loc).Format("15:04")}))
 	return card, s.h.ClipFallback(strings.TrimSpace(fb.String())), said
@@ -304,7 +302,7 @@ func (s core) todayCard(ctx context.Context) (*botcard.Card, string) {
 	if raw := s.h.TodayBody(ctx); len(raw) > 0 {
 		_ = json.Unmarshal(raw, &body)
 	}
-	c, _ := s.workbenchCount(ctx, now)
+	c, _ := s.workbenchCount(ctx, l, now)
 	var b strings.Builder
 	section := func(head string, lines []string) {
 		if len(lines) == 0 {
@@ -323,10 +321,7 @@ func (s core) todayCard(ctx context.Context) (*botcard.Card, string) {
 	for _, t := range body.Waiting {
 		wait = append(wait, botcard.EscapeMarkdown(clip(t.Title, 60)))
 	}
-	for i, it := range s.workbenchInbox() {
-		if i == wbHomeRows || !wbNeedsYou(it) {
-			break
-		}
+	for _, it := range c.inboxTop {
 		wait = append(wait, wbT(l, "pair", i18n.Args{"a": botcard.EscapeMarkdown(clip(wbWho(it), 16)), "b": botcard.EscapeMarkdown(clip(wbGist(it), 50))}))
 	}
 	section(wbT(l, "today_waiting"), wait)
@@ -380,7 +375,7 @@ func (s core) todayCard(ctx context.Context) (*botcard.Card, string) {
 // inboxCard lists the open Inbox with a row of actions per item.
 func (s core) inboxCard(ctx context.Context) (*botcard.Card, string) {
 	l := s.botLang(ctx)
-	open := s.workbenchInbox()
+	open := s.workbenchInbox(ctx, l, wbInboxMost)
 	need := 0
 	for _, it := range open {
 		if wbNeedsYou(it) {
@@ -419,6 +414,9 @@ func (s core) inboxCard(ctx context.Context) (*botcard.Card, string) {
 			line += "\n" + botcard.EscapeMarkdown(clip(g, 120))
 		}
 		line += "\n<font color='grey'>" + botcard.EscapeMarkdown(wbSource(l, it)) + " · " + wbClock(s.h.Location(ctx), it.UpdatedAt, s.t.board.clock()) + "</font>"
+		if ts := oneLine(it.TaskStatusLine); ts != "" {
+			line += "\n<font color='grey'>" + botcard.EscapeMarkdown(clip(ts, 90)) + "</font>"
+		}
 		if i > 0 {
 			card.HR()
 		}
@@ -497,10 +495,11 @@ func (s core) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *
 			list = mid // pressed on the Inbox card: it is redrawn once the reply goes out
 		}
 		expectedVersion, _ := strconv.Atoi(a.Str("version"))
-		go func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+		s.goWorker(2*time.Minute, func(cctx context.Context) {
 			cardItem, text, err := s.h.DraftReply(cctx, id, instruction, expectedVersion, op == "redraft")
+			if cctx.Err() != nil {
+				return
+			}
 			if cardItem.ID == "" {
 				cardItem = it
 				if err == nil {
@@ -517,7 +516,7 @@ func (s core) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *
 			if _, err := s.botPostTo(cctx, feishuTarget{}, mid, card, "", ""); err != nil {
 				s.logf("bots: draft card: %v", err)
 			}
-		}()
+		})
 		return toast("info", wbT(l, "drafting"))
 	case "send":
 		text := strings.TrimSpace(a.Form("text"))
@@ -531,13 +530,11 @@ func (s core) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *
 		// whether that legacy card is still allowed; inside policy scope it fails closed.
 		expectedVersion, _ := strconv.Atoi(a.Str("version"))
 		list := a.Str("list")
-		go func() {
-			cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
+		s.goWorker(time.Minute, func(cctx context.Context) {
 			// One reply per draft card however many presses: the card's message is the send's id, and a press that
 			// comes after the reply filed the item changes nothing (the first one drew the card).
 			filed, err := s.h.ReplyInbox(cctx, id, text, "feishu-workbench-"+mid, expectedVersion)
-			if filed {
+			if filed || cctx.Err() != nil {
 				return
 			}
 			// Sent, the draft is over: grey, what went out.
@@ -553,7 +550,7 @@ func (s core) workbenchInboxAction(ctx context.Context, a *botcard.CardAction) *
 				listCard, _ := s.inboxCard(cctx)
 				_ = s.botUpdateCard(cctx, list, listCard)
 			}
-		}()
+		})
 		return toast("info", wbT(l, "sending"))
 	}
 	return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
@@ -642,10 +639,10 @@ type wbCounts struct {
 }
 
 // workbenchCount is what the home card sums up now, and the agents at work (what needs the owner first).
-func (s core) workbenchCount(ctx context.Context, now time.Time) (wbCounts, []assistantwire.WorkbenchAgent) {
+func (s core) workbenchCount(ctx context.Context, l i18n.Lang, now time.Time) (wbCounts, []assistantwire.WorkbenchAgent) {
 	hc, busy := s.h.WorkbenchAgents(ctx, now)
 	c := wbCounts{WorkbenchCounts: hc}
-	for _, it := range s.workbenchInbox() {
+	for _, it := range s.workbenchInbox(ctx, l, 0) {
 		if wbNeedsYou(it) {
 			c.inboxNeed++
 			if len(c.inboxTop) < wbHomeRows {
@@ -659,7 +656,9 @@ func (s core) workbenchCount(ctx context.Context, now time.Time) (wbCounts, []as
 }
 
 // workbenchInbox is the open Inbox without its noise, what needs the owner first, newest first within.
-func (s core) workbenchInbox() []assistantwire.WorkbenchItem { return s.h.WorkbenchInbox() }
+func (s core) workbenchInbox(ctx context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
+	return s.h.WorkbenchInbox(ctx, l, projectLimit)
+}
 
 // wbNeedsYou: the item is one the owner is to act on ("Needs you"), or urgent.
 func wbNeedsYou(it assistantwire.WorkbenchItem) bool { return it.Tier == tierAction || it.Urgent }

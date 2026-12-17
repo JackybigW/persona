@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,8 +49,8 @@ import java.io.File
 
 /**
  * Videos and pasted pictures in the composer, a sent video's bubble, and Share's picture of a message (iOS
- * `VideoAttachmentsBar`, `PasteImageChip`, `AttachedFileCards`, `MessageShareCard`), light and dark. The composer and the
- * bubble in every style (Brief and Board look as on main); the Paste chip, the picture and its page are Glass's. PNGs in
+ * `VideoAttachmentsBar`, `PasteImageChip`, `AttachedFileCards`, `MessageShareCard`), light and dark. The composer, the
+ * Paste chip and the bubble in every style; the picture and its page are Glass's. PNGs in
  * `build/chat-media-shots/`.
  */
 @RunWith(AndroidJUnit4::class)
@@ -58,7 +59,7 @@ import java.io.File
 class ChatMediaShotsTest {
     @get:Rule val rule = createComposeRule()
 
-    private enum class Scene(val glassOnly: Boolean = false) { Composer, Paste, Bubble, Picture(true), Page(true) }
+    private enum class Scene { Composer, Paste, Bubble, Picture, Page }
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val key = SessionKey("mac", "s1")
@@ -103,8 +104,8 @@ class ChatMediaShotsTest {
     @Composable
     private fun SceneContent(scene: Scene, cardDark: Boolean) {
         when (scene) {
-            Scene.Composer, Scene.Paste -> {
-                val state = remember(scene) {
+            Scene.Composer, Scene.Paste -> key(scene, PersonaTheme.style) {
+                val state = remember {
                     ChatComposerState().apply {
                         val text = "Where does it stall?"
                         value = TextFieldValue(text, TextRange(text.length))
@@ -162,15 +163,13 @@ class ChatMediaShotsTest {
         }
         val out = File(System.getProperty("persona.shots") ?: "build/chat-media-shots").apply { mkdirs() }
         for (sc in Scene.entries) for (s in AppStyle.entries) for (d in listOf(false, true)) {
-            if (sc.glassOnly && s != AppStyle.Glass) continue
             scene = sc; style = s; dark = d; cardDark = d
             rule.waitForIdle()
             Thread.sleep(200)
             rule.waitForIdle()
             when (sc) {
                 Scene.Composer -> rule.onNodeWithText("screen.mov").assertExists()
-                Scene.Paste -> if (s == AppStyle.Glass) rule.onNodeWithTag("composer-paste-image").assertExists() // branch-only
-                    else rule.onNodeWithTag("composer-paste-image").assertDoesNotExist() // branch-only
+                Scene.Paste -> rule.onNodeWithTag("composer-paste-image").assertExists() // branch-only
                 Scene.Bubble -> rule.onNodeWithText("24.1 MB · 1:12").assertExists()
                 Scene.Picture, Scene.Page -> rule.onNodeWithText("persona › fix login").assertExists() // branch-only
             }

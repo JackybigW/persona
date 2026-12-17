@@ -2,15 +2,18 @@ package larkcli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 
 	"github.com/nwverse/persona/server/internal/cliwire"
@@ -53,15 +56,29 @@ const (
 // StateStore is the settings store the Inbox state is kept in (cliwire.StateStore).
 type StateStore = cliwire.StateStore
 
-const inboxStateKey = "connector.larkcli.inbox"
+const (
+	// Keep the threads at the original key, in the original envelope, so older managers can still load them.
+	inboxThingsKey = "connector.larkcli.inbox"
+	inboxStateKey  = "connector.larkcli.inbox.progress"
+)
 
 type persistedInboxState struct {
-	Cursor       string                              `json:"cursor,omitempty"`
-	PageToken    string                              `json:"page_token,omitempty"`
-	Topics       []string                            `json:"topics,omitempty"`
-	Seen         []string                            `json:"seen,omitempty"`
-	TopicsSeeded bool                                `json:"topics_seeded,omitempty"`
-	Things       map[string]connectorwire.InboxThing `json:"things,omitempty"`
+	Cursor       string               `json:"cursor,omitempty"`
+	PageToken    string               `json:"page_token,omitempty"`
+	Topics       []string             `json:"topics,omitempty"`
+	Seen         []string             `json:"seen,omitempty"`
+	TopicsSeeded bool                 `json:"topics_seeded,omitempty"`
+	PromiseOwner string               `json:"promise_owner,omitempty"`
+	PromiseSince map[string]time.Time `json:"promise_since,omitempty"`
+}
+
+type persistedInboxThings struct {
+	Things map[string]connectorwire.InboxThing `json:"things,omitempty"`
+}
+
+type legacyInboxState struct {
+	persistedInboxState
+	persistedInboxThings
 }
 
 type inboxGroup struct {
@@ -70,6 +87,9 @@ type inboxGroup struct {
 	threadID  string
 	chatName  string
 	mentioned bool
+	addressed bool
+	handoff   bool
+	pinned    bool
 	messages  []adapter.Message
 	latest    adapter.Message
 	replied   bool
@@ -118,7 +138,6 @@ func (c *Connector) Poll(ctx context.Context) (bool, error) {
 	}
 	if !c.inboxShouldCollect(ctx) {
 		c.inboxMu.Lock()
-		c.inboxThings = map[string]connectorwire.InboxThing{}
 		c.inboxCollecting = false
 		c.inboxMu.Unlock()
 		c.clearDocumentThings()
@@ -135,7 +154,7 @@ func (c *Connector) Poll(ctx context.Context) (bool, error) {
 // pollChat performs the bounded chat Inbox round. Source selection is handled
 // by Poll so the document poller and chat poller share one primary-source rule.
 func (c *Connector) pollChat(ctx context.Context) (bool, error) {
-	auth, err := c.runner.AuthStatus(ctx)
+	auth, err := c.inboxAuth(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -152,6 +171,22 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	if err := c.loadInboxStateLocked(ctx); err != nil {
 		c.inboxMu.Unlock()
 		return false, err
+	}
+	// Older saved things have the source image placeholder but predate typed media.
+	// Rebuild only that exact projection locally: no history replay or CLI read.
+	previewMoved := false
+	for thread, thing := range c.inboxThings {
+		if len(thing.PreviewMedia) != 0 {
+			continue
+		}
+		raw, _ := json.Marshal(thing.Preview)
+		media := messageImage(adapter.Message{MessageID: thing.Last, MsgType: "image", Content: raw})
+		if len(media) == 0 {
+			continue
+		}
+		thing.PreviewMedia = media
+		c.inboxThingsForWriteLocked()[thread] = thing
+		previewMoved = true
 	}
 	state := c.inboxState
 	pageLimit := c.inboxPageLimit
@@ -172,13 +207,22 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	}
 	c.inboxMu.Unlock()
 
+	promisesMoved, promiseErr := c.pollOwnerPromises(ctx, auth, c.currentTime())
+	promisesMoved = promisesMoved || previewMoved
+	c.inboxMu.Lock()
+	if c.inboxStore != nil {
+		c.inboxPendingMove = c.inboxPendingMove || promisesMoved
+		promisesMoved = false
+	}
+	c.inboxMu.Unlock()
+
 	visibilityEnabled := c.replyVisibilityEnabled()
 	if !seeded && !visibilityEnabled {
 		// Seed the topic set from the user's own history. Search is bounded just
 		// like the live round; later rounds extend it whenever a user message or
 		// mention is observed.
 		if err := c.seedTopics(ctx, auth.OpenID, start, pageLimit); err != nil {
-			return false, err
+			return promisesMoved, errors.Join(err, promiseErr)
 		}
 		c.inboxMu.Lock()
 		c.inboxState.TopicsSeeded = true
@@ -190,18 +234,35 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 		c.inboxMu.Unlock()
 	}
 
+	// The apps whose messages are Persona's own bot talking: the app bound to lark-cli and the bot of Persona's
+	// channel config, which are different apps when the user picked another lark-cli profile.
+	ownApps := c.ownAppIDs(ctx, auth.AppID)
+
 	var found []adapter.Message
 	pageToken := state.PageToken
 	nextPageToken := ""
+	restarted := false
 	var newest time.Time
 	for pageNo := 0; !visibilityEnabled && pageNo < pageLimit; pageNo++ {
 		// A global message search returns bodies before metadata filtering could run. With visibility controls enabled,
 		// collection uses only named-chat history reads whose target was vetted before the body request.
-		page, err := c.runner.SearchMessages(ctx, "", adapter.SearchOptions{
-			Start: start, PageToken: pageToken, Limit: 50,
-		})
+		options := adapter.SearchOptions{Start: start, PageToken: pageToken, Limit: 50}
+		page, err := c.runner.SearchMessages(ctx, "", options)
+		if err != nil && pageToken != "" && !restarted && adapter.KindOf(err) == adapter.KindStalePageToken {
+			// Persist the reset before retrying so the next round can also start at page one.
+			c.inboxMu.Lock()
+			c.inboxState.PageToken = ""
+			saveErr := c.saveInboxStateLocked(ctx)
+			c.inboxMu.Unlock()
+			if saveErr != nil {
+				return promisesMoved, errors.Join(saveErr, promiseErr)
+			}
+			restarted = true
+			options.PageToken = ""
+			page, err = c.runner.SearchMessages(ctx, "", options)
+		}
 		if err != nil {
-			return false, err
+			return promisesMoved, errors.Join(err, promiseErr)
 		}
 		for _, message := range page.Messages {
 			if t := messageTime(message); !t.IsZero() && t.After(newest) {
@@ -212,10 +273,11 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 					c.markSeen(message.MessageID)
 					continue
 				}
-				if !conversationMessage(message) || isBoundAppMessage(message, auth.AppID) {
-					// The app bound to lark-cli is Persona's own bot in the
-					// recommended setup. Consume its messages and non-conversation
-					// events without waking Inbox, but keep cursor/seen progress.
+				if !conversationMessage(message) || isOwnAppMessage(message, ownApps) {
+					// Persona's own bot (the app bound to lark-cli in the
+					// recommended setup, and the channel config's bot). Consume its
+					// messages and non-conversation events without waking Inbox,
+					// but keep cursor/seen progress.
 					c.markSeen(message.MessageID)
 					continue
 				}
@@ -241,7 +303,7 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 			c.markSeen(message.MessageID)
 			continue
 		}
-		if !conversationMessage(message) || isBoundAppMessage(message, auth.AppID) {
+		if !conversationMessage(message) || isOwnAppMessage(message, ownApps) {
 			c.markSeen(message.MessageID)
 			continue
 		}
@@ -253,10 +315,10 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	})
 
 	newMessages := c.dedupMessages(found)
-	groups := c.groupMessages(newMessages, auth.OpenID, topicsBefore)
-	changed := false
+	groups := c.groupMessages(newMessages, auth, topicsBefore)
+	changed := promisesMoved
 	for _, group := range groups {
-		thing := c.thingForGroup(ctx, group, auth.OpenID)
+		thing := c.thingForGroup(ctx, group, auth)
 		if thing.Thread == "" {
 			continue
 		}
@@ -265,7 +327,7 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 		if !existed || previous.Last != thing.Last || previous.Done != thing.Done || previous.Context != thing.Context {
 			changed = true
 		}
-		c.inboxThings[thing.Thread] = thing
+		c.inboxThingsForWriteLocked()[thing.Thread] = thing
 		c.inboxMu.Unlock()
 	}
 
@@ -286,13 +348,17 @@ func (c *Connector) pollChat(ctx context.Context) (bool, error) {
 	c.inboxState.Cursor = state.Cursor
 	c.inboxState.PageToken = state.PageToken
 	c.inboxState.TopicsSeeded = state.TopicsSeeded
-	c.inboxCollecting = true
+	c.inboxPendingMove = c.inboxPendingMove || changed
 	if err := c.saveInboxStateLocked(ctx); err != nil {
 		c.inboxMu.Unlock()
-		return changed, err
+		return false, err
 	}
+	c.inboxCollecting = true
+	c.inboxVisibleThings = nil
+	changed = c.inboxPendingMove
+	c.inboxPendingMove = false
 	c.inboxMu.Unlock()
-	return changed, directErr
+	return changed, errors.Join(directErr, promiseErr)
 }
 
 // sweepDirectChats rotates through recent direct chats' history, back to inboxDirectLookback.
@@ -410,9 +476,19 @@ func (c *Connector) Watch(ctx context.Context, changed func(connectorwire.Scope)
 // method never invokes lark-cli, matching inbox.collect's protocol semantics.
 func (c *Connector) Collect(context.Context) ([]connectorwire.InboxThing, error) {
 	c.inboxMu.Lock()
-	out := make([]connectorwire.InboxThing, 0, len(c.inboxThings))
+	things := c.inboxThings
+	if c.inboxVisibleThings != nil {
+		things = c.inboxVisibleThings
+	}
+	out := make([]connectorwire.InboxThing, 0, len(things))
 	if c.inboxCollecting {
-		for _, thing := range c.inboxThings {
+		for _, thing := range things {
+			if thing.OwnerPromise != nil {
+				thing = c.ownerPromiseThingLocked(thing, c.currentTime())
+				if thing.Thread == "" {
+					continue
+				}
+			}
 			if !c.replyThingExcludedLocked(thing) {
 				out = append(out, thing)
 			}
@@ -436,46 +512,80 @@ func (c *Connector) Collect(context.Context) ([]connectorwire.InboxThing, error)
 	return out, nil
 }
 
+var _ connectorwire.RefInbox = (*Connector)(nil)
+
 // Reply is the existing Inbox Send path: the user's tap is the confirmation,
 // and the CLI write itself is explicitly made as the bot identity decided in
 // the L4 plan. A message id lets us preserve a topic reply; a chat-only thing
 // falls back to messages-send.
 func (c *Connector) Reply(ctx context.Context, r connectorwire.InboxReply) error {
+	_, err := c.ReplyRef(ctx, r)
+	return err
+}
+
+// ReplyRef sends the Inbox reply and returns the created Lark message_id when
+// lark-cli reports one.
+func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (string, error) {
 	if strings.HasPrefix(r.Thread, "doc:") {
-		return fmt.Errorf("%w: lark-cli document comments are read-only", connectorwire.ErrCannotReply)
+		return "", fmt.Errorf("%w: lark-cli document comments are read-only", connectorwire.ErrCannotReply)
 	}
 	if c == nil || c.runner == nil {
-		return &adapter.Error{Kind: adapter.KindNotInstalled}
+		return "", &adapter.Error{Kind: adapter.KindNotInstalled}
 	}
+	r.Last = releaseMessageID(r.Last)
 	chatID, ok := chatIDFromThread(r.Thread)
 	if !ok {
-		return fmt.Errorf("%w: the thread names no chat", connectorwire.ErrCannotReply) // never the thread: it is a private id
+		return "", fmt.Errorf("%w: the thread names no chat", connectorwire.ErrCannotReply) // never the thread: it is a private id
 	}
-	var err error
+	var (
+		raw       json.RawMessage
+		err       error
+		repliedTo string
+	)
 	identity := connectorwire.SendIdentity(ctx)
 	if identity == "" {
 		identity = "bot"
 	}
 	if identity != "bot" && identity != "user" {
-		return errors.New("unsupported message sender identity")
+		return "", errors.New("unsupported message sender identity")
 	}
-	if strings.TrimSpace(r.Last) != "" && strings.Contains(r.Thread, ":thread:") {
-		_, err = c.runner.ReplyTextAs(ctx, identity, r.Last, r.Text, r.ClientID, strings.Contains(r.Thread, ":thread:"))
+	if c.outboundChatExcluded(ctx, identity, chatID) {
+		return "", fmt.Errorf("%w: %s", connectorwire.ErrCannotReply, i18n.T(c.lang(ctx), "assistant-outbound.larkcli_chat_excluded"))
+	}
+	sendText := r.Text
+	if len(r.Mentions) > 0 || strings.ContainsRune(r.Text, '@') || hasAtTagPrefix(r.Text) {
+		mentions := make([]connectorwire.OutboundMention, 0, len(r.Mentions))
+		for _, m := range r.Mentions {
+			mentions = append(mentions, connectorwire.OutboundMention{
+				Ref:  string(m.ID),
+				Name: m.Name,
+			})
+		}
+		sendText = c.resolveOutboundTextMentions(ctx, identity, chatID, r.Text, mentions)
+	}
+	if strings.TrimSpace(r.Last) != "" && (strings.Contains(r.Thread, ":thread:") || strings.Contains(r.Thread, ":handoff:")) {
+		repliedTo = strings.TrimSpace(r.Last)
+		raw, err = c.runner.ReplyTextAs(ctx, identity, r.Last, sendText, r.ClientID, true)
 	} else {
-		_, err = c.runner.SendTextAs(ctx, identity, chatID, r.Text, r.ClientID)
+		raw, err = c.runner.SendTextAs(ctx, identity, chatID, sendText, r.ClientID)
 	}
 	if err != nil {
-		return err
+		return "", err
+	}
+	ref := adapter.SentMessageID(raw)
+	if repliedTo != "" && ref == repliedTo {
+		// Never record the parent message id as the newly created reply's ref.
+		ref = ""
 	}
 	c.inboxMu.Lock()
 	if c.inboxThings != nil {
 		if thing, exists := c.inboxThings[r.Thread]; exists {
 			thing.Done = connectorwire.DoneReplied
-			c.inboxThings[r.Thread] = thing
+			c.inboxThingsForWriteLocked()[r.Thread] = thing
 		}
 	}
 	c.inboxMu.Unlock()
-	return nil
+	return ref, nil
 }
 
 func (c *Connector) inboxShouldCollect(ctx context.Context) bool {
@@ -505,40 +615,71 @@ func (c *Connector) loadInboxStateLocked(ctx context.Context) error {
 	if c.inboxStateLoaded {
 		return nil
 	}
-	c.inboxStateLoaded = true
 	if c.inboxThings == nil {
 		c.inboxThings = map[string]connectorwire.InboxThing{}
-	}
-	if c.inboxSeen == nil {
-		c.inboxSeen = map[string]struct{}{}
 	}
 	if c.inboxTopics == nil {
 		c.inboxTopics = map[string]struct{}{}
 	}
+	c.inboxSavedThings = [sha256.Size]byte{}
+	c.inboxSavedState = [sha256.Size]byte{}
+	c.inboxLegacyState = nil
 	if c.inboxStore == nil {
+		c.inboxStateLoaded = true
 		return nil
 	}
-	var saved persistedInboxState
-	ok, err := c.inboxStore.Setting(ctx, inboxStateKey, &saved)
+	var legacy legacyInboxState
+	thingsOK, err := c.inboxStore.Setting(ctx, inboxThingsKey, &legacy)
 	if err != nil {
-		c.inboxStateLoaded = false
+		return fmt.Errorf("lark-cli Inbox things: %w", err)
+	}
+	var state persistedInboxState
+	stateOK, err := c.inboxStore.Setting(ctx, inboxStateKey, &state)
+	if err != nil {
 		return fmt.Errorf("lark-cli Inbox state: %w", err)
 	}
-	if !ok {
+	// An absent things key represents an empty set. Only write an empty
+	// snapshot if it replaces previously persisted threads.
+	thingsJSON, err := json.Marshal(legacy.persistedInboxThings)
+	if err != nil {
+		return fmt.Errorf("lark-cli Inbox things: %w", err)
+	}
+	c.inboxSavedThings = sha256.Sum256(thingsJSON)
+	if stateOK {
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return fmt.Errorf("lark-cli Inbox state: %w", err)
+		}
+		c.inboxSavedState = sha256.Sum256(raw)
+	} else if thingsOK {
+		// The old seen list is already lexically sorted. Use that as its
+		// insertion order since the original ages are unavailable.
+		fallback := legacy.persistedInboxState
+		state = fallback
+		c.inboxLegacyState = &fallback
+	}
+	c.inboxStateLoaded = true
+	if !thingsOK && !stateOK {
 		return nil
 	}
-	c.inboxState = saved
-	for thread, thing := range saved.Things {
+	c.inboxState = state
+	// Promise options can change the live map while the legacy snapshot is still needed.
+	c.inboxState.PromiseSince = maps.Clone(state.PromiseSince)
+	for thread, thing := range legacy.Things {
 		if thread != "" {
-			c.inboxThings[thread] = thing
+			c.inboxThingsForWriteLocked()[thread] = thing
 		}
 	}
-	for _, id := range saved.Seen {
-		if id != "" {
-			c.inboxSeen[id] = struct{}{}
-		}
+	seenBefore := c.inboxSeenOrder
+	c.inboxSeen, c.inboxSeenOrder = nil, nil
+	for _, id := range state.Seen {
+		c.rememberInboxSeenLocked(id)
 	}
-	for _, topic := range saved.Topics {
+	for _, id := range seenBefore {
+		c.rememberInboxSeenLocked(id)
+	}
+	c.trimInboxSeenLocked()
+	for _, topic := range state.Topics {
 		if topic != "" {
 			c.inboxTopics[topic] = struct{}{}
 		}
@@ -550,11 +691,8 @@ func (c *Connector) saveInboxStateLocked(ctx context.Context) error {
 	if c.inboxStore == nil {
 		return nil
 	}
-	state := persistedInboxState{Cursor: c.inboxState.Cursor, PageToken: c.inboxState.PageToken, TopicsSeeded: c.inboxState.TopicsSeeded,
-		Things: make(map[string]connectorwire.InboxThing, len(c.inboxThings))}
-	for thread, thing := range c.inboxThings {
-		state.Things[thread] = thing
-	}
+	state := c.inboxState
+	state.Topics = nil
 	for topic := range c.inboxTopics {
 		state.Topics = append(state.Topics, topic)
 	}
@@ -565,18 +703,54 @@ func (c *Connector) saveInboxStateLocked(ctx context.Context) error {
 		}
 		state.Topics = state.Topics[len(state.Topics)-inboxTopicLimit:]
 	}
-	for id := range c.inboxSeen {
-		state.Seen = append(state.Seen, id)
+	state.Seen = c.inboxSeenOrder
+
+	// Write the things first. A cursor or seen id must never get ahead of the
+	// threads it covers. Each digest advances only after its own key succeeds.
+	things := persistedInboxThings{Things: c.inboxThings}
+	thingsJSON, err := json.Marshal(things)
+	if err != nil {
+		return fmt.Errorf("lark-cli Inbox things: %w", err)
 	}
-	sort.Strings(state.Seen)
-	if len(state.Seen) > inboxSeenLimit {
-		state.Seen = state.Seen[len(state.Seen)-inboxSeenLimit:]
+	thingsDigest := sha256.Sum256(thingsJSON)
+	if thingsDigest != c.inboxSavedThings {
+		var value any = json.RawMessage(thingsJSON)
+		if c.inboxLegacyState != nil {
+			// Keep the last durable progress until the separate key succeeds.
+			// A restart between the two writes can still read it here.
+			value = legacyInboxState{persistedInboxState: *c.inboxLegacyState, persistedInboxThings: things}
+		}
+		if err := c.inboxStore.PutSetting(ctx, inboxThingsKey, value); err != nil {
+			return fmt.Errorf("lark-cli Inbox things: %w", err)
+		}
+		c.inboxSavedThings = thingsDigest
 	}
-	c.inboxState = state
-	if err := c.inboxStore.PutSetting(ctx, inboxStateKey, state); err != nil {
+
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
 		return fmt.Errorf("lark-cli Inbox state: %w", err)
 	}
+	stateDigest := sha256.Sum256(stateJSON)
+	if stateDigest == c.inboxSavedState {
+		return nil
+	}
+	if err := c.inboxStore.PutSetting(ctx, inboxStateKey, json.RawMessage(stateJSON)); err != nil {
+		return fmt.Errorf("lark-cli Inbox state: %w", err)
+	}
+	c.inboxSavedState = stateDigest
+	c.inboxLegacyState = nil
+	state.Seen = slices.Clone(state.Seen)
+	c.inboxState = state
 	return nil
+}
+
+// Keep the last published view while mutating the working map. The shallow
+// copy shares message content and is only needed on the first mutation.
+func (c *Connector) inboxThingsForWriteLocked() map[string]connectorwire.InboxThing {
+	if c.inboxStore != nil && c.inboxCollecting && c.inboxVisibleThings == nil {
+		c.inboxVisibleThings = maps.Clone(c.inboxThings)
+	}
+	return c.inboxThings
 }
 
 func (c *Connector) seedTopics(ctx context.Context, me, start string, pageLimit int) error {
@@ -615,51 +789,53 @@ func (c *Connector) noteTopic(message adapter.Message, me string) {
 func (c *Connector) dedupMessages(messages []adapter.Message) []adapter.Message {
 	c.inboxMu.Lock()
 	defer c.inboxMu.Unlock()
-	if c.inboxSeen == nil {
-		c.inboxSeen = map[string]struct{}{}
-	}
 	out := make([]adapter.Message, 0, len(messages))
 	for _, message := range messages {
 		if message.MessageID == "" {
 			continue
 		}
-		if _, ok := c.inboxSeen[message.MessageID]; ok {
-			continue
-		}
-		c.inboxSeen[message.MessageID] = struct{}{}
-		out = append(out, message)
-	}
-	// The persisted state is rebuilt from this bounded map on save. Remove
-	// arbitrary oldest-by-id entries only when necessary; IDs are opaque and
-	// boundedness matters more than their lexical order.
-	for len(c.inboxSeen) > inboxSeenLimit {
-		for id := range c.inboxSeen {
-			delete(c.inboxSeen, id)
-			break
+		if c.rememberInboxSeenLocked(releaseSeenKey(message, c.releaseCardRules)) {
+			out = append(out, message)
 		}
 	}
+	// Trim after the batch so a duplicate later in the same batch stays seen.
+	c.trimInboxSeenLocked()
 	return out
 }
 
 func (c *Connector) markSeen(messageID string) {
-	if messageID == "" {
-		return
-	}
 	c.inboxMu.Lock()
 	defer c.inboxMu.Unlock()
+	c.rememberInboxSeenLocked(messageID)
+	c.trimInboxSeenLocked()
+}
+
+func (c *Connector) rememberInboxSeenLocked(id string) bool {
+	if _, seen := c.inboxSeen[id]; seen || id == "" {
+		return false
+	}
 	if c.inboxSeen == nil {
 		c.inboxSeen = map[string]struct{}{}
 	}
-	c.inboxSeen[messageID] = struct{}{}
-	for len(c.inboxSeen) > inboxSeenLimit {
-		for id := range c.inboxSeen {
-			delete(c.inboxSeen, id)
-			break
-		}
-	}
+	c.inboxSeen[id] = struct{}{}
+	c.inboxSeenOrder = append(c.inboxSeenOrder, id)
+	return true
 }
 
-func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTopics map[string]struct{}) []*inboxGroup {
+func (c *Connector) trimInboxSeenLocked() {
+	drop := len(c.inboxSeenOrder) - inboxSeenLimit
+	if drop <= 0 {
+		return
+	}
+	for _, id := range c.inboxSeenOrder[:drop] {
+		delete(c.inboxSeen, id)
+	}
+	clear(c.inboxSeenOrder[:drop])
+	c.inboxSeenOrder = c.inboxSeenOrder[drop:]
+}
+
+func (c *Connector) groupMessages(messages []adapter.Message, auth adapter.AuthStatus, knownTopics map[string]struct{}) []*inboxGroup {
+	me := auth.OpenID
 	if len(messages) == 0 {
 		return nil
 	}
@@ -676,11 +852,20 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 	var out []*inboxGroup
 	byKey := map[string]*inboxGroup{}
 	for _, message := range messages {
-		key := messageKey(message)
+		// A selected card can explicitly assign the owner even if its sender is unavailable.
+		if message.Deleted || (!conversationMessage(message) && !cardAssignsOwner(message, auth)) {
+			continue
+		}
+		key := c.releaseMessageKey(message)
 		if key == "" {
 			continue
 		}
 		if message.Sender.ID == me {
+			if mentionsBot(message, auth) {
+				out = append(out, &inboxGroup{key: key, chatID: message.ChatID, threadID: topicID(message),
+					chatName: message.ChatName, messages: []adapter.Message{message}, latest: message, handoff: true})
+				continue
+			}
 			if prior := byKey[key]; prior != nil {
 				prior.replied = after(message, prior.latest)
 			}
@@ -690,7 +875,8 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 			continue
 		}
 		keep := false
-		mentioned := messageMentions(message, me)
+		addressed := mentionsBot(message, auth) || cardAddressesOwner(message, auth)
+		mentioned := messageMentions(message, me) || addressed
 		if mentioned {
 			if topic := topicID(message); topic != "" {
 				topics[topic] = struct{}{}
@@ -721,22 +907,33 @@ func (c *Connector) groupMessages(messages []adapter.Message, me string, knownTo
 		current.latest = message
 		current.replied = false
 		current.mentioned = current.mentioned || mentioned
+		current.addressed = current.addressed || addressed
 	}
 	return out
 }
 
-func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me string) connectorwire.InboxThing {
+func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth adapter.AuthStatus) connectorwire.InboxThing {
 	if group == nil || len(group.messages) == 0 || c.replyChatExcluded(group.chatID, group.latest.ChatType, group.latest.ChatMode) {
 		return connectorwire.InboxThing{}
 	}
+	me := auth.OpenID
 	latest := group.latest
 	contextMessages := append([]adapter.Message(nil), group.messages...)
+	var rootID string
+	if group.handoff && group.threadID != "" {
+		if root, err := c.runner.ThreadRoot(ctx, latest); err == nil && root.MessageID != "" {
+			rootID = root.MessageID
+			contextMessages = mergeMessages([]adapter.Message{root}, contextMessages)
+		}
+	}
 	if page, err := c.runner.ListMessages(ctx, group.chatID, group.threadID, "", 40); err == nil && len(page.Messages) > 0 {
-		contextMessages = mergeMessages(page.Messages, group.messages)
+		contextMessages = mergeMessages(page.Messages, contextMessages)
 	}
 	visible := contextMessages[:0]
 	for _, message := range contextMessages {
-		if conversationMessage(message) && messageKey(message) == group.key {
+		// A verified topic root can lack a thread ID in the CLI response.
+		isRoot := rootID != "" && message.MessageID == rootID && message.ChatID == group.chatID
+		if conversationMessage(message) && (c.releaseMessageKey(message) == group.key || isRoot) {
 			visible = append(visible, message)
 		}
 	}
@@ -752,17 +949,20 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 	_, allChat := c.inboxAllChats[group.chatID]
 	c.inboxMu.Unlock()
 	for _, message := range contextMessages {
+		if group.handoff || group.pinned {
+			break // explicit handoffs and recoveries keep the selected source activity
+		}
 		if _, incoming := currentIDs[message.MessageID]; incoming {
 			continue // History metadata cannot change an incoming message's identity or freshness.
 		}
-		if message.Deleted || messageKey(message) != group.key || message.Sender.ID == me || !after(message, latest) {
+		if message.Deleted || c.releaseMessageKey(message) != group.key || message.Sender.ID == me || !after(message, latest) {
 			continue
 		}
 		if latest.ChatType != "p2p" && group.threadID == "" && !allChat && !messageMentions(message, me) {
 			continue
 		}
 		c.inboxMu.Lock()
-		_, seen := c.inboxSeen[message.MessageID]
+		_, seen := c.inboxSeen[releaseSeenKey(message, c.releaseCardRules)]
 		c.inboxMu.Unlock()
 		if seen {
 			continue
@@ -778,13 +978,21 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		group.mentioned = group.mentioned || messageMentions(message, me)
 	}
 	for _, message := range contextMessages {
-		if !message.Deleted && messageKey(message) == group.key && message.Sender.ID == me && after(message, latest) {
+		if group.handoff {
+			break
+		}
+		// Asking the connected bot for help is a handoff, not an answer to the source request.
+		if !message.Deleted && c.releaseMessageKey(message) == group.key && message.Sender.ID == me &&
+			!mentionsBot(message, auth) && after(message, latest) {
+			if auth.AppID != "" && auth.BotOpenID == "" && len(message.Mentions) > 0 {
+				continue // unresolved bot identity must not silently file a possible handoff
+			}
 			group.replied = true
 		}
 	}
-	thread := "larkcli:chat:" + group.chatID
-	if group.threadID != "" {
-		thread += ":thread:" + group.threadID
+	thread := formats.ConversationKey(group.chatID, group.threadID)
+	if group.handoff {
+		thread += ":handoff:" + latest.MessageID
 	}
 	kind := "group"
 	lang := i18n.From(ctx).Or(i18n.Default)
@@ -813,7 +1021,15 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		name = p2pName(group, contextMessages, me)
 	}
 	tags := []connectorwire.Tag{{Key: connectorwire.TagChat, Value: latest.ChatID, Name: title}}
-	if senderTag, ok := latestSenderTag(contextMessages, me); ok {
+	tagMessages, excludedSender := contextMessages, me
+	if group.handoff || group.pinned {
+		// Context senders do not own an explicit handoff or a selected recovery.
+		tagMessages = []adapter.Message{latest}
+	}
+	if group.handoff {
+		excludedSender = "" // The owner is the sender of this explicit request.
+	}
+	if senderTag, ok := latestSenderTag(tagMessages, excludedSender); ok {
 		tags = append(tags, senderTag)
 	}
 	var history []adapter.Message
@@ -830,20 +1046,54 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 	sort.SliceStable(currentMessages, func(i, j int) bool {
 		return messageLess(currentMessages[i], currentMessages[j])
 	})
+	release := c.messageRelease(latest)
+	if release != nil {
+		thread += ":release:" + releaseSuffix(release)
+	}
+	ownerAssigned := cardAssignsOwner(latest, auth)
+	oncallSig, oncallCand := c.cardOncallExtract(ctx, latest, auth, title, ownerAssigned)
 	thing := connectorwire.InboxThing{
-		Thread:   thread,
-		Kind:     kind,
-		Label:    label,
-		Title:    title,
-		Sender:   latest.Sender.Name,
-		Preview:  firstLine(inboxMessageText(latest, lang)),
-		Context:  contextFor(currentMessages, history, me),
-		At:       messageTime(latest),
-		Last:     latest.MessageID,
-		ReplyTo:  replyTo(lang, name, group.threadID != ""),
-		CanReply: latest.MessageID != "",
-		Rules:    c.rules(),
-		Tags:     tags,
+		ReleaseEntity:   release,
+		Thread:          thread,
+		Kind:            kind,
+		Label:           label,
+		Title:           title,
+		Sender:          latest.Sender.Name,
+		Preview:         firstLine(inboxMessageText(latest, lang)),
+		PreviewMedia:    messageImage(latest),
+		Context:         contextFor(currentMessages, history, me),
+		At:              messageTime(latest),
+		Last:            latest.MessageID,
+		ReplyTo:         replyTo(lang, name, group.threadID != "" || group.handoff),
+		CanReply:        latest.MessageID != "",
+		Rules:           c.rules(),
+		Tags:            tags,
+		OwnerAssigned:   ownerAssigned,
+		Oncall:          oncallSig,
+		OncallCandidate: oncallCand,
+	}
+	if release != nil {
+		c.inboxMu.Lock()
+		thing.Last = releaseSeenKey(latest, c.releaseCardRules)
+		c.inboxMu.Unlock()
+	}
+	switch {
+	case thing.OwnerAssigned:
+		// A card's role label (负责人/值班人/on-call/assignee…) naming the user is a rule-certain assignment.
+		thing.Tier = connectorwire.TierAction
+		thing.Why = i18n.T(lang, "hub-connectors.larkcli_addressed_rule")
+	case group.addressed:
+		// A plain card @ of the user, or a message @ing the bot, is not yet rule-certain: the model sorts it first
+		// (a real ask vs. an FYI mention), and only its own failure falls back to action.
+		thing.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
+	}
+	if group.handoff {
+		thing.Kind = "bot_handoff"
+		thing.Tier = connectorwire.TierFYI
+		thing.Why = i18n.T(lang, "hub-connectors.larkcli_handoff_rule")
+		// The handoff rule is itself rule-certain (FYI): it overrides any plain-@-mention Extra.RuleTier set above
+		// rather than leaving a stale "action" alongside the forced FYI tier.
+		thing.Extra = nil
 	}
 	// Keep the CLI's link opaque: it includes the message position and, for a
 	// topic, the source thread. Do not guess a link from a sender or a thread id.
@@ -851,12 +1101,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, me str
 		if message.MessageID != latest.MessageID || message.ChatID != group.chatID || group.threadID != "" && topicID(message) != group.threadID {
 			continue
 		}
-		link, err := url.Parse(message.MessageAppLink)
-		if err == nil && link.Scheme == "https" && link.User == nil &&
-			(link.Host == "applink.feishu.cn" || link.Host == "applink.larksuite.com") &&
-			isSourceAppLinkPath(link.Path) {
-			thing.OpenURL = message.MessageAppLink
-		}
+		thing.OpenURL = sourceAppLink(message)
 		break
 	}
 	if thing.At.IsZero() {
@@ -1014,12 +1259,37 @@ func latestSenderTag(messages []adapter.Message, me string) (connectorwire.Tag, 
 	return connectorwire.Tag{}, false
 }
 
-func isBoundAppMessage(message adapter.Message, appID string) bool {
-	appID = strings.TrimSpace(appID)
-	if appID == "" || strings.TrimSpace(message.Sender.ID) != appID {
+// ownAppIDs are the apps whose messages are Persona's own bot speaking: the app bound to lark-cli and, when the
+// host knows it, the bot of Persona's channel config. They are the same app in the recommended setup; a user who
+// picks another lark-cli profile makes them differ, and the bot's replies in the owner's chat then arrive through
+// the user's own search as a message from a foreign app.
+func (c *Connector) ownAppIDs(ctx context.Context, boundAppID string) []string {
+	var ids []string
+	if id := strings.TrimSpace(boundAppID); id != "" {
+		ids = append(ids, id)
+	}
+	if c.ownBotAppID != nil {
+		if id := strings.TrimSpace(c.ownBotAppID(ctx)); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// isOwnAppMessage reports a message sent by one of Persona's own apps (ownAppIDs). Other apps' bots stay: their
+// messages are real notifications.
+func isOwnAppMessage(message adapter.Message, appIDs []string) bool {
+	if !senderIsBot(message.Sender) {
 		return false
 	}
-	return senderIsBot(message.Sender)
+	id := strings.TrimSpace(message.Sender.ID)
+	appID := strings.TrimSpace(message.Sender.AppID)
+	for _, own := range appIDs {
+		if own != "" && (id == own || appID == own) {
+			return true
+		}
+	}
+	return false
 }
 
 // System events are not new conversation requests. Keep real attachments and bot
@@ -1049,15 +1319,7 @@ func topicID(message adapter.Message) string {
 }
 
 func chatIDFromThread(thread string) (string, bool) {
-	const prefix = "larkcli:chat:"
-	rest, ok := strings.CutPrefix(thread, prefix)
-	if !ok || rest == "" {
-		return "", false
-	}
-	if i := strings.Index(rest, ":thread:"); i >= 0 {
-		rest = rest[:i]
-	}
-	return rest, rest != ""
+	return formats.ChatIDFromThread(thread)
 }
 
 func messageKey(message adapter.Message) string {
@@ -1091,6 +1353,16 @@ func mentionsOwner(message adapter.Message, me string) bool {
 	return false
 }
 
+// cardMentionsOwner: an interactive card's structured @ or responsibility element names the owner. A card's content
+// elements never populate the text Mentions field mentionsOwner reads (they are a separate structured shape,
+// cardOwnerMatch); a plain card @ is now sorted by the model (thingForGroup, Extra.RuleTier) instead of a forced
+// tier, so it needs the same （@了我） signal in Context a text @ gets, or tiers.md's marker-only rule reads the
+// card as never having mentioned the owner at all. Reuses cardAddressesOwner's structured-identity match; the
+// (rarer) compact-card text-name fallback there needs the owner's display name, which this caller does not have.
+func cardMentionsOwner(message adapter.Message, me string) bool {
+	return cardAddressesOwner(message, adapter.AuthStatus{OpenID: me})
+}
+
 // mentionsAll: the message @'s everyone.
 func mentionsAll(message adapter.Message) bool {
 	if atAll.MatchString(rawText(message.Content)) {
@@ -1106,27 +1378,8 @@ func mentionsAll(message adapter.Message) bool {
 }
 
 func messageTime(message adapter.Message) time.Time {
-	value := strings.TrimSpace(message.CreateTime)
-	if value == "" {
-		return time.Time{}
-	}
-	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t.UTC()
-	}
-	// lark-cli 1.0.99 prints message times as local wall-clock minutes ("2006-01-02 15:04") in the time zone of the
-	// machine running it, which is the hub's. Without this the Inbox cursor never moved past its first two minutes.
-	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04"} {
-		if t, err := time.ParseInLocation(layout, value, cliLocation()); err == nil {
-			return t.UTC()
-		}
-	}
-	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
-		if len(value) >= 13 {
-			return time.UnixMilli(n).UTC()
-		}
-		return time.Unix(n, 0).UTC()
-	}
-	return time.Time{}
+	at, _ := parseMessageTime(message)
+	return at
 }
 
 func after(message, previous adapter.Message) bool {
@@ -1170,6 +1423,9 @@ func messageText(message adapter.Message) string {
 }
 
 func inboxMessageText(message adapter.Message, lang i18n.Lang) string {
+	if message.Deleted {
+		return "[" + i18n.T(lang, "hub-connectors.larkcli_recalled") + "]"
+	}
 	if text := strings.TrimSpace(messageText(message)); text != "" {
 		return text
 	}
@@ -1303,7 +1559,7 @@ func contextLines(messages []adapter.Message, me string, runes int) string {
 			name = message.Sender.ID
 		}
 		b.WriteString(name)
-		if mentionsOwner(message, me) {
+		if mentionsOwner(message, me) || cardMentionsOwner(message, me) {
 			b.WriteString(markOwner)
 		}
 		if mentionsAll(message) {

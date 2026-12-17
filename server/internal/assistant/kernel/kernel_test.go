@@ -25,23 +25,42 @@ func (f fake) Register(h modapi.Host) error {
 	return f.reg(h)
 }
 
-type rules struct{ modapi.WaitRules }
+func TestLoaderKeepsRegistrationAcrossSnapshots(t *testing.T) {
+	const route = "GET /api/v1/test"
+	registrations := 0
+	mod := fake{info: modapi.Info{ID: "test", API: modapi.API, Origin: modapi.OriginBuiltin,
+		HubRoutes: []string{route}, BackgroundJobs: []string{"work"}}, reg: func(h modapi.Host) error {
+		registrations++
+		if err := h.AddHubRoute(route, func(http.ResponseWriter, *http.Request) {}); err != nil {
+			return err
+		}
+		return h.AddBackgroundJob("work", func(context.Context) error { return nil })
+	}}
+	loader := NewLoader([]modapi.Module{mod}, modapi.Ports{}, t.Logf)
+	before := loader.Load(nil, nil)
+	off := loader.Load(func(string) bool { return true }, nil)
+	after := loader.Load(nil, nil)
+	if registrations != 1 || off.Loaded("test") || !before.Loaded("test") || !after.Loaded("test") {
+		t.Fatalf("registrations=%d, loaded before/off/after=%t/%t/%t",
+			registrations, before.Loaded("test"), off.Loaded("test"), after.Loaded("test"))
+	}
+	if jobs := after.BackgroundJobs(); len(jobs) != 1 || jobs[0].Owner != "test" || jobs[0].Name != "work" {
+		t.Fatalf("jobs after re-enable = %+v", jobs)
+	}
+}
 
 func setting(key string) modapi.Setting {
 	return modapi.Setting{Key: key, Value: func(json.RawMessage) json.RawMessage { return nil },
-		Check: func(json.RawMessage) (json.RawMessage, error) { return nil, nil }, Describe: func(json.RawMessage) string { return "" }}
+		Check: func(json.RawMessage) (json.RawMessage, error) { return nil, nil }, Describe: func(json.RawMessage, string) string { return "" }}
 }
 
 func info(id string, settings ...string) modapi.Info {
-	return modapi.Info{ID: id, API: modapi.API, Origin: modapi.OriginBuiltin, Settings: settings, Schedules: []string{modapi.ScheduleFactsName}}
+	return modapi.Info{ID: id, API: modapi.API, Origin: modapi.OriginBuiltin, Settings: settings}
 }
 
 func full(id string) fake {
 	return fake{info: info(id, "x."+id), reg: func(h modapi.Host) error {
-		if err := h.AddSetting(setting("x." + id)); err != nil {
-			return err
-		}
-		return h.AddScheduleFacts(modapi.ScheduleFacts{Setting: "x." + id, Waits: func(json.RawMessage) modapi.WaitRules { return rules{} }})
+		return h.AddSetting(setting("x." + id))
 	}}
 }
 
@@ -52,9 +71,6 @@ func TestLoadsAndServes(t *testing.T) {
 	}
 	if _, ok := k.Setting("x.a"); !ok {
 		t.Fatal("setting not served")
-	}
-	if f, ok := k.ScheduleFacts(); !ok || f.Setting != "x.a" {
-		t.Fatalf("facts not served: %+v", f)
 	}
 }
 
@@ -105,9 +121,6 @@ func TestAbsentModulesAddNothing(t *testing.T) {
 	}
 	if _, ok := k.Setting("x.b"); ok {
 		t.Fatal("a failed module's setting is served")
-	}
-	if _, ok := k.ScheduleFacts(); ok {
-		t.Fatal("schedule facts served with no module loaded")
 	}
 	for id, want := range map[string]string{"a": "switched off", "b": "register: boom", "c": "not in the manifest", "d": "prompt_sections",
 		"e": "module API", "f": "needs a", "g": "only built-in"} {
@@ -262,14 +275,11 @@ func TestTwoModulesCannotShareASlot(t *testing.T) {
 
 func TestNilKernelHasNothing(t *testing.T) {
 	var k *Kernel
-	if k.Loaded("a") || k.Modules() != nil || k.Skipped("a") != "" {
+	if k.Loaded("a") || k.Modules() != nil || k.OptIn() != nil || k.Skipped("a") != "" {
 		t.Fatal("a nil kernel answered")
 	}
 	if _, ok := k.Setting("x"); ok {
 		t.Fatal("a nil kernel served a setting")
-	}
-	if _, ok := k.ScheduleFacts(); ok {
-		t.Fatal("a nil kernel served facts")
 	}
 }
 
@@ -315,35 +325,27 @@ func TestDuplicateIDKeepsTheFirst(t *testing.T) {
 	}
 }
 
-type fakeRunner struct{ modapi.ScheduleFactsRunner }
-type fakeFeedPort struct{ modapi.FeedPort }
 type fakePromptPort struct{ modapi.PromptPort }
 
-// NewWithPorts hands narrow core ports to Host during registration and serves the module's registered Runner.
-func TestNewWithPortsServesPortsAndRunner(t *testing.T) {
-	wantFeed := fakeFeedPort{}
-	wantPrompt := fakePromptPort{}
-	wantRunner := fakeRunner{}
-	var gotFeed modapi.FeedPort
-	var gotPrompt modapi.PromptPort
-	m := fake{info: info("b", "x.b"), reg: func(h modapi.Host) error {
-		gotFeed, gotPrompt = h.Feed(), h.Prompts()
-		if err := h.AddSetting(setting("x.b")); err != nil {
-			return err
-		}
-		return h.AddScheduleFacts(modapi.ScheduleFacts{
-			Setting: "x.b",
-			Waits:   func(json.RawMessage) modapi.WaitRules { return rules{} },
-			Runner:  wantRunner,
-		})
+func TestNewWithPortsServesPrompts(t *testing.T) {
+	want := fakePromptPort{}
+	var got modapi.PromptPort
+	module := fake{info: info("b", "x.b"), reg: func(host modapi.Host) error {
+		got = host.Prompts()
+		return host.AddSetting(setting("x.b"))
 	}}
-	k := NewWithPorts([]modapi.Module{m}, nil, modapi.Ports{Feed: wantFeed, Prompts: wantPrompt}, t.Logf)
-	if !k.Loaded("b") || gotFeed != wantFeed || gotPrompt != wantPrompt {
-		t.Fatalf("ports not forwarded: loaded=%v feed=%v prompt=%v", k.Loaded("b"), gotFeed, gotPrompt)
+	loaded := NewWithPorts([]modapi.Module{module}, nil, modapi.Ports{Prompts: want}, t.Logf)
+	if !loaded.Loaded("b") || got != want {
+		t.Fatalf("prompt port not forwarded: %v", got)
 	}
-	f, ok := k.ScheduleFacts()
-	if !ok || f.Runner != wantRunner {
-		t.Fatalf("runner not served: ok=%v runner=%v", ok, f.Runner)
+}
+
+func TestLegacyScheduleSlotIsUnserved(t *testing.T) {
+	module := full("legacy")
+	module.info.Schedules = []string{"facts"}
+	loaded := New([]modapi.Module{module}, nil, t.Logf)
+	if loaded.Loaded("legacy") || !strings.Contains(loaded.Skipped("legacy"), "schedules facts") {
+		t.Fatal("legacy schedule was admitted")
 	}
 }
 
@@ -375,5 +377,43 @@ func TestAddMCPToolRefusalsKeepTheirText(t *testing.T) {
 	}
 	if tools := k.MCPTools(); len(tools) != 1 || tools[0].Name != "declared" {
 		t.Fatalf("tools = %+v, want the one accepted tool", tools)
+	}
+}
+
+func TestManifestDefaultValidationAndOptIn(t *testing.T) {
+	omitted := plainModule("def-omitted")
+	on := plainModule("def-on")
+	on.info.Default = modapi.DefaultOn
+	off := plainModule("def-off")
+	off.info.Default = modapi.DefaultOff
+	invalid := plainModule("def-invalid")
+	invalid.info.Default = modapi.Default("sometimes")
+
+	mods := []modapi.Module{omitted, on, off, invalid}
+
+	// New (Off == nil) loads every valid module regardless of default, and rejects invalid default values.
+	k := New(mods, nil, t.Logf)
+	for _, id := range []string{"def-omitted", "def-on", "def-off"} {
+		if !k.Loaded(id) {
+			t.Errorf("%s not loaded: %q", id, k.Skipped(id))
+		}
+	}
+	if k.Loaded("def-invalid") || !strings.Contains(k.Skipped("def-invalid"), `default "sometimes"`) {
+		t.Fatalf("invalid default: loaded=%v skipped=%q", k.Loaded("def-invalid"), k.Skipped("def-invalid"))
+	}
+	if !slices.Equal(k.OptIn(), []string{"def-off"}) {
+		t.Fatalf("OptIn() = %v, want [def-off]", k.OptIn())
+	}
+
+	// Off switches off a "default": "off" module, and OptIn still reports it so the switch can turn it back on.
+	kOff := New(mods, func(id string) bool { return id == "def-off" }, t.Logf)
+	if !kOff.Loaded("def-omitted") || !kOff.Loaded("def-on") {
+		t.Fatalf("default-on modules not loaded: omitted=%v on=%v", kOff.Loaded("def-omitted"), kOff.Loaded("def-on"))
+	}
+	if kOff.Loaded("def-off") || kOff.Skipped("def-off") != "switched off" {
+		t.Fatalf("def-off switched off: loaded=%v skipped=%q", kOff.Loaded("def-off"), kOff.Skipped("def-off"))
+	}
+	if !slices.Equal(kOff.OptIn(), []string{"def-off"}) {
+		t.Fatalf("kOff.OptIn() = %v, want [def-off]", kOff.OptIn())
 	}
 }

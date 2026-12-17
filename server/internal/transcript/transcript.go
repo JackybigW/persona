@@ -3,6 +3,7 @@ package transcript
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,11 +20,13 @@ import (
 )
 
 // Limits keep huge tool outputs and images from flooding the phone. Parsing keeps up to maxTextLen of any text, what
-// "View full text" shows; pages and pushes carry a light copy (light): a tool's output cut to pageOutputLen, other text to
+// "View full text" shows; pages and pushes carry a light copy (light): a tool's output cut to pageOutputLen,
+// assistant replies to pageReplyLen (staying within logwire.MaxItemBytes when marshaled), other text to
 // pageTextLen, images without their data.
 const (
 	maxTextLen    = 1 << 20
 	pageTextLen   = 24 * 1024
+	pageReplyLen  = 48 * 1024
 	pageOutputLen = 4 * 1024
 	maxInputLen   = 24 * 1024 // tool inputs (a Write's content…) are not fetched whole: clipped for good
 	maxImageLen   = 1536 * 1024
@@ -96,7 +99,9 @@ type entry struct {
 		ResetsAt json.RawMessage `json:"resetsAt"` // epoch seconds
 	} `json:"quotaLimits"`
 	// system/scheduled_task_fire: the /loop prompt that is about to run.
-	Prompt string `json:"prompt"`
+	Prompt     string `json:"prompt"`
+	LoopTaskID string `json:"taskId"`
+	Cron       string `json:"cron"`
 	// ContextBreakdown is an optional native context category split when an engine writes one into the transcript.
 	ContextBreakdown *proto.ContextBreakdown `json:"context_breakdown"`
 }
@@ -128,6 +133,9 @@ type Meta struct {
 	// line, in a terminal), "" when the transcript does not say (an SDK, an older version). Claude Code writes its
 	// entrypoint on every line, a Codex rollout its originator on the first (surface.go).
 	Surface string
+	// Entrypoint is the entrypoint the latest Claude Code line that named one was written through ("cli", "sdk-cli"…):
+	// a line of a one-shot run says "sdk-cli" (ClaudeOneShot) whatever the session said before or says after it.
+	Entrypoint string
 	// VersionAt is when the line that said Version was written (zero when it had no timestamp).
 	VersionAt      time.Time
 	PermissionMode string
@@ -152,8 +160,14 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
-	restartContext   contextRestart
-	restartCodex     tokenuse.CodexTotal
+	// ContextAt dates the native request usage behind ContextTokens: a Claude reply or a new Codex token_count.
+	// CacheTTL is the lifetime of the latest Claude prompt-cache write (#18249); Codex reports none.
+	ContextAt time.Time
+	// CodexContextTotal identifies the measured request, not repeated quota updates with identical counts.
+	CodexContextTotal int64
+	CacheTTL          proto.PromptCacheTTL
+	restartContext    contextRestart
+	restartCodex      tokenuse.CodexTotal
 	// ContextWindow is the model's context window when the transcript says it (a Codex rollout's token_count carries
 	// model_context_window); 0 for Claude Code, whose transcripts do not (node/contextwindow.go knows by model id).
 	ContextWindow int
@@ -190,9 +204,14 @@ type Meta struct {
 	Workflows []proto.Workflow
 	// WorkflowScripts: a workflow run's script file (run id → path), where its name and phases are.
 	WorkflowScripts map[string]string
-	// Loop is the /loop this session runs, if any (see trackBackground).
-	Loop        *proto.LoopInfo
-	loopPending map[string]proto.LoopInfo
+	// Loop is the /loop this session runs, if any (see trackBackground). loopCronID is the current native cron job,
+	// never sent on the wire; loopCronCall is the recurring create whose result may supply that id, and loopCall is
+	// the latest schedule create whose result may still replace Loop.
+	Loop         *proto.LoopInfo
+	loopPending  map[string]proto.LoopInfo
+	loopCronID   string
+	loopCronCall string
+	loopCall     string
 	// Goal is the goal the agent works toward (Claude Code's /goal, a Codex thread goal), nil when none is set (goal.go).
 	Goal *proto.GoalInfo
 	// Plan is the agent's latest task list, counted (TodoWrite, TaskCreate / TaskUpdate; plan.go), nil when it keeps none.
@@ -201,6 +220,10 @@ type Meta struct {
 	desktopPlanDeltas []string              // accepted relative updates to the current checklist
 	planUses          map[string]proto.Item // tool_use_id → a plan tool's call, waiting for its result
 	planPending       [][]byte              // planUses' ids (PlanPending)
+	// planSeeding: planSeed's Meta, which only needs the list: results count Plan and make no snapshot, and planAt keeps
+	// the time of the last one, for planSeed to count Plan once at the end.
+	planSeeding bool
+	planAt      time.Time
 	// LastActivity is the time of the last real exchange (user input, assistant output, tool calls). Claude Code
 	// also appends recaps, titles and mode lines to idle sessions, so the file mtime is not "last used".
 	LastActivity time.Time
@@ -219,6 +242,10 @@ type Meta struct {
 	// turn_duration / an interrupt), no turn started after it. Unlike !TurnOpen it is false when the lines say nothing
 	// (a tail read from mid-turn).
 	TurnClosed bool
+	// GoalTurn says the latest Codex turn was started by the thread goal's own continuation. It remains set through
+	// that turn's completion until another turn starts, so a missed start recovered at the end does not look like a
+	// user/supervisor wake. Empty/false for ordinary turns and other runtimes.
+	GoalTurn bool
 	// CodexClosedTurnID is the id on the closing record, when the rollout supplies it.
 	CodexClosedTurnID string
 	// The closing record, even when it produces no visible item (e.g. Codex without a duration).
@@ -281,6 +308,9 @@ type Meta struct {
 	// codexTurnModel: the model the turn under way runs on (its turn_context), which the turn's agent items carry.
 	// task_started clears it, as a window starting there has none.
 	codexTurnModel string
+	// CodexModelSwitchAt dates a native settings change to the current model. The
+	// initial choice and a turn reporting a different model are not switches.
+	CodexModelSwitchAt time.Time
 	// LastTurnWake: the latest turn was started by a background task reporting back, not by a message (no
 	// "finished" push for it).
 	LastTurnWake bool
@@ -291,6 +321,12 @@ type Meta struct {
 	tree treeLine
 	// localInput: the line being parsed is input the terminal handles itself (a slash command, "! cmd"), no message.
 	localInput bool
+	// systemCommand: the line being parsed is a newer Claude Code's system local_command line, which its /rewind list
+	// never counts (rewindlist.go); an older one's user line is counted there, so the app keeps it as a message.
+	systemCommand bool
+	// modelSwitch: the model a /model command named, kept until Claude Code confirms the switch ("Set model to …"),
+	// whose notice carries it (Item.ModelSwitch, #26534).
+	modelSwitch string
 	// localTurn: the open turn was started by a local command (localInput), with no reply from the agent since; its
 	// local output ends it, putting back the turn state from before it (beforeLocal) (#4661).
 	localTurn   bool
@@ -322,6 +358,9 @@ type Meta struct {
 
 func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 	if s.Model != "" && !at.Before(m.ModelAt) {
+		if m.Model != s.Model {
+			m.CodexModelSwitchAt = time.Time{}
+		}
 		m.Model, m.ModelAt = s.Model, at
 	}
 	if s.ReasoningEffort != nil && *s.ReasoningEffort != "" && !at.Before(m.EffortAt) {
@@ -336,6 +375,24 @@ func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 			m.ServiceTier, m.ServiceTierAt = tier, at
 		}
 	}
+}
+
+// applyCodexSettings returns the previous model only for a confirmed switch.
+func (m *Meta) applyCodexSettings(s CodexThreadSettings, at time.Time) string {
+	previous := m.Model
+	m.observeCodexSettings(s, at)
+	if previous == "" || previous == m.Model {
+		return ""
+	}
+	m.CodexModelSwitchAt = at
+	return previous
+}
+
+// NamingMarkers are the byte substrings ObserveNamingMetadata looks for in a transcript line.
+var NamingMarkers = [][]byte{
+	[]byte(`"custom-title"`), []byte(`"ai-title"`), []byte(`"usage"`), []byte(`"turn_context"`),
+	[]byte(`"compact_boundary"`), []byte(`"compacted"`), []byte(`"context_compacted"`),
+	[]byte(`"token_count"`), []byte(`"thread_settings_applied"`),
 }
 
 // ObserveNamingMetadata reads title provenance, usage and Codex turn settings during an existing incremental scan.
@@ -369,7 +426,7 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 			ThreadSettings *CodexThreadSettings `json:"thread_settings"` // thread_settings_applied (codex.go)
 		} `json:"payload"`
 	}
-	if json.Unmarshal(line, &e) != nil {
+	if unmarshalLine(line, &e) != nil {
 		return
 	}
 	switch e.Type {
@@ -408,7 +465,7 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 		case "thread_settings_applied":
 			// A /model typed between turns is a small line too: a long tool result after it can push it out of the tail.
 			if e.Payload.ThreadSettings != nil {
-				m.observeCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
+				m.applyCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
 			}
 		case "token_count":
 			if info := e.Payload.Info; info != nil {
@@ -479,6 +536,12 @@ var pastedRe = lazyre.New(`<[\\/]*pasted_content(?:\s+id="[^"]*")?\s*>`) // also
 // <persona-context> (#3182).
 var ContextRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `>.*?</` + compat.ContextPattern() + `>\s*`)
 
+// StripSnapshot removes only top-level attribute-free snapshot blocks (<persona-context>...</persona-context> and
+// legacy equivalents) without touching bare literal tags inside attributed context blocks such as quotes or forwards.
+func StripSnapshot(s string) string {
+	return compat.StripSnapshotBlocks(s)
+}
+
 // ViewErrorsRe matches the <persona-view-errors> feedback the node puts after the snapshot when the assistant's last
 // replies drew rich views that failed their check (node/assistant_context.go turnContext): for the model, like the
 // snapshot. Left in, it became a user item of its own before the message, its raw tags in the user's bubble.
@@ -490,7 +553,7 @@ var tagRe = lazyre.New(`(?s)<(command-name|command-message|command-args|local-co
 const APIRetrying = "（正在重试）"
 
 // OmpStoppedNotice is what a stopped omp session (listed from omp's own session files, node/ompdisk.go) shows in
-// place of its conversation. The hub puts it into the reader's language (hub/transcript_text.go noticeText).
+// place of its conversation. The hub puts it into the reader's language (hub/transcripttext/text.go noticeText).
 const OmpStoppedNotice = "这个 omp 会话已停止。发一条消息会在电脑上新开一个终端标签页，用 omp --resume 接着它。"
 
 // InterruptedNotice is the notice a turn stopped by the user becomes (Claude Code and Codex); APIErrorPrefix starts
@@ -514,7 +577,7 @@ const CompactNotice = "压缩上下文"
 // (RuntimeErrorLead, then the cause; RuntimeError alone when nothing was said of it); after a failed command's output,
 // its exit code (RuntimeExitHead, the code, RuntimeExitTail); a tool call cancelled before it gave anything back
 // (RuntimeCanceled); and agy's refused Auto mode falling back to Persona-side automatic approval. The hub rewrites them
-// in the reader's language (hub/transcript_text.go, assistant/fleet_text.go).
+// in the reader's language (hub/transcripttext/text.go, assistant/fleet_text.go).
 // The bridges write them word for word: change both sides together.
 const (
 	RuntimeError                = "出错了"
@@ -555,8 +618,8 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			meta.observeActivity(*it)
 		}
 		meta.trackActivity(*it)
-		meta.trackPlan(*it)
-		if it.Wake || it.Role == "user" && !it.Queued && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
+		it.PlanSnapshot = meta.trackPlan(*it)
+		if it.Wake || it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
 			// A new turn's words start afresh (TurnAnswer): a photo with no caption and a command that runs the model
 			// start one too, though they do not reach ClaudeTurnStarted.
 			meta.turnParts = nil
@@ -601,6 +664,22 @@ func (m *Meta) endTurn(seq int, at time.Time) {
 	}
 }
 
+// cacheTTLOf is the prompt cache lifetime a Claude reply's usage reports for what its request wrote to the cache: an
+// hour when any of it was written for an hour, else five minutes (cache_creation splits the writes by lifetime), and
+// unreported when the usage has no split (some gateways). "" for a request that wrote nothing: it only read the cache,
+// which keeps the lifetime it had.
+func cacheTTLOf(u *tokenuse.ClaudeUsage) proto.PromptCacheTTL {
+	switch {
+	case u.CacheCreationInputTokens <= 0:
+		return ""
+	case u.CacheCreation == nil:
+		return proto.PromptCacheTTLUnreported
+	case u.CacheCreation.Ephemeral1h > 0:
+		return proto.PromptCacheTTLOneHour
+	}
+	return proto.PromptCacheTTLFiveMinutes
+}
+
 // lineJSON is encoding/json's way of decoding without its check of the whole input before it decodes (its legacy
 // error semantics): the decoder checks each byte as it reads it anyway, so input that is not JSON fails all the same,
 // read once instead of twice. A transcript line is mostly its message, and a message's content was read up to four
@@ -618,7 +697,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return nil
 	}
 	meta.tree = treeLine{uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
-		system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration", raw: line}
+		user: e.Type == "user" && !e.IsMeta, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration",
+		compact: e.Type == "system" && e.Subtype == "compact_boundary", ts: e.Timestamp, raw: line}
 	if e.Type == "user" {
 		meta.sawUser = true
 	}
@@ -635,7 +715,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		meta.Version, meta.VersionAt = e.Version, e.Timestamp
 	}
 	if e.Entrypoint != "" {
-		meta.Surface = ClaudeSurface(e.Entrypoint)
+		meta.Surface, meta.Entrypoint = ClaudeSurface(e.Entrypoint), e.Entrypoint
 	}
 	if meta.StartedAt.IsZero() && !e.Timestamp.IsZero() {
 		meta.StartedAt = e.Timestamp
@@ -666,7 +746,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A gateway's sum of a whole turn is not a context, nor the zeros it reports on the turn's other replies
 		// (usage.go): the last real one stands.
 		if tokens := int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens); tokens > 0 && PlausibleContext(tokens, 0) {
-			meta.ContextTokens, meta.ContextCompacted = tokens, false
+			meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = tokens, false, e.Timestamp
 			if e.ContextBreakdown != nil {
 				meta.ContextStats.SetNative(e.ContextBreakdown)
 			} else {
@@ -674,6 +754,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		} else if e.ContextBreakdown != nil {
 			meta.ContextStats.SetNative(e.ContextBreakdown)
+		}
+		if ttl := cacheTTLOf(u); ttl != "" {
+			meta.CacheTTL = ttl
 		}
 		meta.observeOutput(e.Message.ID, int(u.OutputTokens))
 	}
@@ -836,15 +919,20 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		case "local_command":
 			// Newer Claude Code writes slash commands and their output as system lines (older ones as user lines):
 			// "<command-name>/model</command-name>…" is what the user typed, "<local-command-stdout>…" the answer.
-			return userText(mk, rawString(e.Content), meta)
+			meta.systemCommand = true
+			items := userText(mk, rawString(e.Content), meta)
+			meta.systemCommand = false
+			return items
 		case "scheduled_task_fire":
 			// A /loop or cron job firing: the turn that follows was started by the schedule, not by a message.
+			meta.cronFired(e.LoopTaskID, e.Cron)
 			text = "/loop 到点，开始新一轮"
 			if p := snippetLine(e.Prompt, 80); p != "" {
 				text += "：" + p
 			}
 			it := mk(0, "system", proto.KindNotice)
 			it.Text, it.Wake = text, true
+			it.NativeLoopID = proto.NativeLoopID(cmp.Or(e.LoopTaskID, "native-loop"))
 			return []proto.Item{it}
 		case "away_summary":
 			recap := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawString(e.Content)), "(disable recaps in /config)"))
@@ -963,7 +1051,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 				text, imgs := toolResultContent(b.Content)
 				meta.ContextStats.ToolOutputBytes += estimateWeightedBytes(text) + int64(len(imgs))*imageTokenBytesEstimate
-				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp)
+				meta.backgroundStarted(b.ToolUseID, text, b.IsError, e.Timestamp, record)
 				it := mk(i, "user", proto.KindToolResult)
 				it.ToolUseID = b.ToolUseID
 				it.IsError = b.IsError
@@ -1015,11 +1103,19 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					}
 					continue
 				}
-				it := mk(i, "assistant", proto.KindText)
-				it.Text = clip(b.Text)
-				it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
-				meta.said(b.Text, e.Timestamp)
-				out = append(out, it)
+				clean, vizRefs := SplitVisualizations(b.Text)
+				if clean != "" || len(vizRefs) == 0 {
+					it := mk(i, "assistant", proto.KindText)
+					it.Text = clip(clean)
+					it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
+					meta.said(clean, e.Timestamp)
+					out = append(out, it)
+				}
+				for k, ref := range vizRefs {
+					v := mk(i*100+k+1, "assistant", proto.KindVisualization)
+					v.Visualization = &proto.Visualization{Path: ref.Path, Mode: ref.Mode, Title: ref.Title}
+					out = append(out, v)
+				}
 			case "thinking":
 				if strings.TrimSpace(b.Thinking) == "" {
 					continue

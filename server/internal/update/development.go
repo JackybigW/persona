@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
 // DevelopmentConfig is trusted installation configuration, never supplied by an
@@ -199,13 +201,21 @@ func BeginDevelopmentAdoption(dir string, p Pending) error {
 // preimage before making the complete recovery record durable. Callers must use
 // InstallPrepared afterward: Swap would overwrite the saved preimages.
 func PrepareDevelopmentAdoption(dir string, p *Pending) error {
+	if err := PrepareProgramRecovery(p); err != nil {
+		return err
+	}
+	return Save(DevelopmentAdoptionPath(dir), p)
+}
+
+// PrepareProgramRecovery saves the preimages before an installer journals a replacement.
+func PrepareProgramRecovery(p *Pending) error {
 	p.Prev = p.Target + ".prev"
 	if err := copyFile(p.Target, p.Prev); err != nil {
 		return err
 	}
 	for i := range p.Programs {
 		s := &p.Programs[i]
-		if _, err := os.Lstat(s.Target); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(s.Target); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err
@@ -216,7 +226,7 @@ func PrepareDevelopmentAdoption(dir string, p *Pending) error {
 		}
 	}
 	p.RecoveryReady = true
-	return Save(DevelopmentAdoptionPath(dir), p)
+	return nil
 }
 
 // InstallPrepared atomically replaces a program whose preimage is already in
@@ -238,6 +248,11 @@ func DetachDevelopmentWeb(dir, web string, p *Pending) error {
 	if err := Save(DevelopmentAdoptionPath(dir), p); err != nil {
 		return err
 	}
+	if p.ControlledAttempt != "" {
+		if err := Save(PendingPath(dir), p); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(web, previous); err != nil {
 		return err
 	}
@@ -246,20 +261,50 @@ func DetachDevelopmentWeb(dir, web string, p *Pending) error {
 	return nil
 }
 
+// ClaimConfirmation moves pending into the existing adoption journal before resolving a controlled attempt
+// or finalizing a Web adoption. A claimed record keeps confirmation recoverable across a restart.
+func ClaimConfirmation(dir string) error {
+	adoption := DevelopmentAdoptionPath(dir)
+	if err := os.MkdirAll(filepath.Dir(adoption), 0700); err != nil {
+		return err
+	}
+	if err := os.Rename(PendingPath(dir), adoption); err != nil {
+		return err
+	}
+	return errors.Join(secretkey.SyncDir(filepath.Dir(adoption)), secretkey.SyncDir(dir))
+}
+
 func ClearDevelopmentAdoption(dir string, p Pending) {
 	if p.Development == nil {
 		return
 	}
+	ClearAdoption(dir, p)
+}
+
+// ClearAdoption retires only the matching installation's adoption or confirmation record.
+func ClearAdoption(dir string, p Pending) {
 	var fence Pending
 	path := DevelopmentAdoptionPath(dir)
-	if ok, err := Load(path, &fence); err == nil && ok && fence.Development != nil && fence.ToBuild == p.ToBuild && fence.Development.Commit == p.Development.Commit {
-		_ = os.Remove(path)
-		syncDir(filepath.Dir(path))
+	if ok, err := Load(path, &fence); err != nil || !ok || fence.ToBuild != p.ToBuild {
+		return
 	}
+	if p.Development != nil {
+		if fence.Development == nil || fence.Development.Commit != p.Development.Commit ||
+			fence.ControlledAttempt != "" && fence.ControlledAttempt != p.ControlledAttempt {
+			return
+		}
+	} else if p.ControlledAttempt == "" || !fence.InstallComplete || fence.Development != nil || fence.ControlledAttempt != p.ControlledAttempt {
+		return
+	}
+	_ = os.Remove(path)
+	syncDir(filepath.Dir(path))
 }
 
 //go:embed webdev.py
 var developmentHelper string
+
+//go:embed macsign.py
+var developmentMacSigner []byte
 
 type backupFailure struct {
 	Reason   string `json:"reason"`
@@ -287,10 +332,16 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	if runtime.GOOS == "windows" {
 		return errors.New("development builds require a Linux or macOS Hub")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	inspection := operation == "backup_scope" || operation == "backup_entries"
+	prefix := operation + "-"
+	if inspection {
+		// Read requests keep even their helper receipts and diagnostics out of
+		// the runtime and the snapshot store.
+		dir, prefix = "", "persona-"+prefix
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	work, err := os.MkdirTemp(dir, operation+"-")
+	work, err := os.MkdirTemp(dir, prefix)
 	if err != nil {
 		return err
 	}
@@ -301,11 +352,18 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 			_ = os.RemoveAll(work)
 		}
 	}()
+	if runtime.GOOS == "darwin" && operation == "build" {
+		if err := os.WriteFile(filepath.Join(work, "macsign.py"), developmentMacSigner, 0o600); err != nil {
+			return err
+		}
+	}
 	logPath := filepath.Join(dir, operation+".log")
-	if operation == "backup" {
+	if inspection {
+		logPath = filepath.Join(work, "inspection.log")
+	} else if operation == "backup" || operation == "build" {
 		info, err := os.Lstat(logPath)
 		if err == nil && info.Size() > 0 {
-			if err := os.Rename(logPath, filepath.Join(dir, "backup.prev.log")); err != nil {
+			if err := os.Rename(logPath, filepath.Join(dir, operation+".prev.log")); err != nil {
 				return err
 			}
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -378,18 +436,27 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	limit := 45 * time.Minute
 	if operation == "resolve" {
 		limit = 30 * time.Second
+	} else if inspection {
+		limit = 2 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "python3", "-c", developmentHelper)
+	python, err := developmentPython(ctx)
+	if err != nil {
+		fmt.Fprintln(log, "Development update helper not started:", err)
+		return err
+	}
+	cmd := exec.CommandContext(ctx, python, "-c", developmentHelper)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), log, log
 	cmd.ExtraFiles = extraFiles
-	// Interrupt lets the helper resume writers on cancellation. A killed helper leaves
-	// its durable coordination marker; a later attempt fails closed.
-	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-	// Allow child-group escalation (6s) plus a fresh 60s resume deadline and
-	// its own escalation, with margin for journal syncing and process exit.
-	cmd.WaitDelay = 90 * time.Second
+	if !inspection {
+		// Interrupt lets the helper resume writers on cancellation. A killed helper
+		// leaves its durable coordination marker; a later attempt fails closed.
+		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+		// Allow child-group escalation (6s) plus a fresh 60s resume deadline and
+		// its own escalation, with margin for journal syncing and process exit.
+		cmd.WaitDelay = 90 * time.Second
+	}
 	err = cmd.Start()
 	if err == nil {
 		var drained chan struct{}
@@ -413,6 +480,9 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 		return ctx.Err() // The helper and its child group have exited before work is removed.
 	}
 	if err != nil {
+		if inspection {
+			return errors.New("development backup inspection failed")
+		}
 		if operation == "backup" || operation == "preflight" {
 			var failure backupFailure
 			if ok, readErr := Load(filepath.Join(work, "failure.json"), &failure); ok && readErr == nil {
@@ -428,6 +498,34 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	err = json.Unmarshal(data, result)
 	keep = err == nil && (operation == "build" || operation == "prepare_backup")
 	return err
+}
+
+// developmentPythons are the interpreters the helper may run with, in order:
+// python3 first, then the newest versioned name on PATH. Hosts whose system
+// python3 is older than the helper needs often carry a newer one beside it.
+var developmentPythons = []string{"python3", "python3.14", "python3.13", "python3.12", "python3.11"}
+
+// developmentPythonProbe exits 0 only on Python 3.11 or later
+// (docs/operations/hub-update.md, "Web development updates").
+const developmentPythonProbe = "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+
+// developmentPython is the first interpreter in developmentPythons on PATH that
+// is new enough for the helper, so an old python3 fails here in one plain line
+// instead of a minute into the build with a bare exception name.
+func developmentPython(ctx context.Context) (string, error) {
+	for _, name := range developmentPythons {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = exec.CommandContext(probe, path, "-c", developmentPythonProbe).Run()
+		cancel()
+		if err == nil {
+			return path, nil
+		}
+	}
+	return "", i18n.Err("hub-selfupdate.err_development_python")
 }
 
 // DevelopmentNumber keeps the existing rollback marker's monotonic build identity,

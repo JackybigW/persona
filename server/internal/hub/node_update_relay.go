@@ -6,13 +6,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +50,7 @@ func (h *Hub) nodeUpdateRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("expected one request object"))
 		return
 	}
-	if p.ManagerID == "" || p.MachineUID == "" || !filepath.IsAbs(p.Executable) || p.OS == "" || p.Arch == "" {
+	if p.ManagerID == "" || p.MachineUID == "" || p.OS == "" || p.Arch == "" || !nodeExecutableAbs(p.OS, p.Executable) {
 		writeErr(w, http.StatusBadRequest, errors.New("explicit manager, machine UID, executable and platform are required"))
 		return
 	}
@@ -69,7 +68,7 @@ func (h *Hub) nodeUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var info proto.NodeInfo
 	if err := m.call(ctx, "node.info", map[string]any{}, &info); err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	if info.MachineUID != p.MachineUID || info.Executable != p.Executable || info.OS != p.OS || info.Arch != p.Arch || h.machineOwner(mid) != p.ManagerID {
@@ -98,20 +97,34 @@ func (h *Hub) nodeUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	var out json.RawMessage
 	if err := m.call(ctx, method, params, &out); err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	writeJSON(w, out)
 }
+
+// nodeUpdateCommitLimit bounds a relayed node.update.commit: nodeupdate.CommitWait (4 min 40 s) and 10 s more. The
+// hub's program does not link the node's update code (depguard), so TestNodeUpdateRelayWaitsForCommit holds this
+// above CommitWait instead.
+const nodeUpdateCommitLimit = 4*time.Minute + 50*time.Second
 
 // nodeUpdateRelayLimit bounds one relayed call. The node answers node.update.commit once the upload passed its
 // self-checks, which a scan of a new file can hold for a minute each (nodeupdate.CommitWait): cut off sooner, the
 // manager takes a slow answer for a lost one.
 func nodeUpdateRelayLimit(method string) time.Duration {
 	if method == "node.update.commit" {
-		return nodeupdate.CommitWait() + 10*time.Second
+		return nodeUpdateCommitLimit
 	}
 	return 45 * time.Second
+}
+
+// nodeExecutableAbs checks whether executable is an absolute path in the target node's OS syntax
+// rather than the hub host's OS syntax.
+func nodeExecutableAbs(targetOS, executable string) bool {
+	if targetOS == "windows" {
+		return proto.WindowsPath(executable)
+	}
+	return path.IsAbs(executable)
 }
 
 func (h *Hub) nodeUpdateRelayRoutes(api *http.ServeMux) {

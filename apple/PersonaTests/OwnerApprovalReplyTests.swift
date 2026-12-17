@@ -9,7 +9,7 @@ struct OwnerApprovalReplyTests {
     private let path = "/api/v1/sessions/m/s/messages"
 
     private func proposal() throws -> Interaction {
-        let json = #"{"id":"proposal-1","machine_id":"m","session_id":"s","kind":"permission","tool_name":"owner_action_prepare","approval_batch_id":"batch-1","owner_proposal":true,"no_expiry":true,"owner_approval_phrases":["发","同意"]}"#
+        let json = #"{"id":"proposal-1","machine_id":"m","session_id":"s","kind":"permission","tool_name":"owner_action_prepare","approval_batch_id":"batch-1","owner_proposal":true,"no_expiry":true,"owner_approval_phrases":["发","同意"],"created_at":"2026-11-21T12:00:00.123456789Z"}"#
         return try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
     }
 
@@ -68,12 +68,41 @@ struct OwnerApprovalReplyTests {
         let bodies = try requests.map { request -> [String: Any] in
             let body = try #require(request.body)
             let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
-            #expect(Set(object.keys) == ["text", "client_msg_id", "approval_reply_to"])
+            #expect(Set(object.keys) == ["text", "client_msg_id", "approval_reply_to", "approval_reply_created_at"])
             #expect(object["text"] as? String == "发" && object["approval_reply_to"] as? String == "proposal-1")
+            #expect(object["approval_reply_created_at"] as? String == ix.createdAtWire)
             #expect((object["client_msg_id"] as? String)?.caseInsensitiveCompare(request.headers[OpRetry.header] ?? "") == .orderedSame)
             return object
         }
         #expect((bodies[0]["client_msg_id"] as? String) == (bodies[1]["client_msg_id"] as? String))
+    }
+
+    @Test func aSameIDReplacementStartsANewOwnerEventWithItsOwnOccurrence() async throws {
+        let hub = FakeHub()
+        var fail = true
+        hub.on("POST", path) { _ in
+            if fail {
+                fail = false
+                throw APIError(status: 400, message: "try again")
+            }
+            return Data(#"{"ok":true,"approval_reply":true,"interaction_id":"proposal-1"}"#.utf8)
+        }
+        let first = try proposal()
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"proposal-1","machine_id":"m","session_id":"s","kind":"permission","tool_name":"owner_action_prepare","approval_batch_id":"batch-1","owner_proposal":true,"no_expiry":true,"owner_approval_phrases":["发","同意"],"created_at":"2026-11-21T12:00:01.123456789Z"}"#.utf8))
+        let model = try model(hub, first)
+        let answer = Resolution(allow: true, ownerApprovalPhrase: "发")
+        await model.resolve(first, answer)
+        model.replaceInteractions("", [replacement])
+        await model.resolve(replacement, answer)
+        let requests = hub.sent("POST", path)
+        #expect(requests.count == 2)
+        let bodies = try requests.map { request -> [String: Any] in
+            let body = try #require(request.body)
+            return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        }
+        #expect((bodies[0]["client_msg_id"] as? String) != (bodies[1]["client_msg_id"] as? String))
+        #expect(bodies[0]["approval_reply_created_at"] as? String == first.createdAtWire)
+        #expect(bodies[1]["approval_reply_created_at"] as? String == replacement.createdAtWire)
     }
 
     @Test func anUnadvertisedReplyCannotFallBackToAllowOrAModelMessage() async throws {
@@ -94,7 +123,7 @@ struct OwnerApprovalSettingsModelTests {
     private let path = "/api/v1/assistant"
     private let off = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"manager":"mgr","owner_reply_approval":false,"persistent_owner_action_cards":false,"owner_reply_approval_phrases":["发","同意"]}"#
     private let on = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"manager":"mgr","owner_reply_approval":true,"persistent_owner_action_cards":false,"owner_reply_approval_phrases":["发","同意"]}"#
-    private let custom = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"manager":"mgr","owner_reply_approval":false,"persistent_owner_action_cards":false,"owner_reply_approval_phrases":["发","Agree"]}"#
+    private let custom = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"manager":"mgr","owner_reply_approval":true,"persistent_owner_action_cards":false,"owner_reply_approval_phrases":["发","Agree"]}"#
 
     private final class Saved {
         var states: [APIClient.AssistantState] = []
@@ -154,9 +183,29 @@ struct OwnerApprovalSettingsModelTests {
         #expect(hub.sent("GET", path).count == 1, "a stale PUT never becomes a confirmed local opt-in")
     }
 
-    @Test func phraseSaveTrimsWholeLinesAndChecksTheReadBack() async throws {
+    @Test func replyApprovalOffProtectsSavedPhrasesAndAllowsKeepingProposals() async {
         let hub = FakeHub()
         hub.on("GET", path, json: off)
+        let page = make(hub, Saved())
+        await page.load()
+
+        page.phraseText = "Approve this batch"
+        await page.savePhrases()
+        #expect(hub.sent("PUT", path).isEmpty)
+        #expect(page.config?.ownerReplyApprovalPhrases == ["发", "同意"])
+
+        let retained = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"manager":"mgr","owner_reply_approval":false,"persistent_owner_action_cards":true,"owner_reply_approval_phrases":["发","同意"]}"#
+        hub.on("GET", path, json: retained)
+        hub.on("PUT", path, json: retained)
+        await page.saveSwitch(.persistent, on: true)
+        #expect(hub.sent("PUT", path).count == 1)
+        #expect(page.config?.ownerReplyApproval == false && page.config?.persistentOwnerActionCards == true)
+        #expect(page.phraseText == "发\n同意")
+    }
+
+    @Test func phraseSaveTrimsWholeLinesAndChecksTheReadBack() async throws {
+        let hub = FakeHub()
+        hub.on("GET", path, json: on)
         let saved = Saved()
         let page = make(hub, saved)
         await page.load()

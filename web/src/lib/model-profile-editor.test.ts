@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { initI18n } from "../i18n";
+import { initI18n, t } from "../i18n";
+import type { ModelProvider, ModelPurpose } from "./model-config";
 import {
   captureProfileInput,
   parseProfileChange,
@@ -35,6 +36,33 @@ const baseProfile: ModelProfile = {
 };
 
 describe("model-profile-editor", () => {
+  it("allows a saved supervise preset alongside 12 custom tiers", () => {
+    const tiers = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`tier-${index + 1}`, { launcher: "claude" }]));
+    const saved = profileToDraft({ ...baseProfile, tiers: { ...tiers, supervise: { launcher: "claude" } } });
+    expect(profileDraftProblems(saved)).toEqual([]);
+    expect(draftToProfileInput(saved, 1).tiers?.supervise).toEqual({ launcher: "claude" });
+
+    const draft = profileToDraft({ ...baseProfile, tiers });
+    draft.tiers.push(saved.tiers.find((tier) => tier.name === "supervise")!);
+    expect(profileDraftProblems(draft)).toContain(t("settings-modelprofiles.err_tiers_limit", { max: 12 }));
+  });
+
+  it("keeps role identity and instructions when saving its profile", () => {
+    const role = {
+      launcher: "gw",
+      display_name: "Delivery review",
+      description: "a".repeat(500),
+      prompt: "Check the acceptance criteria.\nReport any missing evidence.",
+      aliases: ["delivery"],
+      host: "local",
+      candidate_policy: "ordered",
+      candidates: [{ launcher: "gw" }, { launcher: "backup" }],
+    };
+    const draft = profileToDraft({ ...baseProfile, tiers: { "1-review": role } });
+    expect(profileDraftProblems(draft)).toEqual([]);
+    expect(draftToProfileInput(draft, 5).tiers).toEqual({ "1-review": role });
+  });
+
   it("round-trips a profile through draft and save input without emitting config_dir or secrets", () => {
     const draft = profileToDraft(baseProfile, ["assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate"]);
     expect(isProfileDraftDirty(draft, profileToDraft(baseProfile))).toBe(false);
@@ -60,6 +88,59 @@ describe("model-profile-editor", () => {
     expect(JSON.stringify(input)).not.toContain("api_key");
   });
 
+  it("preserves Codex profile efforts when a custom launcher's metadata is missing", () => {
+    const draft = profileToDraft({
+      id: "captured", name: "Captured", changes: [],
+      purposes: { assistant: { provider: "launcher.work", effort: "minimal" } },
+      launchers: { work: { effort: "ultra" } },
+      tiers: { dev: { launcher: "work", effort: "ultra" } },
+    });
+    expect(profileDraftProblems(draft)).toEqual([]);
+    expect(draftToProfileInput(draft, 3)).toMatchObject({
+      purposes: { assistant: { provider: "launcher.work", effort: "minimal" } },
+      launchers: { work: { effort: "ultra" } },
+      tiers: { dev: { launcher: "work", effort: "ultra" } },
+    });
+
+    const claudeAgents = new Map([["work", "claude"]]);
+    expect(profileDraftProblems(draft, {}, [], [], claudeAgents)).toHaveLength(3);
+    draft.tiers[0].candidates[0].effort = "extreme";
+    expect(profileDraftProblems(draft)).toEqual([
+      t("settings-modelprofiles.err_effort", { where: "dev #1", effort: "extreme" }),
+    ]);
+  });
+
+  it("keeps Codex-only efforts out of direct API and managed Messages purpose bindings", () => {
+    const draft = profileToDraft({
+      id: "captured", name: "Captured", changes: [],
+      purposes: { kb: { provider: "launcher.work", effort: "ultra" } },
+    });
+    const purpose: ModelPurpose = {
+      id: "kb", name: "Knowledge", group: "", kind: "api", revision: 1, override: {}, effective: {},
+    };
+    const codex: ModelProvider = { id: "launcher.work", agent: "codex", name: "Work", kind: "launcher", source: "persona", api: "responses" };
+    expect(profileDraftProblems(draft, {}, [codex], [purpose])).toEqual([]);
+    const invalid = t("settings-modelprofiles.err_effort", { where: "kb", effort: "ultra" });
+    expect(profileDraftProblems(draft, {}, [{ ...codex, kind: "api" }], [purpose])).toEqual([invalid]);
+    expect(profileDraftProblems(draft, {}, [{ ...codex, api: "messages" }], [purpose])).toEqual([invalid]);
+  });
+
+  it("keeps a tier's runtime and channel, and takes a candidate given by them alone", () => {
+    const profile: ModelProfile = { ...baseProfile, tiers: { strong: { launcher: "gw", runtime: "codex", channel: "team-gw", model: "opus-4", effort: "high" } } };
+    const draft = profileToDraft(profile);
+    expect(draft.tiers[0].candidates[0]).toMatchObject({ launcher: "gw", runtime: "codex", channel: "team-gw" });
+    expect(draftToProfileInput(draft, 3).tiers?.strong).toMatchObject({ launcher: "gw", runtime: "codex", channel: "team-gw", model: "opus-4" });
+    // the hub resolves the launcher alias of a route on save
+    draft.tiers[0].candidates[0].launcher = "";
+    expect(profileDraftProblems(draft, { gw: "launcher" })).toEqual([]);
+    // without a route either, the launcher is required
+    draft.tiers[0].candidates[0].runtime = undefined;
+    draft.tiers[0].candidates[0].channel = undefined;
+    expect(profileDraftProblems(draft, { gw: "launcher" })).not.toEqual([]);
+    // a profile without them sends none
+    expect(draftToProfileInput(profileToDraft(baseProfile), 3).tiers?.strong).not.toHaveProperty("runtime");
+  });
+
   it("omits unchecked purposes and empty launcher entries", () => {
     const draft = profileToDraft(baseProfile);
     draft.purposes.kb.included = false;
@@ -70,6 +151,72 @@ describe("model-profile-editor", () => {
     });
     expect(input.launchers).toBeUndefined();
     expect(isProfileDraftDirty(draft, profileToDraft(baseProfile))).toBe(true);
+  });
+
+  it("keeps hidden legacy permissions visible as actionable errors when a new launcher cannot support them", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "launcher.omp";
+    draft.tiers[0].candidates[0].launcher = "omp";
+    const problems = profileDraftProblems(draft, { gw: "launcher", omp: "launcher" }, [
+      { id: "launcher.omp", name: "omp", kind: "launcher", agent: "omp" },
+    ]);
+    expect(problems.filter((problem) => problem.includes(t("settings-modelprofiles.err_permission_provider", { where: "assistant" })))).toHaveLength(1);
+    expect(problems.some((problem) => problem.includes("strong #1") && problem.includes("Choose another launcher"))).toBe(true);
+    expect(draft.purposes.assistant.permission_mode).toBe("acceptEdits");
+    expect(draft.tiers[0].candidates[0].permission_mode).toBe("plan");
+  });
+
+  it("preserves an assistant TRAE permission when saving a model profile", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "launcher.traex";
+    draft.purposes.assistant.permission_mode = "plan";
+    const p: ModelPurpose = { id: "assistant", name: "Assistant", group: "", kind: "launcher", launch: "headless",
+      fields: ["permission_mode"], revision: 1, override: {}, effective: {} };
+    expect(profileDraftProblems(draft, { gw: "launcher" }, [], [p])).toEqual([]);
+  });
+
+  it("accepts a provider's single declared permission mode without requiring a picker", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "launcher.single";
+    draft.purposes.assistant.permission_mode = "default";
+    draft.tiers[0].candidates[0].launcher = "single";
+    draft.tiers[0].candidates[0].permission_mode = "default";
+    expect(profileDraftProblems(draft, { gw: "launcher", single: "launcher" }, [
+      { id: "launcher.single", name: "Single mode", kind: "launcher", agent: "custom", permission_modes: ["default"] },
+    ])).toEqual([]);
+  });
+
+  it("keeps all Claude modes even when its advertised list is narrowed", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "launcher.claude";
+    draft.tiers[0].candidates[0].launcher = "claude";
+    expect(profileDraftProblems(draft, { gw: "launcher", claude: "launcher" }, [
+      { id: "launcher.claude", name: "Claude Code", kind: "launcher", agent: "claude", permission_modes: ["default"] },
+    ])).toEqual([]);
+  });
+
+  it("validates inherited providers and API purposes without rejecting a launcher purpose on Messages API", () => {
+    const draft = profileToDraft(baseProfile);
+    draft.purposes.assistant.provider = "";
+    draft.purposes.kb.included = true;
+    draft.purposes.kb.provider = "api.messages";
+    draft.purposes.kb.permission_mode = "acceptEdits";
+    const purposes: ModelPurpose[] = [
+      { id: "assistant", name: "Main chat", group: "", kind: "launcher", override: {}, effective: { provider: "launcher.omp" }, revision: 1 },
+      { id: "kb", name: "Knowledge", group: "", kind: "api", override: {}, effective: { provider: "api.messages" }, revision: 1 },
+    ];
+    const providers = [
+      { id: "launcher.omp", name: "omp", kind: "launcher" as const, agent: "omp" },
+      { id: "api.messages", name: "Messages", kind: "api" as const, api: "messages" as const },
+    ];
+    const problems = profileDraftProblems(draft, { gw: "launcher", omp: "launcher", api: "api" }, providers, purposes);
+    expect(problems).toContain(t("settings-modelprofiles.err_permission_provider", { where: "assistant" }));
+    expect(problems).toContain(t("settings-modelprofiles.err_permission_provider", { where: "kb" }));
+
+    const valid = profileToDraft(baseProfile);
+    valid.purposes.kb.included = false;
+    valid.purposes.assistant.provider = "api.messages";
+    expect(profileDraftProblems(valid, { gw: "launcher", api: "api" }, providers, [purposes[0]])).toEqual([]);
   });
 
   it("validates profile name, launcher API restrictions, and tier constraints", () => {
@@ -110,7 +257,7 @@ describe("model-profile-editor", () => {
       changes: [],
     };
     const draft = profileToDraft(legacy);
-    // Untouched legacy model ID does not block editing unrelated fields (mirrors server/internal/assistant/model_profiles_edit.go).
+    // Untouched legacy model ID does not block editing unrelated fields (mirrors server/internal/assistant/models/model_profiles_edit.go).
     expect(profileDraftProblems(draft)).toEqual([]);
 
     // Adding a duplicate tier name is flagged.
@@ -347,15 +494,16 @@ describe("model-profile-editor", () => {
     expect("capture" in input).toBe(false);
   });
 
-  it("builds minimal capture: true payloads preserving name and description without tiers", () => {
+  it("builds minimal capture: true payloads with pin_resolved preserving name and description without tiers", () => {
     expect(captureProfileInput({ name: "Performance", description: "Fast models" }, 7)).toEqual({
       revision: 7,
       name: "Performance",
       description: "Fast models",
       capture: true,
+      pin_resolved: true,
     });
     const noDesc = captureProfileInput({ name: "Economy", description: "" }, 2);
-    expect(noDesc).toEqual({ revision: 2, name: "Economy", capture: true });
+    expect(noDesc).toEqual({ revision: 2, name: "Economy", capture: true, pin_resolved: true });
     expect("description" in noDesc).toBe(false);
     expect("tiers" in noDesc).toBe(false);
     expect("purposes" in noDesc).toBe(false);

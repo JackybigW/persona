@@ -513,10 +513,15 @@ nonisolated extension Session {
     /// The workflow a single line shows: the running one the hub lists first (the newest).
     var leadWorkflow: WorkflowRun? { runningWorkflows.first }
 
-    /// Working while its turn has ended, because a workflow runs (#2935; the hub counts it as working): 「工作中（后台）」.
+    /// Working while its turn has ended, because background tasks or a workflow still run (#2935, #25101; the hub counts
+    /// it as working): 「工作中（后台）」.
     /// A summary row's `running_workflows` also counts a run it sends no progress for (an older runtime's background entry).
     var isBackgroundWorking: Bool {
-        !assistant && state == .working && (!runningWorkflows.isEmpty || (listWaiting != nil && (listRunningWorkflows ?? 0) > 0))
+        state == .working && (
+            (backgroundWorking && !waitsInBackground)
+                || !runningWorkflows.isEmpty
+                || (listWaiting != nil && (listRunningWorkflows ?? 0) > 0)
+        )
     }
 
     /// Background tasks to count apart from the workflows (the hub also lists a running workflow in `background`, for
@@ -530,24 +535,24 @@ extension Session {
         isJustFinished(muted: muted) && !awaitsReply && !isWaiting
     }
 
-    /// The underlying state word and its background qualifier; review words additionally require the mute preference.
-    var stateLabel: String {
-        if waitsInBackground { return String(localized: "Waiting in the background") }
-        return isBackgroundWorking ? String(localized: "Working (Background)") : state.label
-    }
+    /// The row's word for where it stands: its view's reason (`AgentView.reasonText`), the phase being its section's
+    /// heading, with the background qualifiers. This plain one reads as a muted row's would: a finished turn's review
+    /// words additionally require the mute preference.
+    var stateLabel: String { stateLabel(muted: true) }
     /// The list word, including an unmuted pending reply or recently finished turn.
     func stateLabel(muted: Bool) -> String {
-        if awaitsYourReply(muted: muted) { return StateName.awaitsReply.text }
-        if showsJustFinished(muted: muted) { return StateName.justFinished.text }
-        return stateLabel
+        if waitsInBackground { return AgentViewWords.backgroundWaiting }
+        if isBackgroundWorking { return AgentViewWords.backgroundWorking }
+        let view = agentView
+        return view.reasonText(muted: muted || (view.isJustFinished && isWaiting))
     }
-    /// The colors of `stateLabel`: Waiting in the Background lighter (`StatusPalette.backgroundWaiting`), else the state's.
-    var stateTone: StatusTone { waitsInBackground ? StatusPalette.backgroundWaiting : state.tone }
+    /// The colors of `stateLabel`: Waiting in the Background lighter (`StatusPalette.backgroundWaiting`), else the view's.
+    var stateTone: StatusTone { stateTone(muted: true) }
     /// The list tone follows the same review priority as the word.
     func stateTone(muted: Bool) -> StatusTone {
-        if awaitsYourReply(muted: muted) { return StatusPalette.awaitingReply }
-        if showsJustFinished(muted: muted) { return StatusPalette.unread }
-        return stateTone
+        if waitsInBackground { return StatusPalette.backgroundWaiting }
+        let view = agentView
+        return view.tone(muted: muted || (view.isJustFinished && isWaiting))
     }
 }
 

@@ -1,55 +1,21 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// directionSettingCall is one persona_settings call whose card may keep it waiting.
-type directionSettingCall struct {
-	text  string
-	isErr bool
-}
-
-func callDirectionSetting(s *Service, session, args string) directionSettingCall {
-	r := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", SessionID: session,
-		Arguments: json.RawMessage(args)})
-	return directionSettingCall{text: r.Content[0].Text, isErr: r.IsError}
-}
-
-func setDirectionSetting(s *Service, session, value string) chan directionSettingCall {
-	done := make(chan directionSettingCall, 1)
-	go func() {
-		done <- callDirectionSetting(s, session, `{"action":"set","key":"direction.conv_lead.prompt","value":`+value+`}`)
-	}()
-	return done
-}
-
-func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool) {
-	t.Helper()
-	raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: raw}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func waitDirectionSetting(t *testing.T, done <-chan directionSettingCall) directionSettingCall {
-	t.Helper()
-	select {
-	case got := <-done:
-		return got
-	case <-time.After(5 * time.Second):
-		t.Fatal("persona_settings did not return")
-		return directionSettingCall{}
-	}
-}
 
 func directionSettingNotes(s *Service) string {
 	return s.directionOf("conv_lead").Notes
@@ -67,7 +33,7 @@ func TestDirectionPromptSettingReadAndMainOnly(t *testing.T) {
 	if got := callDirectionSetting(s, "side_chat", `{"action":"get","key":"direction.conv_lead.prompt"}`); got.isErr || got.text != before {
 		t.Fatalf("side-chat get = %+v, want the complete notes", got)
 	}
-	if got := callDirectionSetting(s, "side_chat", `{"action":"list"}`); got.isErr ||
+	if got := callDirectionSetting(s, "side_chat", `{"action":"list","query":"direction.conv_lead.prompt"}`); got.isErr ||
 		!strings.Contains(got.text, "direction.conv_lead.prompt") || !strings.Contains(got.text, "Weather") {
 		t.Fatalf("list does not discover the named direction setting: %+v", got)
 	}
@@ -380,4 +346,61 @@ func TestDirectionPromptSettingDenialAndStaleCardChangeNothing(t *testing.T) {
 			t.Fatalf("stale approval overwrote the newer notes: %q", got)
 		}
 	})
+}
+
+func TestDirectionsApprovalUsesNamesAndKeepsExactValuesInDetails(t *testing.T) {
+	ctx := t.Context()
+	hub := newFakeHub().withMachine()
+	s := newTestService(t, hub)
+	first, second, third, added := leadID(0), leadID(1), leadID(2), leadID(3)
+	hub.setSessions("server",
+		proto.Session{SessionID: first, MachineID: "server", Title: "Old title", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: added, MachineID: "server", Title: "Plant care", Assistant: true, Status: proto.StatusIdle},
+	)
+	setSettings(t, s, func(v *Settings) { v.Main = "main-chat" })
+	if _, err := s.makeDirection(ctx, first, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	setSettings(t, s, func(v *Settings) { v.Leaders = []string{first, second, third} })
+	if err := s.setDirectionName(ctx, first, "Weekend plans", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal([]string{third, added, first})
+	change, err := s.setLeaders(ctx, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lang := i18n.En
+	diff := change.cardDiff(lang)
+	fields := diff.Groups[0].Fields
+	if len(fields) != 3 || fields[0].Label != "Removed" || fields[1].Before != "Plant care (position 2)" ||
+		!strings.HasPrefix(fields[2].Before, "Weekend plans") || fields[2].After == nil || !strings.HasSuffix(*fields[2].After, "Weekend plans") {
+		t.Fatalf("unexpected direction changes: %+v", fields)
+	}
+	if got := diff.Groups[0].Note; !strings.Contains(got, "unfinished tasks") {
+		t.Fatalf("missing handoff consequence: %q", got)
+	}
+	visible, _ := json.Marshal(diff)
+	for _, id := range []string{first, second, third, added} {
+		if strings.Contains(string(visible), id) || strings.Contains(change.card(lang), id) {
+			t.Fatalf("full ID %q is visible", id)
+		}
+	}
+	input := settings.CardToolInput(settings.ToolName, "assistant.leaders", "Directions", "set", raw, change.approvalPreview(lang, "Directions", "", false), false)
+	var payload struct {
+		Before  *string
+		After   *string
+		Details struct{ Before, After []string }
+	}
+	if err := json.Unmarshal(input, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Before != nil || payload.After != nil || !slices.Equal(payload.Details.Before, []string{first, second, third}) ||
+		!slices.Equal(payload.Details.After, []string{third, added, first}) {
+		t.Fatalf("incorrect details: %+v", payload)
+	}
+	want := settings.ProposalDigest("assistant.leaders", "set", strings.Join([]string{first, second, third}, "\n"), strings.Join([]string{third, added, first}, "\n"))
+	if change.proposalDigest != want {
+		t.Fatal("proposal digest did not use the exact lists")
+	}
 }

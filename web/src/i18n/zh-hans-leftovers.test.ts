@@ -5,14 +5,22 @@ import { describe, expect, it } from "vitest";
 import { t } from "./index";
 
 describe("zh-Hans words that were English", () => {
-  it("names an Agent's kind in Chinese wherever it is a filter or a field", () => {
-    for (const key of ["lib-agent-filter.filter_harness", "work-session.harness", "work-session-browser.harness"]) expect(t(key), key).toBe("Agent 类型");
+  it("uses plain Agent-tool wording in the filter and consistent kind names in session fields", () => {
+    expect(t("lib-agent-filter.filter_harness")).toBe("Agent 工具");
+    for (const key of ["work-session.harness", "work-session-browser.harness"]) expect(t(key), key).toBe("Agent 类型");
     expect(t("work-session-browser.unknown_harness")).toBe("未知 Agent 类型");
     expect(t("work-session.harness_changed")).not.toMatch(/harness/i);
   });
 
-  it("names the rename dialog's tab field in Chinese, herdr kept as the engine's name", () => {
-    expect(t("chat-sessiondialogs.tab_name")).toBe("herdr 标签名");
+  it("names the rename dialog's single field and plain sync hints in Chinese without engine internals (G15)", () => {
+    expect(t("chat-sessiondialogs.name")).toBe("名称");
+    expect(t("chat-sessiondialogs.rename_hint_unified")).toBe("在支持的情况下，让 Agent 的标签名和会话名保持同步。");
+    expect(t("chat-sessiondialogs.rename_hint_tab_only")).toBe("只修改标签名。");
+    expect(t("chat-sessiondialogs.rename_hint_agent")).toBe("同时更新 Claude Code 的会话名称。");
+    expect(t("chat-sessiondialogs.rename_hint_codex")).toBe("同时更新 Codex 的会话名称。");
+    for (const key of ["rename_hint_unified", "rename_hint_tab_only", "rename_hint_agent", "rename_hint_codex"]) {
+      expect(t(`chat-sessiondialogs.${key}`)).not.toMatch(/herdr|\/rename|--resume|CLI/);
+    }
   });
 
   it("heads the palette's node commands in the menus' words", () => {

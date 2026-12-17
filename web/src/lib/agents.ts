@@ -3,7 +3,8 @@ import { storedValue, storeValue } from "./compatibility";
 // "<source>:<sessionKey>" and bridge keys contain "/", so the whole id is percent-encoded in paths.
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
-import { api, errorText, invalidateInFlightGets } from "./api";
+import { api, credentialOwner, errorText, invalidateInFlightGets } from "./api";
+import { afterFirstMessages, isFirstScreenGateOpen } from "./first-screen-gate";
 import { SessionList, compareListIds } from "./session-list";
 import type { MarkedAgent } from "./agent-kind";
 import { toast } from "../ui/atoms";
@@ -21,6 +22,64 @@ export interface AgentSession {
   rankTimeMs: number;
   hasAvatar?: boolean;
   avatarVersion?: string;
+  /** The latest message as the source lists it (older sources leave it out), and whether the user sent it. */
+  previewText?: string;
+  previewIsMine?: boolean;
+  /** When the user pinned it at the source; 0 or absent: not pinned there. */
+  onTopRankTimeMs?: number;
+  /** What is left of the account's allowance at its service, when the source knows (quotaGauge reads it). */
+  quota?: AgentQuota;
+}
+
+/** A source's account allowance as the hub passes it on (server/internal/agents/wire.go AgentQuota). */
+export interface AgentQuota {
+  state: string;
+  /** What is left as a fraction (0–1). */
+  remaining?: number | null;
+  /** What is left as a percentage (0–100). */
+  percent?: number | null;
+  tone?: string;
+  kind?: string;
+  label?: string;
+  /** When it resets: epoch ms or an ISO date. */
+  resetsAt?: number | string | null;
+  checkedAt?: number | string | null;
+  source?: string;
+  sourceNote?: string;
+  stale?: boolean;
+  /** The source's own "show it" flag. Not read: older accounts say false while they have a real figure. */
+  show?: boolean;
+  [more: string]: unknown;
+}
+
+/** How a charge is drawn: ok, low (20% or less), exhausted (nothing left), stale (an old reading, muted). */
+export type QuotaTone = "ok" | "low" | "exhausted" | "stale";
+export interface QuotaGauge {
+  /** 0–1. */
+  level: number;
+  percent: number;
+  tone: QuotaTone;
+  resetsAt?: number;
+}
+
+const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+
+/** The charge to draw for a quota, or null when there is no figure to draw (no quota, or neither remaining nor percent
+ * and not exhausted). `show: false` is not a reason to hide it: accounts made before the switch say false by default. */
+export function quotaGauge(q: AgentQuota | null | undefined): QuotaGauge | null {
+  if (!q || typeof q !== "object") return null;
+  const exhausted = q.state === "exhausted";
+  let level: number | null = null;
+  if (finite(q.percent)) level = q.percent / 100;
+  else if (finite(q.remaining)) level = q.remaining > 1 ? q.remaining / 100 : q.remaining;
+  else if (exhausted) level = 0;
+  if (level === null) return null;
+  level = Math.min(1, Math.max(0, level));
+  if (exhausted) level = 0;
+  const percent = Math.round(level * 100);
+  const tone: QuotaTone = q.stale || q.state === "stale" ? "stale" : level <= 0 ? "exhausted" : level <= 0.2 || q.state === "low" ? "low" : "ok";
+  const reset = typeof q.resetsAt === "string" ? Date.parse(q.resetsAt) : q.resetsAt;
+  return { level, percent, tone, ...(finite(reset) && reset > 0 ? { resetsAt: reset } : {}) };
 }
 
 // Blocks are open-ended: text and tool-call are known, anything else is shown raw.
@@ -92,6 +151,8 @@ export interface AgentAccount {
   displayName?: string;
   status?: string;
   sessionCount?: number;
+  hasAvatar?: boolean;
+  avatarVersion?: string;
 }
 
 const SETUP_HINTS: Record<string, string> = {
@@ -209,7 +270,7 @@ export async function restoreAgentSession(s: Pick<AgentSession, "id" | "title">,
 
 // ── pure helpers (tested) ───────────────────────────────
 
-const PROVIDER_LABEL: Record<string, string> = { grok_bot: "Grok Bot", muse: "Muse", muse2api: "Muse", cue: "Cue", dots: "Dots", claude_duet: "Claude Duet", gemini_tasks: "Gemini", groq: "Groq" };
+const PROVIDER_LABEL: Record<string, string> = { grok_bot: "Grok Bot", muse: "Muse", muse2api: "Muse", cue: "Cue", dots: "Dots", claude_duet: "Claude Duet", gemini_tasks: "Gemini", gemini_app: "Gemini for Mac", groq: "Groq" };
 export function providerLabel(p: string): string {
   if (p === "bot") return t("lib-agents.bot");
   return PROVIDER_LABEL[p] ?? (p || t("lib-agents.other"));
@@ -217,7 +278,7 @@ export function providerLabel(p: string): string {
 
 // The agent mark (ui/AgentMark.tsx) a provider's product is drawn with, only where the provider is that product's own
 // agent. Dots and Grok Bot are different products: they draw their labels' letters, never ChatGPT's or Grok's marks.
-const PROVIDER_MARK: Record<string, MarkedAgent> = { claude_duet: "claude", gemini_tasks: "gemini" };
+const PROVIDER_MARK: Record<string, MarkedAgent> = { claude_duet: "claude", gemini_tasks: "gemini", gemini_app: "gemini" };
 
 /** The `agent` to hand AgentMark for a provider: its product's mark, else its label, whose first letter is drawn ("" would
  *  be Claude Code's). */
@@ -242,6 +303,30 @@ export function accountGroup(id: string, sources: readonly AgentSourceStatus[] |
   return provider ? { name: providerLabel(provider), provider } : { name: id, provider: "" };
 }
 
+export type AccountAvatarTarget =
+  | { kind: "account"; source: string; accountId: string; avatarVersion?: string }
+  | { kind: "session"; id: string; avatarVersion?: string };
+
+/** Where a personal account's proxied avatar comes from: the account's own hub-proxied avatar when `/agents` reports
+ *  one, else a loaded session of that account that carries one (preferring a main session), else null. */
+export function accountAvatar(
+  id: string,
+  sources: readonly AgentSourceStatus[] | null | undefined,
+  sessions: readonly Pick<AgentSession, "id" | "accountId" | "kind" | "hasAvatar" | "avatarVersion">[],
+): AccountAvatarTarget | null {
+  for (const src of sources ?? []) {
+    if (!src.source) continue;
+    for (const a of Array.isArray(src.accounts) ? src.accounts : []) {
+      if (a && typeof a === "object" && a.accountId === id && a.hasAvatar) {
+        return { kind: "account", source: src.source, accountId: id, avatarVersion: a.avatarVersion };
+      }
+    }
+  }
+  const match = sessions.find((s) => s.accountId === id && s.hasAvatar && s.kind === "main")
+    ?? sessions.find((s) => s.accountId === id && s.hasAvatar);
+  return match ? { kind: "session", id: match.id, avatarVersion: match.avatarVersion } : null;
+}
+
 export const totalUnread = (list: AgentSession[]) => list.reduce((n, s) => n + (s.unreadCount || 0), 0);
 
 // Pages come back in position order with the odd swap: merge by externalId, newest copy wins, sort by position.
@@ -251,7 +336,48 @@ export function mergeMessages(a: AgentMessage[], b: AgentMessage[]): AgentMessag
   return [...m.values()].sort((x, y) => x.position - y.position || x.createTimeMs - y.createTimeMs);
 }
 
-export type BlockView = { kind: "text"; text: string } | { kind: "reaction"; emoji: string } | { kind: "tool"; name: string; detail: string } | { kind: "raw"; json: string };
+export type BlockView =
+  | { kind: "text"; text: string }
+  | { kind: "reaction"; emoji: string }
+  | { kind: "tool"; name: string; detail: string }
+  | { kind: "attachment"; name: string; image: boolean; url: string | null }
+  | { kind: "raw"; json: string };
+
+/** An attachment's `url` when it is an absolute https:// address with a host and no credentials, else null: a
+ *  `javascript:`, `data:`, `file:`, plain `http:` or relative value is never loaded or linked. */
+export function safeAttachmentURL(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || !u.hostname || u.username || u.password) return null;
+  return u.href;
+}
+
+/** Whether an attachment's `kind` names an image: "image" or a MIME type under image/. */
+export function isImageAttachmentKind(kind: unknown): boolean {
+  if (typeof kind !== "string") return false;
+  const k = kind.trim().toLowerCase();
+  return k === "image" || k.startsWith("image/");
+}
+
+/** The name an attachment shows: the last part of its `name` (a source may send a whole path on its computer, which is
+ *  never shown), else of its safe URL's path, else "". Control characters are dropped and the result is capped. */
+export function attachmentName(name: unknown, url: string | null): string {
+  const base = (s: string) => s.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200);
+  const own = typeof name === "string" ? clean(base(name)) : "";
+  if (own) return own;
+  if (!url) return "";
+  try {
+    return clean(base(decodeURIComponent(new URL(url).pathname)));
+  } catch {
+    return clean(base(new URL(url).pathname));
+  }
+}
 
 export function blockView(b: AgentBlock): BlockView {
   if (b.type === "text" && typeof b.text === "string") return { kind: "text", text: b.text };
@@ -259,6 +385,10 @@ export function blockView(b: AgentBlock): BlockView {
   if (b.type === "tool-call" || b.type === "tool_call") {
     const { type: _t, name, ...rest } = b;
     return { kind: "tool", name: String(name ?? "tool"), detail: Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "" };
+  }
+  if (b.type === "attachment") {
+    const url = safeAttachmentURL(b.url);
+    return { kind: "attachment", name: attachmentName(b.name, url), image: isImageAttachmentKind(b.kind), url };
   }
   return { kind: "raw", json: JSON.stringify(b, null, 2) };
 }
@@ -376,6 +506,22 @@ export function refreshAgentSessions(withSources = true): Promise<void> {
   return pull;
 }
 
+// One cold read per login, even if the socket reconnects before the transcript settles.
+let deferredHello: { gen: number; owner: string } | undefined;
+export function refreshAgentSessionsOnHello(): void {
+  if (isFirstScreenGateOpen()) {
+    void refreshAgentSessions();
+    return;
+  }
+  const gen = listGen;
+  const owner = credentialOwner();
+  if (deferredHello?.gen === gen && deferredHello.owner === owner) return;
+  deferredHello = { gen, owner };
+  void afterFirstMessages().then(() => {
+    if (gen === listGen && owner === credentialOwner()) void refreshAgentSessions();
+  });
+}
+
 // Called by the WebSocket handler: re-pull the list, and tell open sessions which ids moved (empty = all).
 export function agentsChanged(ids: string[]) {
   if (bounded) personalSessions.invalidate();
@@ -476,7 +622,7 @@ export function dateBucket(ms: number, now = Date.now()): { key: string; label: 
 
 export function matchesQuery(s: AgentSession, q: string) {
   const needle = q.trim().toLowerCase();
-  return !needle || s.title.toLowerCase().includes(needle) || s.provider.toLowerCase().includes(needle) || providerLabel(s.provider).toLowerCase().includes(needle);
+  return !needle || s.title.toLowerCase().includes(needle) || s.provider.toLowerCase().includes(needle) || providerLabel(s.provider).toLowerCase().includes(needle) || Boolean(s.previewText?.toLowerCase().includes(needle));
 }
 
 function sorter(sort: SortBy) {
@@ -563,7 +709,7 @@ const readLocal = (): AgentPrefs => {
     return emptyPrefs();
   }
 };
-let prefs: AgentPrefs = typeof localStorage === "undefined" ? emptyPrefs() : readLocal();
+let prefs: AgentPrefs = readLocal();
 let hubPrefs = true;
 const prefListeners = new Set<() => void>();
 const emitPrefs = (p: AgentPrefs) => {

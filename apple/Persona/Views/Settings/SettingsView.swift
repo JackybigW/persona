@@ -17,10 +17,9 @@ struct SettingsView: View {
     @State private var confirmUnpair = false
     @State private var showPair = false
     @State private var search = ""
+    #if !os(iOS)
     @State private var searchResults: [SettingsEntry] = []
     @State private var plugins: [HubExtension]?
-    /// Where links in the plugins' cards open (docs/extensions/extensions.md「UI slots」).
-    @State private var pluginLink: LinkTarget?
 
     /// What the Extensions row's count and the slots are read again for; the current assistant too, as a switch from
     /// Settings' own heading leaves the path as it is.
@@ -28,8 +27,8 @@ struct SettingsView: View {
         var source: ExtensionSlots.Source
         var depth: Int
         var revision: Int
-        var manager: String?
     }
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -38,38 +37,24 @@ struct SettingsView: View {
         // By value, every page: in the split (the iPad's sheet) they open beside the list, not inside its column, through
         // `settingsPath` (`SettingsListLink`, #12035).
         SplitNavigation(path: Bindable(model).settingsPath, destinations: SettingsDestinations()) {
-            List {
-                if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    assistantSection
-                    deviceSection
-                    hubSection
-                    advancedSection
-                } else {
-                    Section {
-                        ForEach(searchResults) { entry in
-                            SettingsListLink(value: entry.page) {
-                                SettingsRow(title: entry.title, symbol: entry.symbol, tint: Theme.accent)
-                            }
-                            .settingsListRow(entry.page)
-                            .accessibilityIdentifier("settings-search-" + entry.id)
-                        }
-                        if searchResults.isEmpty {
-                            Text("No settings found").foregroundStyle(.secondary)
-                        }
-                    } header: { SettingsHeading(String(localized: "Search Results")) }
-                }
+            Group {
+                #if os(iOS)
+                SettingsV2Home(search: $search, showPair: $showPair)
+                #else
+                legacySettingsList
+                #endif
             }
-            .accessibilityIdentifier("settings-list")
-            .themedPage()
-            .pageSearchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search Settings"))
-            .onChange(of: search) { searchResults = SettingsCatalog.search(search) }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
+                #if !os(iOS)
                 plugins = nil
+                #endif
             }
             .onChange(of: model.hub?.id) {
                 model.settingsPath = NavigationPath()
+                #if !os(iOS)
                 plugins = nil
+                #endif
             }
             .pageToolbar {
                     // As a sheet over the shell (docs/apple/ios.md「New shell」): ✕ at the leading corner, as every presented
@@ -95,8 +80,6 @@ struct SettingsView: View {
                 Button("Disconnect", role: .destructive) { Task { await model.disconnectAll() } }
             }
             .sheet(isPresented: $showPair) { PairView() }
-            .pluginLinks($pluginLink)
-            .extensionPushes(ExtensionSlots.shared.cardPages)
         } empty: {
             SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
                 #if os(iOS)
@@ -107,10 +90,53 @@ struct SettingsView: View {
         }
     }
 
+    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
+    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
+    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
+    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
+    /// search stays immediately visible on standard iPhones and iPads.
+    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
+        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
+    }
+
+    #if !os(iOS)
+    private var legacySettingsList: some View {
+        List {
+            if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // The web sign-in QR scanner one tap from the Settings root (#26595); the Devices entry stays too.
+                ScanWebSignInSection()
+                if !NativeTemplateStore.shared.shortSettings { assistantSection }
+                if !NativeTemplateStore.shared.shortSettings { deviceSection }
+                hubSection
+                templatesSection
+                if !NativeTemplateStore.shared.shortSettings { advancedSection }
+                else { moreSettingsSection }
+            } else {
+                Section {
+                    ForEach(searchResults) { entry in
+                        SettingsListLink(value: entry.page) {
+                            SettingsRow(title: entry.title, symbol: entry.symbol, tint: Theme.accent)
+                        }
+                        .settingsListRow(entry.page)
+                        .accessibilityIdentifier("settings-search-" + entry.id)
+                    }
+                    if searchResults.isEmpty {
+                        Text("No settings found").foregroundStyle(.secondary)
+                    }
+                } header: { SettingsHeading(String(localized: "Search Results")) }
+            }
+        }
+        .accessibilityIdentifier("settings-list")
+        .themedPage()
+        .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
+        .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
+    }
+
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
 
     private var assistantSection: some View {
-        Section {
+        let source = ExtensionSlots.source(model)
+        return Section {
             Group {
                 if !model.isDemo { ChecklistSettingsRow(inSection: false) }
                 let extensions = ExtensionText.listSummary(plugins)
@@ -123,15 +149,14 @@ struct SettingsView: View {
         .task(id: model.hubFeatures.contains(AssistantReadiness.feature)) {
             if !model.isDemo { await model.refreshReadiness(force: false) }
         }
-        .task(id: SlotsKey(source: ExtensionSlots.source(model), depth: model.settingsPath.count, revision: model.managersRevision,
-                           manager: model.assistantManagerID)) {
-            guard let api = model.api else { return }
+        .task(id: SlotsKey(source: source, depth: model.settingsPath.count, revision: model.managersRevision)) {
+            guard !Task.isCancelled, source == ExtensionSlots.source(model), let api = model.api else { return }
             let context = api.currentAssistantSettings()
             let loaded = try? await context.plugins()
-            if model.showsPage(of: api) {
+            if source == ExtensionSlots.source(model), !Task.isCancelled {
                 plugins = loaded.map { ManagerRoster.settingsItems($0, roster: model.managerRoster, manager: context.managerID, stamped: { $0.manager }) }
             }
-            await ExtensionSlots.shared.reload()
+            await ExtensionSlots.shared.reload(for: source)
         }
     }
 
@@ -172,6 +197,29 @@ struct SettingsView: View {
         }
     }
 
+    private var templatesSection: some View {
+        Section {
+            SettingsListLink(value: SettingsPage.templates) {
+                SettingsRow(title: String(localized: "Templates"), symbol: Theme.Icon.style, tint: Theme.accent,
+                            value: NativeTemplateStore.shared.enabled ? NativeTemplateStore.shared.templateName : nil)
+            }
+            .settingsListRow(SettingsPage.templates)
+            .accessibilityIdentifier("settings-templates")
+            .bareListRow()
+        } footer: { Text("Import a shared template, preview its changes and apply the native Agent console. Default restores Persona.") }
+    }
+
+    private var moreSettingsSection: some View {
+        Section {
+            SettingsListLink(value: SettingsPage.advanced) {
+                SettingsRow(title: String(localized: "More Settings"), symbol: Theme.Icon.options, tint: Theme.accent)
+            }
+            .settingsListRow(SettingsPage.advanced)
+            .accessibilityIdentifier("settings-more")
+            .bareListRow()
+        } footer: { Text("All other categories remain available here and through Settings search.") }
+    }
+
     // MARK: End of Settings home's rows
 
     /// Settings › Advanced (#13395): the rest of Settings, under the same scopes. A hub update waiting there says so here.
@@ -188,6 +236,7 @@ struct SettingsView: View {
             Text("Appearance, language, storage, devices and more.")
         }
     }
+    #endif
 
     #if DEBUG
     /// Once per launch: a new look rebuilds the tree (and this view's state), and the route would undo a page opened since.
@@ -198,7 +247,9 @@ struct SettingsView: View {
         let d = UserDefaults.standard
         if let value = d.string(forKey: "openAppearance"), value.hasPrefix("search:") {
             search = String(value.dropFirst("search:".count))
-            searchResults = SettingsCatalog.search(search)
+            #if !os(iOS)
+            searchResults = SettingsCatalog.search(search, for: model)
+            #endif
             Self.debugOpened = true
             return
         }
@@ -217,9 +268,13 @@ struct SettingsView: View {
             }
         }
         else if d.bool(forKey: "openAdvancedSettings") { p.append(SettingsPage.advanced) } // Settings › Advanced (#13395)
+        else if d.bool(forKey: "openLabsSettings") { p.append(SettingsPage.advanced); p.append(SettingsPage.labs) } // Settings › Advanced › Labs (#18885)
         else if d.bool(forKey: "openStorage") { p.append(SettingsPage.storage) }
         else if d.bool(forKey: "openNotificationSettings") { p.append(SettingsPage.notifications) }
-        else if d.string(forKey: "openAssistantPage") != nil { p.append(SettingsPage.assistant) }
+        else if let page = d.string(forKey: "openAssistantPage") {
+            p.append(SettingsPage.assistant)
+            if let sub = AssistantProfileRoute(debugPage: page) { p.append(sub) }
+        }
         else if d.bool(forKey: "openDevices") { p.append(SettingsPage.devices) }
         else if d.bool(forKey: "openHubs") || d.bool(forKey: "openSSHTunnel") || d.bool(forKey: "openLocalProxy") || d.bool(forKey: "openCloudflareAccess")
                     || d.bool(forKey: "openHubAddresses") {
@@ -233,11 +288,13 @@ struct SettingsView: View {
             if d.bool(forKey: "openHubAddresses"), let first = model.registry.hubs.first { p.append(SettingsPage.hubAddresses(first.id)) }
         }
         else if d.bool(forKey: "openHubUpdate") { p.append(SettingsPage.hub) }
+        else if d.bool(forKey: "openSharingLinks") { p.append(SettingsPage.sharingLinks) }
         else if d.bool(forKey: "openManagers") || d.string(forKey: "openManagerPage") != nil || d.bool(forKey: "showManagerCode") {
             // Settings › Managers (› one by its id; `-showManagerCode YES` makes one and opens its code sheet)
             p.append(SettingsPage.managers)
             if let id = d.string(forKey: "openManagerPage") { p.append(SettingsPage.manager(id)) }
         }
+        else if d.bool(forKey: "openIntegrations") { p.append(SettingsPage.integrations) } // Settings › Integrations (#23381)
         else if d.bool(forKey: "openSentAsYou") { p = SettingsPage.sentPath }
         else if d.bool(forKey: "openConnectors") { p.append(SettingsPage.connectors) }
         else if d.bool(forKey: "openSkills") { p.append(SettingsPage.skills) }
@@ -271,6 +328,7 @@ struct SettingsView: View {
         else if d.bool(forKey: "openCodexSettings") { p.append(SettingsPage.codex) }
         else if d.bool(forKey: "openClaudeSettings") { p.append(SettingsPage.claude) } // with its Blocked Config Folders
         else if d.bool(forKey: "openConnectorMail") || d.bool(forKey: "addMail") { p.append(SettingsPage.mail) }
+        else if d.bool(forKey: "openMessagesSettings") { p.append(SettingsPage.messages) }
         else if d.bool(forKey: "openConnectorFeishu") { p.append(SettingsPage.feishu()) }
         else if d.bool(forKey: "openConnectorGitHub") { p.append(SettingsPage.connector("github")) }
         else if d.bool(forKey: "openConnectorTelegram") { p.append(SettingsPage.connector("telegram")) }
@@ -281,6 +339,7 @@ struct SettingsView: View {
             if let id = d.string(forKey: "openMessagesChat") { p.append(MessagesThreadRoute(id: id, name: "")) }
         }
         else if d.bool(forKey: "openConnectorBot") { p.append(SettingsPage.feishuBot) }
+        else if d.bool(forKey: "showGroupAccess") { p.append(SettingsPage.feishuBot) } // Lark Bot, at Group Access (#16848)
         else if d.bool(forKey: "openConnectorDevice") { p.append(SettingsPage.phoneData) }
         else if d.bool(forKey: "openIPhoneSetup") { p = SettingsPage.iphoneSetupPath } // the guided setup (#8199)
         else if d.bool(forKey: "openTranslationSettings") { p.append(SettingsPage.translation) }
@@ -298,6 +357,7 @@ struct SettingsView: View {
             #endif
         }
         else if d.bool(forKey: "openTriageSettings") { p.append(SettingsPage.triage) }
+        else if d.bool(forKey: "openAgentSettings") { p.append(SettingsPage.agents) } // Settings › Agent (#23287)
         else if let a = d.string(forKey: "openAbout") { // About (YES), or its Export Diagnostics (export, #9460)
             p.append(SettingsPage.about)
             if a == "export" { p.append(SettingsPage.devExport) }
@@ -307,8 +367,11 @@ struct SettingsView: View {
             p.append(SettingsPage.meetingTapes)
         }
         else if d.string(forKey: "openKnowledgeSelection") != nil { p.append(SettingsPage.knowledgeSelection) } // (rule | chat | doc: with that sheet)
+        else if d.string(forKey: "openAppearance") == "appearance" { p.append(SettingsPage.appearance) }
         else if d.string(forKey: "openAppearance") == "layout" { p.append(SettingsPage.layout) } // Layout (#2530)
+        else if d.string(forKey: "openAppearance") == "conversationLayout" { p.append(SettingsPage.conversationLayout) }
         else if d.string(forKey: "openAppearance") == "navigation" { p.append(SettingsPage.navigation) } // Navigation (#6332)
+        else if d.string(forKey: "openAppearance") == "sidebarPages" { p.append(SettingsPage.navigation); p.append(SettingsPage.sidebarPages) } // Sidebar Pages (#23392)
         else if d.string(forKey: "openAppearance") == "language" { p.append(SettingsPage.language) } // Language and dictation (#5005)
         else if let a = d.string(forKey: "openAppearance"), a != "chat" { // persona (or YES, or icon: the icon is the Avatar's) | color | style | scheme
             p.append(a == "color" ? SettingsPage.themeColor : a == "style" ? SettingsPage.style
@@ -343,23 +406,31 @@ enum SettingsPage: Hashable {
     case meetings
     /// Settings › Alarms and Timers (#12805): the alarms and timers Persona set through AlarmKit.
     case alarms
+    /// Settings v2 (#24134): focused native list for a multi-entry v2 category.
+    case v2Category(SettingsV2Registry.Category)
+    case repositories
+    case launcherQuota(String)
     #endif
-    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, notifications, storage, translation, modelConfiguration
+    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, messages, notifications, storage, translation, modelConfiguration
     /// Settings › Connectors › This iPhone › iPhone Control: the guided setup (#8199).
     case iphoneSetup
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
-    case models, agents, appearance, about, pairing, computers
+    case models, agents, labs, appearance, about, pairing, computers
+    case assistantProfile(AssistantProfileRoute)
+    case defaultPermissions
     /// Settings › Advanced (#13395): the rows Settings home leaves out (`SettingsCatalog.advanced`).
     case advanced
+    /// Settings › Templates (#17129): shared JSON/link preview and the opt-in native Agent console.
+    case templates
     /// A module's page, by its settings entry's id (`ModuleSlot.settings`): Live Screen is the screen-share module's.
     case module(String)
     /// Settings › About › Export Diagnostics (Developing Persona, #9460).
     case devExport
     /// Settings › About › Replay a Meeting Tape (Developing Persona, #10589).
     case meetingTapes
-    /// Settings › Session Triage (docs/assistant/agent-work.md「开关」).
+    /// Settings › Session Triage (docs/assistant/agent-work.md「Switches」).
     case triage
     /// Assistant Profile › Standing Authorizations (#7002): the go-aheads Persona answers for the owner, each revocable.
     case standingAuthorizations
@@ -367,13 +438,16 @@ enum SettingsPage: Hashable {
     case agentFollowUp
     /// Settings › Appearance › Layout (#2530): how the Agents list draws its agents.
     case layout
+    case conversationLayout
     /// Settings › Appearance › Navigation (#6332): Separate or Sidebar (`NavigationLayout`).
     case navigation
+    /// Settings › Appearance › Sidebar › Sidebar Pages (#23392): cross-device sidebar page order and visibility.
+    case sidebarPages
     /// Settings › Knowledge Selection (docs/assistant/knowledge.md "Selection"): what the knowledge base reads and keeps.
     case knowledgeSelection
     /// Settings › hub: the hubs paired, by group (docs/protocol/multi-hub.md).
     case hubs
-    case hub, skills
+    case hub, sharingLinks, skills, publishedPages
     /// A connector of the hub's by its id (GET /api/v1/connectors): GitHub…; `manager`: another manager's copy
     /// (docs/assistant/managers.md "Grouping"), nil the default's.
     case connector(String, manager: String? = nil)
@@ -384,6 +458,7 @@ enum SettingsPage: Hashable {
     /// A page a plugin draws (placement plugin_page, docs/extensions/extensions.md「Declarative UI」), titled until its View says
     /// otherwise; `manager`: the plugin's (nil: the default's).
     case pluginPage(plugin: String, ui: String, title: String, manager: String? = nil)
+    case extensionSlot(ExtensionNavRoute)
     /// The source subscription pages (#2041, docs/extensions/subscriptions.md "Pages"), drawn by the manager; `state` opens them on
     /// one extension's or one connector's (`SubscriptionsUI.state`), nil on every subscription. `manager`: whose (a page's
     /// of its own manager's things; nil: the current assistant's).
@@ -412,6 +487,8 @@ enum SettingsPage: Hashable {
     /// Settings › Managers, and one manager by its id (docs/assistant/managers.md).
     case managers
     case manager(String)
+    /// Settings › Integrations (#18024, #23381): the unified GA entry for services, channels, data sources and extensions.
+    case integrations
     /// Settings › Connectors, with individual sources and the sent ledger beneath it.
     case connectors
     /// Settings › Connectors › Records sent as you (docs/extensions/connectors.md "Sent as the user").
@@ -432,13 +509,16 @@ private struct SettingsDestinations: ViewModifier {
     func body(content: Content) -> some View {
         content
             .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { _ in MachinesView(settingsScope: true).splitDetailPage() }
+            .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
+            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
+            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in DiscoveredToolsView().splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
             .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
+            .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
             .navigationDestination(for: MessagesChatsRoute.self) { r in MessagesChatListView(manager: r.manager).splitDetailPage() }
             .navigationDestination(for: MessagesThreadRoute.self) { r in MessagesThreadView(id: r.id, name: r.name, manager: r.manager).splitDetailPage() }
             .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
@@ -461,7 +541,14 @@ private struct SettingsDestinations: ViewModifier {
         switch page {
         case .models: ModelConfigurationView()
         case .advanced: SettingsAdvancedPage()
-        case .agents: SettingsAgentView()
+        case .templates: NativeTemplatesView()
+        case .agents:
+            #if os(iOS)
+            SettingsAgentView(inSettingsV2: true)
+            #else
+            SettingsAgentView()
+            #endif
+        case .labs: LabsSettingsView()
         case .appearance: AppearanceSettingsPage()
         case .about: SettingsAboutPage()
         case .devExport: DevExportPage()
@@ -479,15 +566,31 @@ private struct SettingsDestinations: ViewModifier {
         case .language: LanguageSettingsPage()
         #if os(iOS)
         case .layout: LayoutSettingsPage()
+        case .conversationLayout: ConversationLayoutSettingsPage()
         case .navigation: NavigationSettingsPage()
+        case .sidebarPages:
+            #if canImport(PersonaNavigationSchedules)
+            SidebarPagesSettingsView()
+            #else
+            EmptyView()
+            #endif
         case .knowledgeSelection: KnowledgeSelectionView()
         #else
         case .layout: EmptyView()
+        case .conversationLayout: EmptyView()
         case .navigation: EmptyView()
+        case .sidebarPages: EmptyView()
         case .knowledgeSelection: EmptyView()
         #endif
         case .colorScheme: ColorSchemeSettingsPage()
-        case .assistant: AssistantProfileView()
+        case .assistant:
+            #if os(iOS)
+            SettingsV2AssistantPage()
+            #else
+            AssistantProfileView()
+            #endif
+        case .assistantProfile(let route): route.destination
+        case .defaultPermissions: DefaultPermissionsView()
         case .claude: ClaudeSettingsView()
         case .codex: ClaudeSettingsView(agent: .codex)
         case .agy: ClaudeSettingsView(agent: .agy)
@@ -495,7 +598,7 @@ private struct SettingsDestinations: ViewModifier {
         case .phoneData: PhoneDataView()
         case .iphoneSetup:
             #if os(iOS)
-            IPhoneSetupView()
+            IPhoneSetupGate { IPhoneSetupView() }
             #else
             EmptyView()
             #endif
@@ -508,8 +611,15 @@ private struct SettingsDestinations: ViewModifier {
         case .health: WorkoutReportSettingsView()
         case .meetings: MeetingSettingsView()
         case .alarms: AlarmsPage()
+        case .v2Category(let category): SettingsV2CategoryView(category: category)
+        case .repositories: RepositoriesCatalogPage()
+        case .launcherQuota(let name):
+            SettingsForm { LauncherQuotaSection(name: name) }
+                .themedGroupedPage()
+                .detailTitle(String(localized: "Quota"))
         #endif
         case .module(let id): Modules.registry.settingsEntry(id: id)?.page()
+        case .messages: MessagesSettingsView()
         case .notifications: NotificationSettingsView()
         case .storage: StorageView()
         case .translation: TranslationSettingsView()
@@ -525,12 +635,26 @@ private struct SettingsDestinations: ViewModifier {
         case .hubAddresses(let id): HubAddressesPage(hubID: id)
         case .managers: ManagersView()
         case .manager(let id): ManagerDetailView(id: id)
+        case .integrations:
+            #if os(iOS) && canImport(PersonaIntegrations)
+            IntegrationsView()
+            #else
+            EmptyView()
+            #endif
         case .connectors: ConnectorsView()
         case .sent: SentView()
         case .hub: HubSettingsPage()
-        case .skills: SkillsPage()
+        case .sharingLinks: SharingSiteSettingsView()
+        case .publishedPages: PublishedPagesView()
+        case .skills:
+            #if os(iOS)
+            SkillsSettingsView()
+            #else
+            SkillsPage()
+            #endif
         case .plugins: ExtensionsView()
         case .plugin(let id, let manager): ExtensionDetailView(id: id, manager: manager)
+        case .extensionSlot(let route): ExtensionNavPage(route: route)
         case .pluginPage(let plugin, let ui, let title, let manager): ExtensionPageView(plugin: plugin, ui: ui, title: title, manager: manager ?? model.assistantManagerID)
         case .subscriptions(let state, let manager):
             ExtensionPageView(plugin: SubscriptionsUI.id, ui: SubscriptionsUI.page, title: String(localized: "Subscriptions [Source Subscriptions]"), state: state,
@@ -550,41 +674,6 @@ private struct SettingsDestinations: ViewModifier {
 
 }
 
-/// Settings in Demo Mode: what it is, and the two ways out.
-private struct DemoSection: View {
-    @Environment(AppModel.self) private var model
-    var pair: () -> Void
-
-    var body: some View {
-        Section {
-            Group {
-                Button(action: pair) {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Connect My Hub"), symbol: Theme.Icon.scanCode, tint: Theme.accent)
-                    } else {
-                        Label("Connect My Hub", systemImage: Theme.Icon.scanCode).lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                Button(role: .destructive) { model.unpair() } label: {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Exit Demo Mode"), symbol: "rectangle.portrait.and.arrow.right", tint: Theme.danger)
-                    } else {
-                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right").lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                .accessibilityIdentifier("settings.leaveDemo")
-            }
-            .bareListRow()
-        } header: {
-            SettingsHeading(String(localized: "Demo Mode"))
-        } footer: {
-            Text("The machines, agents, chats, and inbox you see are demo data. Nothing connects to a server, and messages, approvals, and other actions aren't actually sent. Connecting your own hub exits demo mode automatically.")
-        }
-    }
-}
-
 /// Settings › Connectors › This iPhone: which of the device's data Claude may use (phone_* tools). One switch per source, and
 /// the switch is the whole state: on = what the hub is offered (2026-11-01, no Allowed / Tap to Allow labels), that is turned
 /// on and allowed, or turned on and not asked yet for a source whose first use asks (`PhoneDataSource.asksWhenUsed`, #7659).
@@ -601,8 +690,8 @@ struct PhoneDataView: View {
         List {
             #if os(iOS)
             // Being operated by the assistant through a computer (docs/extensions/iphone.md): the guided setup, first,
-            // always offered on an iPhone (#8199).
-            IPhoneSetupEntry()
+            // offered on an iPhone (#8199) while the hub's phone-extra module is on (#13431).
+            if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
                 ForEach(PhoneDataSource.onThisDevice) { s in
@@ -627,9 +716,9 @@ struct PhoneDataView: View {
                 }
             } footer: {
                 #if os(iOS)
-                Text("Claude can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. iOS asks for permission the first time Claude uses one, or when you turn it on here; Apple Health asks only here. If you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
+                Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. iOS asks for permission the first time Persona uses one, or when you turn it on here; Apple Health asks only here. If you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #else
-                Text("Claude can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
+                Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #endif
             }
             #if os(iOS)
@@ -646,6 +735,8 @@ struct PhoneDataView: View {
             }
             // Reminders imported as to-dos (#4009): only while Persona may read Reminders (not while it is on but not asked yet).
             if isOn(.reminders) && status(.reminders).isUsable { RemindersImportSection() }
+            // The phone's calendar events on the to-dos calendar (#18857): read here only, asked for only here.
+            CalendarEventsSection()
             #endif
         }
         .themedPage()
@@ -654,6 +745,8 @@ struct PhoneDataView: View {
         .task { refresh() }
         // Back from the system's Settings, where a permission may have been given or taken away.
         .onChange(of: phase) { _, p in if p == .active { refresh() } }
+        // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
+        .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
     }
 
     private func isOn(_ s: PhoneDataSource) -> Bool {
@@ -691,6 +784,9 @@ struct PhoneDataView: View {
             s.isEnabled = true
             enabled[s] = true
             Haptics.tap()
+        } else if st == .unavailable {
+            s.isEnabled = false
+            enabled[s] = false
         } else {
             // Refused: iOS asks only once, so the rest is in its Settings; the switch stays off until it is allowed there.
             model.toast = Toast(String(localized: "Allow Persona to access \(s.title) in Settings"), style: .info)
@@ -782,6 +878,63 @@ private struct RemindersImportSection: View {
 }
 #endif
 
+#if os(iOS)
+/// Settings › Phone Data › Calendar: this iPhone's events on the to-dos calendar (#18857, `PhoneCalendarEvents`). Off by
+/// default. Turning it on asks for calendar access, the one place it is asked for (the calendar itself never asks);
+/// refused, it stays off and Settings opens where it can be allowed. Read on the phone only, never written back.
+private struct CalendarEventsSection: View {
+    @Environment(AppModel.self) private var model
+    @StoredValue(PhoneCalendarEvents.enabledKey) private var shown = false
+    @State private var asking = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: Theme.Space.s) {
+                Toggle(isOn: Binding(get: { shown }, set: { on in Task { await set(on) } })) {
+                    Text("Show Events in the To-dos Calendar") // a switch's title: wraps at large sizes
+                }
+                .disabled(asking)
+                if asking { ProgressView() }
+            }
+            .accessibilityIdentifier("calendar-events-in-todos")
+        } header: {
+            Text("Calendar")
+        } footer: {
+            Text("This iPhone's calendar events appear in the to-dos calendar, read on this iPhone only: nothing goes to the hub, and nothing is written back to Calendar. iOS asks for calendar access when you turn this on. [Phone Events]")
+        }
+    }
+
+    private func set(_ on: Bool) async {
+        guard on else {
+            shown = false
+            return
+        }
+        #if DEBUG
+        // `-calendarSampleEvents YES`: made-up events, no access asked (the UI tests never meet the system's prompt)
+        if PhoneCalendarEvents.sampled {
+            shown = true
+            return
+        }
+        #endif
+        var status = await CalendarAccess.statusesOffMain().events
+        if status == .notDetermined {
+            asking = true
+            status = await CalendarAccess.requestEvents()
+            asking = false
+        }
+        if status == .granted {
+            shown = true
+            Haptics.tap()
+        } else {
+            // refused before, or only allowed to add events: the rest is in iOS Settings, and the switch stays off
+            shown = false
+            model.toast = Toast(String(localized: "Allow Persona to access \(String(localized: "Calendar")) in Settings"), style: .info)
+            if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
+        }
+    }
+}
+#endif
+
 /// A data source's icon: the iPhone app it comes from, else its symbol on a tile of the same size and shape.
 private struct SourceIcon: View {
     var source: PhoneDataSource
@@ -847,7 +1000,7 @@ struct AppGlyph: View {
     }
 }
 
-/// The first screen (docs/assistant/onboarding.md 4.5「首屏」, #4195): what Persona is, one button that pairs (scan the hub's code;
+/// The first screen (docs/assistant/onboarding.md 4.5「First screen」): what Persona is, one button that pairs (scan the hub's code;
 /// the Mac pastes the link), "No hub yet?" (the public getting-started page, when the build has its address), the demo,
 /// and Other ways for the rest — typing the address, an SSH tunnel, the command line. No command on the screen itself.
 struct WelcomeView: View {
@@ -855,9 +1008,15 @@ struct WelcomeView: View {
     @State private var pair: PairView.Start?
     @State private var guide: LinkTarget?
     @State private var showHelp = false
+    #if os(visionOS)
+    private static let pairTitle = String(localized: "Paste Pairing Link")
+    private static let pairIcon = Theme.Icon.pairing
+    fileprivate static let pairHint = String(localized: "Copy the pairing link from hub setup or from Devices › Connect a new device on a connected device.")
+    #else
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
-    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Settings › Devices › Connect a new device")
+    private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
+    #endif
 
     var body: some View {
         GeometryReader { bounds in
@@ -875,6 +1034,22 @@ struct WelcomeView: View {
                     .themedButton(prominent: true)
                     .controlSize(.large)
                     .accessibilityIdentifier("welcome.pair")
+                    // Reviewer-facing full-feature path (#25136, Guideline 2.1(a)): the bundled Demo Mode runs the
+                    // whole app on sample data with no hub, so an Apple reviewer on an iPad can verify every surface.
+                    // Kept as a full-width button with the stable `welcome.demo` identifier used by the UI suites.
+                    Button { model.enterDemo() } label: {
+                        Label(String(localized: "Explore demo"), systemImage: Theme.Icon.playMedia)
+                            .font(Theme.Font.heading).lineLimit(1).minimumScaleFactor(0.8)
+                            .scaledFrame(maxWidth: .infinity, minHeight: Theme.Size.well)
+                    }
+                    .themedButton(prominent: false)
+                    .controlSize(.large)
+                    .accessibilityIdentifier("welcome.demo")
+                    Text("No hub needed — explore every feature with sample data")
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.xl) { actions }
                         VStack(spacing: Theme.Space.s) { actions }
@@ -910,7 +1085,7 @@ struct WelcomeView: View {
     @ViewBuilder private var actions: some View {
         shortcut("Other ways", icon: Theme.Icon.keyboard, id: "welcome.other") { pair = .other }
         shortcut("Help", icon: Theme.Icon.help, id: "welcome.help") { showHelp = true }
-        shortcut("Demo", icon: Theme.Icon.playMedia, id: "welcome.demo") { model.enterDemo() }
+        // The full-width "Explore demo" button above owns the `welcome.demo` entry (#25136).
     }
 
     private func shortcut(_ title: LocalizedStringKey, icon: String, id: String, action: @escaping () -> Void) -> some View {
@@ -959,19 +1134,34 @@ struct PairView: View {
     @State private var connecting = false
     @State private var passwordMode: Bool
     @State private var error: String?
+    #if os(visionOS)
+    @State private var pairingLink = ""
+    @State private var linkError: String?
+    #else
     @State private var scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+    #endif
     /// The code was refused as expired or used (401 invalid_token): say so, and offer to scan again.
     @State private var expired = false
     @State private var showOther = false
     /// A scanned pairing link waiting for the user's Connect (#9929): a code read off a screen asks first, as a link
     /// from outside the app does.
     @State private var confirming: PairConfirmation?
+    /// Last scanned/picked pairing link so `hub`, `alt`, and `via` survive confirmation or adding Access fields (#19592).
+    @State private var scannedLink: PairingLink?
     #if os(iOS)
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var readingPhoto = false
     #endif
 
-    init(start: Start = .password) {
+    init() {
+        #if os(visionOS)
+        self.init(start: .scan)
+        #else
+        self.init(start: .password)
+        #endif
+    }
+
+    init(start: Start) {
         self.start = start
         _passwordMode = State(initialValue: start == .password)
     }
@@ -984,30 +1174,44 @@ struct PairView: View {
                 Section {
                     Picker("Connection method", selection: $passwordMode) {
                         Text("Password sign-in").tag(true)
+                        #if os(visionOS)
+                        Text("Persona pairing link").tag(false)
+                        #else
                         Text("Scan or token").tag(false)
+                        #endif
                     }.pickerStyle(.segmented)
                 }
                 if passwordMode {
                     Section("Password sign-in") {
                         TextField("HTTPS hub address", text: $url).autocorrectionDisabled()
+                        #if os(visionOS)
+                        Text("Enter the connection password set by your administrator in the system sign-in window. Use a pairing link for self-signed certificates.")
+                            .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #else
                         Text("Enter the connection password set by your administrator in the system sign-in window. Use QR pairing for self-signed certificates.")
                             .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #endif
                     }
                 }
                 if !passwordMode && expired {
                     Section {
                         Label("This code has expired or was already used; get a new one", systemImage: Theme.Icon.error)
                             .font(Theme.Font.secondaryStrong).foregroundStyle(Theme.danger)
+                        #if !os(visionOS)
                         Button {
                             expired = false
                             error = nil
                             scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
+                        #endif
                     } footer: {
-                        Text("Get a new code on the screen from setting up the hub, or on a connected device in Settings › Devices › Connect a new device.")
+                        Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
+                #if os(visionOS)
+                if !passwordMode && !other { linkSection }
+                #elseif os(iOS)
                 if !passwordMode && scanning && !other {
                     Section {
                         QRScanner { code in accept(code) }
@@ -1015,10 +1219,9 @@ struct PairView: View {
                         .clipShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .listRowInsets(EdgeInsets())
                     } footer: {
-                        Text("Scan the QR code shown when the hub was set up, or the one from Settings › Devices › Connect a new device on a connected device.")
+                        Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
-                #if os(iOS)
                 if !passwordMode && !other && confirming == nil {
                     Section {
                         PhotosPicker(selection: $pickedPhoto, matching: .images) {
@@ -1048,7 +1251,7 @@ struct PairView: View {
                 if let error { Section { Text(error).foregroundStyle(Theme.danger).font(Theme.Font.caption) } }
             }
             .themedPage()
-            .pairConfirmation($confirming) { _ in Task { await connect() } }
+            .pairConfirmation($confirming) { confirmation in Task { await connect(link: confirmation.link) } }
             #if DEBUG
             // `-showPairAccess YES`: Cloudflare Access opened (screenshots), its fields from `-seedCloudflareAccess id:secret`;
             // `-showPairAccess <pairing link>` also pairs with it at once (the Access error, MOCK_CF_ACCESS).
@@ -1058,17 +1261,57 @@ struct PairView: View {
                 showAccess = true
                 let parts = (d.string(forKey: "seedCloudflareAccess") ?? "").split(separator: ":", maxSplits: 1).map(String.init)
                 if parts.count == 2 { accessID = parts[0]; accessSecret = parts[1] }
-                if let cfg = ServerConfig(pairURL: s) {
-                    url = cfg.url.absoluteString
-                    token = cfg.token
+                if let link = PairingLink(link: s) {
+                    scannedLink = link
+                    url = link.config.url.absoluteString
+                    token = link.config.token
                     passwordMode = false
-                    Task { await connect() }
+                    Task { await connect(link: link) }
                 }
             }
             #endif
             .modifier(PairSheetChrome(url: $url, token: $token, passwordMode: $passwordMode, connecting: connecting, connect: { await connect() }))
         }
     }
+
+    #if os(visionOS)
+    private var linkSection: some View {
+        Section {
+            TextField("Persona pairing link", text: $pairingLink)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .privacySensitive()
+                .accessibilityIdentifier("pair.link")
+                .onChange(of: pairingLink) { _, _ in linkError = nil }
+            Button("Continue") { reviewLink() }
+                .disabled(pairingLink.isEmpty || connecting)
+                .accessibilityIdentifier("pair.link.confirm")
+            if let linkError {
+                Text(linkError).foregroundStyle(Theme.danger).font(Theme.Font.caption)
+            }
+        } footer: { Text(WelcomeView.pairHint) }
+    }
+
+    private func reviewLink() {
+        let link = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: link), ServerConfig.isComputerLink(url) {
+            linkError = String(localized: "Open this link on the computer you're adding")
+            return
+        }
+        guard ServerConfig.isPairLink(link) else {
+            linkError = String(localized: "Invalid link")
+            return
+        }
+        guard let parsed = PairingLink(link: link),
+              let scheme = parsed.config.url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parsed.config.url.host(), !host.isEmpty else {
+            linkError = String(localized: "The pairing link is incomplete. Copy it again.")
+            return
+        }
+        error = nil
+        expired = false
+        confirming = PairConfirmation(parsed, paired: model.registry.hubs)
+    }
+    #endif
 
     /// Other ways: the address and the one-time code typed in, an SSH tunnel, and how the hub prints a code on its machine.
     @ViewBuilder private var otherWays: some View {
@@ -1103,7 +1346,7 @@ struct PairView: View {
     /// Cloudflare Access, closed until needed; filled in before scanning or connecting.
     private var accessSection: some View {
         Section {
-            DisclosureGroup(isExpanded: $showAccess) {
+            DisclosureSection(isExpanded: $showAccess) {
                 CloudflareAccessFields(clientID: $accessID, clientSecret: $accessSecret, idPrefix: "pair.access")
             } label: {
                 Label("Cloudflare Access", systemImage: Theme.Icon.cloudflareAccess).lineLimit(1)
@@ -1163,17 +1406,18 @@ extension AppModel {
 }
 
 extension PairView {
+    #if os(iOS)
     /// Camera and a picked photo use the same confirmation and connection path (#11057).
     private func accept(_ code: String) {
-        guard let cfg = ServerConfig(pairURL: code) else { return }
-        url = cfg.url.absoluteString
-        token = cfg.token
+        guard let link = PairingLink(link: code) else { return }
+        scannedLink = link
+        url = link.config.url.absoluteString
+        token = link.config.token
         passwordMode = false
         scanning = false
-        confirming = PairConfirmation(cfg, paired: model.registry.hubs.map(\.config))
+        confirming = PairConfirmation(link, paired: model.registry.hubs)
     }
 
-    #if os(iOS)
     private func choosePhoto(_ item: PhotosPickerItem?) {
         guard let item, !readingPhoto else { return }
         pickedPhoto = nil
@@ -1199,14 +1443,26 @@ extension PairView {
     }
     #endif
 
-    fileprivate func connect() async {
+    fileprivate func connect(link: PairingLink? = nil) async {
         if passwordMode { await passwordLogin(); return }
-        guard let u = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        let trimmedURL = url.trimmingCharacters(in: .whitespaces)
+        let trimmedToken = link?.config.token ?? token.trimmingCharacters(in: .whitespaces)
+        guard let u = link?.config.url ?? URL(string: trimmedURL) else { return }
+        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
+        let effective: PairingLink
+        if var given = link {
+            given.config = config
+            effective = given
+        } else if var scanned = scannedLink, scanned.config.url == u, scanned.config.token == trimmedToken {
+            scanned.config = config
+            effective = scanned
+        } else {
+            effective = PairingLink(config: config)
+        }
         connecting = true
         defer { connecting = false }
         do {
-            try await model.pair(ServerConfig(url: u, token: token.trimmingCharacters(in: .whitespaces),
-                                              access: HubAccess(clientID: accessID, clientSecret: accessSecret)), ssh: ssh)
+            try await model.pair(effective, ssh: ssh)
             Haptics.success()
             dismiss()
         } catch {
@@ -1223,7 +1479,9 @@ extension PairView {
             } else {
             if !error.isCancellation { self.error = String(localized: "Couldn't connect: \(error.localizedDescription). Make sure your phone can reach the address (for example, on the same network or VPN), or connect through an SSH tunnel.") }
             }
+            #if os(iOS)
             if !expired { scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable } // scan again
+            #endif
             Haptics.error()
         }
     }
@@ -1334,7 +1592,7 @@ struct MachinesSettingsRow: View {
     @State private var summary = ""
 
     var body: some View {
-        SettingsRow(title: String(localized: "Machines"), symbol: Theme.Icon.machines, tint: Theme.Hue.blue, value: summary)
+        SettingsRow(title: String(localized: "Resources"), symbol: Theme.Icon.machines, tint: Theme.Hue.blue, value: summary)
             .task { update() }
             .onChange(of: model.machines) { update() }
             .onChange(of: model.assistantManagerID) { update() }
@@ -1505,4 +1763,40 @@ struct SettingsButtonLook: ViewModifier {
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+}
+
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
+/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+struct SettingsSearchable: ViewModifier {
+    @Binding var text: String
+    let prompt: String
+
+    #if compiler(>=6.4) && os(iOS)
+    @available(iOS 27.1, *)
+    private struct VerticalEdgeAware: ViewModifier {
+        @Environment(\.toolbarVerticalEdge) private var edge
+        @Binding var text: String
+        let prompt: String
+
+        func body(content: Content) -> some View {
+            content.pageSearchable(
+                text: $text,
+                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                prompt: prompt
+            )
+        }
+    }
+    #endif
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.4) && os(iOS)
+        if #available(iOS 27.1, *) {
+            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
+        } else {
+            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        }
+        #else
+        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        #endif
+    }
 }

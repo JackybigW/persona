@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -8,90 +10,159 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Hold the first start outside the fake's lock, as a slow node would.
-type threadAdmissionHub struct {
-	*fakeHub
-	starts    atomic.Int32
-	entered   chan struct{}
-	release   chan struct{}
-	second    chan struct{}
-	once      sync.Once
-	failFirst bool
-}
+func TestChannelReceiveDefaultsOnlyApplyToNewConversation(t *testing.T) {
+	s, f, node := admissionChannelService(t, true, nil)
+	f.setSessions("worker")
+	close(node.release)
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "channel-default"})
+	putTierProfiles(t, s, "performance",
+		map[string]models.ModelTier{"focus": {Launcher: "claude", Model: "inactive-model"}},
+		map[string]models.ModelTier{
+			"focus": {Launcher: "claude", Model: "focus-model", Effort: "high", Aliases: []string{"focused"}},
+			"other": {Launcher: "claude", Model: "other-model"},
+		})
 
-func (h *threadAdmissionHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == DeviceAssistantSend {
-		switch h.starts.Add(1) {
-		case 1:
-			close(h.entered)
-			select {
-			case <-h.release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			if h.failFirst {
-				return nil, errors.New("synthetic start failure")
-			}
-		case 2:
-			h.once.Do(func() { close(h.second) })
-		}
-	}
-	raw, err := h.fakeHub.DeviceCall(ctx, p)
-	if p.Method == DeviceAssistantSend && err == nil {
-		var r struct {
-			SessionID string `json:"session_id"`
-		}
-		_ = json.Unmarshal(raw, &r)
-		h.fakeHub.mu.Lock()
-		h.fakeHub.sessions[p.Device] = append(h.fakeHub.sessions[p.Device], proto.Session{SessionID: r.SessionID, MachineID: p.Device, Assistant: true})
-		h.fakeHub.mu.Unlock()
-	}
-	return raw, err
-}
-
-func admissionChannelService(t *testing.T, threads bool, store Store) (*Service, *fakeHub, *threadAdmissionHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server", Main: "m1"}
-	f.setSessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true})
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 4000, Threads: threads, Asks: channel.AsksNone}}}}, nil
+	receiveDBAdmission(t, s, channel.Message{
+		ID: "first", Text: "start a focused conversation", Thread: "topic", MachineID: "worker", CandidateMachines: []string{"server"},
+		DefaultTags: []string{" work ", " ", "work", "focus"}, Tier: " @focused ",
 	})
-	f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	h := &threadAdmissionHub{fakeHub: f, entered: make(chan struct{}), release: make(chan struct{}), second: make(chan struct{})}
-	if store == nil {
-		store = &memStore{}
+	waitAdmissionDrained(t, s)
+	id := boundThread(s, "topic")
+	if id == "" || id == "m1" {
+		t.Fatalf("new thread conversation = %q", id)
 	}
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return store }, Logf: testLogf(t)}))
-	return s, f, h
+	requireChannelTags(t, s, id, "work", "focus")
+	pick, ok, err := s.models().ReadModelPick(t.Context(), "worker", id)
+	if err != nil || !ok || pick.Model != "focus-model" || pick.Effort != "high" {
+		t.Fatalf("stored model pick = %+v, found = %t, err = %v", pick, ok, err)
+	}
+	if _, err := s.setConversationTags(t.Context(), "worker", id, []string{"manual"}, titleByUser); err != nil {
+		t.Fatal(err)
+	}
+	receiveDBAdmission(t, s, channel.Message{
+		ID: "second", Text: "continue the conversation", Thread: "topic", DefaultTags: []string{"replacement"}, Tier: "other", CandidateMachines: []string{"server"},
+	})
+	receiveDBAdmission(t, s, channel.Message{
+		ID: "main", Text: "message the main conversation", DefaultTags: []string{"replacement"}, Tier: "focus", MachineID: "worker",
+	})
+	waitAdmissionDrained(t, s)
+	requireChannelTags(t, s, id, "manual")
+	requireChannelTags(t, s, "m1")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sends) != 1 || f.sends[0]["model"] != "focus-model" || f.sends[0]["effort"] != "high" ||
+		!strings.Contains(fmt.Sprint(f.sends[0]["text"]), "start a focused conversation") {
+		t.Fatalf("new conversation starts = %+v", f.sends)
+	}
+	if len(f.sentOnce) != 2 {
+		t.Fatalf("expected two continuations, got %+v", f.sentOnce)
+	}
+	for _, send := range f.sentOnce {
+		if sid := send["session_id"]; sid != id && sid != "m1" || (sid == id) != (send["model"] == "focus-model") {
+			t.Fatalf("unexpected continuation model or destination: %+v", send)
+		}
+	}
+}
+
+func TestChannelReceiveFallbackDeliversFirstMessage(t *testing.T) {
+	cases := []struct {
+		name, tier, machine, want string
+		candidates                []string
+	}{
+		{"unknown tier and computers", "unknown", "missing", "server", []string{"missing", "offline"}},
+		{"launcher and explicit computer unavailable", "unavailable", "offline", "worker", []string{"offline", " worker "}},
+		{"all candidates unavailable", "", "", "server", []string{"offline", "missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, node := admissionChannelService(t, true, nil)
+			f.setSessions("worker")
+			f.setSessions("offline")
+			f.mu.Lock()
+			f.down = map[string]bool{"offline": true}
+			f.mu.Unlock()
+			close(node.release)
+			setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "channel-default"})
+			putTierProfiles(t, s, "economy", map[string]models.ModelTier{
+				"unavailable": {Launcher: "absent-launcher", Model: "never-picked"},
+			}, nil)
+			receiveDBAdmission(t, s, channel.Message{
+				ID: "first", Text: "deliver the original request", Thread: "topic",
+				Tier: tc.tier, DefaultTags: []string{"keep"}, MachineID: tc.machine, CandidateMachines: tc.candidates,
+			})
+			waitAdmissionDrained(t, s)
+			id := boundThread(s, "topic")
+			requireChannelTags(t, s, id, "keep")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !slices.ContainsFunc(f.sessions[tc.want], func(sess proto.Session) bool { return sess.SessionID == id }) ||
+				len(f.sends) != 1 || f.sends[0]["model"] != "channel-default" ||
+				!strings.Contains(fmt.Sprint(f.sends[0]["text"]), "deliver the original request") {
+				t.Fatalf("expected one start on %s with the default model and original request: %+v", tc.want, f.sends)
+			}
+		})
+	}
+}
+
+func TestChannelReceiveDefaultsIgnoreFirstMainConversation(t *testing.T) {
+	s, f, node := admissionChannelService(t, true, nil)
+	f.setSessions("worker")
+	close(node.release)
+	setSettings(t, s, func(v *Settings) { v.Main = "" })
+	setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.claude", Model: "main-default"})
+	putTierProfiles(t, s, "economy", map[string]models.ModelTier{
+		"focus": {Launcher: "claude", Model: "focus-model"},
+	}, nil)
+	receiveDBAdmission(t, s, channel.Message{
+		ID: "first", Text: "start the main conversation", DefaultTags: []string{"private"}, Tier: "focus", MachineID: "worker",
+	})
+	waitAdmissionDrained(t, s)
+	id := s.settings(t.Context()).Main
+	if id == "" || id == "m1" {
+		t.Fatalf("main conversation was not started: %q", id)
+	}
+	requireChannelTags(t, s, id)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sessions["worker"]) != 0 || len(f.sends) != 1 || f.sends[0]["model"] != "main-default" {
+		t.Fatalf("new main conversation starts = %+v", f.sends)
+	}
+}
+
+func requireChannelTags(t *testing.T, s *Service, id string, want ...string) {
+	t.Helper()
+	var records convtags.Records
+	_, err := s.store().Setting(t.Context(), convtags.BookKey, &records)
+	var got []string
+	if rec := records[id]; rec != nil {
+		got = rec.Tags
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("stored tags for %s = %v, want %v, err = %v", id, got, want, err)
+	}
 }
 
 func TestChannelReceiveConcurrentFirstThreadMessages(t *testing.T) {
 	s, f, h := admissionChannelService(t, true, nil)
 	var release sync.Once
 	defer release.Do(func() { close(h.release) })
-	receive := func(id string) {
-		t.Helper()
-		raw, _ := json.Marshal(map[string]string{"id": id, "text": "synthetic request", "thread": "chat_example:root_example"})
-		if err := s.ChannelReceive(context.Background(), ChannelReceive{Channel: "examplechat", Message: raw}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	receive("first")
+	receiveDBAdmission(t, s, channel.Message{ID: "first", Text: "synthetic request", Thread: "chat_example:root_example"})
 	select {
 	case <-h.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first request never started")
 	}
-	receive("second")
+	receiveDBAdmission(t, s, channel.Message{ID: "second", Text: "synthetic request", Thread: "chat_example:root_example"})
 	// A second start while the first is unresolved proves the routing race. On a
 	// serialized implementation the observation deadline expires instead.
 	select {
@@ -102,6 +173,49 @@ func TestChannelReceiveConcurrentFirstThreadMessages(t *testing.T) {
 	waitUntil(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sends)+len(f.sentOnce) >= 2 })
 	if got := h.starts.Load(); got != 1 {
 		t.Fatalf("same thread started %d conversations, want one start and one continuation", got)
+	}
+}
+
+func TestChannelReceiveDualTopicKeepsOrderWhenAliasArrives(t *testing.T) {
+	s, f, h := admissionChannelService(t, true, nil)
+	var release sync.Once
+	defer release.Do(func() { close(h.release) })
+	receive := func(id, thread, topic string) {
+		t.Helper()
+		m := channel.Message{ID: id, Text: "topic request", Thread: thread,
+			ChatID: "oc_group", ChatKind: channel.ChatKindTopic, TopicID: topic}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ChannelReceive(context.Background(), ChannelReceive{Channel: "examplechat", Message: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receive("first", "oc_group:omt_topic", "")
+	select {
+	case <-h.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request never started")
+	}
+	// The second message bridges the keys before a structured-only message follows it.
+	receive("second", "oc_group:omt_topic", "omt_topic")
+	receive("third", "", "omt_topic")
+	select {
+	case <-h.second:
+	case <-time.After(200 * time.Millisecond):
+	}
+	release.Do(func() { close(h.release) })
+	waitAdmissionDrained(t, s)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if h.starts.Load() != 1 || len(f.sentOnce) != 2 {
+		t.Fatalf("topic across alias discovery: starts=%d continuations=%d, want 1 and 2", h.starts.Load(), len(f.sentOnce))
+	}
+	for _, send := range f.sentOnce {
+		if send["session_id"] != "s1" {
+			t.Fatalf("continuation sent to %v, want s1", send["session_id"])
+		}
 	}
 }
 
@@ -116,24 +230,19 @@ func receiveAdmissionMessage(t *testing.T, s *Service, id, text, thread string) 
 	}
 }
 
-func waitAdmissionDrained(t *testing.T, s *Service) {
-	t.Helper()
-	waitUntil(t, func() bool { s.chans.mu.Lock(); defer s.chans.mu.Unlock(); return len(s.chans.receiving) == 0 })
-}
-
 func TestChannelOrdinaryReceiptsReserveTheSameOrderedRoute(t *testing.T) {
 	s, _, _ := admissionChannelService(t, true, nil)
 	ctx := context.Background()
-	first, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "first"})
+	first, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "first"}, "")
 	if err != nil || first == nil {
 		t.Fatalf("first ordinary receipt: %v %v", first, err)
 	}
-	second, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "second", Thread: " "})
-	if err != nil || second == nil || first.done == nil || second.prev != first.done {
+	second, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "second", Thread: " "}, "")
+	if err != nil || second == nil || first.reservation.done == nil || second.reservation.prev != first.reservation.done {
 		t.Fatalf("the second ordinary receipt did not follow the first: %v %v", second, err)
 	}
-	topic, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "topic", Thread: "independent"})
-	if err != nil || topic == nil || topic.prev != nil {
+	topic, err := s.admitChannelMessage(ctx, "examplechat", channel.Message{ID: "topic", Thread: "independent"}, "")
+	if err != nil || topic == nil || topic.reservation.prev != nil {
 		t.Fatalf("an independent topic waited on the ordinary route: %v %v", topic, err)
 	}
 }
@@ -160,6 +269,62 @@ func TestChannelReceiveThreadNewFollowsInFlightStart(t *testing.T) {
 	}
 	if bound != "s2" {
 		t.Fatalf("binding after /new: %q, want second conversation", bound)
+	}
+}
+
+func TestChannelReceiveLegacyResetOrdersStructuredTopic(t *testing.T) {
+	s, f, hub := admissionChannelService(t, true, nil)
+	var release sync.Once
+	defer release.Do(func() { close(hub.release) })
+	receive := func(m channel.Message) {
+		t.Helper()
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ChannelReceive(t.Context(), ChannelReceive{Channel: "examplechat", Message: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dual := testDualThreadMessage()
+	dual.ID, dual.Text = "dual", "/new"
+	receive(dual)
+	waitAdmissionDrained(t, s)
+	before := s.storedThreadBindingForTest("examplechat", testTopicThreadKey)
+
+	structured := dual
+	structured.ID, structured.Text, structured.Thread = "structured", "first delivery", ""
+	receive(structured)
+	select {
+	case <-hub.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("structured delivery did not reach the node")
+	}
+	queue := threadBindingQueueKey{channel: before.channel, topic: before.topic, channelGeneration: before.channelGeneration}
+	tail := func() chan struct{} {
+		s.chans.mu.Lock()
+		defer s.chans.mu.Unlock()
+		return s.chans.bindings.pending[queue]
+	}
+	start := tail()
+	receive(channel.Message{ID: "legacy-reset", Text: "/new", Thread: testLegacyThreadKey})
+	if reset := tail(); start == nil || reset == nil || reset == start {
+		t.Fatal("legacy /new did not join the structured delivery's queue")
+	}
+	structured.ID, structured.Text = "after-reset", "fresh delivery"
+	receive(structured)
+	release.Do(func() { close(hub.release) })
+	waitAdmissionDrained(t, s)
+
+	after := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey)
+	if after.topic != before.topic || after.generation != before.generation+1 {
+		t.Fatalf("reset changed the topic identity or missed a generation: before=%+v after=%+v", before, after)
+	}
+	if hub.starts.Load() != 2 || f.sent() != 2 || boundThread(s, testTopicThreadKey) != "s2" || boundThread(s, testLegacyThreadKey) != "s2" {
+		t.Fatalf("expected both formats to resolve to the fresh conversation after two starts, got %d", hub.starts.Load())
+	}
+	if s.refreshThreadBinding(before, "server", "s1") || boundThread(s, testLegacyThreadKey) != "s2" {
+		t.Fatal("the previous generation replaced the fresh conversation")
 	}
 }
 
@@ -287,40 +452,33 @@ func TestChannelReceiveSameThreadKeyInOtherChannelDoesNotWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("another channel waited for the blocked channel")
 	}
-	waitUntil(t, func() bool { return s.channelThreadOf(context.Background(), "otherchat", "same-key") != nil })
+	waitUntil(t, func() bool { return boundThreadFor(s, "otherchat", "same-key") != "" })
 	release.Do(func() { close(h.release) })
 	waitAdmissionDrained(t, s)
-	other := s.channelThreadOf(context.Background(), "otherchat", "same-key")
-	if other == nil || other.SessionID == boundThread(s, "same-key") {
+	other := boundThreadFor(s, "otherchat", "same-key")
+	if other == "" || other == boundThread(s, "same-key") {
 		t.Fatal("channels with equal thread keys share a conversation")
 	}
 }
 
-type admissionClaimStore struct {
-	Store
-	once     sync.Once
-	observed chan bool
-	release  chan struct{}
-	s        *Service
-}
-
-func (st *admissionClaimStore) PutSetting(ctx context.Context, key string, value any) error {
-	if state, ok := value.(channelsState); ok && key == channelsStateKey && slices.Contains(state.Seen["examplechat"], "first") {
-		st.once.Do(func() {
-			// saveChannelStateLocked holds the book lock: the durable claim must already have its queue position.
-			st.observed <- len(st.s.chans.receiving) == 1
-			<-st.release
-		})
-	}
-	return st.Store.PutSetting(ctx, key, value)
-}
-
 func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
-	st := &admissionClaimStore{Store: &memStore{}, observed: make(chan bool, 1), release: make(chan struct{})}
+	var s *Service
+	var once sync.Once
+	observed, release := make(chan bool, 1), make(chan struct{})
+	st := &memOver{memStore: &memStore{}}
+	st.insertChannelAdmission = func(ctx context.Context, row db.ChannelAdmission, settings map[string]any) (int64, error) {
+		if row.MessageID == "first" {
+			once.Do(func() {
+				// saveChannelStateLocked holds the book lock: the durable claim must already have its queue position.
+				observed <- len(s.chans.bindings.pending) == 1
+				<-release
+			})
+		}
+		return st.memStore.InsertChannelAdmission(ctx, row, settings)
+	}
 	s, _, h := admissionChannelService(t, true, st)
-	st.s = s
 	var claimRelease, startRelease sync.Once
-	defer claimRelease.Do(func() { close(st.release) })
+	defer claimRelease.Do(func() { close(release) })
 	defer startRelease.Do(func() { close(h.release) })
 	receive := func(id, text string) <-chan error {
 		done := make(chan error, 1)
@@ -332,7 +490,7 @@ func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
 	}
 	first := receive("first", "first request")
 	select {
-	case reserved := <-st.observed:
+	case reserved := <-observed:
 		if !reserved {
 			t.Error("seen claim persisted before thread admission was reserved")
 		}
@@ -340,7 +498,7 @@ func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
 		t.Fatal("claim never reached persistence")
 	}
 	later := receive("reset", "/new")
-	claimRelease.Do(func() { close(st.release) })
+	claimRelease.Do(func() { close(release) })
 	for _, done := range []<-chan error{first, later} {
 		select {
 		case err := <-done:
@@ -366,19 +524,22 @@ func TestChannelReceiveClaimReservesBeforePersistence(t *testing.T) {
 func TestChannelReceiveFailedClaimCanBeRedelivered(t *testing.T) {
 	s, f, _ := threadsChannelService(t, true)
 	st := s.store().(*memStore)
-	st.setFailPut(errors.New("synthetic claim write failure"))
+	if _, _, err := s.threadBindingForTest(t.Context(), "examplechat", channel.Message{Thread: "topic"}); err != nil {
+		t.Fatal(err)
+	}
+	st.FailPuts(errors.New("synthetic claim write failure"))
 	raw := []byte(`{"id":"retryable","text":"request","thread":"topic"}`)
 	if err := s.ChannelReceive(context.Background(), ChannelReceive{Channel: "examplechat", Message: raw}); err == nil {
 		t.Fatal("failed durable claim was acknowledged")
 	}
 	s.chans.mu.Lock()
-	reserved := len(s.chans.receiving)
+	reserved := len(s.chans.bindings.pending)
 	seen := slices.Contains(s.chans.st.Seen["examplechat"], "retryable")
 	s.chans.mu.Unlock()
 	if reserved != 0 || seen || f.sent() != 0 {
 		t.Fatalf("failed claim left admission state: reserved=%d seen=%v starts=%d", reserved, seen, f.sent())
 	}
-	st.setFailPut(nil)
+	st.FailPuts(nil)
 	if err := s.ChannelReceive(context.Background(), ChannelReceive{Channel: "examplechat", Message: raw}); err != nil {
 		t.Fatal(err)
 	}
@@ -399,9 +560,11 @@ func TestChannelReceiveOldStartCannotBindNewGeneration(t *testing.T) {
 			if !threads {
 				s.chans.mu.Lock()
 				s.loadChannelsLocked(context.Background())
-				s.channelPrefLocked("examplechat").Target = &channel.Target{Kind: channel.TargetNew}
-				s.saveChannelsLocked()
+				err := s.saveChannelsLocked("examplechat", channelPrefs{Target: &channel.Target{Kind: channel.TargetNew}})
 				s.chans.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			var release sync.Once
 			defer release.Do(func() { close(h.release) })

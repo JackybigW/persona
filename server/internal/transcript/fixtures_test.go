@@ -82,7 +82,15 @@ type goldenMeta struct {
 
 func snapshot(f *File) golden {
 	m := f.Meta()
-	items, _, _ := f.Page(0, 1<<30)
+	var items []proto.Item
+	for before := 0; ; {
+		page, more, _ := f.Page(before, 1<<30)
+		items = append(append([]proto.Item(nil), page...), items...)
+		if !more || len(page) == 0 {
+			break
+		}
+		before = page[0].Seq
+	}
 	var resets *time.Time
 	if !m.TurnErrorResetsAt.IsZero() {
 		resets = &m.TurnErrorResetsAt
@@ -151,6 +159,7 @@ func TestFixtureIncrementalEqualsCold(t *testing.T) {
 				}
 				f := fx.open(p)
 				var streamed []proto.Item
+				history := ""
 				for off := 0; off < len(data); off += step {
 					end := min(off+step, len(data))
 					fh, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
@@ -159,11 +168,19 @@ func TestFixtureIncrementalEqualsCold(t *testing.T) {
 					}
 					_, _ = fh.Write(data[off:end])
 					fh.Close()
-					fresh, err := f.Refresh()
+					fresh, span, err := f.RefreshSpan()
 					if err != nil {
 						t.Fatal(err)
 					}
-					streamed = append(streamed, fresh...)
+					if history != "" && span.History != history {
+						// The token moved (a message withdrawn, a branch gone back over): a client starts over and reads
+						// what the file holds now (docs/protocol/protocol.md "Continuity of items"); every batch after
+						// must go on from exactly that.
+						streamed, _, _ = f.Page(0, 1<<30)
+					} else {
+						streamed = append(streamed, fresh...)
+					}
+					history = span.History
 				}
 				if got := marshal(t, snapshot(f)); !bytes.Equal(got, want) {
 					t.Fatalf("step %d: incremental read differs from a cold read", step)

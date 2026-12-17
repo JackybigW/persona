@@ -8,10 +8,13 @@ extension PersonalAgentSession {
     }
 }
 
-/// A personal agent's avatar loaded with the hub's bearer auth through LarkMedia, or the title's first letter.
+/// A personal agent's avatar loaded with the hub's bearer auth through LarkMedia, else its provider's mark, else the
+/// title's first letter.
 struct PersonalAgentAvatar: View {
     let session: PersonalAgentSession
     var size: CGFloat = 32
+    /// Draw what is left of its allowance as a ring around it (`PersonalAgentChargeRing`), when the source says.
+    var showsCharge = false
     @State private var image: UIImage?
 
     var body: some View {
@@ -19,12 +22,16 @@ struct PersonalAgentAvatar: View {
             Circle().fill(Color.secondary.opacity(0.15))
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
+            } else if let brand = PersonalAgentArrange.providerBrand(session.provider) {
+                // No avatar of its own: its product's mark (Gemini for gemini_app, #31778), as the web's account heading.
+                BrandMark(brand, side: size * 0.55).foregroundStyle(.secondary)
             } else {
                 Text(initial).font(.system(size: size * 0.45, weight: .medium)).foregroundStyle(.secondary)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .modifier(PersonalAgentChargeRing(charge: showsCharge ? session.charge : nil, size: size))
         .accessibilityHidden(true)
         .task(id: session.avatarPath) {
             guard let path = session.avatarPath else { image = nil; return }

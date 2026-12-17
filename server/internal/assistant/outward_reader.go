@@ -22,7 +22,7 @@ import (
 
 // outwardOrigins are the origins of conversations that write to other people (as attendeeNeverOrigins, but for the
 // channels: a channel conversation is the user's own, with the user, in a private chat).
-var outwardOrigins = []string{OriginInbox, OriginLarkAgent, OriginExtension}
+var outwardOrigins = []string{OriginInbox, OriginLarkAgent, OriginExtension, OriginMeeting}
 
 // outwardReader says whether conversation session on machine writes to other people, so reads no private part of a
 // profile. A call that names no conversation (the hub's own, or an Agent's) is not one.
@@ -52,10 +52,7 @@ func (s *Service) assistantStarting(machine string) bool {
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine)
 	}
-	b := &s.startingAssistants
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.machines[machine] > 0
+	return s.startingAssistants.Active(machine)
 }
 
 // outwardReaderKey marks the context of a tool call from a conversation that writes to other people (Tool).
@@ -77,13 +74,4 @@ func outwardText(outward bool, text string) string {
 		return text
 	}
 	return kb.WithoutPrivateProfile(text)
-}
-
-// profileSkip is what kb_search passes over for the conversation of ctx: the lines of the private parts of
-// profiles for one that writes to other people, so they do not take up its limit; nothing for the others.
-func profileSkip(ctx context.Context) []func(string) bool {
-	if isOutwardReader(ctx) {
-		return []func(string) bool{kb.PrivateProfileLine}
-	}
-	return nil
 }

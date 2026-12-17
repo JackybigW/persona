@@ -9,14 +9,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { createRuntime, interactionId, light, page, RpcError, snippet } from '../../runtime-sdk/index.js'
 import {
   AUTO_ACCEPT, AUTO_ACCEPT_ROOTS, CHECK_LABEL, EFFORTS, KEPT, KEPT_LABEL, RUNTIME, SESSION_ID, SESSION_LABEL, WORKSPACE_ID, agentRoot, agentRow,
-  appAgent, archivedUnderOwnId, asksForTool, autoAcceptOf, claudeId, codexThreadOf, defaultProvider, effortFor, formModel, interactionOf,
-  launchersOf, linkedWorktree, parentAgentId, paseoCheckouts, paseoMode, projectSpaces, promptKey, providerRoots, responseOf, rewindOf,
-  sameKindProvider, sessionIdOf, slotNameOf, spaceIdOf, strayRecord, timelineItems, transcriptOf, workspacePinTime, workspaceRow,
+  agyConversationOf, appAgent, archivedUnderOwnId, asksForTool, autoAcceptOf, claudeId, codexThreadOf, defaultProvider, effortFor, formModel,
+  interactionOf, isAgyRoot, launchersOf, linkedWorktree, parentAgentId, paseoCheckouts, paseoMode, projectSpaces, promptKey, providerRoots,
+  responseOf, rewindOf, sameKindProvider, sessionIdOf, slotNameOf, spaceIdOf, strayRecord, timelineItems, transcriptOf, workspacePinTime, workspaceRow,
 } from './map.js'
 import { createLineage } from './lineage.js'
 import { createBackgroundWork } from './background-work.js'
@@ -44,6 +44,10 @@ const ARCHIVED_MAX = 500 // archived agents kept (the latest)
 // LIST_MAX: as many as the node lists sessions not running, the latest 80 archived in the last 7 days.
 const ARCHIVED_DAYS = 7
 const ARCHIVED_ROWS = 80
+// sessions.history enumerates the whole catalog (live and archived, no 7-day/80-row recent budget): page the
+// directory to its end with the same page size the connect reads use, bounded only against a cursor that never
+// ends (HISTORY_PAGES_MAX pages x pageSize agents; far above any real Paseo catalog).
+const HISTORY_PAGES_MAX = 100
 // Paseo 0.15 tells every client that an agent was deleted, archived ones too (the list's removal: whatBecameOf). Should
 // that be missed (Paseo 0.14 told only the client that deleted it), an agent that ran is seen closed, and Paseo is asked
 // for it this long after, twice: it closes an agent before it removes its record. And the directory is read again this
@@ -164,9 +168,34 @@ export function createPaseoBridge(deps = {}, options = {}) {
   let workspacesTimer
   let workspacesSaid // the rows told to the node last (JSON), so an update that changes nothing it lists says nothing
   // session id → a start the node was answered before Paseo was done with it (start, takeOver; #8130): { row, work,
-  // failed }. work: the agent once Paseo has it. Its row is listed until then (inFlightRows), and a message to it waits
-  // for the agent (send); once Paseo refused it, failed: { error, at } says why on that row for START_FAILED_FOR.
+  // failed, again, readonly }. work: the agent once Paseo has it. Its row is listed until then (inFlightRows), and a
+  // message to it waits for the agent (send); once Paseo refused it, failed: { error, at } says why on that row for
+  // START_FAILED_FOR.
   const inFlight = new Map()
+  // Session ids and agent ids currently starting or resuming with permission_mode='plan' (reference-counted):
+  // an unsolicited non-plan agent_update from Paseo must not expose a writable agent before verification.
+  const pendingReadonly = new Map()
+  const pendingReadonlyAgents = new Map()
+  // Active start/takeOver operations from T=0 until settled (closing the 0..callWait blind spot before inFlight).
+  const pendingOps = new Map()
+  const beginReadonly = (sid) => { if (sid) pendingReadonly.set(sid, (pendingReadonly.get(sid) ?? 0) + 1) }
+  const endReadonly = (sid) => {
+    if (!sid) return
+    const n = (pendingReadonly.get(sid) ?? 0) - 1
+    if (n > 0) pendingReadonly.set(sid, n)
+    else pendingReadonly.delete(sid)
+  }
+  const beginReadonlyAgent = (aid) => { if (aid) pendingReadonlyAgents.set(aid, (pendingReadonlyAgents.get(aid) ?? 0) + 1) }
+  const endReadonlyAgent = (aid) => {
+    if (!aid) return
+    const n = (pendingReadonlyAgents.get(aid) ?? 0) - 1
+    if (n > 0) pendingReadonlyAgents.set(aid, n)
+    else pendingReadonlyAgents.delete(aid)
+  }
+  const archiveReadonlyViolation = (agentId, reason) =>
+    paseo.request('archive_agent_request', { agentId }).catch((err) => {
+      log(`paseo: archiving non-readonly agent ${agentId} (${reason}): ${err?.message ?? err}`)
+    })
   // The connections to Paseo that came up, and the last one whose directory was read (onPaseo): a request asked again
   // after a reconnect waits for both (whenBack), and first looks there for what the lost answer would have said.
   let connections = 0
@@ -174,7 +203,16 @@ export function createPaseoBridge(deps = {}, options = {}) {
   const backWaiters = new Set()
   let runtimeOn = false
   let awayTimer
+  let settleTimer
+  let settleCancel
   let started = false
+  function clearSettle() {
+    clearTimeout(settleTimer)
+    settleTimer = undefined
+    const cancel = settleCancel
+    settleCancel = undefined
+    cancel?.()
+  }
 
   const meta = {
     runtime: RUNTIME,
@@ -209,7 +247,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
     },
   }
   const rt = createRuntime({
-    listSessions, unlistedTranscripts, items, cursor, item, send, interrupt, start, rename, close, modes, rewind, check, models, seen, watchChanged,
+    listSessions, listHistory, unlistedTranscripts, items, cursor, item, send, interrupt, start, rename, close, modes, rewind, check, models, seen, watchChanged,
     createWorkspace, prepareWorkspace, renameWorkspace, archiveWorkspace,
   }, meta)
 
@@ -281,6 +319,26 @@ export function createPaseoBridge(deps = {}, options = {}) {
     const prev = agents.get(agent.id)
     if (prev && (Date.parse(prev.agent.updatedAt) || 0) > (Date.parse(agent.updatedAt) || 0) && prev.agent.status === agent.status) return
     if (agent.archivedAt) return remove(agent.id, agent, project)
+    if ((pendingReadonly.size > 0 || pendingReadonlyAgents.size > 0) && agent.currentModeId !== 'plan') {
+      const rawLabel = agent.labels?.[SESSION_LABEL]
+      const explicitLabel = typeof rawLabel === 'string' && SESSION_ID.test(rawLabel) ? rawLabel : undefined
+      const baseSid = sessionIdOf(agent, roots)
+      const cid = !explicitLabel && agentRoot(agent, roots) === 'claude' ? claudeId(agent) : undefined
+      const sharedSid = cid ? sharedId(agent, cid) : undefined
+      const prevObj = prev ?? archived.get(agent.id)
+      const prevSid = prevObj ? sessionIdOf(prevObj.agent, roots) : undefined
+      const keptSid = keptIds.get(agent.id)
+      const lineageSid = !explicitLabel && cid && !sharedSid && !keptSid && !loading
+        ? lineage.rootOf(cid, { cwd: agent.cwd, createdAt: agent.createdAt, taken: (s) => takenBy(s, agent.id, true) })
+        : undefined
+      const readonlyPending = pendingReadonlyAgents.has(agent.id)
+        || [explicitLabel, baseSid, sharedSid, prevSid, keptSid, lineageSid, cid].some((s) => s && pendingReadonly.has(s))
+      if (readonlyPending) {
+        void archiveReadonlyViolation(agent.id, `non-plan update (${agent.currentModeId || 'unknown'}) while readonly pending`)
+        remove(agent.id)
+        return
+      }
+    }
     agent = withFeatures(withKept(agent, prev ?? archived.get(agent.id), !loading))
     archived.delete(agent.id) // back from the archive: listed again
     const oldSession = prev ? sessionIdOf(prev.agent, roots) : undefined
@@ -292,9 +350,10 @@ export function createPaseoBridge(deps = {}, options = {}) {
       index(agent)
       retarget()
     }
-    // The agent is its session now: a start of it answered before Paseo was done (track) is over, whatever it said.
+    // The agent is its session now: a start of it answered before Paseo was done (track) is over, whatever it said
+    // (keep a pending read-only start tracked until its response finishes verification, in case mode downgrades first).
     const sid = sessionOf(agent.id)
-    if (sid) inFlight.delete(sid)
+    if (sid && !pendingReadonly.has(sid)) inFlight.delete(sid)
     // Its requests: new ones to the phone, those no longer pending off it (and forgotten).
     const pending = new Set((agent.pendingPermissions ?? []).map((r) => r?.id))
     for (const r of agent.pendingPermissions ?? []) askFor(agent.id, r)
@@ -656,7 +715,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
     const own = new Set()
     for (const [id, u] of archived) {
       if (u.at < since) archived.delete(id)
-      else if (!u.transcript) continue // Codex rows name their thread, never a Claude transcript.
+      else if (!u.transcript) continue // Codex and Antigravity rows name their own conversation, never a Claude transcript.
       else if (archivedUnderOwnId(u.agent, roots)) own.add(u.transcript)
       else if (!listed.has(u.transcript)) out.add(u.transcript)
     }
@@ -675,11 +734,14 @@ export function createPaseoBridge(deps = {}, options = {}) {
   function archivedRows(s) {
     const transcripts = new Set()
     const threads = new Set()
+    const agys = new Set()
     for (const { agent } of agents.values()) {
       const t = transcriptOf(agent, roots)
       if (t) transcripts.add(t)
       const thread = codexThreadOf(agent, roots)
       if (thread) threads.add(thread)
+      const agy = agyConversationOf(agent, roots)
+      if (agy) agys.add(agy)
     }
     const ids = new Set()
     const rows = []
@@ -687,10 +749,12 @@ export function createPaseoBridge(deps = {}, options = {}) {
       if (!archivedUnderOwnId(u.agent, roots)) continue
       const sid = sessionIdOf(u.agent, roots)
       const thread = codexThreadOf(u.agent, roots)
-      if (bySession.has(sid) || ids.has(sid) || transcripts.has(u.transcript) || (thread && threads.has(thread))) continue
+      const agy = agyConversationOf(u.agent, roots)
+      if (bySession.has(sid) || ids.has(sid) || transcripts.has(u.transcript) || (thread && threads.has(thread)) || (agy && agys.has(agy))) continue
       ids.add(sid)
       if (u.transcript) transcripts.add(u.transcript)
       if (thread) threads.add(thread)
+      if (agy) agys.add(agy)
       const spaceId = s.idOf(u.project)
       const row = agentRow(u.agent, { project: u.project, roots, labels, spaceId, spaceName: s.names.get(spaceId), canon, archived: true })
       if (row) rows.push(row)
@@ -703,6 +767,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
   paseo.on('connected', (info) => void onPaseo(info))
   paseo.on('disconnected', (why) => {
     log(`paseo: disconnected (${why})`)
+    clearSettle()
     background.disconnect()
     // The live text ends with the connection: Paseo tells a new connection none of what was written meanwhile, nor the
     // end of a turn that ended meanwhile. What comes after the reconnect is a live text of its own.
@@ -711,6 +776,8 @@ export function createPaseoBridge(deps = {}, options = {}) {
       w.live = { key: '', text: '' }
     }
     clearTimeout(awayTimer)
+    awayTimer = undefined
+    if (!started) return
     // Paseo restarting (an update) comes back in seconds: the sessions stay meanwhile. Longer, and the engine is away.
     awayTimer = setTimeout(() => {
       if (paseo.connected || !runtimeOn) return
@@ -723,6 +790,9 @@ export function createPaseoBridge(deps = {}, options = {}) {
 
   async function onPaseo(info) {
     clearTimeout(awayTimer)
+    awayTimer = undefined
+    clearSettle()
+    if (!started) return
     const connection = ++connections
     const nativeBackground = info?.features?.agentBackgroundWork === true
     background.connect(nativeBackground)
@@ -730,22 +800,26 @@ export function createPaseoBridge(deps = {}, options = {}) {
     log(`paseo: connected to Paseo ${version || '(version unknown)'}`)
     try {
       const cfg = await paseo.request('get_daemon_config_request', {})
+      if (!started || connection !== connections) return
       configProviders = keepProviders(cfg?.config?.providers)
       await paseo.subscribe('session.events.set_subscription.request', { events: nativeBackground ? [...EVENTS, 'agent.background_work.update'] : EVENTS }, onSessionEvent)
+      if (!started || connection !== connections) return
       const snap = await paseo.request('get_providers_snapshot_request', {})
+      if (!started || connection !== connections) return
       entries = Array.isArray(snap?.entries) ? snap.entries : []
       providersChanged()
-      void settleProviders()
+      void settleProviders(connection)
       await loadAgents()
+      if (!started || connection !== connections) return
       // Its directory is read: what a request asked again after the reconnect waits for (whenBack).
-      if (connection === connections) {
-        setUp = connection
-        for (const w of backWaiters) w.done()
-      }
+      setUp = connection
+      for (const w of backWaiters) w.done()
       // Not needed to list and drive its agents: a Paseo that cannot say has its workspaces unlisted, as before.
       workspacesRead = false
       await loadWorkspaces().catch((err) => log(`paseo: reading its workspaces: ${err.message}`))
+      if (!started || connection !== connections) return
     } catch (err) {
+      if (!started || connection !== connections) return
       log(`paseo: reading its state: ${err.message}; connecting again`)
       paseo.ws?.close(4000, 'setup failed')
       return
@@ -775,6 +849,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
    */
   async function readArchive() {
     await loadArchived()
+    if (!started) return
     archiveRead = true
     keepShared()
     rt.sessionsChanged()
@@ -784,11 +859,21 @@ export function createPaseoBridge(deps = {}, options = {}) {
    * Providers still loading their models (Paseo warms them up when asked): their update comes as an event; asked again
    * meanwhile too, so the form's models come even if it does not.
    */
-  async function settleProviders() {
-    for (let i = 0; i < 20 && paseo.connected && entries.some((e) => e?.enabled && e.status === 'loading'); i++) {
-      await new Promise((r) => setTimeout(r, 1500))
+  async function settleProviders(connection) {
+    for (let i = 0; i < 20 && started && connection === connections && paseo.connected && entries.some((e) => e?.enabled && e.status === 'loading'); i++) {
+      await new Promise((r) => {
+        settleCancel = r
+        settleTimer = setTimeout(() => {
+          settleTimer = undefined
+          settleCancel = undefined
+          r()
+        }, 1500)
+        settleTimer.unref?.()
+      })
+      if (!started || connection !== connections || !paseo.connected) return
       try {
         const snap = await paseo.request('get_providers_snapshot_request', {})
+        if (!started || connection !== connections) return
         if (Array.isArray(snap?.entries) && JSON.stringify(snap.entries) !== JSON.stringify(entries)) {
           entries = snap.entries
           providersChanged()
@@ -1395,6 +1480,91 @@ export function createPaseoBridge(deps = {}, options = {}) {
       .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
   }
 
+  /**
+   * One history row from an agent snapshot through the same mapping the live list uses. Archived rows carry the
+   * archived mark the history contract asks for (agentRow only narrows their status/capabilities). active_at is the
+   * snapshot's real last-update time, so the window and the order never use the read moment; a record without a
+   * parseable time gets no active_at and rt.history leaves it out of the window rather than stamping now().
+   */
+  function historyRow(agent, project, archived, s) {
+    const spaceId = s.idOf(project)
+    const row = agentRow(agent, { project, roots, labels, spaceId, spaceName: s.names.get(spaceId), canon, archived })
+    if (!row) return undefined
+    if (archived) row.archived = true
+    const at = Date.parse(agent?.updatedAt)
+    if (Number.isFinite(at)) row.active_at = new Date(at).toISOString()
+    return row
+  }
+
+  /**
+   * Every agent record Paseo's directory still holds — live and archived — paged to the end for sessions.history.
+   * The connect reads (loadAgents, readArchived) page the live list and stop the archived scan at UNLISTED_DAYS;
+   * this scan has no age stop and no ARCHIVED_ROWS budget, so conversations archived years ago stay enumerable.
+   * The page bound only guards against a cursor that never ends.
+   */
+  async function fetchHistoryCatalog() {
+    const out = []
+    let cursor
+    for (let i = 0; i < HISTORY_PAGES_MAX; i++) {
+      const p = await paseo.request('fetch_agents_request', {
+        filter: { includeArchived: true },
+        sort: [{ key: 'updated_at', direction: 'desc' }],
+        page: cursor ? { limit: pageSize, cursor } : { limit: pageSize },
+      }, { timeoutMs: 60_000 })
+      for (const e of p?.entries ?? []) {
+        if (e?.agent?.id) out.push({ agent: e.agent, project: e.project ?? undefined })
+      }
+      if (!p?.pageInfo?.hasMore || !p.pageInfo.nextCursor) break
+      cursor = p.pageInfo.nextCursor
+    }
+    return out
+  }
+
+  /**
+   * #24036: windowed history over Paseo's full catalog, the uncapped counterpart of listSessions plus
+   * archivedRows. rt.history applies the request's since/until/cursor/limit and the newest-first order; this driver
+   * only supplies the rows with their real persisted times. If the daemon catalog read fails (Paseo away, a request
+   * error), the bridge answers from the cached live index and the archived map it has already read and says
+   * complete:false, so the node/hub treat the window as incomplete and can retry rather than claiming the old
+   * sessions do not exist. Nothing is fabricated: a source the daemon no longer holds (deleted) is not listed.
+   */
+  async function listHistory(params) {
+    const s = spaces()
+    const rows = []
+    const seenIds = new Set()
+    const addRow = (row) => {
+      if (!row || typeof row.session_id !== 'string' || !row.session_id || seenIds.has(row.session_id)) return
+      seenIds.add(row.session_id)
+      rows.push(row)
+    }
+    let complete = true
+    let catalog
+    try {
+      catalog = await fetchHistoryCatalog()
+    } catch (err) {
+      complete = false
+      log(`paseo: list history catalog read failed: ${err?.message ?? err}`)
+    }
+    if (catalog) {
+      for (const { agent, project } of catalog) {
+        addRow(historyRow(agent, project, Boolean(agent?.archivedAt), s))
+      }
+    } else {
+      // Degraded path: the cached live rows through the same options listSessions uses, then the archived agents
+      // the bridge has already kept (noteArchived), marked archived.
+      const fam = family()
+      for (const [sid, agentId] of bySession) {
+        const a = agents.get(agentId)
+        const row = a && agentRow(a.agent, rowOptions(agentId, s, fam))
+        if (row && row.session_id === sid) addRow(row)
+      }
+      for (const u of archived.values()) {
+        addRow(historyRow(u.agent, u.project, true, s))
+      }
+    }
+    return rt.history(rows, params, { complete })
+  }
+
   const history = (agentId, epoch) => `paseo:${agentId}:${epoch ?? ''}`
 
   /** A timeline page from Paseo: the whole of it (after: only from there on). Errors come back in the answer. */
@@ -1527,6 +1697,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
    * (repeat) waits for this. Rejects once until passed, or when the bridge stops.
    */
   function whenBack(until) {
+    if (!started) return Promise.reject(new Error('the bridge stopped'))
     if (paseo.connected && setUp === connections) return Promise.resolve()
     return new Promise((resolve, reject) => {
       const w = {
@@ -1570,19 +1741,25 @@ export function createPaseoBridge(deps = {}, options = {}) {
    * (inFlightRows), until Paseo has the agent, whose own row takes over. One Paseo did not start says why on that row
    * (and in the log): what the phone was told had started does not just vanish.
    */
-  function track(sessionId, row, work, what, again) {
-    const entry = { row, work, failed: undefined, again }
+  function track(sessionId, row, work, what, again, readonly = false) {
+    const entry = { row, work, failed: undefined, again, readonly: Boolean(readonly), done: false }
     inFlight.set(sessionId, entry)
     work.then(() => {
+      entry.done = true
       if (inFlight.get(sessionId) === entry) inFlight.delete(sessionId)
       rt.sessionsChanged()
     }, (err) => {
+      entry.done = true
       log(`paseo: ${what}: failed after the start was answered: ${err.message}`)
       // Not when another start of the session came since, nor while an agent Paseo lists is the session after all (an
       // outcome Paseo could not tell). Its agent being listed took the entry away (upsert): one the start then archived
       // (read-only in another mode, off the list) still says why.
       const now = inFlight.get(sessionId)
-      if ((now && now !== entry) || bySession.has(sessionId)) return
+      if (now && now !== entry) return
+      if (bySession.has(sessionId)) {
+        if (now === entry) inFlight.delete(sessionId)
+        return
+      }
       entry.failed = { error: err.message, at: Date.now() }
       inFlight.set(sessionId, entry)
       rt.sessionsChanged()
@@ -1591,7 +1768,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
 
   /** The start of session id that Paseo is still on, or did not start lately (track), when no agent it lists has the id. */
   function inFlightOf(sessionId) {
-    return bySession.has(sessionId) ? undefined : inFlight.get(sessionId)
+    return bySession.has(sessionId) && !pendingReadonly.has(sessionId) ? undefined : inFlight.get(sessionId)
   }
 
   /**
@@ -1623,19 +1800,30 @@ export function createPaseoBridge(deps = {}, options = {}) {
    */
   async function send(params) {
     const end = Date.now() + callWait
-    let e = inFlightOf(params.session_id)
+    const sid = params.session_id
+    const notStarted = (error) => new RpcError(`This session did not start (${error}). Nothing was sent.`, 'start_failed')
+    let e = inFlightOf(sid)
     if (e?.failed && e.again) {
       // A takeover that failed: this message takes the session over again.
       await e.again(callWait)
-      e = inFlightOf(params.session_id)
+      e = inFlightOf(sid)
     }
     if (e) {
-      const notStarted = (error) => new RpcError(`This session did not start (${error}). Nothing was sent.`, 'start_failed')
       if (e.failed) throw notStarted(e.failed.error)
       const got = await within(e.work, Math.max(end - Date.now(), 1000)).catch((err) => { throw notStarted(err.message) })
       if (got === TIMEOUT) {
-        e.work.then(() => deliverMessage(params, startGiveUp)).catch((err) => log(`paseo: the message to ${params.session_id} that waited for its start: ${err.message}`))
+        e.work.then(() => deliverMessage(params, startGiveUp)).catch((err) => log(`paseo: the message to ${sid} that waited for its start: ${err.message}`))
         return { queued: true }
+      }
+    } else {
+      const activeOp = pendingOps.get(sid)
+      if (activeOp) {
+        const got = await within(activeOp.promise, Math.max(end - Date.now(), 1000)).catch((err) => { throw notStarted(err.message) })
+        if (got === TIMEOUT) {
+          activeOp.promise.then(() => deliverMessage(params, startGiveUp)).catch((err) => log(`paseo: the message to ${sid} that waited for its start: ${err.message}`))
+          return { queued: true }
+        }
+        await activeOp.done
       }
     }
     return deliverMessage(params, Math.max(end - Date.now(), 1000))
@@ -1892,19 +2080,20 @@ export function createPaseoBridge(deps = {}, options = {}) {
   async function check(params) {
     const provider = params.launcher
     if (!launchers.some((l) => l.name === provider)) throw new RpcError(`Paseo has no provider ${provider ?? ''} that can start agents`, 'not_found')
-    if (!params.cwd || !params.prompt || !isDir(params.cwd)) throw new RpcError('A check needs its empty directory and a prompt', 'bad_params')
+    const cwd = expandHome(params.cwd)
+    if (!cwd || !params.prompt || !isDir(cwd)) throw new RpcError('A check needs its empty directory and a prompt', 'bad_params')
     const started = Date.now()
     const before = await projectIds()
     let workspace
     let agentId
     try {
       const ws = await paseo.request('workspace.create.request', {
-        source: { kind: 'directory', path: params.cwd }, background: true, title: 'Persona launcher check', idempotencyKey: randomUUID(),
+        source: { kind: 'directory', path: cwd }, background: true, title: 'Persona launcher check', idempotencyKey: randomUUID(),
       }, { timeoutMs: 30_000 })
       if (!ws?.workspace?.id) throw new RpcError(`Paseo did not make the check's workspace: ${ws?.error ?? 'no reason given'}`, 'paseo')
       workspace = ws.workspace
       agentId = randomUUID()
-      const config = { provider, cwd: params.cwd }
+      const config = { provider, cwd }
       if (holdsPlan(provider)) config.modeId = 'plan'
       const created = await paseo.request('agent.create.request', {
         agentId, config, workspaceId: workspace.id, initialPrompt: params.prompt, labels: { [CHECK_LABEL]: '1' },
@@ -1942,6 +2131,15 @@ export function createPaseoBridge(deps = {}, options = {}) {
       log(`paseo: listing its projects: ${err.message}`)
       return undefined
     }
+  }
+
+  // Match the Go node's proto.ExpandHome for the current user's home directory.
+  function expandHome(p) {
+    if (p === '~') return homedir()
+    if (typeof p === 'string' && p[0] === '~' && (p[1] === '/' || p[1] === sep)) {
+      return join(homedir(), p.slice(2))
+    }
+    return p
   }
 
   function isDir(p) {
@@ -2152,8 +2350,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
       root = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))?.worktrees?.root
     } catch {}
     if (typeof root === 'string' && root.trim()) {
-      let r = root.trim()
-      if (r === '~' || r.startsWith('~/')) r = join(homedir(), r.slice(1))
+      const r = expandHome(root.trim())
       return isAbsolute(r) ? resolve(r) : resolve(home, r)
     }
     return join(home, 'worktrees')
@@ -2172,7 +2369,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
     const named = typeof params.workspace_id === 'string' && params.workspace_id ? params.workspace_id : undefined
     const from = named ? workspaces.get(named) : undefined
     if (named && !from) throw new RpcError(`Paseo no longer has this workspace (${named}): refresh the list and choose again. Nothing was created.`, 'workspace_missing')
-    const cwd = from?.workspaceDirectory || (typeof params.cwd === 'string' ? params.cwd : '')
+    const cwd = expandHome(from?.workspaceDirectory || (typeof params.cwd === 'string' ? params.cwd : ''))
     if (!cwd || !isDir(cwd)) throw new RpcError(`No such folder: ${cwd || '(none)'}`, 'bad_request')
     const branch = typeof params.branch === 'string' ? params.branch.trim() : ''
     const source = { kind: 'worktree', cwd }
@@ -2276,7 +2473,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
   async function start(params) {
     if (params.resume) return takeOver(params)
     if (!paseo.connected) throw new RpcError('Paseo 现在没有连上（没在运行，或正在重启），这次没有新建。', 'unavailable')
-    const cwd = typeof params.cwd === 'string' ? params.cwd : ''
+    const cwd = expandHome(typeof params.cwd === 'string' ? params.cwd : '')
     if (!cwd || !isDir(cwd)) throw new RpcError(`没有这个目录：${cwd || '（空）'}`, 'bad_request')
     // Read-only (plan): only a provider holding plan mode starts it, and nothing falls back to a writable one (#3238).
     const readonly = params.permission_mode === 'plan'
@@ -2347,6 +2544,8 @@ export function createPaseoBridge(deps = {}, options = {}) {
     // it, whichever Paseo agent ends up holding it.
     let agentId = randomUUID()
     const sessionId = namedSession(params.session_id) ?? `${RUNTIME}-${agentId}`
+    const createdAgentIds = new Set([agentId])
+    const startDeadline = Date.now() + callWait
     const until = Date.now() + startGiveUp
     let tries = 0
     // One creation request, under a Paseo agent id of its own (the retry's is new; the Persona session stays). Claude
@@ -2361,100 +2560,174 @@ export function createPaseoBridge(deps = {}, options = {}) {
         labels: { [SESSION_LABEL]: sessionId } }
       const policy = mcpServers && withPolicy && root === 'claude' ? preapproved(mcpServers) : undefined
       if (policy) req.config.toolPolicy = policy
-      if (prompt.trim() && !params.backend_workspace_root) req.initialPrompt = prompt
+      // Never send initialPrompt before read-only (plan) mode is verified (caps.readonly contract).
+      if (prompt.trim() && !params.backend_workspace_root && !readonly) req.initialPrompt = prompt
       if (workspaceId) req.workspaceId = workspaceId
       // Paseo answers once the agent's provider is up, which has no bound of its own: the start gives up at until.
       const ask = () => paseo.request('agent.create.request', req, { timeoutMs: Math.max(until - Date.now(), 1000) })
       return repeat(`creating agent ${req.agentId}`, ask, until, () => listedAs(sessionId))
         .then((res) => ({ res, withTools: Boolean(mcpServers), policy: Boolean(policy) }))
     }
-    // A provider that takes no MCP servers fails the creation outright (Paseo closes that session before it has an
-    // agent): it gets the agent as it did before the Persona tools, in one more request, and for that error only. One
-    // that cannot preapprove them gets them without, asking as before (allowOwn answers those asks).
-    const created = (async () => {
-      if (!workspaceId) {
-        if (!implicitWorkspace) projectId = await projectAt(cwd)
-        if (projectId) {
-          // agent.create has no projectId field. Create the directory workspace with explicit ownership, then start
-          // in it. Keep this inside the start's existing wait/late-result flow, with one key across reconnects.
-          const req = { source: { kind: 'directory', path: cwd, projectId }, idempotencyKey: `persona:workspace:${sessionId}` }
-          const made = await repeat(`creating workspace for ${sessionId}`,
-            () => paseo.request('workspace.create.request', req, { timeoutMs: Math.max(until - Date.now(), 1000) }), until, () => undefined)
-          const d = made?.workspace
-          if (params.backend_workspace_root && (!d?.id || d.projectId !== projectId || !samePath(d.workspaceDirectory, cwd))) {
-            throw new RpcError('Paseo could not open the prepared task directory', 'backend_workspace_start_refused')
+    const trackAgentId = (aid) => {
+      if (!createdAgentIds.has(aid)) {
+        createdAgentIds.add(aid)
+        if (readonly) beginReadonlyAgent(aid)
+      }
+    }
+    let readonlyCleaned = false
+    const cleanupReadonly = () => {
+      if (!readonly || readonlyCleaned) return
+      readonlyCleaned = true
+      endReadonly(sessionId)
+      for (const aid of createdAgentIds) endReadonlyAgent(aid)
+    }
+    if (readonly) {
+      beginReadonly(sessionId)
+      beginReadonlyAgent(agentId)
+    }
+    let finishOp
+    let rejectOp
+    let markOpDone
+    let opSettled = false
+    const opPromise = new Promise((resolve, reject) => { finishOp = resolve; rejectOp = reject })
+    opPromise.catch(() => {})
+    const opDone = new Promise((resolve) => { markOpDone = resolve })
+    const opEntry = { readonly, promise: opPromise, done: opDone, row: undefined }
+    const settleOp = (agent, err) => {
+      if (opSettled) return
+      opSettled = true
+      if (pendingOps.get(sessionId) === opEntry) pendingOps.delete(sessionId)
+      cleanupReadonly()
+      if (err) rejectOp(err)
+      else finishOp(agent)
+      markOpDone()
+    }
+    pendingOps.set(sessionId, opEntry)
+    let readonlyHandedOff = false
+    const clientMsgId = (typeof params.client_msg_id === 'string' && params.client_msg_id) || `readonly-start:${sessionId}`
+    try {
+      // A provider that takes no MCP servers fails the creation outright (Paseo closes that session before it has an
+      // agent): it gets the agent as it did before the Persona tools, in one more request, and for that error only. One
+      // that cannot preapprove them gets them without, asking as before (allowOwn answers those asks).
+      const created = (async () => {
+        if (!workspaceId) {
+          if (!implicitWorkspace) projectId = await projectAt(cwd)
+          if (projectId) {
+            // agent.create has no projectId field. Create the directory workspace with explicit ownership, then start
+            // in it. Keep this inside the start's existing wait/late-result flow, with one key across reconnects.
+            const req = { source: { kind: 'directory', path: cwd, projectId }, idempotencyKey: `persona:workspace:${sessionId}` }
+            const made = await repeat(`creating workspace for ${sessionId}`,
+              () => paseo.request('workspace.create.request', req, { timeoutMs: Math.max(until - Date.now(), 1000) }), until, () => undefined)
+            const d = made?.workspace
+            if (params.backend_workspace_root && (!d?.id || d.projectId !== projectId || !samePath(d.workspaceDirectory, cwd))) {
+              throw new RpcError('Paseo could not open the prepared task directory', 'backend_workspace_start_refused')
+            }
+            if (!d?.id || d.projectId !== projectId) {
+              throw new RpcError(`Paseo did not create the workspace in the selected project: ${made?.error || 'no matching workspace returned'}`, 'create_failed')
+            }
+            if (!workspaces.get(d.id)?.project) keepWorkspace(d)
+            workspaceId = d.id
+            scheduleWorkspaces(0)
+          } else {
+            // No existing Paseo project yet: canonicalize cwd so Paseo registers the physical root, not a symlink alias.
+            config.cwd = physicalPath(cwd)
           }
-          if (!d?.id || d.projectId !== projectId) {
-            throw new RpcError(`Paseo did not create the workspace in the selected project: ${made?.error || 'no matching workspace returned'}`, 'create_failed')
-          }
-          if (!workspaces.get(d.id)?.project) keepWorkspace(d)
-          workspaceId = d.id
-          scheduleWorkspaces(0)
-        } else {
-          // No existing Paseo project yet: canonicalize cwd so Paseo registers the physical root, not a symlink alias.
-          config.cwd = physicalPath(cwd)
         }
-      }
-      return attempt(true, true)
-    })().then(({ res, withTools, policy }) => {
-      if (!withTools || res?.agent) return res
-      if (policy && POLICY_UNSUPPORTED.test(res?.error ?? '')) {
-        log(`paseo: provider ${provider} cannot preapprove the Agent's own tools; creating the agent again without that`)
+        return attempt(true, true)
+      })().then(({ res, withTools, policy }) => {
+        if (!withTools || res?.agent) return res
+        if (policy && POLICY_UNSUPPORTED.test(res?.error ?? '')) {
+          log(`paseo: provider ${provider} cannot preapprove the Agent's own tools; creating the agent again without that`)
+          agentId = randomUUID()
+          trackAgentId(agentId)
+          return attempt(true, false).then((again) => again.res)
+        }
+        if (!MCP_UNSUPPORTED.test(res?.error ?? '')) return res
+        log(`paseo: provider ${provider} takes no MCP servers; creating the agent again without the Persona tools`)
         agentId = randomUUID()
-        return attempt(true, false).then((again) => again.res)
+        trackAgentId(agentId)
+        return attempt(false, false).then((again) => again.res)
+      })
+      created.then((res) => !readonly && res?.agent && upsert(res.agent), () => {})
+      // Paseo started a read-only start in another or unknown mode after all: archive it so it never runs writable.
+      const notReadonly = async (agent) => {
+        if (!readonly || (modeId && agent.currentModeId === modeId)) return false
+        await archiveReadonlyViolation(agent.id, `started in ${agent.currentModeId || 'unknown'} mode`)
+        remove(agent.id)
+        return true
       }
-      if (!MCP_UNSUPPORTED.test(res?.error ?? '')) return res
-      log(`paseo: provider ${provider} takes no MCP servers; creating the agent again without the Persona tools`)
-      agentId = randomUUID()
-      return attempt(false, false).then((again) => again.res)
-    })
-    created.then((res) => res?.agent && upsert(res.agent), () => {})
-    // Paseo started a read-only start in another mode after all: it does not run on as a writable agent.
-    const notReadonly = async (agent) => {
-      if (!readonly || !agent.currentModeId || agent.currentModeId === modeId) return false
-      await paseo.request('archive_agent_request', { agentId: agent.id }).catch(() => {})
-      remove(agent.id)
-      return true
-    }
-    // The row the session will have while Paseo is still creating it.
-    const placeholder = () => ({
-      session_id: sessionId, cwd, title: prompt.trim() ? snippet(prompt) : basename(cwd), status: 'idle', starting: true,
-      updated_at: new Date().toISOString(), rev: Date.now(), ...placeOf(workspaceId, cwd), agent: appAgent(root), launcher: provider,
-      started_by_persona: true, ...(config.model ? { model: config.model } : {}),
-      // Labelled as the listed row will be: a provider the apps do not know carries its label (#8142).
-      ...(appAgent(root) === RUNTIME && labels[provider] ? { agent_label: labels[provider] } : {}),
-      ...(EFFORTS.includes(config.thinkingOptionId) ? { effort: config.thinkingOptionId } : {}),
-    })
-    const said = Object.keys(instead).length ? { instead } : {}
-    const res = params.backend_workspace_root ? await created : await within(created, callWait)
-    if (res === TIMEOUT) {
-      // Still being created (its provider starting, Paseo restarting): listed as starting until Paseo is done (track).
-      // Then the agent's row takes over, or this one says why it did not start.
-      const row = placeholder()
-      track(sessionId, row, created.then(async (late) => {
-        if (!late?.agent) throw new Error(late?.error || 'no reason given')
-        if (await notReadonly(late.agent)) throw new Error(`it came up in ${late.agent.currentModeId} mode, not read-only (plan), and was archived`)
-        return late.agent
-      }), `starting ${sessionId}`)
-      return { session: row, ...said }
-    }
-    if (!res?.agent) throw new RpcError(`Paseo 没能新建：${res?.error ?? '原因不明'}`, 'start_failed')
-    if (await notReadonly(res.agent)) {
-      throw new RpcError(`Paseo 没有以只读（plan）模式启动（实际：${res.agent.currentModeId}），已经归档。`, 'readonly_unsupported')
-    }
-    upsert(res.agent)
-    const row = rowOf(res.agent)
-    if (params.backend_workspace_root) {
-      if (!row || !samePath(res.agent.cwd, cwd) || !samePath(row.cwd, cwd)) {
-        throw new RpcError('Paseo returned an agent outside the prepared task directory', 'backend_workspace_cwd_mismatch')
+      const deliverReadonlyPrompt = async (agent, waitMs) => {
+        const live = agents.get(agent.id)?.agent
+        if (!live || live.currentModeId !== modeId) {
+          await archiveReadonlyViolation(agent.id, `mode changed before initial prompt (${live?.currentModeId || 'evicted'})`)
+          remove(agent.id)
+          throw new RpcError(`Paseo 没有保持只读（plan）模式（实际：${live?.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+        }
+        const liveRow = rowOf(live)
+        if (!liveRow) throw new RpcError('Paseo started the read-only agent without a session id', 'start_failed')
+        await deliverMessage({ session_id: liveRow.session_id, text: prompt, client_msg_id: clientMsgId }, waitMs)
       }
-      if (prompt.trim()) {
-        await deliverMessage({ session_id: row.session_id, text: prompt, client_msg_id: `workspace-start:${sessionId}` }, startGiveUp)
+      // The row the session will have while Paseo is still creating it.
+      const placeholder = () => ({
+        session_id: sessionId, cwd, title: prompt.trim() ? snippet(prompt) : basename(cwd), status: 'idle', starting: true,
+        updated_at: new Date().toISOString(), rev: Date.now(), ...placeOf(workspaceId, cwd), agent: appAgent(root), launcher: provider,
+        started_by_persona: true, ...(config.model ? { model: config.model } : {}),
+        // Labelled as the listed row will be: a provider the apps do not know carries its label (#8142).
+        ...(appAgent(root) === RUNTIME && labels[provider] ? { agent_label: labels[provider] } : {}),
+        ...(EFFORTS.includes(config.thinkingOptionId) ? { effort: config.thinkingOptionId } : {}),
+      })
+      const said = Object.keys(instead).length ? { instead } : {}
+      const res = params.backend_workspace_root ? await created : await within(created, callWait)
+      if (res === TIMEOUT) {
+        // Still being created (its provider starting, Paseo restarting): listed as starting until Paseo is done (track).
+        // Then the agent's row takes over, or this one says why it did not start.
+        const row = placeholder()
+        readonlyHandedOff = true
+        opEntry.row = row
+        const tracked = created.then(async (late) => {
+          if (!late?.agent) throw new Error(late?.error || 'no reason given')
+          if (await notReadonly(late.agent)) throw new Error(`it came up in ${late.agent.currentModeId || 'unknown'} mode, not read-only (plan), and was archived`)
+          upsert(late.agent)
+          if (readonly && prompt.trim()) {
+            await deliverReadonlyPrompt(late.agent, startGiveUp)
+          }
+          return late.agent
+        }).then((agent) => {
+          settleOp(agent)
+          return agent
+        }, (err) => {
+          settleOp(undefined, err)
+          throw err
+        })
+        track(sessionId, row, tracked, `starting ${sessionId}`, undefined, readonly)
+        return { session: row, ...said }
       }
+      if (!res?.agent) throw new RpcError(`Paseo 没能新建：${res?.error ?? '原因不明'}`, 'start_failed')
+      if (await notReadonly(res.agent)) {
+        throw new RpcError(`Paseo 没有以只读（plan）模式启动（实际：${res.agent.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+      }
+      upsert(res.agent)
+      const row = rowOf(res.agent)
+      if (params.backend_workspace_root) {
+        if (!row || !samePath(res.agent.cwd, cwd) || !samePath(row.cwd, cwd)) {
+          throw new RpcError('Paseo returned an agent outside the prepared task directory', 'backend_workspace_cwd_mismatch')
+        }
+        if (prompt.trim()) {
+          await deliverMessage({ session_id: row.session_id, text: prompt, client_msg_id: `workspace-start:${sessionId}` }, startGiveUp)
+        }
+      } else if (readonly && prompt.trim()) {
+        await deliverReadonlyPrompt(res.agent, Math.max(startDeadline - Date.now(), 1000))
+      }
+      // The effort it runs at, while Paseo's record does not say it yet.
+      if (row && !row.effort && config.thinkingOptionId && EFFORTS.includes(config.thinkingOptionId)) row.effort = config.thinkingOptionId
+      settleOp(res.agent)
+      return { session: row ?? placeholder(), ...said }
+    } catch (err) {
+      if (!readonlyHandedOff) settleOp(undefined, err)
+      throw err
+    } finally {
+      if (!readonlyHandedOff && !opSettled) settleOp(undefined, new Error('start did not complete'))
     }
-    // The effort it runs at, while Paseo's record does not say it yet.
-    if (row && !row.effort && config.thinkingOptionId && EFFORTS.includes(config.thinkingOptionId)) row.effort = config.thinkingOptionId
-    return { session: row ?? placeholder(), ...said }
   }
 
   /**
@@ -2464,7 +2737,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
    */
   function namedSession(id) {
     if (typeof id !== 'string' || !SESSION_ID.test(id)) return undefined
-    if (bySession.has(id) || inFlight.has(id) || takenBy(id, undefined, true)) {
+    if (bySession.has(id) || inFlight.has(id) || pendingOps.has(id) || takenBy(id, undefined, true)) {
       log(`paseo: session ${id} is someone else's already; this start gets an id of its own`)
       return undefined
     }
@@ -2521,15 +2794,23 @@ export function createPaseoBridge(deps = {}, options = {}) {
    */
   async function takeOver(params, wait = callWait) {
     const id = params.resume
+    const readonly = params.permission_mode === 'plan'
+    const deadline = Date.now() + wait
     if (!paseo.connected) throw new RpcError('Paseo 现在没有连上（没在运行，或正在重启），这次没有发送。', 'unavailable')
-    let mine
-    for (const { agent } of agents.values()) {
-      if (claudeId(agent) === id && agentRoot(agent, roots) === 'claude' && (!mine || mine.status === 'closed')) mine = agent
+    // Resolve the actual active receiver first (bySession), so shared-session agents validate and return the real target.
+    let mine = agents.get(bySession.get(id))?.agent
+    if (!mine) {
+      for (const { agent } of agents.values()) {
+        if (claudeId(agent) === id && agentRoot(agent, roots) === 'claude' && (!mine || mine.status === 'closed')) mine = agent
+      }
+      if (mine) {
+        const activeId = bySession.get(sessionIdOf(mine, roots))
+        if (activeId) mine = agents.get(activeId)?.agent ?? mine
+      }
     }
-    mine ??= agents.get(bySession.get(id))?.agent // a session listed under an id of its own (Persona's label)
     const kept = mine ? undefined : archivedOf(id)
     const was = mine || kept ? undefined : archivedWith(id)
-    if (params.permission_mode === 'plan' && (mine ?? kept ?? was)?.currentModeId !== 'plan') {
+    if (readonly && (mine ?? kept ?? was)?.currentModeId !== 'plan') {
       // A takeover keeps the session's own mode (an import sets none): it cannot promise read-only (caps.readonly).
       throw new RpcError('Paseo 接着已有的会话时不能保证只读（plan）模式，这次没有发送。', 'readonly_unsupported')
     }
@@ -2537,20 +2818,56 @@ export function createPaseoBridge(deps = {}, options = {}) {
       const row = rowOf(mine)
       if (row) return { session: row }
     }
-    // Paseo is importing it already (an earlier takeover answered before Paseo was done): that one is the takeover.
+    // Check both active pre-timeout ops (0..callWait) and tracked in-flight ops.
+    const activeOp = pendingOps.get(id)
     const going = inFlightOf(id)
-    if (going && !going.failed) return { session: going.row }
+    const goingActive = going && !going.failed && !going.done
+    if (activeOp || goingActive) {
+      const opReadonly = activeOp ? activeOp.readonly : going.readonly
+      if (readonly && !opReadonly) {
+        throw new RpcError('Paseo 接着已有的会话时不能保证只读（plan）模式，这次没有发送。', 'readonly_unsupported')
+      }
+      if (!readonly && opReadonly) {
+        // Do not bind a writable takeover to a readonly op (which force-archives non-plan results and disables retries).
+        const waited = activeOp?.done ?? going.work.then(() => {}, () => {})
+        const settled = await within(waited, Math.max(deadline - Date.now(), 0))
+        if (settled === TIMEOUT) {
+          throw new RpcError('这个会话正在以只读（plan）模式恢复中，请稍后再试。', 'session_busy')
+        }
+        // Yield once so track() settles inFlight; never spin if the op or deadline did not advance.
+        await Promise.resolve()
+        if (going && inFlight.get(id) === going && !going.done) inFlight.delete(id)
+        const left = deadline - Date.now()
+        if (left <= 0 || (activeOp && pendingOps.get(id) === activeOp)) {
+          throw new RpcError('这个会话正在以只读（plan）模式恢复中，请稍后再试。', 'session_busy')
+        }
+        return takeOver(params, left)
+      }
+      if (goingActive) return { session: going.row }
+      const joined = await within(activeOp.promise, Math.max(deadline - Date.now(), 0))
+      if (joined === TIMEOUT) {
+        const lateGoing = inFlightOf(id)
+        if (lateGoing && !lateGoing.failed && !lateGoing.done) return { session: lateGoing.row }
+        if (activeOp.row) return { session: activeOp.row }
+        throw new RpcError('Paseo 正在接管这个会话，请稍后再试。', 'timeout')
+      }
+      await activeOp.done
+      const joinedRow = rowOf(joined)
+      if (!joinedRow) throw new RpcError('Paseo 接上了这个会话，但它没有会话 id', 'start_failed')
+      return { session: joinedRow }
+    }
     if (params.open_elsewhere) {
       throw new RpcError('这个会话正在别处的 Claude Code 里开着（Paseo 之外），Paseo 再接着它就会有两个进程写同一个会话。先在那边关掉它。这次没有发送。', 'open_elsewhere')
     }
     const from = kept ?? was
-    const cwd = from?.cwd || (typeof params.cwd === 'string' ? params.cwd : '')
+    const cwd = expandHome(from?.cwd || (typeof params.cwd === 'string' ? params.cwd : ''))
     if (!cwd || !isDir(cwd)) throw new RpcError(`接不上这个会话：它的目录不在了（${cwd || '未知'}）`, 'bad_request')
     // The provider: the archived agent's own (Paseo finds its record by provider and session), else the launcher's
     // when it runs Claude Code, else the one this machine's Claude agents use most lately.
     const own = from?.persistence?.provider ?? from?.provider
     let provider = own && entries.some((e) => e.provider === own && e.enabled) ? own : undefined
-    if (kept && agentRoot(kept, roots) === 'codex' && !provider) throw new RpcError('Provider unavailable', 'unavailable')
+    const keptRoot = kept ? agentRoot(kept, roots) : ''
+    if (kept && (keptRoot === 'codex' || isAgyRoot(keptRoot)) && !provider) throw new RpcError('Provider unavailable', 'unavailable')
     provider ??= launchers.some((l) => l.name === params.launcher && roots[l.name] === 'claude') ? params.launcher : undefined
     if (!provider) {
       let latest
@@ -2563,7 +2880,9 @@ export function createPaseoBridge(deps = {}, options = {}) {
     if (!provider) throw new RpcError('Paseo 里没有跑 Claude Code 的 provider，接不了这个会话', 'unavailable')
     const transcript = kept ? transcriptOf(kept, roots) : id
     const thread = kept ? codexThreadOf(kept, roots) : undefined
-    const imp = { provider, sessionId: transcript ?? thread, cwd, labels: { [SESSION_LABEL]: id } }
+    const agy = kept ? agyConversationOf(kept, roots) : undefined
+    const agyRaw = agy ? (kept.persistence?.sessionId || kept.runtimeInfo?.sessionId || agy) : undefined
+    const imp = { provider, sessionId: transcript ?? thread ?? agyRaw, cwd, labels: { [SESSION_LABEL]: id } }
     const workspaceId = workspaceFor(from?.workspaceId, cwd)
     if (workspaceId) imp.workspaceId = workspaceId
     // The import has no limit of the node's call (a long conversation, a provider slow to start, #8130): past the
@@ -2582,21 +2901,50 @@ export function createPaseoBridge(deps = {}, options = {}) {
         throw err
       }
     }
-    const imported = repeat(`continuing session ${id}`, ask, until, () => agents.get(bySession.get(id))?.agent).then((agent) => {
+    if (inFlight.get(id)?.failed) inFlight.delete(id)
+    const rowPlaceholder = {
+      session_id: id, cwd, title: (from?.title ?? '').trim() || basename(cwd), status: 'idle', starting: true,
+      updated_at: new Date().toISOString(), rev: Date.now(), ...placeOf(workspaceId, cwd), agent: appAgent(roots[provider] ?? provider),
+      launcher: provider, started_by_persona: true,
+      ...(transcript ? { transcript } : thread ? { codex_thread: thread } : agy ? { agy_conversation: agy } : {}),
+    }
+    let markOpDone
+    const opDone = new Promise((resolve) => { markOpDone = resolve })
+    const opEntry = { readonly, promise: null, done: opDone, row: rowPlaceholder }
+    const fromAgentId = from?.id
+    if (readonly) {
+      beginReadonly(id)
+      if (fromAgentId) beginReadonlyAgent(fromAgentId)
+    }
+    const imported = repeat(`continuing session ${id}`, ask, until, () => agents.get(bySession.get(id))?.agent).then(async (agent) => {
+      if (readonly && agent.currentModeId !== 'plan') {
+        await archiveReadonlyViolation(agent.id, `resumed in ${agent.currentModeId || 'unknown'} mode`)
+        remove(agent.id)
+        for (const [aid, u] of archived) {
+          if (aid === from?.id || aid === agent.id) {
+            archived.set(aid, { ...u, agent: { ...u.agent, currentModeId: agent.currentModeId ?? null } })
+          }
+        }
+        throw new RpcError(`Paseo 没有以只读（plan）模式恢复该会话（实际：${agent.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+      }
       upsert(agent)
       return agent
-    })
-    const res = await within(imported, wait)
-    if (res === TIMEOUT) {
-      const row = {
-        session_id: id, cwd, title: (from?.title ?? '').trim() || basename(cwd), status: 'idle', starting: true,
-        updated_at: new Date().toISOString(), rev: Date.now(), ...placeOf(workspaceId, cwd), agent: appAgent(roots[provider] ?? provider),
-        launcher: provider, started_by_persona: true, ...(transcript ? { transcript } : thread ? { codex_thread: thread } : {}),
+    }).finally(() => {
+      if (pendingOps.get(id) === opEntry) pendingOps.delete(id)
+      if (readonly) {
+        endReadonly(id)
+        if (fromAgentId) endReadonlyAgent(fromAgentId)
       }
+      markOpDone()
+    })
+    opEntry.promise = imported
+    pendingOps.set(id, opEntry)
+    const res = await within(imported, Math.max(deadline - Date.now(), 0))
+    if (res === TIMEOUT) {
       // Should it fail, the next message to the session takes it over again (send), as one did before the import
       // had a row: the session is still the user's conversation, which a start that failed was not.
-      track(id, row, imported, `continuing session ${id}`, (left) => takeOver(params, left))
-      return { session: row }
+      track(id, rowPlaceholder, imported, `continuing session ${id}`, readonly ? undefined : (left) => takeOver(params, left), readonly)
+      return { session: rowPlaceholder }
     }
     const row = rowOf(res)
     if (!row) throw new RpcError('Paseo 接上了这个会话，但它没有会话 id', 'start_failed')
@@ -2789,9 +3137,15 @@ export function createPaseoBridge(deps = {}, options = {}) {
     },
     stop() {
       started = false
+      connections++
+      clearSettle()
       background.disconnect()
       clearTimeout(awayTimer)
+      awayTimer = undefined
       clearInterval(sweepTimer)
+      sweepTimer = undefined
+      for (const w of watches.values()) clearTimeout(w.timer)
+      watches.clear()
       for (const t of closedTimers) clearTimeout(t)
       closedTimers.clear()
       for (const t of lastTextTimers.values()) clearTimeout(t)

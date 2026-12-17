@@ -49,6 +49,7 @@ struct LarkReactionPicker: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.larkManager) private var manager
     @Environment(\.larkGroup) private var group
+    @Environment(\.messagingSource) private var messagingSource
 
     var body: some View {
         let catalog = LarkMedia.shared.catalog(manager)
@@ -76,7 +77,7 @@ struct LarkReactionPicker: View {
             .navigationTitle("Add Reaction")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { SheetClose { dismiss() } }
-            .onAppear { LarkMedia.shared.loadEmojiCatalog(manager: manager, using: AppModel.shared.larkAPI(group: group)) }
+            .onAppear { LarkMedia.shared.loadEmojiCatalog(manager: manager, using: AppModel.shared.larkAPI(group: group, source: messagingSource)) }
         }
         .presentationDetents([.medium, .large])
     }
@@ -111,6 +112,7 @@ struct LarkMomentsCard: View {
     var part: LarkPart
     @Environment(\.larkContext) private var context
     @Environment(\.larkAccount) private var larkAccount
+    @Environment(\.messagingSource) private var messagingSource
     @Environment(\.larkManager) private var larkManager
     @Environment(\.larkGroup) private var larkGroup
     @State private var preview: LarkURLPreview?
@@ -148,7 +150,7 @@ struct LarkMomentsCard: View {
         }
         .buttonStyle(.plain)
         .task(id: part.url) {
-            guard let mid = context.messageID, let url = part.url, let api = AppModel.shared.larkAPI(group: larkGroup, manager: larkManager, account: larkAccount) else { return }
+            guard let mid = context.messageID, let url = part.url, let api = AppModel.shared.larkAPI(group: larkGroup, manager: larkManager, account: larkAccount, source: messagingSource) else { return }
             preview = try? await api.larkURLPreview(message: mid, url: url)
         }
         .sheet(isPresented: $reading) { if let id = LarkMoments.postID(part.url) { LarkMomentsPostView(postID: id, link: part.url, manager: larkManager) } }
@@ -161,6 +163,7 @@ struct LarkMomentsPostView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.larkAccount) private var larkAccount
+    @Environment(\.messagingSource) private var messagingSource
     @Environment(\.larkGroup) private var larkGroup
     var postID: String
     var link: String?
@@ -171,14 +174,19 @@ struct LarkMomentsPostView: View {
     @State private var post: LarkMomentsPost?
     @State private var comments: [LarkMomentsComment] = []
     @State private var error: String?
-    @State private var gallery: Int?
+    @State private var gallery: Gallery?
     @State private var person: LarkPersonRef?
 
     var body: some View {
-        if pushed {
-            page
-        } else {
-            NavigationStack { page }
+        Group {
+            if pushed {
+                page
+            } else {
+                NavigationStack { page }
+            }
+        }
+        .fullScreenCover(item: $gallery) { gallery in
+            ImageViewer(urls: gallery.urls, index: gallery.index)
         }
     }
 
@@ -231,14 +239,11 @@ struct LarkMomentsPostView: View {
             }
             .task {
                 await model.readMessagingSource(group: larkGroup, manager: manager)
-                guard let api = model.larkAPI(group: larkGroup, manager: manager, account: larkAccount) else { return }
-                LarkMedia.shared.loadEmojiCatalog(manager: manager, using: model.larkAPI(group: larkGroup))
+                guard let api = model.larkAPI(group: larkGroup, manager: manager, account: larkAccount, source: messagingSource) else { return }
+                LarkMedia.shared.loadEmojiCatalog(manager: manager, using: model.larkAPI(group: larkGroup, source: messagingSource))
                 async let c = api.larkMomentsComments(postID)
                 do { post = try await api.larkMomentsPost(postID) } catch { self.error = error.localizedDescription }
                 comments = (try? await c) ?? []
-            }
-            .fullScreenCover(item: Binding(get: { gallery.map { GalleryIndex(index: $0) } }, set: { gallery = $0?.index })) { g in
-                ImageViewer(urls: (post?.images ?? []).compactMap(\.url).map(media), index: g.index)
             }
             .sheet(item: $person) { LarkProfileView(person: $0) }
             // A pushed page does not inherit the inbox's environment: its emoji, reactions and the author's profile are
@@ -246,12 +251,16 @@ struct LarkMomentsPostView: View {
             .environment(\.larkManager, manager)
     }
 
-    private struct GalleryIndex: Identifiable { var index: Int; var id: Int { index } }
+    private struct Gallery: Identifiable {
+        let id = UUID()
+        let urls: [String]
+        let index: Int
+    }
 
     private func media(_ url: String) -> String { LarkMedia.url(url, manager: manager) }
 
     private func author(name: String, avatar: String?, id: String?, time: Double?, small: Bool = false) -> some View {
-        Button { if let id { person = LarkPersonRef(id: id, name: name, avatar: avatar) } } label: {
+        Button { if gallery == nil, let id { person = LarkPersonRef(id: id, name: name, avatar: avatar) } } label: {
             HStack(spacing: Theme.Space.m) {
                 LarkAvatarImage(name: name, url: avatar, size: small ? 30 : 40)
                     .environment(\.larkManager, manager)
@@ -269,17 +278,23 @@ struct LarkMomentsPostView: View {
         if urls.count == 1, let img = imgs.first, let u = img.url {
             let size = LarkImagePart.displaySize(width: img.width ?? 0, height: img.height ?? 0, maxW: 300, maxH: 360)
             LarkRemoteImage(url: media(u), maxPixel: 1200).frame(width: size.width, height: size.height)
-                .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous)).onTapGesture { gallery = 0 }
+                .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                .onTapGesture { openGallery(urls, at: 0) }
         } else if !urls.isEmpty {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                 ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
                     Color.clear.aspectRatio(1, contentMode: .fit)
                         .overlay { LarkRemoteImage(url: media(u), maxPixel: 600) }
                         .clipShape(.rect(cornerRadius: Theme.Radius.badge, style: .continuous))
-                        .onTapGesture { gallery = i }
+                        .onTapGesture { openGallery(urls, at: i) }
                 }
             }
         }
+    }
+
+    private func openGallery(_ urls: [String], at index: Int) {
+        guard person == nil, gallery == nil else { return }
+        gallery = Gallery(urls: urls.map(media), index: index)
     }
 
     /// Post text: plain runs and Feishu emoji.

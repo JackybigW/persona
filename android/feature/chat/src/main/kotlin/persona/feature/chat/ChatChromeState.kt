@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import persona.core.domain.sort.PaneOrder
+import persona.core.domain.engines.canRenameTab
 import persona.core.domain.sort.SessionRename
 import persona.core.domain.sort.SessionRenamer
 import persona.core.domain.sort.launcherOf
@@ -53,6 +54,8 @@ internal fun connectionTitle(res: Resources, state: ConnectionState?): String? =
     ConnectionState.NeedsLocalNetworkPermission -> res.getString(R.string.chat_connection_local_network)
     ConnectionState.CertificateMismatch -> res.getString(R.string.chat_connection_certificate)
     ConnectionState.Revoked -> res.getString(R.string.chat_connection_revoked)
+    ConnectionState.AppTooOld -> res.getString(R.string.chat_connection_app_too_old)
+    ConnectionState.HubTooOld -> res.getString(R.string.chat_connection_hub_too_old)
 }
 
 /** The header's word for a connection that is not online, in the page's language. */
@@ -66,6 +69,8 @@ internal class ChatChromeState(
     private val renamer: SessionRenamer? = null,
     /** The answers the assistant gave and Change answer, for Session info's questions it answered; none in previews. */
     val interactions: InteractionCenter? = null,
+    /** Immediately reconciles local session state when `POST …/modes` returns `applied == "resume"` (#28559). */
+    private val onModesReconciled: ((Session, ChatAction.Modes) -> Unit)? = null,
 ) {
     var busy by mutableStateOf(false); private set
     var muted by mutableStateOf<Boolean?>(null); private set
@@ -74,28 +79,37 @@ internal class ChatChromeState(
     val available get() = actions != null && !busy && pending == null
     val canRename get() = renamer != null && !busy && pending == null
 
-    fun rename(session: Session, title: String?, tabName: String?) {
+    fun rename(
+        session: Session,
+        title: String?,
+        tabName: String?,
+        canRenameTab: Boolean = session.canRenameTab(),
+    ) {
         val service = renamer ?: return
-        val edit = SessionRename.changes(session, title, tabName)
+        val edit = SessionRename.changes(session, title, tabName, canRenameTab = canRenameTab)
         if (!canRename || !edit.changed) return
         busy = true
         scope.launch {
             try {
-                if (service.rename(session, edit.title, edit.tabName)) notice = res.getString(R.string.chat_action_renamed)
+                if (service.rename(session, edit.title, edit.tabName, canRenameTab = canRenameTab)) notice = res.getString(R.string.chat_action_renamed)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { notice = operationFeedback(error).text.resolve(res) }
             finally { busy = false }
         }
     }
 
-    fun renameUnified(session: Session, name: String) {
+    fun renameUnified(
+        session: Session,
+        name: String,
+        canRenameTab: Boolean = session.canRenameTab(),
+    ) {
         val service = renamer ?: return
-        val edit = SessionRename.unifiedChanges(session, name)
+        val edit = SessionRename.unifiedChanges(session, name, canRenameTab = canRenameTab)
         if (!canRename || !edit.changed) return
         busy = true
         scope.launch {
             try {
-                if (service.renameUnified(session, name)) notice = res.getString(R.string.chat_action_renamed)
+                if (service.renameUnified(session, name, canRenameTab = canRenameTab)) notice = res.getString(R.string.chat_action_renamed)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { notice = operationFeedback(error).text.resolve(res) }
             finally { busy = false }
@@ -109,6 +123,16 @@ internal class ChatChromeState(
     /** Session info's questions the assistant answered for this session ([Delegated.history]); none without the actions. */
     suspend fun delegatedAnswers(session: Session): List<DelegatedAnswer> =
         Delegated.history(actions?.interactionHistory(session).orEmpty())
+
+    /** Session info's standing authorizations for the hub/manager owning [session]; null when unavailable. */
+    suspend fun standingAuthorizations(session: Session): StandingAuthorizationList? =
+        actions?.standingAuthorizations(session)
+
+    /** Revokes one standing authorization on the hub/manager owning [session]. */
+    suspend fun revokeStandingAuthorization(session: Session, id: String) {
+        actions?.revokeStandingAuthorization(session, id)
+            ?: throw UnsupportedOperationException(res.getString(R.string.chat_action_info_unavailable))
+    }
 
     suspend fun loadMute(session: Session) {
         try { muted = actions?.isMuted(session) }
@@ -125,14 +149,22 @@ internal class ChatChromeState(
         scope.launch {
             try {
                 when (val result = if (verify) service.verify(session, action) else service.execute(session, action)) {
-                    ChatActionResult.Done -> {
+                    ChatActionResult.Done, is ChatActionResult.ModesDone -> {
                         done = true
                         pending = null
+                        val applied = result.modesApplied
+                        if (action is ChatAction.Modes && applied == ChatActionResult.APPLIED_RESUME) {
+                            onModesReconciled?.invoke(SessionModes.reconcileResume(session, action), action)
+                        }
                         notice = res.getString(when (action) {
                             ChatAction.Interrupt -> R.string.chat_action_interrupt_sent
                             is ChatAction.Rename -> R.string.chat_action_renamed
                             is ChatAction.Mute -> if (action.muted) R.string.chat_action_muted else R.string.chat_action_unmuted
-                            is ChatAction.Modes -> R.string.chat_action_modes_updated
+                            is ChatAction.Modes -> if (applied == ChatActionResult.APPLIED_RESUME) {
+                                R.string.chat_action_modes_saved_next_start
+                            } else {
+                                R.string.chat_action_modes_updated
+                            }
                             ChatAction.Close -> R.string.chat_action_closed
                             ChatAction.Attach -> R.string.chat_action_attached
                             ChatAction.Delete -> R.string.chat_action_deleted
@@ -140,7 +172,11 @@ internal class ChatChromeState(
                         if (action is ChatAction.Mute) muted = action.muted
                         if (action == ChatAction.Close || action == ChatAction.Delete) onClosed()
                         else try { refresh() } catch (error: CancellationException) { throw error }
-                        catch (_: Exception) { notice = res.getString(R.string.chat_action_done_refresh_later) }
+                        catch (_: Exception) {
+                            if (applied != ChatActionResult.APPLIED_RESUME) {
+                                notice = res.getString(R.string.chat_action_done_refresh_later)
+                            }
+                        }
                     }
                     ChatActionResult.Unknown -> { pending = action; notice = res.getString(R.string.chat_action_unknown) }
                     is ChatActionResult.Failed -> {

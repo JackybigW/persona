@@ -1,14 +1,288 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import type { PastedBlock } from "../../lib/composer-pasted";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { t } from "../../i18n";
+import { base64File } from "../../lib/attachments";
 import { useCloseOnBack } from "../../lib/back-close";
+import { addFiles, MAX_FILES } from "../../lib/composer-files";
+import { setCommentImages, type CommentImagePicker, type DraftImage } from "../../lib/drafts";
+import { composerEntryDrop, parseEntry } from "../../lib/entry-drag";
+import { uuid } from "../../lib/format";
+import { MAX_PICTURE_SOURCE, type ImageLimits } from "../../lib/image-limits";
 import { enterSends, hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
 import { editorText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
-import { cx, EASE } from "../../ui/atoms";
+import { Button, cx, Dialog, EASE, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { placeBeside } from "../../ui/place-beside";
+import { useHoverPopover } from "../../ui/useHoverPopover";
 import { useModalFocus } from "../../ui/overlay";
 import { ComposerField } from "./ComposerField";
+import { ComposerImageStage, type ComposerImageStageProps } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
+
+/** A picked picture made ready for a message (scaled down as on the iPhone, lib/image-scale.ts), or null when
+ *  the page cannot read it or bring it under the limits: it goes as a file. */
+export async function fitDraftImage(
+  file: File,
+  limits: ImageLimits,
+  scale?: Promise<typeof import("../../lib/image-scale")>,
+): Promise<DraftImage | null> {
+  if (file.size > MAX_PICTURE_SOURCE) return null;
+  const { fitPicture } = await (scale ?? import("../../lib/image-scale"));
+  const fit = await fitPicture(file, limits);
+  return fit && { ...fit, name: file.name || "image.png" };
+}
+
+export async function readImage(file: File, limits: ImageLimits, scale?: Promise<typeof import("../../lib/image-scale")>) {
+  const image = await fitDraftImage(file, limits, scale);
+  return image && { ...image, id: uuid(), url: URL.createObjectURL(file), original: file };
+}
+
+type ImageOverflow = "count" | "bytes";
+interface ImageTarget {
+  draftKey: string;
+  machineId?: string;
+  uploadDest?: string;
+  limits: () => ImageLimits;
+}
+
+export function showImageRoomError(why: ImageOverflow, limits: ImageLimits) {
+  toast(why === "count" ? t("chat-composeroverlays.too_many_images", { max: limits.per_message }) : t("chat-composeroverlays.images_too_large"), "error");
+}
+
+function showImageAttachmentError(file: File) {
+  const key = file.type === "image/gif" ? "chat-composeroverlays.gif_needs_file" : "chat-composeroverlays.image_unreadable";
+  toast(t(key, { name: file.name }), "error");
+}
+
+// Pictures past the message limits (#12973) can ride as files on the session's computer.
+function spillImageFiles({ draftKey, machineId, uploadDest, limits }: ImageTarget, files: File[], why: ImageOverflow) {
+  if (!files.length) return;
+  if (!machineId) { showImageRoomError(why, limits()); return; }
+  const { tooMany } = addFiles(draftKey, machineId, files, uploadDest);
+  const went = files.length - tooMany;
+  if (went > 0) toast(why === "count" ? t("chat-composeroverlays.images_as_files", { max: limits().per_message, count: went }) : t("chat-composeroverlays.images_bytes_as_files", { count: went }));
+  if (tooMany) toast(t("chat-composeroverlays.too_many_files", { max: MAX_FILES }), "error");
+}
+
+// A burst of forwarded pictures gets one notice per limit and conversation.
+const forwarded = new WeakMap<ImageTarget, Record<ImageOverflow, File[]>>();
+export function spillDraftImage(target: ImageTarget, { name, mime, data }: DraftImage, why: ImageOverflow, current: () => boolean) {
+  let batch = forwarded.get(target);
+  if (!batch) {
+    const pending: Record<ImageOverflow, File[]> = { count: [], bytes: [] };
+    forwarded.set(target, pending);
+    queueMicrotask(() => {
+      forwarded.delete(target);
+      if (!current()) return;
+      spillImageFiles(target, pending.count, "count");
+      spillImageFiles(target, pending.bytes, "bytes");
+    });
+    batch = pending;
+  }
+  batch[why].push(base64File(name, mime, data));
+}
+
+export interface PickedEntry {
+  file: File;
+  preparingId?: string;
+}
+
+export async function addPickedFiles(picked: readonly (File | PickedEntry)[], target: ImageTarget, {
+  current,
+  roomForImage,
+  startPreparing,
+  attachPreparing,
+  cancelPreparing,
+  preparingKey,
+  resolveKey,
+  imageScale,
+}: {
+  current: () => boolean;
+  roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow;
+  startPreparing: (file: File, key?: string) => { id: string } | null;
+  attachPreparing: (id: string, image: DraftImage, original: File) => boolean;
+  cancelPreparing: (id: string) => void;
+  preparingKey: (id: string) => string | undefined;
+  resolveKey?: () => string;
+  imageScale?: Promise<typeof import("../../lib/image-scale")>;
+}) {
+  const { draftKey, machineId, uploadDest, limits } = target;
+  let activeKey = draftKey;
+  const currentTargetKey = () => resolveKey?.() ?? activeKey;
+  const entries = picked.map((entry) => (entry instanceof File ? { file: entry } : entry));
+  const spills = new Map<string, Record<ImageOverflow, File[]>>();
+  const others = new Map<string, File[]>();
+  const pushSpill = (key: string, why: ImageOverflow, file: File) => {
+    let bucket = spills.get(key);
+    if (!bucket) {
+      bucket = { count: [], bytes: [] };
+      spills.set(key, bucket);
+    }
+    bucket[why].push(file);
+  };
+  const pushOther = (key: string, file: File) => {
+    const list = others.get(key);
+    if (list) list.push(file);
+    else others.set(key, [file]);
+  };
+  const cancelRemaining = (from: number) => {
+    for (let i = from; i < entries.length; i++) {
+      const id = entries[i].preparingId;
+      if (id) cancelPreparing(id);
+    }
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const { file } = entries[i];
+    let activePreparingId = entries[i].preparingId;
+    if (!current()) {
+      cancelRemaining(i);
+      return;
+    }
+    if (!activePreparingId) {
+      const targetKey = currentTargetKey();
+      if (!file.type.startsWith("image/")) {
+        if (machineId) pushOther(targetKey, file);
+        else toast(t("chat-composeroverlays.images_only"), "error");
+        continue;
+      }
+      if (file.size > MAX_PICTURE_SOURCE) {
+        if (machineId) pushOther(targetKey, file);
+        else showImageAttachmentError(file);
+        continue;
+      }
+      if (roomForImage(0, 0, targetKey) === "count") {
+        pushSpill(targetKey, "count", file);
+        continue;
+      }
+      // A slot freed mid-batch (for example after cancelling a preparing tile): track this image too so Send stays gated.
+      activePreparingId = startPreparing(file, targetKey)?.id;
+      if (!activePreparingId) continue;
+    }
+    const beforeKey = preparingKey(activePreparingId);
+    if (!beforeKey) continue;
+    activeKey = beforeKey;
+    let image: DraftImage | null = null;
+    try {
+      image = await fitDraftImage(file, limits(), imageScale);
+    } catch {
+      image = null;
+    }
+    const key = preparingKey(activePreparingId);
+    if (!current()) {
+      cancelPreparing(activePreparingId);
+      cancelRemaining(i + 1);
+      return;
+    }
+    if (!key) continue;
+    activeKey = key;
+    if (!image) {
+      cancelPreparing(activePreparingId);
+      if (machineId) pushOther(key, file);
+      else showImageAttachmentError(file);
+      continue;
+    }
+    const room = roomForImage(image.data.length, 1, key);
+    if (room === "ok") {
+      attachPreparing(activePreparingId, image, file);
+    } else {
+      cancelPreparing(activePreparingId);
+      pushSpill(key, room, file);
+    }
+  }
+  if (!current()) return;
+  for (const [key, bucket] of spills) {
+    const keyTarget = key === draftKey ? target : { ...target, draftKey: key };
+    spillImageFiles(keyTarget, bucket.count, "count");
+    spillImageFiles(keyTarget, bucket.bytes, "bytes");
+  }
+  if (machineId) {
+    let anyTooMany = false;
+    let anyTooBig = false;
+    for (const [key, list] of others) {
+      const result = addFiles(key, machineId, list, uploadDest);
+      if (result.tooMany) anyTooMany = true;
+      if (result.tooBig.length) anyTooBig = true;
+    }
+    if (anyTooMany) toast(t("chat-composeroverlays.too_many_files", { max: MAX_FILES }), "error");
+    if (anyTooBig) toast(t("chat-composer.file_too_large"), "error");
+  }
+}
+
+export function resolveEntryDrop(raw: string, target: { mid?: string; cwd?: string }, onPaste: (path: string) => void) {
+  const entry = parseEntry(raw);
+  if (!entry) return;
+  const drop = composerEntryDrop(entry, target);
+  if (drop.action === "refuse") toast(drop.toast);
+  else onPaste(drop.text.slice(1, -1));
+}
+
+export async function runCommentImagePicker({
+  target,
+  files,
+  signal,
+  draftKey,
+  limits,
+  roomForImage,
+  imageRoomError,
+  commentReads,
+  releaseLoader,
+  current,
+}: {
+  target: Parameters<CommentImagePicker>[0];
+  files: File[];
+  signal: AbortSignal;
+  draftKey: string;
+  limits: () => ImageLimits;
+  roomForImage: (size: number) => "ok" | "count" | "bytes";
+  imageRoomError: (why: "count" | "bytes") => void;
+  commentReads: Set<object>;
+  releaseLoader: () => void;
+  current: (id: string | undefined) => boolean;
+}) {
+  releaseLoader();
+  let id = typeof target === "string" ? target : undefined;
+  for (const file of files) {
+    if (!current(id)) return;
+    if (!file.type.startsWith("image/")) {
+      toast(t("chat-composeroverlays.images_only"), "error");
+      continue;
+    }
+    const room = roomForImage(0);
+    if (room !== "ok") {
+      imageRoomError(room);
+      return;
+    }
+    const read = {};
+    const release = () => commentReads.delete(read);
+    commentReads.add(read);
+    signal.addEventListener("abort", release, { once: true });
+    let image: DraftImage | null = null;
+    try {
+      image = await fitDraftImage(file, limits());
+    } catch {
+      // A failed decode or read uses the same message as an unsupported image.
+    } finally {
+      release();
+      signal.removeEventListener("abort", release);
+    }
+    if (!current(id)) return;
+    if (!image) {
+      showImageAttachmentError(file);
+      continue;
+    }
+    const fittedRoom = roomForImage(image.data.length);
+    if (fittedRoom !== "ok") {
+      imageRoomError(fittedRoom);
+      continue;
+    }
+    if (!id && typeof target === "function") id = target();
+    if (!id || !current(id)) return;
+    const added = { ...image, id: uuid() };
+    setCommentImages(draftKey, id, (images) => [...images, added]);
+  }
+}
 
 type ExpandedProps = {
   editLabel?: string;
@@ -24,54 +298,161 @@ type ExpandedProps = {
 
 type SuggestionProps = { text: string; onFill: () => void; onSend?: () => void };
 type PasteProps = {
-  pastedBlocks: { id: string; text: string }[];
+  pastedBlocks: PastedBlock[];
   onRemove: (id: string) => void;
   onExpand: (id: string, text: string) => void;
 };
+type ImageStageOverlayProps = { imageStage: ComposerImageStageProps };
+type ConfirmOverlayProps = {
+  confirm: {
+    word: string;
+    message: string;
+    onConfirm: () => void;
+  };
+  onClose: () => void;
+};
 
 /** Conditional composer extras share one chunk and one first-screen loader. */
-export function ComposerOverlay(props: ExpandedProps | SuggestionProps | PasteProps) {
+export function ComposerOverlay(props: ExpandedProps | SuggestionProps | PasteProps | ImageStageOverlayProps | ConfirmOverlayProps | { dropHint: true }) {
+  if ("dropHint" in props) return <DropHint />;
+  if ("imageStage" in props) return <ComposerImageStage {...props.imageStage} />;
+  if ("confirm" in props) return <ConfirmDialog {...props} />;
   if ("pastedBlocks" in props) return <PastedBlocks {...props} />;
   return "value" in props ? <ExpandedComposer {...props} /> : <SuggestionPill {...props} />;
 }
 
-function PastedBlocks({ pastedBlocks, onRemove, onExpand }: PasteProps) {
-  const [previewId, setPreviewId] = useState<string | null>(null);
-  const preview = pastedBlocks.find((block) => block.id === previewId);
-  return <>
-    <div className="flex flex-wrap items-center gap-1.5">
-      {pastedBlocks.map((block) => <span key={block.id} className={cx(
-        "inline-flex h-6.5 max-w-full items-center gap-1 rounded-[8px] border px-2 text-label transition-colors",
-        preview === block ? "border-accent/40 bg-accent-tint text-accent-ink" : "border-line bg-inset text-ink-2 hover:bg-hover",
-      )}>
-        <button type="button" onClick={() => setPreviewId((id) => id === block.id ? null : block.id)}
-          className="inline-flex min-w-0 items-center gap-1.5 truncate" title={t("chat-composeroverlays.pasted_preview_hint")}>
-          <Icon name="paste" size={12} className="shrink-0 opacity-75" />
-          <span className="truncate">{t("chat-composeroverlays.pasted_chip", { count: block.text.length })}</span>
-        </button>
-        <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} onClick={() => onRemove(block.id)}
-          className="ml-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] text-ink-3 transition-colors hover:bg-hover hover:text-ink">
-          <Icon name="x" size={10} stroke={2.4} />
-        </button>
-      </span>)}
+function DropHint() {
+  return (
+    <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[14px] bg-surface/80 backdrop-blur-[2px]">
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-surface px-3 py-1 text-xs font-medium text-accent shadow-card">
+        <Icon name="image" size={14} />
+        {t("chat-composeroverlays.drop_here")}
+      </span>
     </div>
-    {preview && <PastedPreview pastedText={preview.text} onExpand={() => onExpand(preview.id, preview.text)} />}
-  </>;
+  );
 }
 
-function PastedPreview({ pastedText, onExpand }: { pastedText: string; onExpand: () => void }) {
-  const lines = pastedText.split(/\r?\n/);
-  const snippet = lines.slice(0, 6).join("\n") + (lines.length > 6 ? "\n…" : "");
+function ConfirmDialog({ confirm, onClose }: ConfirmOverlayProps) {
   return (
-    <div className="rounded-[8px] border border-line bg-inset p-2 text-label">
-      <div className="mb-1 flex items-center justify-between gap-2 text-ink-3">
-        <span>{t("chat-composeroverlays.pasted_stats", { lines: lines.length, chars: pastedText.length })}</span>
-        <button type="button" onClick={onExpand} className="font-medium text-accent-ink hover:underline">
+    <Dialog
+      open
+      onClose={onClose}
+      title={t("chat-composeroverlays.confirm_run_title", { word: confirm.word })}
+      width={400}
+      footer={
+        <>
+          <Button tone="quiet" onClick={onClose}>
+            {t("common.cancel")}
+          </Button>
+          <Button tone="danger" onClick={confirm.onConfirm}>
+            {t("chat-composeroverlays.confirm_ok")}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-[length:var(--chat-secondary)] leading-relaxed text-ink-2">{confirm.message}</p>
+    </Dialog>
+  );
+}
+
+function PastedBlocks({ pastedBlocks, onRemove, onExpand }: PasteProps) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {pastedBlocks.map((block) => (
+        <PastedChip key={block.id} text={block.text} onRemove={() => onRemove(block.id)} onExpand={() => onExpand(block.id, block.text)} />
+      ))}
+    </div>
+  );
+}
+
+/** A pasted block's chip (the owner, 2026-12-02): a resting pointer or a click opens its whole text in a scrollable card
+ *  above it, with its lines and characters and Expand into the box; nothing unfolds inside the composer any more. */
+function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () => void; onExpand: () => void }) {
+  const pop = useHoverPopover();
+  const label = t("chat-composeroverlays.pasted_chip", { count: text.length });
+  return (
+    <span data-pasted-chip className={cx(
+      "inline-flex h-7 max-w-full items-center gap-1 rounded-control border pr-1 pl-2 text-label transition-colors",
+      pop.open ? "border-accent/40 bg-accent-tint text-accent-ink" : "border-line bg-inset text-ink-2 hover:bg-hover",
+    )}>
+      <button ref={pop.anchorRef} type="button" aria-expanded={Boolean(pop.open)} aria-haspopup="dialog"
+        onPointerEnter={pop.enter} onPointerLeave={pop.leave} onClick={pop.toggle}
+        className="inline-flex min-w-0 items-center gap-1.5 truncate" title={t("chat-composeroverlays.pasted_preview_hint")}>
+        <Icon name="paste" size={12} className="shrink-0 opacity-75" />
+        <span className="truncate">{label}</span>
+      </button>
+      <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} title={t("chat-composeroverlays.pasted_remove")} onClick={onRemove}
+        className="touch-hit ml-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink">
+        <Icon name="x" size={11} stroke={2.4} />
+      </button>
+      {pop.open && (
+        <PastedPopover text={text} label={label} anchorRef={pop.anchorRef} popRef={pop.popRef} autoFocus={pop.byKeyboard}
+          onExpand={() => { pop.close(); onExpand(); }} onPointerEnter={pop.enter} onPointerLeave={pop.leave} />
+      )}
+    </span>
+  );
+}
+
+/** The pasted text in full, above its chip (the composer sits low), scrolling inside a card at most 460 px tall. */
+function PastedPopover({ text, label, anchorRef, popRef, autoFocus, onExpand, onPointerEnter, onPointerLeave }: {
+  text: string;
+  label: string;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  popRef: React.RefObject<HTMLDivElement | null>;
+  autoFocus: boolean;
+  onExpand: () => void;
+  onPointerEnter: (e: React.PointerEvent) => void;
+  onPointerLeave: (e: React.PointerEvent) => void;
+}) {
+  const [place, setPlace] = useState<ReturnType<typeof placeBeside> | null>(null);
+  useLayoutEffect(() => {
+    const update = () => {
+      const chip = anchorRef.current?.parentElement;
+      if (chip) setPlace(placeBeside(chip.getBoundingClientRect(), 560, { prefer: "above", maxHeight: 460 }));
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [anchorRef]);
+  useEffect(() => {
+    if (autoFocus) popRef.current?.querySelector<HTMLElement>("[data-pasted-text]")?.focus({ preventScroll: true });
+  }, [autoFocus, popRef]);
+  const lines = text.split(/\r?\n/).length;
+  return createPortal(
+    <div
+      ref={popRef}
+      role="dialog"
+      aria-label={label}
+      data-pasted-popover
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+      className="fixed z-40 flex flex-col overflow-hidden rounded-[12px] border border-line-strong bg-surface text-ink shadow-overlay"
+      style={{
+        width: "min(560px, calc(100vw - 16px))",
+        left: place?.left ?? 8,
+        top: place?.top,
+        bottom: place?.bottom,
+        maxHeight: place?.maxHeight ?? 320,
+        visibility: place ? undefined : "hidden",
+        animation: `pop-in 140ms ${EASE} both`,
+      }}
+    >
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2 text-label text-ink-3">
+        <span>{t("chat-composeroverlays.pasted_stats", { lines, chars: text.length })}</span>
+        <button type="button" data-pasted-expand onClick={onExpand} className="font-medium text-accent-ink hover:underline">
           {t("chat-composeroverlays.pasted_expand")}
         </button>
       </div>
-      <pre className="max-h-28 overflow-hidden font-mono text-submeta leading-[1.45] whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">{snippet}</pre>
-    </div>
+      {/* focusable so the keys scroll it */}
+      <pre data-pasted-text tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2 font-mono text-submeta leading-[1.5] whitespace-pre-wrap text-ink-2 outline-none [overflow-wrap:anywhere]">
+        {text}
+      </pre>
+    </div>,
+    document.body,
   );
 }
 
@@ -95,7 +476,7 @@ function ExpandedComposer({ editLabel, value, placeholder, selection, onChange, 
   };
   // Back collapses it, as the collapse button does, and stays in the chat
   useCloseOnBack(true, () => onCollapse(sel()), useMedia(NARROW));
-  return (
+  return createPortal(
     <div
       ref={panel}
       role="dialog"
@@ -155,7 +536,8 @@ function ExpandedComposer({ editLabel, value, placeholder, selection, onChange, 
           <Icon name="up" size={18} stroke={2.4} />
         </button>
       </div>}
-    </div>
+    </div>,
+    document.body,
   );
 }
 

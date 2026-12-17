@@ -24,7 +24,8 @@ type externalIssueObservation struct {
 
 // parkIssueURL is the GitHub issue park r waits on, "" when it waits on none.
 func parkIssueURL(r *TaskReview) string {
-	if r == nil || r.Handoff != nil || r.Evidence == nil || r.WaitingOn != parkExternalEvent && r.WaitingOn != parkSomeoneElse {
+	if r == nil || r.Handoff != nil || r.Evidence == nil || r.Evidence.isScheduledRecheck() ||
+		r.WaitingOn != parkExternalEvent && r.WaitingOn != parkSomeoneElse {
 		return ""
 	}
 	return githubIssueURL(r.Evidence.URL)
@@ -69,7 +70,7 @@ func (s *Service) sweepParkIssues(ctx context.Context, now time.Time) {
 		}
 		held := t.Supervision.parking()
 		url := parkIssueURL(held)
-		if o := held.ExternalIssue; o != nil && o.URL == url && now.Sub(o.CheckedAt) < deployRecheck || !s.issueReadDue(t.ID, now) {
+		if o := held.ExternalIssue; o != nil && o.URL == url && now.Sub(o.CheckedAt) < deployRecheck || !s.parkReadDue(t.ID+"|park-issue", now) {
 			continue
 		}
 		m := ciIssueURL.FindStringSubmatch(url)
@@ -85,9 +86,8 @@ func (s *Service) sweepParkIssues(ctx context.Context, now time.Time) {
 	}
 }
 
-// issueReadDue says whether task id's parked issue is due to be read again at now, and records the read if so.
-func (s *Service) issueReadDue(id string, now time.Time) bool {
-	key := id + "|park-issue"
+// parkReadDue throttles external reads, including failed ones.
+func (s *Service) parkReadDue(key string, now time.Time) bool {
 	p := &s.deploy
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -122,7 +122,7 @@ func (s *Service) applyParkIssueState(ctx context.Context, id string, held *Task
 		return
 	}
 	if changed && v.State == reviewPending {
-		s.signal(superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(&v),
+		s.signal(superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(&v), ParkWake: true,
 			Detail: "The issue this park waits on is closed: " + url + ". Reassess the task against its criteria."})
 	}
 }

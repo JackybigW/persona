@@ -138,31 +138,31 @@ func TestSentLedgerRecordsWhatWentOut(t *testing.T) {
 		t.Fatalf("let through %s, the card was %s", row.LetThrough, cards[0].ID)
 	}
 
-	// The assistant answered the card for the user.
+	// An assistant answer cannot authorize an outward write on the owner's behalf.
 	answer(proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant})
-	send(asker{machine: "box"}, `{"chat":"u1","text":"second"}`)
+	result := send(asker{machine: "box"}, `{"chat":"u1","text":"second"}`)
 	rows = st.all()
-	if len(rows) != 2 || objectOf(t, rows[1].LetThrough)["answered_by"] != proto.AnsweredByAssistant || objectOf(t, rows[1].Origin)["session_id"] != nil {
-		t.Fatalf("answered by the assistant: %+v", rows)
+	if !result.IsError || len(rows) != 1 {
+		t.Fatalf("assistant authorization sent an outward message: result %+v, rows %+v", result, rows)
 	}
 
 	// A rule allowed it: no card, the rule is the reason.
 	asked := len(hubOf(h).asked())
 	send(asker{machine: "box", session: "conv2"}, `{"chat":"auto","text":"routine"}`)
 	rows = st.all()
-	if len(rows) != 3 || len(hubOf(h).asked()) != asked {
+	if len(rows) != 2 || len(hubOf(h).asked()) != asked {
 		t.Fatalf("by rule: %d rows, %d cards", len(rows), len(hubOf(h).asked())-asked)
 	}
-	through = objectOf(t, rows[2].LetThrough)
+	through = objectOf(t, rows[1].LetThrough)
 	rule, _ := through["rule"].(map[string]any)
 	if through["kind"] != "rule" || through["interaction_id"] != nil || rule["connector"] != "example" || rule["action"] != "example_send" ||
-		rule["decision"] != "allow" || objectOf(t, rows[2].Target)["chat"] != "auto" {
-		t.Fatalf("let through by rule %s", rows[2].LetThrough)
+		rule["decision"] != "allow" || objectOf(t, rows[1].Target)["chat"] != "auto" {
+		t.Fatalf("let through by rule %s", rows[1].LetThrough)
 	}
 
 	// Declined: nothing went out, nothing is kept.
 	answer(proto.Resolution{Allow: &no})
-	if r := send(asker{machine: "box"}, `{"chat":"u1","text":"never sent"}`); !r.IsError || len(st.all()) != 3 {
+	if r := send(asker{machine: "box"}, `{"chat":"u1","text":"never sent"}`); !r.IsError || len(st.all()) != 2 {
 		t.Fatalf("declined: %+v, %d rows", r, len(st.all()))
 	}
 
@@ -171,14 +171,14 @@ func TestSentLedgerRecordsWhatWentOut(t *testing.T) {
 	mux := h.routes()
 	answer(proto.Resolution{Allow: &yes})
 	body := `{"thread":"u1","action":"example_send","text":"from the thread page"}`
-	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", deviceToken("dev_phone", roleFull), body); code != 200 || len(st.all()) != 3 {
+	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", deviceToken("dev_phone", roleFull), body); code != 200 || len(st.all()) != 2 {
 		t.Fatalf("from the user's device: %d %v, %d rows", code, out, len(st.all()))
 	}
 	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", h.cfg.Token, body); code != 200 {
 		t.Fatalf("from the pairing token: %d %v", code, out)
 	}
 	rows = st.all()
-	if len(rows) != 4 || rows[3].Text != "from the thread page" || string(rows[3].Origin) != `{}` {
+	if len(rows) != 3 || rows[2].Text != "from the thread page" || string(rows[2].Origin) != `{}` {
 		t.Fatalf("the pairing token's reply: %+v", rows)
 	}
 }
@@ -254,7 +254,7 @@ type sendingMail struct {
 	id string
 }
 
-func (m *sendingMail) CallRef(_ context.Context, _ string, args json.RawMessage, _ func(context.Context, string, json.RawMessage) bool) (proto.ToolResult, string) {
+func (m *sendingMail) CallApprovedSend(_ context.Context, args json.RawMessage, _ func(context.Context, string, json.RawMessage) bool) (proto.ToolResult, string) {
 	var req mailwire.SendRequest
 	_ = json.Unmarshal(args, &req)
 	m.sent = append(m.sent, req)
@@ -313,6 +313,10 @@ func TestSentTargets(t *testing.T) {
 			`{"account_id":"acc1","cc":["other@example.com"],"subject":"季度汇报","to":["someone@example.com"]}`, "to someone@example.com: 季度汇报"},
 		{"an extension's chat", "example_send", `{"chat":"u1","text":"secret words","reply_to":3,"extra":{"a":1}}`,
 			`{"chat":"u1","reply_to":3}`, "chat u1, reply_to 3"},
+		{"a club session write", "club_agent_send", `{"session_key":"agent:cue:acc1:s1","text":"hello"}`,
+			`{"session_key":"agent:cue:acc1:s1"}`, "session_key agent:cue:acc1:s1"},
+		{"a club account start", "club_agent_start", `{"account_id":"acc1","text":"hello","title":"task"}`,
+			`{"account_id":"acc1"}`, "account_id acc1"},
 		{"a list of recipients", "example_send", `{"to":["a@example.com","b@example.com"],"body":"x"}`,
 			`{"to":["a@example.com","b@example.com"]}`, "to [a@example.com b@example.com]"},
 		{"none of the usual fields", "example_post", `{"title":"t","body":"b"}`, `{"arg_keys":["body","title"]}`, ""},
@@ -367,8 +371,12 @@ func TestSentLedgerRoute(t *testing.T) {
 		if i%2 == 1 {
 			c = "example"
 		}
-		if _, err := st.RecordSentAsUser(context.Background(), db.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
-			Target: json.RawMessage(`{}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"rule"}`)}); err != nil {
+		row := db.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
+			Target: json.RawMessage(`{}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"rule"}`)}
+		if i == 4 { // who wrote it and its tone card, with the card's version (#28305)
+			row.Authored, row.ToneCard, row.ToneCardVersion = proto.SentAuthoredModel, "warm-brief", 6
+		}
+		if _, err := st.RecordSentAsUser(context.Background(), row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,6 +401,11 @@ func TestSentLedgerRoute(t *testing.T) {
 	}
 	if code, texts, next := read("/api/v1/connectors/sent"); code != 200 || fmt.Sprint(texts) != "[row 4 row 3 row 2 row 1 row 0]" || next != nil {
 		t.Fatalf("all: %d %v next %v", code, texts, next)
+	}
+	if _, out := call(t, mux, "GET", "/api/v1/connectors/sent?limit=1", h.cfg.Token, ""); fmt.Sprint(out["items"]) == "" ||
+		!strings.Contains(fmt.Sprint(out["items"]), "authored:model") || !strings.Contains(fmt.Sprint(out["items"]), "tone_card:warm-brief") ||
+		!strings.Contains(fmt.Sprint(out["items"]), "tone_card_version:6") {
+		t.Fatalf("the newest row's authorship: %v", out["items"])
 	}
 	code, texts, next := read("/api/v1/connectors/sent?limit=2")
 	if code != 200 || fmt.Sprint(texts) != "[row 4 row 3]" || next != float64(4) {

@@ -1,10 +1,10 @@
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { useCounts } from "./sessions";
+import { boundedCounts, useCounts } from "./sessions";
 import { applyCompleteSessions, connect, getSession, getState, rememberSessionRow, reset, upsertSession } from "./store";
 import { archiveAgent, appArchiveDeps } from "./agent-archives";
-import { runtimeSessions } from "./runtime-list";
+import { runtimeAgents, runtimeSessions } from "./runtime-list";
 import { isWaiting } from "./agent-groups";
 import { backgroundCount, workflowShortLine } from "./workflows";
 import { t } from "../i18n";
@@ -94,7 +94,7 @@ describe("negotiated bounded runtime lists", () => {
     hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ needs: 1, working: 3, unread: 2, badge: 1, quietCounted: true });
+    expect(countsShown()).toEqual({ badge: 1, quietCounted: true });
     const scoped = requests.filter((url) => url.searchParams.get("agents_only") === "1");
     expect(scoped).toHaveLength(2);
     expect(scoped.every((url) => url.searchParams.get("roots") === "1")).toBe(true);
@@ -103,7 +103,7 @@ describe("negotiated bounded runtime lists", () => {
     scopedNeeds = 0;
     Socket.last.push({ type: "sessions_list", revision: "r2" });
     await settleThrottled();
-    expect(countsShown()).toMatchObject({ needs: 0, badge: 0 });
+    expect(countsShown().badge).toBe(0);
   });
 
   it("takes the Agents that only wait in the background out of the hub's working count (#10938)", async () => {
@@ -111,14 +111,15 @@ describe("negotiated bounded runtime lists", () => {
     hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ working: 1, waiting: 2, unread: 2 });
+    const { counts } = runtimeAgents.getSnapshot();
+    expect(counts && boundedCounts(counts, false)).toMatchObject({ working: 1, waiting: 2, unread: 2 });
   });
 
   it("retains the legacy aggregate on a paged hub without the scoped query", async () => {
     hello(["sessions_list", "sessions_lookup"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ needs: 3, working: 5, unread: 4, badge: 3, quietCounted: true });
+    expect(countsShown()).toEqual({ badge: 3, quietCounted: true });
     expect(requests.some((url) => url.searchParams.has("agents_only"))).toBe(false);
   });
 
@@ -198,14 +199,31 @@ describe("negotiated bounded runtime lists", () => {
       waiting: undefined,
       background: [{ id: "bg", kind: "shell" }],
       background_ended: [{ id: "done", kind: "shell", status: "completed" }],
-      subagents: [], workflows: [], queued: ["Queued task"], permission_mode: "plan",
+      subagents: [], workflows: [], queued: ["Queued task"], queued_relayed: 1, permission_mode: "plan",
     })]);
     applyCompleteSessions([session("s0", { waiting: undefined, title: "Complete latest", permission_mode: "default" })]);
     expect(getSession("demo", "s0")?.title).toBe("Complete latest");
     expect(getSession("demo", "s0")?.background).toBeUndefined();
     expect(getSession("demo", "s0")?.background_ended).toBeUndefined();
     expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
     expect(getSession("demo", "s0")?.permission_mode).toBe("default");
+  });
+  it("clears omitted queued fields on complete session upsert while preserving them on summary patches", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    upsertSession(session("s0", { waiting: undefined, queued: ["Queued item", "Relay"], queued_unconfirmed: [0], queued_relayed: 1 }));
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item", "Relay"]);
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toEqual([0]);
+    expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    upsertSession(session("s0", { waiting: true, title: "Summary patch" }));
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item", "Relay"]);
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toEqual([0]);
+    expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    upsertSession(session("s0", { waiting: undefined, title: "Complete pushed row" }));
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
   });
   it("retains a clicked filtered-row hint without treating it as complete detail", async () => {
     hello(["sessions_list", "sessions_lookup"]);
@@ -230,6 +248,40 @@ describe("negotiated bounded runtime lists", () => {
     expect(getState().sessions.demo.map((s) => s.session_id)).toEqual(["legacy"]);
     expect(getState().sessionSummaries).toEqual([]);
     expect(requests.some((r) => r.pathname === "/api/v1/sessions" && !r.search)).toBe(true);
+  });
+
+  it("bounds display-settings reads across paged session-list bursts", async () => {
+    hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
+    await settle();
+    const displayReads = () => requests.filter((r) => r.pathname === "/api/v1/agents/display-settings").length;
+    const initial = displayReads();
+    for (const revision of ["r2", "r3", "r4"]) {
+      Socket.last.push({ type: "sessions_list", revision });
+      await settleThrottled();
+    }
+    expect(displayReads()).toBe(initial);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    Socket.last.push({ type: "sessions_list", revision: "r5" });
+    await settleThrottled();
+    expect(displayReads()).toBe(initial + 1);
+  });
+
+  it("bounds display-settings reads across legacy session pushes", async () => {
+    hello(["sessions_delta"]);
+    await settle();
+    const displayReads = () => requests.filter((r) => r.pathname === "/api/v1/agents/display-settings").length;
+    const initial = displayReads();
+    for (let index = 0; index < 3; index++) {
+      Socket.last.push({ type: "sessions", machine_id: "demo", sessions: [session(`legacy-${index}`)] });
+    }
+    await settle();
+    expect(displayReads()).toBe(initial);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    Socket.last.push({ type: "sessions", machine_id: "demo", sessions: [session("legacy-later")] });
+    await settle();
+    expect(displayReads()).toBe(initial + 1);
   });
 });
 
@@ -296,11 +348,11 @@ describe("archive failure rollback with negotiated lists", () => {
     Socket.last.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"], push_grading: false });
     await settle();
     expect(getState().pushGrading).toBe(false);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 3 });
+    expect(countsShown().badge).toBe(3);
 
     Socket.last.push({ type: "push_grading", enabled: true });
     expect(getState().pushGrading).toBe(true);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 1 });
+    expect(countsShown().badge).toBe(1);
 
     // A P1 interaction update refreshes bounded counts so held_needs updates without a session row change.
     const countsBefore = requests.filter((r) => r.searchParams.has("counts")).length;
@@ -308,9 +360,9 @@ describe("archive failure rollback with negotiated lists", () => {
     Socket.last.push({ type: "interaction", interaction: { id: "ix_p1", machine_id: "demo", session_id: "s1", kind: "permission", push_level: "P1" } });
     await settleThrottled();
     expect(requests.filter((r) => r.searchParams.has("counts")).length).toBeGreaterThan(countsBefore);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 0 });
+    expect(countsShown().badge).toBe(0);
 
     Socket.last.push({ type: "push_grading", enabled: false });
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 3 });
+    expect(countsShown().badge).toBe(3);
   });
 });

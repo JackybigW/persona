@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_cards_views
+
 package assistant
 
 import (
@@ -12,14 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The card ledger (card_layers.go): each push to the owner counted by day with which of the owner's six kinds of
-// decisions its source is (0: none of the six, a bug), and told once a day to the main conversation, not the owner.
-
-// cardSourceConsts are the source constants of card_layers.go (the const block that holds cardSecretForm): name → value.
+// cardSourceConsts are the card ledger source constants of card_layers.go (the const block that holds cardSecretForm).
 func cardSourceConsts(t *testing.T) map[string]string {
 	t.Helper()
 	f, err := parser.ParseFile(token.NewFileSet(), "card_layers.go", nil, 0)
@@ -31,17 +31,18 @@ func cardSourceConsts(t *testing.T) map[string]string {
 		if !ok || g.Tok != token.CONST {
 			continue
 		}
-		out := map[string]string{}
-		holds := false
+		out, holds := map[string]string{}, false
 		for _, sp := range g.Specs {
 			vs := sp.(*ast.ValueSpec)
 			for i, n := range vs.Names {
-				if n.Name == "cardSecretForm" {
-					holds = true
+				holds = holds || n.Name == "cardSecretForm"
+				if i >= len(vs.Values) {
+					continue
 				}
-				if i < len(vs.Values) {
-					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						v, _ := strconv.Unquote(lit.Value)
+				if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					out[n.Name], _ = strconv.Unquote(lit.Value)
+				} else if sel, ok := vs.Values[i].(*ast.SelectorExpr); ok {
+					if v, ok := map[string]string{"CardSourceSpendingCap": platform.CardSourceSpendingCap, "CardSourceTerminalCooldown": platform.CardSourceTerminalCooldown}[sel.Sel.Name]; ok {
 						out[n.Name] = v
 					}
 				}
@@ -91,11 +92,12 @@ func TestCardCategoriesOfTheSixKinds(t *testing.T) {
 		cardPlanMoney:     cardCatMoney, cardPlanOutward: cardCatOutward, cardPlanIrreversible: cardCatIrreversible,
 		cardLeaderNeedsUser: cardCatDirection, cardDecision: cardCatDirection, cardAskEscalated: cardCatDirection,
 		cardDecisionDirection: cardCatDirection, cardDecisionOwnerKnows: cardCatOwnerKnows,
-		cardDecisionOutward: cardCatOutward, cardDecisionIrreversible: cardCatIrreversible,
+		cardOwnerTurnQuestion: cardCatOwnerKnows,
+		cardDecisionOutward:   cardCatOutward, cardDecisionIrreversible: cardCatIrreversible,
 		cardAskEscalatedDirection: cardCatDirection, cardAskEscalatedOwnerKnows: cardCatOwnerKnows,
 		cardAskEscalatedOutward: cardCatOutward, cardAskEscalatedIrreversible: cardCatIrreversible,
-		cardTodoRemind: cardCatSubscribed, cardHealthWater: cardCatSubscribed, cardPageAlert: cardCatSubscribed, cardMinutesReady: cardCatSubscribed,
-		cardDayRecap: cardCatSubscribed, cardBriefFallback: cardCatSubscribed, cardAgentDone: cardCatSubscribed,
+		cardTodoRemind: cardCatSubscribed, cardHealthWater: cardCatSubscribed, cardPageAlert: cardCatSubscribed, cardExternalWatch: cardCatSubscribed, cardExternalReceipt: cardCatSubscribed, cardMinutesReady: cardCatSubscribed,
+		cardDayRecap: cardCatSubscribed, cardBriefFallback: cardCatSubscribed, cardAgentDone: cardCatSubscribed, cardAgentCardsToOwner: cardCatSubscribed,
 		cardConfirmOutbound: cardCatNone, cardSettingsChange: cardCatNone, cardAgentPermission: cardCatNone,
 		cardAgentPlan: cardCatNone, cardAgentQuestion: cardCatNone, cardPlanWaiting: cardCatNone, cardAskUser: cardCatNone,
 		cardToolPermission: cardCatNone, cardManagerQuestion: cardCatNone, cardTaskFailed: cardCatNone,
@@ -105,19 +107,6 @@ func TestCardCategoriesOfTheSixKinds(t *testing.T) {
 			t.Errorf("%s: kind %d, want %d", src, got, want)
 		}
 	}
-}
-
-// cardsToday is the counts of the day it is now in s's zone, by source.
-func cardsToday(t *testing.T, s *Service) map[string]cardCount {
-	t.Helper()
-	ctx := context.Background()
-	got := map[string]cardCount{}
-	for _, r := range s.cardsOn(ctx, time.Now().In(s.location(ctx)).Format(time.DateOnly)) {
-		c := got[r.Source]
-		c.Source, c.Category, c.N, c.Held = r.Source, r.Category, c.N+r.N, c.Held+r.Held
-		got[r.Source] = c
-	}
-	return got
 }
 
 // A source is counted with its kind, a push no source was named for as untagged (none of the six); the pushes
@@ -207,6 +196,71 @@ func TestInputCardSource(t *testing.T) {
 	}
 }
 
+// Card push level follows decision ownership: non-owner and subscribed cards wait as P1, while the six owner classes
+// interrupt as P0. For ask_user, only priority is P1; internal execution questions are also P1.
+func TestCardPushLevel(t *testing.T) {
+	ask := func(input string) proto.Interaction {
+		return proto.Interaction{ID: "ix_ask", Kind: proto.IxQuestion, ToolName: cardAskUser, ToolInput: json.RawMessage(input)}
+	}
+	cases := []struct {
+		name string
+		ix   proto.Interaction
+		want string
+	}{
+		{"agent permission is non-owner", proto.Interaction{ID: "ix_perm", Kind: proto.IxPermission, ToolName: "Bash"}, assistantwire.LevelP1},
+		{"agent question is non-owner", proto.Interaction{ID: "ix_question", Kind: proto.IxQuestion, ToolName: "work_card"}, assistantwire.LevelP1},
+		{"agent plan is non-owner", proto.Interaction{ID: "ix_plan", Kind: proto.IxPlan}, assistantwire.LevelP1},
+		{"internal ask_user", ask(`{"decision_scope":"internal"}`), assistantwire.LevelP1},
+		{"priority ask_user", ask(`{"why_owner":"priority"}`), assistantwire.LevelP1},
+		{"acceptance ask_user", ask(`{"why_owner":"acceptance"}`), assistantwire.LevelP0},
+		{"owner knowledge ask_user", ask(`{"why_owner":"only_owner_knows"}`), assistantwire.LevelP0},
+		{"outward ask_user", ask(`{"why_owner":"visible_to_others"}`), assistantwire.LevelP0},
+		{"irreversible ask_user", ask(`{"why_owner":"irreversible"}`), assistantwire.LevelP0},
+		{"personal unlock owner action", ask(`{"owner_action":"personal_unlock"}`), assistantwire.LevelP0},
+		{"login owner action", ask(`{"owner_action":"login"}`), assistantwire.LevelP0},
+		{"second factor owner action", ask(`{"owner_action":"second_factor"}`), assistantwire.LevelP0},
+		{"experience check owner action", ask(`{"owner_action":"experience_check"}`), assistantwire.LevelP0},
+		{"spending owner action", ask(`{"owner_action":"spending"}`), assistantwire.LevelP0},
+		{"a secret or form is in person", proto.Interaction{ID: "ix_secret", Kind: proto.IxQuestion, Secret: true}, assistantwire.LevelP0},
+		{"an outward write is owner's", proto.Interaction{ID: "ix_out", Kind: proto.IxPermission, OutwardWrite: true}, assistantwire.LevelP0},
+		{"a trusted direction card", proto.Interaction{ID: "ix_direction", Kind: proto.IxPermission, ToolName: "persona_settings",
+			SessionTitle: "Persona", DecisionClass: proto.DecisionDirection}, assistantwire.LevelP0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cardPushLevel(tc.ix); got != tc.want {
+				t.Fatalf("cardPushLevel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	sourceCases := []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{"unknown source fails safe to P1", "unknown_source", assistantwire.LevelP1},
+	}
+	for source := range cardCategories {
+		want := assistantwire.LevelP1
+		if cat := cardCategoryOf(source); cat >= cardCatDirection && cat <= cardCatInPerson {
+			want = assistantwire.LevelP0
+		}
+		sourceCases = append(sourceCases, struct {
+			name   string
+			source string
+			want   string
+		}{source, source, want})
+	}
+	for _, tc := range sourceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cardPushLevelForSource(tc.source, proto.Interaction{}); got != tc.want {
+				t.Fatalf("cardPushLevelForSource(%q) = %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
 // The day's report: in all, each of the six kinds, and none of the six by source, the most first; nothing pushed says
 // nothing. A row is counted by the kind the table gives its source now.
 func TestCardLedgerReport(t *testing.T) {
@@ -276,6 +330,12 @@ func TestCardLedgerReportGoesToTheMainConversationWithoutAPush(t *testing.T) {
 	if len(kept) != 1 {
 		t.Fatalf("%d kept for the main conversation, want the one report: %+v", len(kept), kept)
 	}
+	if !kept[0].Internal {
+		t.Error("the card ledger report is not marked internal")
+	}
+	if shown, _ := s.queuedRelays(); len(shown["conv1"]) != 0 {
+		t.Fatalf("the card ledger report is shown above the composer: %v", shown["conv1"])
+	}
 	if !strings.Contains(kept[0].Text, "Card ledger for "+yesterday.Format(time.DateOnly)) ||
 		!strings.Contains(kept[0].Text, "None of the six (each one a bug): 2 — agent_permission×2.") ||
 		!strings.Contains(kept[0].Text, "1 goals and direction: 1 — decision×1\n") {
@@ -337,10 +397,10 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	waitFor(t, "deliverCard held recorded", func() bool {
 		return cardsToday(t, s)[cardAgentDone].Held == 1
 	})
-	if sent, err := s.pushDecisionAbout(ctx, "todo_held", assistantwire.TodoPushDecide); err != nil || !sent {
+	if sent, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || !sent {
 		t.Fatalf("pushDecisionAbout held: sent=%v err=%v", sent, err)
 	}
-	if _, err := (healthHost{s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water", SessionID: "conv1"}); err != nil {
+	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water", SessionID: "conv1"}); err != nil {
 		t.Fatalf("healthHost.Notify held: %v", err)
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err != nil {
@@ -408,10 +468,10 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for deliverCard error log")
 	}
-	if _, err := s.pushDecisionAbout(ctx, "todo_held", assistantwire.TodoPushDecide); err == nil {
+	if _, err := s.pushDecisionErr(ctx, "todo_held"); err == nil {
 		t.Fatal("expected pushDecisionAbout error")
 	}
-	if _, err := (healthHost{s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water err", SessionID: "conv1"}); err == nil {
+	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water err", SessionID: "conv1"}); err == nil {
 		t.Fatal("expected healthHost.Notify error")
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply_err", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err == nil {
@@ -473,7 +533,7 @@ func TestDecisionAndEscalatedCategorizedByWhyOwner(t *testing.T) {
 	for i, tc := range cases {
 		todoID := "todo_why_" + strconv.Itoa(i)
 		seedDecisionForLedgerTest(s, todoID, tc.why)
-		if sent, err := s.pushDecisionAbout(ctx, todoID, assistantwire.TodoPushDecide); err != nil || !sent {
+		if sent, err := s.pushDecisionErr(ctx, todoID); err != nil || !sent {
 			t.Fatalf("why=%q pushDecisionAbout: sent=%v err=%v", tc.why, sent, err)
 		}
 		if got := decisionCardSource(tc.why); got != tc.wantDecisionSrc {

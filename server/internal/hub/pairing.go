@@ -13,18 +13,24 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
 const (
-	pairLifetime = 10 * time.Minute
-	pairGrace    = 2 * time.Minute
+	pairLifetime     = 10 * time.Minute
+	pairGrace        = 2 * time.Minute
+	pairViaPerMember = 2
+	pairViaMaxTotal  = 4
 )
 
 type pairCode struct {
@@ -35,6 +41,12 @@ type pairCode struct {
 	FP        string    `json:"fp"`
 	TLSPort   int       `json:"tls_port"`
 	Alt       []string  `json:"alt"`
+	// Via: public HTTPS endpoints of online mesh members that forward pairing and app traffic to the center, or carry a
+	// computer's Persona Link to it (its tunnel address in alt). Omitted when empty (single hub, no qualifying members).
+	Via []string `json:"via,omitempty"`
+	// ViaFP: per-member SPKI SHA-256 pins aligned 1:1 with Via for direct-TLS member endpoints;
+	// empty string slots mark public-CA reverse-proxied member hostnames. Omitted when no Via carries a pin.
+	ViaFP []string `json:"via_fp,omitempty"`
 	// Machine: made for that machine's persona-link (`personad hub pair --machine`); the URL is then persona://link?….
 	Machine string `json:"machine,omitempty"`
 	PairURL string `json:"pair_url"`
@@ -56,6 +68,12 @@ func (p pairCode) pairURL() string {
 	}
 	for _, alt := range p.Alt {
 		values.Add("alt", alt)
+	}
+	for _, via := range p.Via {
+		values.Add("via", via)
+	}
+	for _, fp := range p.ViaFP {
+		values.Add("via_fp", fp)
 	}
 	if p.Machine != "" {
 		return "persona://link?" + values.Encode()
@@ -177,17 +195,15 @@ func (h *Hub) pairRoutes(api *http.ServeMux) {
 			p = &pairCode{}
 			err = h.meshCall(r.Context(), h.centerID(), "pair.code", map[string]any{}, p)
 		} else {
-			p, err = h.newPairCode(r.Context(), "")
+			primary := h.cfg.PublicURL
+			if source == sourceLoopback {
+				primary = h.appPairURL()
+			}
+			p, err = h.newPairCodeAt(r.Context(), "", primary)
 		}
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
-		}
-		if !member && source == sourceLoopback {
-			if appURL := h.appPairURL(); appURL != p.URL {
-				p.URL = appURL
-				p.PairURL = p.pairURL()
-			}
 		}
 		reply := pairCodeReply{pairCode: p}
 		if reply.QR, err = newQRImage(p.PairURL); err != nil {
@@ -265,6 +281,10 @@ func (h *Hub) appPairURL() string {
 
 // newPairCode makes a one-time pairing code: for an app (machine ""), or for that link machine's persona-link.
 func (h *Hub) newPairCode(ctx context.Context, machine string) (*pairCode, error) {
+	return h.newPairCodeAt(ctx, machine, h.cfg.PublicURL)
+}
+
+func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pairCode, error) {
 	if h.store == nil {
 		return nil, errors.New("no database")
 	}
@@ -273,25 +293,168 @@ func (h *Hub) newPairCode(ctx context.Context, machine string) (*pairCode, error
 		return nil, errors.New("could not generate pairing token")
 	}
 	p := pairCode{Token: "jp_" + hex.EncodeToString(secret[:]), ExpiresAt: time.Now().UTC().Add(pairLifetime),
-		URL: h.cfg.PublicURL, HubID: h.hubID(), Alt: []string{}, Machine: machine}
+		URL: primary, HubID: h.hubID(), Alt: []string{}, Machine: machine}
 	p.TLSPort, p.FP = h.tlsPin()
-	if machine != "" && p.FP != "" && len(h.cfg.Public.LinkAdvertise) > 0 {
+	switch {
+	case machine == "":
+		p.Alt = append(p.Alt, h.appPairCandidates(primary)...)
+		p.Via, p.ViaFP = h.pairViaCandidates()
+	case p.FP != "" && len(h.cfg.Public.LinkAdvertise) > 0:
 		endpoints := h.linkEndpointList()
 		if len(endpoints) == 0 {
 			return nil, errors.New("public.link_advertise has no valid HTTPS endpoints")
 		}
 		p.URL, p.TLSPort = endpoints[0].URL, endpoints[0].Port
-		for _, e := range endpoints[1:min(len(endpoints), 3)] {
-			p.Alt = append(p.Alt, e.URL)
+		hasLAN := endpoints[0].Kind == "lan"
+		for _, e := range endpoints[1:] {
+			if len(p.Alt) < 2 {
+				p.Alt = append(p.Alt, e.URL)
+				hasLAN = hasLAN || e.Kind == "lan"
+				continue
+			}
+			if !hasLAN && e.Kind == "lan" {
+				p.Alt = append(p.Alt, e.URL)
+				break
+			}
 		}
-	} else {
+	default:
 		p.Alt = append(p.Alt, h.pairCandidates()...)
+	}
+	if machine != "" && p.FP != "" && h.hasMeshMembers() {
+		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
+			if tunnelURL != p.URL && !slices.Contains(p.Alt, tunnelURL) {
+				p.Alt = append(p.Alt, tunnelURL)
+			}
+			// The same online public members as an app's code: persona-link tunnels to tunnelURL through them.
+			p.Via, p.ViaFP = h.pairViaCandidates()
+		}
 	}
 	if err := h.store.CreatePairToken(ctx, hashToken(p.Token), p.ExpiresAt, p.Machine); err != nil {
 		return nil, err
 	}
 	p.PairURL = p.pairURL()
 	return &p, nil
+}
+
+// App codes retain up to two public HTTPS alternatives and add at most one direct LAN alternative.
+func (h *Hub) appPairCandidates(primary string) []string {
+	seen := map[string]bool{appPairAlternateKey(primary): true}
+	endpoints := h.endpointList()
+	eligible := endpoints[:0]
+	for _, e := range endpoints {
+		if e.Scheme != "https" || e.Kind == "lan" {
+			continue
+		}
+		key := appPairAlternateKey(e.URL)
+		if key != "" && !seen[key] {
+			eligible = append(eligible, e)
+			seen[key] = true
+		}
+	}
+	out := pairHTTPSCandidates(eligible)
+	if lan := h.appPairLANCandidate(seen); lan != "" {
+		out = append(out, lan)
+	}
+	return out
+}
+
+func appPairAlternateKey(raw string) string {
+	endpoint, ok := configuredEndpoint(raw, "", 0, time.Time{})
+	if !ok {
+		return ""
+	}
+	u, err := url.Parse(endpoint.URL)
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return ""
+	}
+	u.Host = net.JoinHostPort(host, u.Port())
+	return u.String()
+}
+
+func (h *Hub) appPairLANCandidate(seen map[string]bool) string {
+	h.public.mu.RLock()
+	lan := h.public.pairLAN // each refresh installs a new slice
+	mdnsHost := h.public.mdnsHost
+	h.public.mu.RUnlock()
+	if len(lan) == 0 || h.adminContainer() {
+		return ""
+	}
+	if lan[0].Scheme == "http" && mdnsHost != "" {
+		host, _, _ := net.SplitHostPort(h.cfg.Listen)
+		ip, _ := netip.ParseAddr(host)
+		// mDNS can resolve to more than one interface, so use the name on a wildcard bind.
+		if host == "" || ip.IsUnspecified() {
+			localURL := "http://" + net.JoinHostPort(mdnsHost, strconv.Itoa(lan[0].Port))
+			if key := appPairAlternateKey(localURL); key != "" && !seen[key] {
+				return localURL
+			}
+		}
+	}
+	for _, e := range lan {
+		if seen[e.URL] {
+			continue
+		}
+		u, _ := url.Parse(e.URL)
+		ip, _ := netip.ParseAddr(u.Hostname())
+		if e.Scheme == "https" || ip.Is4() {
+			return e.URL
+		}
+	}
+	return ""
+}
+
+// macOS publishes LocalHostName over Bonjour. A bare OS hostname does not imply an mDNS record.
+func localPairMDNSHost(ctx context.Context) string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--get", "LocalHostName").Output()
+	name := strings.ToLower(strings.TrimSpace(string(out)))
+	if err != nil || !isValidDNSLabel(name) || name == "localhost" {
+		return ""
+	}
+	return name + ".local"
+}
+
+// pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
+// that recognize this hub as center.
+func (h *Hub) pairViaCandidates() ([]string, []string) {
+	v := h.meshView()
+	if v == nil || !h.isCenter() {
+		return nil, nil
+	}
+	self := h.hubID()
+	var members []httpauth.PairViaMember
+	for _, id := range v.reachableIDs() {
+		if id == self {
+			continue
+		}
+		vh := v.hubs[id]
+		if vh == nil || !vh.reachable || vh.rec == nil || vh.rec.Center != self {
+			continue
+		}
+		fp := strings.TrimSpace(vh.rec.FP)
+		if fp == "" {
+			fp = h.pairedPeerFP(id)
+		}
+		members = append(members, httpauth.NewPairViaMember(vh.rec.Endpoints, vh.rec.TLSPort, fp))
+	}
+	return httpauth.SelectPairVia(members, pairViaPerMember, pairViaMaxTotal)
+}
+
+func (h *Hub) pairedPeerFP(hubID string) string {
+	h.mesh.mu.Lock()
+	defer h.mesh.mu.Unlock()
+	if p, ok := h.mesh.peers[hubID]; ok {
+		return strings.TrimSpace(p.FP)
+	}
+	return ""
 }
 
 func pairExpires(p *db.PairToken) time.Time {

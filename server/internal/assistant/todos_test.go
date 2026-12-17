@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -6,162 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The todos (todos.go, todo_decisions.go, todo_sessions.go) as the apps reach them: their routes as the hub relays
-// them, the machines' session lists as sessions.changed, what the hub shows as the snapshot's report.
-
-// todoTestDB is a clean database for the tests that need Postgres; they skip without one.
-func todoTestDB(t testing.TB) *db.DB {
-	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	if err := database.TruncateForTest(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	return database
-}
-
-// todoEnv is the assistant on a fake hub, with st as its store (nil: in memory).
-type todoEnv struct {
-	t *testing.T
-	s *Service
-	f *fakeHub
-}
-
-func newTodoEnv(t *testing.T, st Store) *todoEnv {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	s := newStorelessService(t, f)
-	if st != nil {
-		s = newServiceOn(t, f, st)
-	}
-	return &todoEnv{t: t, s: s, f: f}
-}
-
-// todoStores runs body in memory and, when there is a test database, on it.
-func todoStores(t *testing.T, body func(t *testing.T, e *todoEnv, database *db.DB)) {
-	t.Run("memory", func(t *testing.T) { body(t, newTodoEnv(t, nil), nil) })
-	t.Run("store", func(t *testing.T) {
-		database := todoTestDB(t)
-		body(t, newTodoEnv(t, database), database)
-	})
-}
-
-// do is an app's request as the hub relays it, from a device with role ("" a full one).
-func (e *todoEnv) doAs(role, method, path, body string) *httptest.ResponseRecorder {
-	return e.doAsContext(context.Background(), role, method, path, body)
-}
-
-func (e *todoEnv) doAsContext(ctx context.Context, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
-	}
-	w := httptest.NewRecorder()
-	e.s.ServeHTTP(w, r)
-	return w
-}
-
-func (e *todoEnv) do(method, path, body string) *httptest.ResponseRecorder {
-	return e.doAs("", method, path, body)
-}
-
-// must is do, failing the test on anything but 200.
-func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
-	e.t.Helper()
-	w := e.do(method, path, body)
-	if w.Code != http.StatusOK {
-		e.t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
-	}
-	return w
-}
-
-// create makes a todo by hand.
-func (e *todoEnv) create(title string) Todo {
-	e.t.Helper()
-	var res struct{ Todo Todo }
-	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &res)
-	return res.Todo
-}
-
-// list is GET /api/v1/todos.
-func (e *todoEnv) list() []Todo {
-	e.t.Helper()
-	var res struct{ Todos []Todo }
-	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
-	return res.Todos
-}
-
-// get is todo id as the apps get it (nil when it is not listed).
-func (e *todoEnv) get(id string) *Todo {
-	for _, t := range e.list() {
-		if t.ID == id {
-			return &t
-		}
-	}
-	return nil
-}
-
-// sessions is machine's node sending its list (sessions.changed).
-func (e *todoEnv) sessions(machine string, list ...proto.Session) {
-	copied := make([]proto.Session, len(list))
-	for i, s := range list {
-		s.MachineID = machine
-		copied[i] = s
-	}
-	e.f.setSessions(machine, copied...)
-	e.s.SessionsChanged(context.Background(), DeviceSessions{MachineID: machine, Sessions: copied})
-	// The conversations' spaces it noted are in the store (conversation_space.go), as a while after a list.
-	waitFor(e.t, "the listed conversations' spaces written", e.s.listedSpacesWritten)
-}
-
-// todoOf is the todo the agent works for, as the hub is told (the report: what its session list shows); "" for none.
-func (e *todoEnv) todoOf(machine, sid string) string {
-	for _, l := range e.s.todoReport(context.Background()).Links {
-		if l.MachineID == machine && l.SessionID == sid {
-			return l.TodoID
-		}
-	}
-	return ""
-}
-
-// reload reads the todos from the store again (a restart).
-func reloadTodos(t *testing.T, s *Service) {
-	t.Helper()
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
-	if err := s.ensureTodosLoaded(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func agentOf(t Todo, sid string) *TodoAgent {
-	for i := range t.Agents {
-		if t.Agents[i].SessionID == sid {
-			return &t.Agents[i]
-		}
-	}
-	return nil
-}
+// The todos (todos.go, todo_decisions.go, todo_sessions.go) as the apps reach them and as the hub snapshot reports them.
 
 func TestTodosCRUDAndPatch(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
@@ -195,7 +54,7 @@ func TestTodosCRUDAndPatch(t *testing.T) {
 		if patched.Todo.DoneAt != nil || patched.Todo.ReopenedAt == nil {
 			t.Fatalf("reopened = %+v", patched.Todo)
 		}
-		todosTold(t, e.s)
+		todosToldNow(t, e.s)
 		if got := e.f.eventTypes(); !strings.Contains(got, "todos") {
 			t.Fatalf("the apps were not told: %q", got)
 		}
@@ -207,8 +66,7 @@ func TestTodosCRUDAndPatch(t *testing.T) {
 	})
 }
 
-// An agent works for one todo at a time: linked to another, it moved (the first lists it as having worked for it);
-// a done todo is on no session, back when reopened; removed by hand, it is off.
+// An agent works for one todo at a time: linked to another it moved; a done todo is on no session, reopened it is back.
 func TestTodoAgentLinkTransferAndUnlink(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		e.f.setSessions("macbook", proto.Session{MachineID: "macbook", SessionID: "s1", Title: "测试 Agent", Cwd: "/code/weather", Agent: "claude"})
@@ -259,7 +117,7 @@ func TestTodoAgentLinkTransferAndUnlink(t *testing.T) {
 
 // countingStore counts the agents' title writes.
 type countingStore struct {
-	*db.DB
+	DB            *db.DB
 	snapshotCalls atomic.Int64
 }
 
@@ -273,7 +131,7 @@ func (c *countingStore) UpdateTodoAgentSnapshot(ctx context.Context, machineID, 
 func TestTodoSnapshotAsyncUpdateAndDedupe(t *testing.T) {
 	database := todoTestDB(t)
 	cStore := &countingStore{DB: database}
-	e := newTodoEnv(t, cStore)
+	e := newTodoEnv(t, overrideDB(cStore.DB, cStore))
 	e.f.setSessions("macbook", proto.Session{SessionID: "s1", Title: "初始标题", Cwd: "/code", Agent: "claude"})
 	todo := e.create("待办 A")
 	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/macbook/s1", "")
@@ -291,6 +149,57 @@ func TestTodoSnapshotAsyncUpdateAndDedupe(t *testing.T) {
 	agents, err := database.ListAllTodoAgents(context.Background())
 	if err != nil || len(agents) != 1 || agents[0].Title != "新 Agent 标题" || agents[0].StartError != "start failed reason" {
 		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+// A working agent's title flickers its status mark: the link is written once without the mark, later lists push nothing.
+func TestTodoSnapshotIgnoresTitleStatusMarks(t *testing.T) {
+	database := todoTestDB(t)
+	cStore := &countingStore{DB: database}
+	e := newTodoEnv(t, overrideDB(cStore.DB, cStore))
+	e.f.setSessions("macbook", proto.Session{SessionID: "s1", Title: "Claude Code", Cwd: "/code", Agent: "claude"})
+	todo := e.create("Spinner")
+	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/macbook/s1", "")
+	todosTold(t, e.s) // the link's own event is out
+	linked := todosSent(e)
+	e.sessions("macbook", proto.Session{SessionID: "s1", Title: "◐ Fix the build", Cwd: "/code", Agent: "claude"})
+	waitFor(t, "the title", func() bool {
+		a := agentOf(*e.get(todo.ID), "s1")
+		return a != nil && a.Title == "Fix the build"
+	})
+	waitFor(t, "the first write", func() bool { return cStore.snapshotCalls.Load() == 1 })
+	waitFor(t, "the first write's event", func() bool { return todosSent(e) > linked })
+	todosTold(t, e.s)
+	before := todosSent(e)
+	for _, frame := range []string{"◓ Fix the build", "◑ Fix the build", "◒ Fix the build", "⠋ Fix the build", "✳ Fix the build", "Fix the build"} {
+		e.sessions("macbook", proto.Session{SessionID: "s1", Title: frame, Cwd: "/code", Agent: "claude"})
+	}
+	// A session list decides at once whether a link's snapshot needs writing: a write it scheduled is either still
+	// marked syncing or has already reached the store, so nothing scheduled can be missed here.
+	e.s.todos.mu.Lock()
+	syncing := len(e.s.todos.snapshotSyncing)
+	e.s.todos.mu.Unlock()
+	if calls := cStore.snapshotCalls.Load(); calls != 1 || syncing != 0 {
+		t.Fatalf("%d title writes (%d under way) for one title's animation frames, want 1", calls, syncing)
+	}
+	todosTold(t, e.s) // any event the frames armed goes out before it is counted
+	if after := todosSent(e); after != before {
+		t.Fatalf("animation frames pushed %d to-do events, want none", after-before)
+	}
+	agents, err := database.ListAllTodoAgents(context.Background())
+	if err != nil || len(agents) != 1 || agents[0].Title != "Fix the build" {
+		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+func TestTodoAgentTitleDropsStatusMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"◐ Claude Code": "Claude Code", "⠙ fix": "fix", "✳ waiting": "waiting", " ◑  spaced ": "spaced",
+		"Claude Code": "Claude Code", "a fix": "a fix", "1 step": "1 step", "中 文": "中 文", "◐": "◐", "": "",
+	} {
+		if got := todoAgentTitle(in); got != want {
+			t.Errorf("todoAgentTitle(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -320,8 +229,7 @@ func TestTodoRoutesReadOnlyForbidden(t *testing.T) {
 	}
 }
 
-// The hub asks before an agent is handed work for a todo (assistant.todo_handoff) and links it after
-// (assistant.todo_link).
+// The hub asks before an agent is handed work (assistant.todo_handoff) and links it after (assistant.todo_link).
 func TestTodoHandoffAndLink(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	ctx := context.Background()
@@ -349,8 +257,7 @@ func TestTodoHandoffAndLink(t *testing.T) {
 	}
 }
 
-// What the hub shows: the open todos' links (a task's marked), the agents of quiet tasks — those done more than
-// quietKeep ago left out, and one that now works for a todo that is not quiet.
+// What the hub shows: the open todos' links, the agents of quiet tasks (done past quietKeep left out, working for a non-quiet todo spared).
 func TestTodoReport(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	long := time.Now().Add(-quietKeep - time.Hour)
@@ -366,6 +273,11 @@ func TestTodoReport(t *testing.T) {
 	}
 	if len(r.Quiet) != 1 || r.Quiet[0].SessionID != "s3" {
 		t.Fatalf("quiet = %+v", r.Quiet)
+	}
+	setSettings(t, e.s, func(v *Settings) { v.Main, v.MainMachineID = "s9", "box" }) // main is never quiet (#33115)
+	putTodo(e.s, Todo{ID: "t_main", Title: "主对话任务", Origin: "main", Quiet: true, DoneAt: &recent, Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+	if r := e.s.todoReport(context.Background()); len(r.Quiet) != 1 || r.Quiet[0].SessionID != "s3" {
+		t.Fatalf("main conversation marked quiet = %+v", r.Quiet)
 	}
 	e.s.publish(context.Background())
 	if snap := e.f.lastSnapshot(); snap.Partial || snap.Todos == nil || len(snap.Todos.Links) != 2 {
@@ -383,17 +295,17 @@ func TestAutoDoneKeepsTheUsersChange(t *testing.T) {
 	if ok, err := e.s.autoDoneTodo(context.Background(), todo.ID, "做完了", before); ok || err != nil {
 		t.Fatalf("a stale judgment closed it: %v %v", ok, err)
 	}
-	if ok, err := e.s.autoDoneTodo(context.Background(), todo.ID, "做完了", time.Now()); !ok || err != nil {
+	if ok, err := e.s.autoDoneTodoWithGuard(context.Background(), todo.ID, "做完了", time.Now(), func(context.Context, pgx.Tx, db.TodoRow) error { before = time.Time{}; return nil }); !ok || err != nil {
 		t.Fatalf("a judgment of later work: %v %v", ok, err)
 	}
-	if got := e.get(todo.ID); got.DoneAt == nil || got.DoneBy != db.DoneByAuto || got.DoneReason != "做完了" {
+	if got := e.get(todo.ID); got.DoneAt == nil || got.DoneBy != db.DoneByAuto || got.DoneReason != "做完了" || !before.IsZero() {
 		t.Fatalf("todo = %+v", got)
 	}
 }
 
 // failingStore fails reading the todos while failLoad is set.
 type failingStore struct {
-	*db.DB
+	DB       *db.DB
 	failLoad atomic.Bool
 }
 
@@ -404,10 +316,10 @@ func (f *failingStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
 	return f.DB.ListTodos(ctx)
 }
 
-// gatedTodoStore holds the first UpdateTodo or EditTodo after armed is set, once it has committed, until release is
+// gatedTodoStore holds the first write after armed is set, once it has committed, until release is
 // closed: a second device's write can then commit while the first one has not reached memory yet.
 type gatedTodoStore struct {
-	*db.DB
+	DB        *db.DB
 	armed     atomic.Bool
 	committed chan struct{}
 	release   chan struct{}
@@ -430,6 +342,13 @@ func (g *gatedTodoStore) EditTodo(ctx context.Context, id string, e db.TodoEdit,
 	return row, err
 }
 
+// Transaction also gates explicit reopen, whose edge and lifecycle changes commit together.
+func (g *gatedTodoStore) Transaction(ctx context.Context, work func(pgx.Tx) error) error {
+	err := g.DB.Transaction(ctx, work)
+	g.hold()
+	return err
+}
+
 // hold holds the first write after armed is set until release is closed.
 func (g *gatedTodoStore) hold() {
 	if g.armed.CompareAndSwap(true, false) {
@@ -438,21 +357,26 @@ func (g *gatedTodoStore) hold() {
 	}
 }
 
-// raceTodoWrites runs first, held by g once its write committed, against second, which starts only then. Without
-// the ordering second lands in memory before first does; with it, second waits for first. first is let go once
-// second finished or had a second to (the wait only bounds how long the ordering is given to show; the result
-// asserted does not depend on it).
-func raceTodoWrites(g *gatedTodoStore, first, second func()) {
+func raceTodoWrites(s *Service, g *gatedTodoStore, first, second func()) {
 	g.armed.Store(true)
-	firstDone, secondDone := make(chan struct{}), make(chan struct{})
+	raceHeld(s, g.committed, g.release, first, second)
+}
+
+// raceHeld runs first, held by its store once its write committed, against second, which starts only then. Without
+// the ordering second lands in memory before first does; with it, second waits for first, on the to-do write lock
+// first holds (todoBook.writing). first is let go (release) once second finished or waits on that lock, or had a
+// second to (the wait only bounds how long the ordering is given to show; the result asserted does not depend on it).
+func raceHeld(s *Service, committed <-chan struct{}, release chan struct{}, first, second func()) {
+	firstDone, secondDone := make(chan struct{}), make(chan struct{}, 1) // secondDone holds one once second finished
 	go func() { defer close(firstDone); first() }()
-	<-g.committed
-	go func() { defer close(secondDone); second() }()
-	select {
-	case <-secondDone:
-	case <-time.After(time.Second):
+	<-committed
+	go func() { defer func() { secondDone <- struct{}{} }(); second() }()
+	lock := fmt.Sprintf("lockSlow(%p)", &s.todos.writing) // what second's goroutine, made here, waits on
+	waits := func(g string) bool { return strings.Contains(g, lock) && strings.Contains(g, ".raceHeld in ") }
+	for end := time.Now().Add(time.Second); len(secondDone) == 0 && time.Now().Before(end) && !slices.ContainsFunc(goroutineStacks(), waits); {
+		time.Sleep(time.Millisecond) // sleep-ok: polls second's goroutine, for at most the second above
 	}
-	close(g.release)
+	close(release)
 	<-firstDone
 	<-secondDone
 }
@@ -481,10 +405,10 @@ func todoDoneBoth(t *testing.T, e *todoEnv, database *db.DB, id string) (mem, ro
 // (open), not with A's older row applied last.
 func TestTodoPatchOrder(t *testing.T) {
 	g := newGatedTodoStore(todoTestDB(t))
-	e := newTodoEnv(t, g)
+	e := newTodoEnv(t, overrideDB(g.DB, g))
 	todo := e.create("two devices")
 	var a, b int
-	raceTodoWrites(g,
+	raceTodoWrites(e.s, g,
 		func() { a = e.do("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`).Code },
 		func() { b = e.do("PATCH", "/api/v1/todos/"+todo.ID, `{"done":false}`).Code })
 	if a != http.StatusOK || b != http.StatusOK {
@@ -498,12 +422,12 @@ func TestTodoPatchOrder(t *testing.T) {
 // reopenTodo (a rejected acceptance) against the user's PATCH {done:true} committed after it: memory ends done.
 func TestTodoReopenOrder(t *testing.T) {
 	g := newGatedTodoStore(todoTestDB(t))
-	e := newTodoEnv(t, g)
+	e := newTodoEnv(t, overrideDB(g.DB, g))
 	todo := e.create("reopened")
 	e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`)
 	var reopenErr error
 	var b int
-	raceTodoWrites(g,
+	raceTodoWrites(e.s, g,
 		func() { reopenErr = e.s.reopenTodo(context.Background(), todo.ID) },
 		func() { b = e.do("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`).Code })
 	if reopenErr != nil || b != http.StatusOK {
@@ -518,7 +442,7 @@ func TestTodoReopenOrder(t *testing.T) {
 // the user marker with done_by=review, which would reopen the task on later agent activity.
 func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 	g := newGatedTodoStore(todoTestDB(t))
-	e := newTodoEnv(t, g)
+	e := newTodoEnv(t, overrideDB(g.DB, g))
 	ctx := context.Background()
 	todo, err := e.s.createTodo(ctx, "Review rollout", "Choose a rollout", "conv1", "")
 	if err != nil {
@@ -532,7 +456,7 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 	var status int
 	var closed bool
 	var reviewErr error
-	raceTodoWrites(g,
+	raceTodoWrites(e.s, g,
 		func() { status = e.do("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`).Code },
 		func() { closed, reviewErr = e.s.reviewDoneTodo(ctx, todo.ID, "Accepted later", true) })
 	if status != http.StatusOK || closed || reviewErr != nil {
@@ -540,7 +464,7 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 	}
 	reloadTodos(t, e.s)
 	e.s.taskWorking(ctx, "box", "s1", startRow{})
-	stored, err := g.GetTodo(ctx, todo.ID)
+	stored, err := g.DB.GetTodo(ctx, todo.ID)
 	got := todoNow(e.s, todo.ID)
 	if err != nil || stored.DoneAt == nil || stored.DoneBy != "" || got.DoneAt == nil || got.DoneBy != "" {
 		t.Fatalf("the user's completion changed: memory %+v, store %+v, error %v", got, stored, err)
@@ -557,7 +481,7 @@ func TestTodosCacheReliability(t *testing.T) {
 	}
 	fStore := &failingStore{DB: database}
 	fStore.failLoad.Store(true)
-	e := newTodoEnv(t, fStore)
+	e := newTodoEnv(t, overrideDB(fStore.DB, fStore))
 	if w := e.do("GET", "/api/v1/todos", ""); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GET while failing: %d", w.Code)
 	}
@@ -699,11 +623,15 @@ func TestCardAnswerRecordsDecision(t *testing.T) {
 		e.s.InteractionResolved(context.Background(), InteractionResolved{Interaction: ix, Resolution: r, Status: map[bool]string{true: "dismissed", false: "resolved"}[r.Dismiss]})
 	}
 	answers := proto.Resolution{Answers: map[string]string{"用哪个迁移号？": "0311", "要不要做安卓？": "另拆 issue"}}
-	resolved(proto.Interaction{ID: "ix_q", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion, Questions: questions}, answers)
+	// Each card made as the manager makes it when the agent asks: bound to the todo its agent works on then (#23886).
+	q := createdCard(e.s, proto.Interaction{ID: "ix_q", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion, Questions: questions})
+	resolved(q, answers)
 	allow := true
-	resolved(proto.Interaction{ID: "ix_p", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"}, proto.Resolution{Allow: &allow})
-	resolved(proto.Interaction{ID: "ix_d", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion, Questions: questions[:1]}, proto.Resolution{Dismiss: true})
-	resolved(proto.Interaction{ID: "ix_o", MachineID: "box", SessionID: "other", Kind: proto.IxQuestion, Questions: questions[:1]},
+	resolved(createdCard(e.s, proto.Interaction{ID: "ix_p", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"}),
+		proto.Resolution{Allow: &allow})
+	resolved(createdCard(e.s, proto.Interaction{ID: "ix_d", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion, Questions: questions[:1]}),
+		proto.Resolution{Dismiss: true})
+	resolved(createdCard(e.s, proto.Interaction{ID: "ix_o", MachineID: "box", SessionID: "other", Kind: proto.IxQuestion, Questions: questions[:1]}),
 		proto.Resolution{Answers: map[string]string{"用哪个迁移号？": "0271"}})
 	got := listDecisions(t, e, todoID, "?all=1")
 	if len(got) != 2 {
@@ -717,7 +645,7 @@ func TestCardAnswerRecordsDecision(t *testing.T) {
 		}
 	}
 	// The same answer reported again (a retried resolve) writes nothing new.
-	resolved(proto.Interaction{ID: "ix_q", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion, Questions: questions}, answers)
+	resolved(q, answers)
 	if again := listDecisions(t, e, todoID, "?all=1"); len(again) != 2 {
 		t.Fatalf("after a second report: %+v", again)
 	}
@@ -756,7 +684,7 @@ func TestAgentReadsAndNotesDecisions(t *testing.T) {
 	userDecision := read.Decisions[0].ID
 
 	// The user's call is theirs to change: replacing it is refused, and it stays in effect.
-	if res := tool("s1", "todo_decision_add", `{"question":"先发哪个平台？","choice":"安卓","supersedes_id":"`+userDecision+`"}`); !res.IsError ||
+	if res := tool("s1", "todo_decision_add", `{"question":"先发哪个平台？","choice":"安卓","supersedes_id":"`+string(userDecision)+`"}`); !res.IsError ||
 		!strings.Contains(res.Content[0].Text, "the user's") {
 		t.Fatalf("replace the user's: %+v", res)
 	}
@@ -773,7 +701,7 @@ func TestAgentReadsAndNotesDecisions(t *testing.T) {
 		t.Fatalf("replace its own: %+v", res)
 	}
 	live := listDecisions(t, e, todoID, "")
-	if len(live) != 2 || live[0].ID != userDecision || live[1].Choice != "0312" || live[1].SupersedesID != own.ID {
+	if len(live) != 2 || live[0].ID != string(userDecision) || live[1].Choice != "0312" || live[1].SupersedesID != own.ID {
 		t.Fatalf("in effect: %+v", live)
 	}
 	if res := tool("s1", "todo_decisions", `{}`); !strings.Contains(res.Content[0].Text, `"by":"agent"`) ||
@@ -835,11 +763,11 @@ func TestAgentDecisionToolsNeedTheStore(t *testing.T) {
 // pausingAutoDoneStore closes the todo in the database, then tells the test and waits for it before answering, the
 // way a slow round trip leaves room for other writers between the store's write and memory's.
 type pausingAutoDoneStore struct {
-	*db.DB
+	DB              *db.DB
 	stored, release chan struct{}
 }
 
-func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error) (*db.TodoRow, bool, error) {
+func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	r, ok, err := p.DB.AutoDoneTodo(ctx, id, reason, at, workSince, guard)
 	p.stored <- struct{}{}
 	<-p.release
@@ -851,7 +779,7 @@ func (p *pausingAutoDoneStore) AutoDoneTodo(ctx context.Context, id, reason stri
 func TestAutoDoneFollowsTheStoreAfterAnUnrelatedBump(t *testing.T) {
 	database := todoTestDB(t)
 	st := &pausingAutoDoneStore{DB: database, stored: make(chan struct{}), release: make(chan struct{})}
-	e := newTodoEnv(t, st)
+	e := newTodoEnv(t, overrideDB(st.DB, st))
 	todo := e.create("修")
 	type result struct {
 		ok  bool
@@ -900,37 +828,25 @@ func TestAutoDoneRefusedByTheStoreLeavesItOpen(t *testing.T) {
 	}
 }
 
-// raceAutoDone holds autoDoneTodo once its store write committed and runs other meanwhile (given a second to finish),
-// then lets the judgment reach memory: a writer that committed after it must not be undone by its older row.
+// raceAutoDone holds autoDoneTodo once its store write committed and runs other meanwhile (raceHeld), then lets the
+// judgment reach memory: a writer that committed after it must not be undone by its older row.
 func raceAutoDone(t *testing.T, e *todoEnv, st *pausingAutoDoneStore, id string, other func()) {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		ok, err := e.s.autoDoneTodo(context.Background(), id, "做完了", time.Now().Add(-time.Minute))
-		if err == nil && !ok {
-			err = errors.New("autoDoneTodo did not close it")
-		}
-		done <- err
-	}()
-	<-st.stored
-	otherDone := make(chan struct{})
-	go func() { defer close(otherDone); other() }()
-	select {
-	case <-otherDone:
-	case <-time.After(time.Second):
+	var ok bool
+	var err error
+	raceHeld(e.s, st.stored, st.release, func() {
+		ok, err = e.s.autoDoneTodo(context.Background(), id, "做完了", time.Now().Add(-time.Minute))
+	}, other)
+	if err != nil || !ok {
+		t.Fatalf("autoDoneTodo = %v %v, want it closed", ok, err)
 	}
-	close(st.release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	<-otherDone
 }
 
 // A retitle committed after the judgment's close: memory keeps the new title, as the store has it.
 func TestAutoDoneThenRetitleKeepsTheNewTitle(t *testing.T) {
 	database := todoTestDB(t)
 	st := &pausingAutoDoneStore{DB: database, stored: make(chan struct{}), release: make(chan struct{})}
-	e := newTodoEnv(t, st)
+	e := newTodoEnv(t, overrideDB(st.DB, st))
 	todo := e.create("old title")
 	var retitled bool
 	var retitleErr error
@@ -949,23 +865,24 @@ func TestAutoDoneThenRetitleKeepsTheNewTitle(t *testing.T) {
 	}
 }
 
-// A failed start recorded after the judgment's close: memory keeps its start error, as the store has it.
-func TestAutoDoneThenFailKeepsTheStartError(t *testing.T) {
+// A failed start that arrives after the judgment's close is refused: a completed to-do does not fail (#18538). The
+// store keeps the close without a start error, and memory agrees with it.
+func TestAutoDoneThenFailKeepsTheClose(t *testing.T) {
 	database := todoTestDB(t)
 	st := &pausingAutoDoneStore{DB: database, stored: make(chan struct{}), release: make(chan struct{})}
-	e := newTodoEnv(t, st)
+	e := newTodoEnv(t, overrideDB(st.DB, st))
 	todo := e.create("修")
 	var failErr error
 	raceAutoDone(t, e, st, todo.ID, func() { failErr = e.s.failTodo(context.Background(), todo.ID, "agent did not start") })
-	if failErr != nil {
-		t.Fatal(failErr)
+	if !errors.Is(failErr, db.ErrTodoCompleted) {
+		t.Fatalf("failTodo after the close = %v, want %v", failErr, db.ErrTodoCompleted)
 	}
 	rows, err := database.ListTodos(context.Background())
-	if err != nil || len(rows) != 1 || rows[0].StartError != "agent did not start" {
+	if err != nil || len(rows) != 1 || rows[0].DoneAt == nil || rows[0].StartError != "" {
 		t.Fatalf("store = %+v %v", rows, err)
 	}
-	if got := e.get(todo.ID); got.StartError != "agent did not start" {
-		t.Fatalf("memory start error %q; want the store's %q", got.StartError, rows[0].StartError)
+	if got := e.get(todo.ID); got.DoneAt == nil || got.StartError != "" {
+		t.Fatalf("memory done %v, start error %q; want the store's close and no start error", got.DoneAt != nil, got.StartError)
 	}
 }
 

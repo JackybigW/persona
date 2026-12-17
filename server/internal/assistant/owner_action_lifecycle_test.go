@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -7,12 +9,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,11 +82,11 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 			}
 			assertPersistentOwnerSurfaces(t, s, book, batchIX.ApprovalBatchID, ids)
 
-			created := time.Now().Add(-3 * time.Minute).UTC()
+			created := time.Now().Add(-3 * time.Minute).UTC().Truncate(time.Microsecond)
 			formerDeadline := created.Add(time.Minute)
 			wallClock := os.Getenv("PERSONA_OWNER_APPROVAL_WALL_CLOCK") == "1"
 			if wallClock {
-				created = time.Now().UTC()
+				created = time.Now().UTC().Truncate(time.Microsecond)
 				formerDeadline = created.Add(time.Minute)
 			}
 			conn, err := pgx.Connect(t.Context(), url)
@@ -94,7 +94,7 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 				t.Fatal(err)
 			}
 			for _, id := range ids {
-				_, err = conn.Exec(t.Context(), `UPDATE interactions SET payload = jsonb_set(
+				_, err = conn.Exec(t.Context(), `UPDATE interactions SET created_at = $2, payload = jsonb_set(
 					jsonb_set(payload, '{created_at}', to_jsonb($2::timestamptz), true),
 					'{expires_at}', to_jsonb($3::timestamptz), true) WHERE id = $1`, id, created, formerDeadline)
 				if err != nil {
@@ -104,6 +104,28 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 			}
 			if err := conn.Close(context.Background()); err != nil {
 				t.Fatal(err)
+			}
+			// Keep every durable representation of this occurrence consistent:
+			// strict terminal writes use both the SQL column and payload, while
+			// projection uses the owner book's creation time.
+			doc, err := book.Read(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range doc.Batches {
+				if doc.Batches[i].ID == batchIX.ApprovalBatchID {
+					doc.Batches[i].CreatedAt = created
+				}
+			}
+			doc.Revision++
+			saved, err := database.CompareSetting(t.Context(), ownerActionBookKey, doc.Revision-1, doc)
+			if err != nil || !saved {
+				t.Fatalf("backdate the durable owner occurrence: saved=%v err=%v", saved, err)
+			}
+			for _, id := range ids {
+				updateChatCard(s, id, func(card *botCard) {
+					card.Ix.CreatedAt, card.Ix.ExpiresAt = created, formerDeadline
+				})
 			}
 
 			restarted := newServiceOn(t, f, database)
@@ -213,7 +235,7 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 					_, _ = ext.CallTool(context.Background(), "machine-1", "session-1", "mail_send", json.RawMessage(`{"to":"a@example.test","body":"unchanged"}`), true)
 				}()
 			}
-			fresh := waitOrdinaryOwnerActionCards(t, restarted, 1)[0]
+			fresh := waitOrdinaryOwnerActionCards(t, restarted, 1, ext.executions)[0]
 			if got := len(ext.executions()); got != wantExecutions {
 				t.Fatalf("executions before the fresh ordinary decision = %d, want %d", got, wantExecutions)
 			}
@@ -230,75 +252,6 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 				t.Fatalf("final executions = %d, want %d", got, wantExecutions)
 			}
 		})
-	}
-}
-
-func TestOwnerActionConcurrentConsumersPostgres(t *testing.T) {
-	url := newMigratedDatabase(t, db.AllSets)
-	first, err := db.Open(t.Context(), url, db.AllSets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(first.Close)
-	second, err := db.Open(t.Context(), url, db.AllSets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(second.Close)
-	bookA, ok := newOwnerActionBook(repositorystore.New(first))
-	if !ok {
-		t.Fatal("first manager lacks owner-action CAS")
-	}
-	bookB, ok := newOwnerActionBook(repositorystore.New(second))
-	if !ok {
-		t.Fatal("second manager lacks owner-action CAS")
-	}
-	batch, err := bookA.createPersistent(t.Context(), "machine-1", "session-1", []ownerActionDraft{
-		{Tool: "mail_send", Input: json.RawMessage(`{"to":"a@example.test","body":"once"}`)},
-	}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bookA.decide(t.Context(), validOwnerProof(batch.ID, ""), true); err != nil {
-		t.Fatal(err)
-	}
-
-	const callers = 24
-	start := make(chan struct{})
-	errs := make(chan error, callers)
-	var successes atomic.Int32
-	var wg sync.WaitGroup
-	for i := range callers {
-		book := bookA
-		if i%2 == 1 {
-			book = bookB
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			granted, err := book.consume(t.Context(), batch.MachineID, batch.SessionID, "mail_send", json.RawMessage(batch.Items[0].Canonical))
-			if err != nil {
-				errs <- err
-				return
-			}
-			if granted {
-				successes.Add(1)
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Errorf("independent PostgreSQL consumer: %v", err)
-	}
-	if got := successes.Load(); got != 1 {
-		t.Fatalf("independent PostgreSQL consumers received %d grants, want one", got)
-	}
-	granted, err := bookB.consume(t.Context(), batch.MachineID, batch.SessionID, "mail_send", json.RawMessage(batch.Items[0].Canonical))
-	if err != nil || granted {
-		t.Fatalf("post-restart duplicate consumption: granted=%v err=%v", granted, err)
 	}
 }
 
@@ -324,7 +277,7 @@ func assertPersistentOwnerSurfaces(t *testing.T, s *Service, book *ownerActionBo
 			t.Errorf("Feishu proposal %s missing or not persistent: %+v", id, ref)
 		}
 	}
-	batch, found, err := book.batch(context.Background(), batchID)
+	batch, found, err := book.Batch(context.Background(), batchID)
 	if err != nil || !found {
 		t.Fatalf("durable batch read: found=%v err=%v", found, err)
 	}

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -93,6 +94,7 @@ var trackTemplates = []string{trackTemplateAssistant, trackTemplateSpace, trackT
 
 // trackEntry is one registered track.
 type trackEntry struct {
+	Supervisor  string
 	Slug        string
 	Kind        string
 	Title       string
@@ -200,6 +202,11 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 		return r.list, r.kinds
 	}
 	list, kinds := s.builtinTracks(), builtinKinds()
+	if dp, rev, err := trackdispatch.ReadBuiltin(ctx, s.store(), SpaceHealth); err != nil {
+		s.logf("tracks: read builtin overrides: %v", err)
+	} else if len(list) > 0 && list[0].Slug == SpaceHealth {
+		list[0].Config.Dispatch, list[0].Revision = dp, rev
+	}
 	if s.trackKindsExt != nil {
 		raw, err := s.trackKindsExt.DomainTrackKindsJSON(ctx)
 		if err != nil {
@@ -209,6 +216,8 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 				ID     string                        `json:"id"`
 				Title  string                        `json:"title"`
 				Config assistantwire.TrackKindConfig `json:"config"`
+				// Extension is the extension contributing the kind, as the hub knows it (extmgr/track_kinds.go).
+				Extension string `json:"extension"`
 			}
 			if err := json.Unmarshal(raw, &items); err != nil {
 				s.logf("track kinds: extensions: %v", err)
@@ -219,7 +228,7 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 					continue
 				}
 				cfg, err := normalKindConfig(item.Config)
-				k := kindEntry{Slug: item.ID, Title: item.Title, Config: cfg, Extension: true, Revision: 1}
+				k := kindEntry{Slug: item.ID, Title: item.Title, Config: cfg, Extension: true, Owner: item.Extension, Revision: 1}
 				if err != nil {
 					k.Disabled = kindDisabledInvalid
 					s.logf("track kinds: extension kind %q: %v", item.ID, err)
@@ -271,7 +280,7 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 		if row.Builtin || row.Slug == SpaceHealth {
 			continue // the built-in ones are the manager's
 		}
-		e := trackEntry{Slug: row.Slug, Kind: row.Kind, Title: row.Title, Icon: row.Icon, Description: row.Description,
+		e := trackEntry{Supervisor: row.Supervisor, Slug: row.Slug, Kind: row.Kind, Title: row.Title, Icon: row.Icon, Description: row.Description,
 			DefaultCategories: row.DefaultCategories, Template: row.Template, DirName: row.DirName,
 			Archived: row.ArchivedAt != nil, ArchivedAt: row.ArchivedAt, Revision: row.Revision, Override: row.ConfigOverride}
 		if e.Kind == "" {
@@ -312,6 +321,8 @@ func kindOf(kinds []kindEntry, slug string) (kindEntry, bool) {
 
 // tracksChanged drops what the manager read of the registry, so the next lookup reads it again.
 func (s *Service) tracksChanged() {
+	s.directionTreeSoon()
+	s.directions.seats.Invalidate()
 	r := &s.trackReg
 	r.mu.Lock()
 	r.list = nil

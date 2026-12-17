@@ -28,6 +28,10 @@ traps the compiler does not stop, each with what to write instead.
 - **`String()` is a getter.** `fmt` and every logger call it, and anyone can read the text and decide on it, so a core
   declares no `String`, `Error`, `GoString`, `Format`, marshal or `LogValue` method (`core-codec-method`). A decision is a
   predicate or a visitor; text for a log line comes from the adapter's `Log`.
+- **A core cannot read a kit value's number.** `out-wire-ref` holds a core to `Before`, `Equal` and `Known` on an
+  `instant.Instant`, so a key that encodes a time (an order other programs compare as bytes) is written by the
+  adapter from what the core's visitor hands it. Then two pieces of code say one order: prove they agree with a
+  property test over random inputs, as `spaceorderadapt`'s `TestKeysMergeAsTheIPhoneOrders` does (#19150).
 - **Kotlin: a `data class` has `copy()`.** It builds a value from any property values without the checks of the
   factory, so where `copy()` is visible, `window.copy(until = earlier)` makes a value `Window.parse` would refuse,
   whatever visibility this repository's Kotlin version (`grep '^kotlin' android/gradle/libs.versions.toml`) gives it.
@@ -39,3 +43,15 @@ traps the compiler does not stop, each with what to write instead.
 - **Swift: `Mirror` reads private stored properties.** `Mirror(reflecting: t).children` lists `title=a title` for a
   `private let title`, and `String(describing: t)` prints `Title(title: "a title")`. Nothing in a domain target reflects
   or describes a value; its adapter target converts it.
+- **A new exported application record raises a count ratchet.** A helper that returned a small exported struct (`RolePolicy`, with exported fields) failed `app-exported-record` in `internal/assistant/models`, whose baseline only falls. Return an existing counted type (the role's `ModelTier`, already in the baseline) with its name, or put the concept in a core, instead of minting a helper record in an application package (#30331).
+
+- **An explicit default must preserve the same wire shape.** A scoped leaders handler already understood
+  `scope=direction`, but decorated that response while its missing-scope response stayed unchanged. Check byte-for-byte
+  equivalence for both default forms, including historical rows; keep extra scope metadata in the opt-in combined
+  projection. Reuse the existing tree builder and generated count record for additive space projections, so the
+  Assistant root package shrinks rather than growing a parallel state implementation (#31889).
+
+- **An upstream root breach still fails the absolute guard.** Matching the merge base is not enough when that base
+  already exceeds the fixed source/file limit. Move unchanged pure rendering and track-policy helpers into their
+  existing components, consolidate tests into an existing file, and share fixtures across test shards. Never add an
+  allowance or raise a baseline to make the inherited failure disappear (#31908).

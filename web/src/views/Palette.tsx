@@ -1,17 +1,22 @@
 import { conversationDeleted, conversationDeletionRevision, conversationDeletionScope } from "../lib/conversation-deleted";
+import { isAside } from "../lib/conversation-origins";
 import { shownManager, useShownManager } from "../lib/manager-choice";
 // ⌘K: Beautiful UI's Search, over every agent and Persona conversation — and the terminal panes of the computers
 // (lib/terminals.ts, the /terminal page's data). `>` first (or ⌘⇧P) is command mode: the registered commands with their
 // shortcuts, and whatever other modules add through registerContextCommands (lib/palette.ts). docs/web/web.md"Keyboard shortcuts".
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { credentialOwner, subscribeCredentialOwner, enc, api } from "../lib/api";
-import { machineWithHub } from "../lib/mesh";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
-import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
-import { isDone, itemRoute, useInbox, type InboxItem } from "../lib/inbox";
-import { useNavPages, type NavPage } from "./Sidebar";
+import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
+import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
+import type { SidebarPrefs } from "../lib/sidebar-pages";
+import { useNavPages } from "./Sidebar";
+import type { UIPlace } from "../lib/extension-ui-slots";
+import { toggleExtensionPanel } from "../lib/panel";
+import { NavPageIcon } from "./extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../lib/agent-chatlist-filter";
 import { storedValue } from "../lib/compatibility";
 import { useScope } from "../lib/current-assistant";
@@ -20,13 +25,16 @@ import { supportsPagedAgents } from "../lib/runtime-list";
 import { SESSIONS_TODO_FEATURE } from "../lib/session-groups";
 import { GROUPING_KEY, pagedAgentList } from "../lib/sidebar-api";
 import { filterAgentList } from "../lib/agent-list-filters";
+import { noteArchived } from "../lib/agent-archives";
 import { conversationPage } from "../lib/conversation-page";
 import { conversationTitle } from "./assistant/conversations";
 import { href, navigate, type Route } from "../lib/router";
+import { HOME_FEATURE } from "../lib/shell-entry";
 import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { PALETTE_RECENT_CHATS, shownChats, useRecentChats } from "../lib/recent-chats";
-import { chordParts, handlerOf, runShortcut, SCOPE_LABEL, useBindings, type Bindings } from "../lib/shortcuts";
+import { chordParts, handlerOf, runShortcut, useBindings, type Bindings } from "../lib/shortcuts";
+import { SCOPE_LABEL, SHORTCUTS } from "../lib/shortcut-labels";
 import { useStore } from "../lib/store";
 import { buildTerminalTree, type PanesResponse } from "../lib/terminals";
 import { NO_PINS, type AgentPins } from "../lib/pins";
@@ -39,7 +47,14 @@ import { useEscapeClose, useModalFocus } from "../ui/overlay";
 import { useCloseOnBack } from "../lib/back-close";
 import { copyFileMention, FilesHeading, FilesNotice, FileResultRow, openFileHit, usePaletteFiles, type FileRow, type PaletteFiles } from "./palette/FilesSection";
 import { AgentConditions } from "./palette/AgentConditions";
+import { onDemand } from "../lib/on-demand";
+import type { PaletteAiSearchState } from "./palette/AiSearchSection";
 import { useSavedSearches, type SavedSearchPanel } from "./palette/SavedSearches";
+
+const aiSearchParts = onDemand(() => import("./palette/AiSearchSection"));
+const extensionDiscoverParts = onDemand(() => import("./palette/ExtensionDiscoverSection"));
+import type { ExtensionOfferRow } from "./palette/ExtensionDiscoverSection";
+import type { OfferNavigationTarget, TaskOffer } from "../lib/extension-discover";
 import type { SavedAgentSearch } from "../lib/saved-agent-searches";
 import { runtimeSearchKey, useRuntimeSearch } from "./palette/RuntimeSearch";
 import { t } from "../i18n";
@@ -48,6 +63,7 @@ import { STATE_LABEL } from "../lib/state-labels";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { NARROW, PHONE, useMedia } from "../lib/viewport";
 import type { AssistantSearchAnswer, AssistantSearchHit } from "../lib/assistant-search";
+import { noteHomeListing, spaceLabel } from "../lib/space-name";
 
 interface Hit {
   key: string;
@@ -71,6 +87,7 @@ type Row =
   | { kind: "place"; key: string; hit: PlaceHit }
   | { kind: "command"; key: string; cmd: PaletteCommand }
   | { kind: "saved"; key: string; item: SavedAgentSearch }
+  | ExtensionOfferRow
   | FileRow;
 
 // A result row's title, the line under it, and what its end says (a time, "Terminal"), as the Inbox, pane and
@@ -121,12 +138,16 @@ const chatTitle = (s: Session, persona: boolean, main = false, preferTab = false
 /** A chat's match by its title (starting with what was typed 100, containing it 80), then every word in its folder,
  *  computer or last line (40): a Persona chat's, and an Agent's until lib/agent-search.ts has loaded. */
 function score(s: Session, q: string, machine: string, persona = false, preferTab = false): number {
-  return matchPaletteWords(chatTitle(s, persona, false, preferTab), q, [s.title, s.cwd, s.space_name, s.slot_name, machine, s.last_text].join(" "));
+  return matchPaletteWords(chatTitle(s, persona, false, preferTab), q, [s.title, s.cwd, spaceLabel(s), s.slot_name, machine, s.last_text].join(" "));
 }
 
 const HOME: Route = { name: "home" };
 const NO_INTERACTIONS: Interaction[] = [];
+const NO_SIDE_PANELS: PaletteSidePanel[] = [];
+/** An extension's side panel page ⌘K opens beside the page, with the assistant whose extension it is. */
+export type PaletteSidePanel = Pick<UIPlace, "extension" | "id" | "title" | "extension_name"> & { manager?: string };
 const NO_SESSIONS_BY_MACHINE: Record<string, Session[]> = {};
+const NO_CONVERSATIONS: Session[] = [];
 const NO_FEATURES: string[] = [];
 const EMPTY_BINDINGS: Bindings = {};
 const EMPTY_TREES: Record<string, PanesResponse> = {};
@@ -160,7 +181,7 @@ function markSnippetParts(snippet: string, ranges: readonly [number, number][]):
   return out.length ? out : [[snippet, false]];
 }
 
-export type PaletteNavPage = Pick<NavPage, "k" | "label" | "icon" | "to">;
+export type { PaletteNavPage } from "../lib/palette";
 export type PaletteRecentChats = { entries: string[]; current: string };
 export type PaletteSavedSearches = ReturnType<typeof useSavedSearches>;
 export type PaletteRuntimeSearch = ReturnType<typeof useRuntimeSearch>;
@@ -200,6 +221,8 @@ export interface PaletteProps {
   inboxItems?: readonly InboxItem[];
   /** Controlled navigation pages for "Go to"; skips `useNavPages()`. */
   pages?: readonly PaletteNavPage[];
+  /** Controlled extension side panel pages for "Go to" (they open beside the page); skips `useExtensionSlot("side_panel")`. */
+  sidePanels?: readonly PaletteSidePanel[];
   /** Controlled recent chats ledger; skips `useRecentChats()`. */
   recentChats?: PaletteRecentChats;
   /** Controlled shortcut bindings; skips `useBindings()`. */
@@ -234,6 +257,10 @@ export interface PaletteProps {
   searchAssistant?: (query: string, signal: AbortSignal) => Promise<AssistantSearchAnswer | null | undefined>;
   /** Controlled assistant snippet highlighter paired with `searchAssistant`. */
   markAssistantSnippet?: typeof import("../lib/assistant-search").markParts;
+  /** Controlled extension discovery replacing `discoverExtensions`. */
+  discoverExtensions?: (query: string, signal: AbortSignal) => Promise<TaskOffer[]>;
+  /** Controlled extension offer activation callback replacing default offer navigation. */
+  onOpenExtension?: (offer: TaskOffer, target: OfferNavigationTarget) => void;
   /** Controlled command list for `>` mode; skips `node-palette`, `contextCommands`, `handlerOf`, and `runShortcut`. */
   commands?: readonly PaletteCommand[];
   /** Controlled context commands replacing global `contextCommands({ route, pane })`. */
@@ -254,7 +281,7 @@ export interface PaletteProps {
   resolveInboxRoute?: (item: InboxItem) => Route;
   /** Controlled Agents-list filter callback replacing `filterAgentList(query)`. */
   onFilterAgentList?: (query: string) => void;
-  /** Controlled visibility of "Filter Agents list"; skips `useShowFilter()`. */
+  /** Controlled visibility of "Filter Agents list"; defaults to shown. */
   showAgentsFilter?: boolean;
   /** Controlled notification callback replacing `toast(message)`. */
   onNotify?: (message: string) => void;
@@ -280,6 +307,8 @@ interface PaletteSources {
   searchOn: boolean;
   inboxItems: readonly InboxItem[];
   pages: readonly PaletteNavPage[];
+  sidebarPrefs?: SidebarPrefs;
+  sidePanels: readonly PaletteSidePanel[];
   recentChats: PaletteRecentChats;
   bindings: Bindings;
   preferTab: boolean;
@@ -345,6 +374,7 @@ export function Palette(props: PaletteProps) {
           searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
           inboxItems: props.inboxItems!,
           pages: props.pages!,
+          sidePanels: props.sidePanels ?? NO_SIDE_PANELS,
           recentChats: props.recentChats!,
           bindings: props.bindings ?? EMPTY_BINDINGS,
           preferTab: props.preferTab ?? false,
@@ -380,7 +410,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const several = useScope().several;
   const defaultBindings = useBindings();
   const defaultInboxItems = useInbox((s) => s.items);
-  const { all: defaultPages } = useNavPages();
+  const { all: defaultPages, prefs: sidebarPrefs, sidePanels: defaultSidePanels } = useNavPages();
   const features = props.features ?? defaultFeatures;
   const pins = props.pins ?? defaultPins;
   const todosSupported = props.todosSupported ?? defaultTodosSupported;
@@ -414,6 +444,8 @@ function DefaultPaletteSources(props: PaletteProps) {
         searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
         inboxItems: props.inboxItems ?? defaultInboxItems,
         pages: props.pages ?? defaultPages,
+        sidebarPrefs,
+        sidePanels: props.sidePanels ?? defaultSidePanels ?? NO_SIDE_PANELS,
         recentChats: props.recentChats ?? defaultRecentChats,
         bindings: props.bindings ?? defaultBindings,
         preferTab: props.preferTab ?? defaultPreferTab,
@@ -515,6 +547,7 @@ function PaletteWithFiles(props: PaletteWithRuntimeProps) {
       req.then(
         (res) => {
           if (ctrl.signal.aborted || panesSeqRef.current !== token || !currentScope()) return;
+          noteHomeListing(mid, res);
           setTreesState((prev) => ({ scope, token, data: prev.token === token ? { ...prev.data, [mid]: res } : { [mid]: res } }));
         },
         () => {}, // a computer that cannot be read just has no panes here
@@ -529,7 +562,7 @@ function PaletteWithFiles(props: PaletteWithRuntimeProps) {
   const machinePanes = useMemo<MachinePanes[]>(
     () =>
       machines.flatMap((m) =>
-        trees[m.id] ? [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], bySession[m.id] ?? []), sessionIds: new Set((bySession[m.id] ?? []).map((x) => x.session_id)) }] : [],
+        trees[m.id] ? [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], bySession[m.id] ?? []), sessionIds: new Set((bySession[m.id] ?? []).map((x) => x.session_id)), homeSpace: trees[m.id].hosts.some((h) => h.abilities?.home_space === true) }] : [],
       ),
     [machines, trees, bySession],
   );
@@ -556,6 +589,7 @@ function DefaultFilesBridge(props: Omit<PaletteViewProps, "resolvedFiles">) {
 
 function PaletteView({
   open,
+  inboxItems: controlledInboxItems,
   onClose,
   onNewAgent,
   pane,
@@ -573,6 +607,8 @@ function PaletteView({
   onCopyFileMention,
   searchAssistant,
   markAssistantSnippet,
+  discoverExtensions: controlledDiscoverExtensions,
+  onOpenExtension,
   commands: controlledCommands,
   contextCommands: controlledContextCommands,
   isCommandAvailable,
@@ -589,8 +625,9 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted,
+    completeList, panesOn, searchOn, inboxItems, pages: candidates, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features,
   } = sources;
+  const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
   const priorAccount = useRef(account);
   const { mode, text } = parseQuery(q);
@@ -653,6 +690,8 @@ function PaletteView({
   const agentSearch = saved.module;
   // `machine:`, `project:`, `is:pinned`, `since:`… speak of Agent sessions: with one, only they are listed (#6589)
   const operators = mode === "jump" && Boolean(agentSearch?.hasSearchOperators(text));
+  const listsInbox = open && mode === "jump" && !operators && controlledInboxItems === undefined;
+  useEffect(() => { if (listsInbox) needFullInbox(); }, [listsInbox]);
   const [selection, setSelection] = useState<{ query: string; key: string }>({ query: q, key: "" });
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const formatHref = resolveHref ?? (onNavigate ? JSON.stringify : href);
@@ -671,16 +710,32 @@ function PaletteView({
   const applyAgentListFilter = onFilterAgentList ?? filterAgentList;
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
-  const pagesKey = pages.map((p) => [p.k, p.label, p.icon, formatHref(p.to)].join("\u0001")).join("\n");
-  const places = useMemo<PlaceInput[]>(
-    () => [
+  const pages = palettePages(candidates, sources.sidebarPrefs);
+  const pagesKey = JSON.stringify(pages);
+  const sidePanelsKey = JSON.stringify(sidePanels, ["extension", "id", "title", "extension_name", "manager"]);
+  const places = useMemo(
+    () => palettePlaces([
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
-      ...pages.map((p) => ({ key: p.k, title: p.label, icon: p.icon, to: p.to })),
-      // the Sessions and Terminal page's Terminals list (#4754): every plain terminal, to open one and type
-      ...(panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
-    ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` is new each render; pagesKey says what it holds
-    [hasAssistant, pagesKey, panesOn, agentSearch],
+      ...pages,
+      // the Inbox's History tab, which was the Notifications page (#22964): "Notifications" still finds it
+      ...(pages.some((p) => p.key === "inbox") ? [{ key: "inbox-history", title: t("palette.place_inbox_history"), icon: "bell" as const, to: { name: "inbox", view: "history" } as Route }] : []),
+      // the Terminal page (/shell) where the hub opens My terminals; else the Terminals list (#4754), to open one and type
+      ...(homeOn ? [{ key: "shell", title: t("sidebar.nav_shell"), icon: "terminal" as const, to: { name: "shell" } as Route }]
+        : panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
+      // an extension's side panel pages (docs/extensions/extensions.md "Side panel pages"): opened beside the page, not
+      // instead of it; found by their own title too
+      ...sidePanels.map((p): PlaceInput => ({
+        paletteEnabled: true,
+        key: `side-panel:${p.extension}/${p.id}`,
+        title: t("extensions-extensionslots.side_panel_place", { title: p.title }),
+        icon: "sidebar",
+        to: { name: "extension", extension: p.extension, ui: p.id },
+        run: () => toggleExtensionPanel(p.extension, p.id, p.manager),
+        words: [p.title, p.extension_name].filter(Boolean).join(" "),
+      })),
+    ], agentSearch?.placeWords),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` and `sidePanels` are new each render; their keys say what they hold
+    [hasAssistant, pagesKey, sidePanelsKey, panesOn, homeOn, agentSearch],
   );
   const rows = useRef<(HTMLButtonElement | null)[]>([]);
   const list = useRef<HTMLDivElement>(null);
@@ -742,6 +797,9 @@ function PaletteView({
   }, [asked, scope, currentScope, hasSearchAssistant]);
   useEffect(() => { setFound((f) => f.answer ? { ...f, answer: { ...f.answer, results: f.answer.results.filter((r) => !isDeleted(r.machine_id, r.session_id)) } } : f); }, [revision, isDeleted]);
   const answer = asked && found.q === asked && found.scope === scope ? found.answer : undefined;
+  const discoverOn = open && !managing && mode === "jump" && !operators && text.trim().length > 0 && (Boolean(controlledDiscoverExtensions) || !controlledScope);
+  const extDiscoverMod = extensionDiscoverParts.useModule(discoverOn);
+  const [extensionRows, setExtensionRows] = useState<ExtensionOfferRow[]>([]);
   const hits = useMemo((): Row[] => {
     if (mode !== "jump") return EMPTY_ROWS;
     const query = text.toLowerCase();
@@ -757,6 +815,7 @@ function PaletteView({
     const remoteKeys = merged?.remoteKeys ?? new Set<string>();
     out = merged?.hits ?? out;
     for (const s of operators ? [] : assistant?.conversations ?? []) {
+      if (isAside(s)) continue; // in its parent's Side sessions panel only
       const sc = Math.max(score(s, query, "persona", true), s.session_id === assistant?.main ? matchPaletteWords(t("sidebar.main_chat"), query, "") : 0);
       if (sc) out.push({ key: `j:${s.session_id}`, s, to: conversationRouteFor(s), assistant: true, score: sc });
     }
@@ -792,13 +851,13 @@ function PaletteView({
     all.sort((a, b) => b.score - a.score || (agentSearch && a.kind === "session" && b.kind === "session" && !a.hit.assistant && !b.hit.assistant
       ? agentSearch.runtimeOrder(a.hit.s, b.hit.s) : byTime(b.at, a.at)));
     const mail = (operators ? [] : inboxHits(inboxItems.filter((it) => !isDone(it)), text)).map((h) => ({ kind: "inbox" as const, key: h.key, hit: h, score: h.score }));
-    const goRows = (operators ? [] : placeHits(places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
+    const goRows = (operators ? [] : placeHits(homeOn && agentSearch ? [...places, ...agentSearch.terminalPlaces(machines, machinePanes, text)] : places, text)).map((h) => ({ kind: "place" as const, key: h.key, hit: h, score: h.score }));
     const savedRows: Row[] = !query && !saved.state.unsupported ? (saved.state.document?.searches ?? []).slice(0, 5).map((item) => ({ kind: "saved", key: `saved:${item.id}`, item })) : [];
     // Loaded runtime pages stay reachable; unrelated local groups retain their existing cap.
     let others = 0;
     const window = all.filter((row) => remoteKeys.has(row.key) || others++ < 40);
     return [...recentRows, ...savedRows, ...orderGroups<Row & { score: number }>([window, mail, goRows]).flat()];
-  }, [mode, text, operators, agentSearch, sessions, assistant, machines, pins, interactions, machinePanes, inboxItems, places, recentChats, answer, saved.state.document, saved.state.unsupported, runtimeSearch.hits, runtimeSearch.loaded, runtimeSearch.supported, runtimeSearch.loading, runtimeSearch.loadingMore, runtimeSearch.hasMore, runtimeSearch.error, runtimeSearch.moreError, runtimeSearch.mergeHits, revision, preferTab, isDeleted, conversationRouteFor]);
+  }, [mode, text, operators, agentSearch, homeOn, sessions, assistant, machines, pins, interactions, machinePanes, inboxItems, places, recentChats, answer, saved.state.document, saved.state.unsupported, runtimeSearch.hits, runtimeSearch.loaded, runtimeSearch.supported, runtimeSearch.loading, runtimeSearch.loadingMore, runtimeSearch.hasMore, runtimeSearch.error, runtimeSearch.moreError, runtimeSearch.mergeHits, revision, preferTab, isDeleted, conversationRouteFor]);
 
   // command mode: what other modules offer for here, then the registered commands with their shortcuts
   const commands = useMemo((): Row[] => {
@@ -810,24 +869,27 @@ function PaletteView({
       const ok = onRunCommand ? onRunCommand(id, digit) !== false : runShortcut(id, { digit });
       if (!ok) notify(t("palette.command_unavailable"));
     };
-    const available = isCommandAvailable ?? defaultAvailable;
+    const can = isCommandAvailable ?? defaultAvailable;
+    const available = (id: string) => (id !== "open-terminal" || homeOn) && can(id);
     // Go back to the previous conversation (#2191): the newest opened here other than the one on the page that still exists
     const back = previousChat(recentChats, sessions, assistant?.conversations ?? [], resolveConversationRoute);
     const extra: PaletteCommand[] = [
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
       { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent", run: onNewAgent },
       { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
+      ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go).map((cmd) => ({ ...cmd, paletteEnabled: true })) : []),
+      { id: "app:open-split-stage", title: t("palette.open_split_stage"), section: SCOPE_LABEL.global, icon: "grid", keywords: "split stage multi pane 分屏 多屏", run: () => go({ name: "split" }) }, // i18n-ignore: bilingual command search keywords
     ];
     const ctxCmds = controlledContextCommands === undefined
       ? contextCommands({ route, pane })
       : typeof controlledContextCommands === "function"
         ? controlledContextCommands({ route, pane })
         : [...controlledContextCommands];
-    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), extra })];
+    const all = [...ctxCmds, ...appCommands({ bindings, available, run, machines: machines.map((m) => ({ id: m.id, name: m.name })), shortcuts: SHORTCUTS, scopeLabels: SCOPE_LABEL, extra })];
     return filterCommands(all, text).map((cmd) => ({ kind: "command" as const, key: cmd.id, cmd }));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `route` is parsed anew each render; its path says it all
-  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
-  const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...files.rows]), [mode, commands, hits, files.rows]);
+  }, [open, mode, text, controlledCommands, controlledContextCommands, isCommandAvailable, onRunCommand, bindings, machines, machinePanes, homeOn, agentSearch, pane?.mid, pane?.sid, formatHref(route), onNewAgent, recentChats, sessions, assistant, preferTab, nodeCommandsToken, go, notify, resolveConversationRoute]);
+  const shown = useMemo(() => (mode === "command" ? commands : [...hits, ...(discoverOn && extDiscoverMod ? extensionRows : EMPTY_ROWS), ...files.rows]), [mode, commands, hits, discoverOn, extDiscoverMod, extensionRows, files.rows]);
 
   // Saved shortcuts can arrive or move while the palette is open. Keep the highlighted identity rather than
   // opening whichever row later happens to occupy that index; a removed choice waits for another arrow press.
@@ -836,9 +898,14 @@ function PaletteView({
   const activeKey = shown[active]?.key;
   const setActive = (index: number) => setSelection({ query: q, key: shown[index]?.key ?? "" });
   useLayoutEffect(() => { if (open && activeKey && !hasChoice) setSelection({ query: q, key: activeKey }); }, [open, q, activeKey, hasChoice]);
+  const aiListJustLoadedRef = useRef(false);
   useLayoutEffect(() => {
     const el = rows.current[active];
     setBox(el ? { top: el.offsetTop, height: el.offsetHeight } : null);
+    if (aiListJustLoadedRef.current) {
+      aiListJustLoadedRef.current = false;
+      return;
+    }
     if (input.current === document.activeElement) el?.scrollIntoView({ block: "nearest" });
   }, [active, shown]);
 
@@ -870,6 +937,70 @@ function PaletteView({
     if (open && !managing) input.current?.focus({ preventScroll: true });
   }, [open, managing]);
 
+  const command = mode === "command";
+  const aiSearchEnabled = open && !managing && !command && text.trim().length > 0;
+  const aiMod = aiSearchParts.useModule(aiSearchEnabled);
+  const [aiState, setAiState] = useState<PaletteAiSearchState | null>(null);
+  useLayoutEffect(() => {
+    if (aiState?.status === "done" || aiState?.status === "loading") {
+      aiListJustLoadedRef.current = true;
+      if (list.current) list.current.scrollTop = 0;
+    }
+  }, [aiState?.status, aiState?.result]);
+  const aiSessions = useMemo(() => {
+    if (runtimeSearch.hits.length === 0) return sessions;
+    const seen = new Set<string>();
+    const merged: Session[] = [];
+    for (const s of sessions) {
+      const k = `${s.machine_id}\u0000${s.session_id}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(s);
+      }
+    }
+    for (const hit of runtimeSearch.hits) {
+      const s = hit.session;
+      const k = `${s.machine_id}\u0000${s.session_id}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(s);
+      }
+    }
+    return merged;
+  }, [runtimeSearch.hits, sessions]);
+  const openInSplitFromPalette = useCallback(
+    (mid: string, sid: string) => {
+      if (!currentScope() || isDeleted(mid, sid)) return;
+      onClose();
+      void import("../lib/split-stage")
+        .then((m) => {
+          m.openSessionInSplitStage({ mid, sid });
+          go({ name: "split" });
+        })
+        .catch(() => {
+          go({ name: "split" });
+        });
+    },
+    [currentScope, go, onClose],
+  );
+  const openAiRoute = useCallback(
+    (to: Route) => {
+      if (!currentScope()) return;
+      if (to.name === "session") {
+        if (isDeleted(to.mid, to.sid)) return;
+        const found = aiSessions.find((s) => s.machine_id === to.mid && s.session_id === to.sid);
+        if (found?.archived && !found.assistant) noteArchived(found, true);
+      } else if (to.name === "persona" && to.sid) {
+        const conv = (assistant?.conversations ?? NO_CONVERSATIONS).find((c) => c.session_id === to.sid);
+        const mid = to.mid ?? conv?.machine_id ?? assistant?.machine_id ?? "";
+        if (mid && isDeleted(mid, to.sid)) return;
+      }
+      onClose();
+      go(to);
+    },
+    [aiSessions, assistant?.conversations, assistant?.machine_id, currentScope, go, onClose],
+  );
+
   if (managing && saved.module && saved.model) {
     const finish = (query: string) => {
       setSavedPanel(null);
@@ -885,21 +1016,27 @@ function PaletteView({
     if (r.kind === "saved") { setQ(r.item.query); input.current?.focus({ preventScroll: true }); return; }
     onClose();
     if (r.kind === "command") r.cmd.run();
+    else if (r.kind === "extension") extDiscoverMod?.openOfferTarget(r.offer, manager, onNavigate, onOpenExtension);
     else if (r.kind === "file") openFile(r);
     else if (r.kind === "inbox") go(inboxRouteFor(r.hit.item));
-    else if (r.kind === "place") go(r.hit.place.to);
-    else go(r.hit.to);
+    else if (r.kind === "place") {
+      if (r.hit.place.run) r.hit.place.run();
+      else go(r.hit.place.to);
+    }
+    else {
+      if (r.kind === "session" && r.hit.s.archived && !r.hit.assistant) noteArchived(r.hit.s, true);
+      go(r.hit.to);
+    }
   };
   const manage = (save = false) => {
     if (!saved.module || !saved.model) return;
     setSavedPanel({ scope: saved.scope, returnQuery: q, ...(save ? { initialQuery: text } : {}) });
     onClose();
   };
-  const command = mode === "command";
   const label = command ? t("palette.command_palette") : t("palette.search_sessions");
   // "Filter Agents list" (#6589): what was typed narrows the Agents list in place, as its own field did, while it finds an
   // Agent; on a narrow screen or beside the rail the list is the Agents page
-  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant);
+  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant && !r.hit.s.archived);
   const filterList = () => {
     onClose();
     applyAgentListFilter(text);
@@ -913,6 +1050,30 @@ function PaletteView({
     <div ref={backdrop} data-closing={exit.leaving || undefined} inert={exit.leaving || undefined} className="fixed inset-0 z-40 flex items-start justify-center bg-black/20 px-4 pt-[14vh] backdrop-blur-[2px] dark:bg-black/45 max-lg:top-(--kb-top) max-lg:bottom-auto max-lg:h-(--kb-h) max-lg:pb-[min(0.75rem,calc(100dvh-var(--kb-h)))]" style={{ animation: "fade-in 120ms ease-out both" }} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={card} role="dialog" aria-modal="true" tabIndex={-1} data-shortcut-layer={open || undefined} aria-label={label} className="w-full max-w-[560px] overflow-hidden rounded-[14px] bg-surface shadow-overlay outline-none max-lg:flex max-lg:max-h-full max-lg:flex-col" style={{ animation: `slide-up 200ms ${EASE} both` }}>
         {/* on the way out it shows what it showed when open: closed, the lists below come back empty */}
+        {aiMod && (
+          <aiMod.AiSearchDriver
+            open={open && !managing}
+            enabled={!command}
+            scope={scope}
+            query={text}
+            sessions={aiSessions}
+            assistantConversations={assistant?.conversations ?? NO_CONVERSATIONS}
+            machines={machines}
+            preferTab={preferTab}
+            onChange={setAiState}
+          />
+        )}
+        {extDiscoverMod && (
+          <extDiscoverMod.ExtensionDiscoverDriver
+            active={discoverOn}
+            scope={scope}
+            currentScope={currentScope}
+            query={text}
+            manager={manager}
+            discover={controlledDiscoverExtensions}
+            onChange={setExtensionRows}
+          />
+        )}
         {open ? (kept.current = <>
         <label className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-4">
           <Icon name="search" size={15} stroke={2} className="text-ink-3" />
@@ -950,6 +1111,7 @@ function PaletteView({
             className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-3"
           />
           {/* the Agents list's filter choices, written into the query as its operators (#6589) */}
+          {!command && aiMod && aiState && <aiMod.AiSearchHeaderControls ai={aiState} hasQuery={text.trim().length > 0} />}
           {!command && <AgentConditions query={text} onQuery={(next) => setQ(next && `${next} `)} search={agentSearch} want={saved.retry} sessions={sessions as Session[]} machines={machines as Machine[]} pins={pins} onDone={() => input.current?.focus({ preventScroll: true })} />}
           {!command && <IconButton icon="book" label={t("palette.saved_searches")} disabled={!saved.module || !saved.model} onClick={() => manage()} />}
           {/* the key hints are for a keyboard: a touch screen has none (#1996) */}
@@ -958,8 +1120,21 @@ function PaletteView({
           </span>
         </label>
         <div ref={list} className="relative max-h-[52vh] overflow-y-auto p-1.5" onMouseLeave={() => {}}>
-          <span aria-hidden className="pointer-events-none absolute inset-x-1.5 rounded-[8px] bg-hover" style={{ top: box?.top ?? 0, height: box?.height ?? 0, opacity: box ? 1 : 0, transition: `top 180ms ${EASE}, height 180ms ${EASE}` }} />
+          {!command && aiMod && aiState && (
+            <aiMod.AiSearchResultsPanel
+              ai={aiState}
+              sessions={aiSessions}
+              assistantConversations={assistant?.conversations ?? NO_CONVERSATIONS}
+              machines={machines}
+              preferTab={preferTab}
+              onOpenRoute={openAiRoute}
+              onOpenInSplit={openInSplitFromPalette}
+              resolveConversationRoute={conversationRouteFor}
+            />
+          )}
           {shown.length > 0 && (
+          <div className="relative">
+          <span aria-hidden className="pointer-events-none absolute inset-x-0 rounded-[8px] bg-hover" style={{ top: box?.top ?? 0, height: box?.height ?? 0, opacity: box ? 1 : 0, transition: `top 180ms ${EASE}, height 180ms ${EASE}` }} />
           <div role="listbox" id={listId} aria-label={label}>
           {sections(shown.map((r, i): Section => {
             const ref = (el: HTMLButtonElement | null) => {
@@ -993,6 +1168,14 @@ function PaletteView({
             }
             if (r.kind === "saved") return { key: r.key, heading: shown[i - 1]?.kind !== "saved" ? <GroupHeading>{t("palette.saved_searches")}</GroupHeading> : null,
               row: saved.module ? <saved.module.SavedSearchQuickRow ref={ref} item={r.item} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> : null };
+            if (r.kind === "extension") {
+              const first = (shown[i - 1] as Row | undefined)?.kind !== "extension";
+              return {
+                key: r.key,
+                heading: first && extDiscoverMod ? <extDiscoverMod.ExtensionOfferHeading /> : null,
+                row: extDiscoverMod ? <extDiscoverMod.ExtensionOfferResultRow ref={ref} row={r} manager={manager} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> : null,
+              };
+            }
             if (r.kind === "file") {
               const first = (shown[i - 1] as Row | undefined)?.kind !== "file";
               return { key: r.key, heading: first ? <FilesHeading /> : null, row: <FileResultRow ref={ref} row={r} option={option} className={rowClass} onMouseMove={() => setActive(i)} onClick={() => pick(r)} /> };
@@ -1011,7 +1194,14 @@ function PaletteView({
                   </>
                 ) : (
                   <>
-                    <span className="flex size-5 shrink-0 items-center justify-center"><Icon name={r.hit.place.icon} size={13} className="text-ink-3" /></span>
+                    <span className="flex size-5 shrink-0 items-center justify-center text-ink-3">
+                      <NavPageIcon
+                        icon={r.hit.place.icon}
+                        navIconUrl={r.hit.place.navIconUrl}
+                        size={13}
+                        templateSize={15}
+                      />
+                    </span>
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{r.hit.place.title}</span>
                   </>
                 );
@@ -1059,7 +1249,9 @@ function PaletteView({
             // where it runs
             const cli = h.assistant ? "" : sessionTitleDetail(h.s, preferTab);
             const tab = sessionDisplayTab(h.s, preferTab) ? "" : tabLabel(h.s);
-            const meta = h.assistant ? plainMarkdown(h.s.last_text) || "Persona" : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
+            const meta = h.assistant
+              ? [isSwitchedMachine(h.s, assistant?.machine_id) ? machineWithHub(executionMachineId(h.s), machines as Machine[]) : "", plainMarkdown(h.s.last_text) || "Persona"].filter(Boolean).join(" · ")
+              : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), spaceLabel(h.s), tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
             return {
               key: h.key,
               heading: sessionsHeading,
@@ -1070,6 +1262,7 @@ function PaletteView({
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium text-ink" title={cli || undefined}>{chatTitle(h.s, Boolean(h.assistant), isMain, preferTab)}</span>
+                    {h.s.archived && <span data-archived-badge className="shrink-0 rounded-[5px] bg-field px-1.5 text-xs text-ink-3 shadow-hairline">{t("palette.archived")}</span>}
                     {r.previous && <span className="shrink-0 rounded-[5px] bg-field px-1.5 text-[10.5px] text-ink-3 shadow-hairline">{t("palette.previous")}</span>}
                   </span>
                   {h.evidence ? (
@@ -1092,6 +1285,7 @@ function PaletteView({
             };
           }), listId)}
           </div>
+          </div>
           )}
           {shown.length === 0 && command && (
             <div className="px-4 py-10 text-center">
@@ -1102,6 +1296,7 @@ function PaletteView({
           {!command && runtimeSearch.Notice && <runtimeSearch.Notice search={runtimeSearch} onReturnFocus={() => input.current?.focus({ preventScroll: true })} />}
           {!command && <FilesNotice status={files.status} text={text} count={files.rows.length} />}
           {shown.length === 0 && !command && files.status !== "loading" && !runtimeSearch.loading && !runtimeSearch.error && !runtimeSearch.moreError && saved.module &&
+            !(aiState && (aiState.status === "loading" || (aiState.status === "done" && (aiState.result?.matches.length ?? 0) > 0))) &&
             <saved.module.EmptySearch query={q} onNewAgent={() => { onClose(); onNewAgent(); }} />}
         </div>
         {!command && saved.module && <saved.module.SavedSearchFooter query={text} state={saved.state} onSave={() => manage(true)} />}

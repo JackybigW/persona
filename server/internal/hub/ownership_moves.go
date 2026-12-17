@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -64,10 +65,11 @@ func (h *Hub) loadMachineOwners(ctx context.Context) error {
 			return err
 		}
 	}
-	// A machine hub.json no longer has, or an owner the roster no longer has: back to the carrier.
+	// A machine hub.json no longer has, or an owner the roster no longer has: back to the default carrier.
+	// Never erase explicit assignments when hub.json configures a custom devices_owner.
 	kept := map[string]string{}
 	for mid, o := range m {
-		if h.cfgEntry(mid) == nil || o == "" || o == devicesOwner {
+		if h.cfgEntry(mid) == nil || o == "" || (h.cfg.DevicesOwner == "" && o == assistantwire.AssistantID) {
 			continue
 		}
 		if has, sure := h.rosterHas(ctx, o); sure && !has {
@@ -117,14 +119,14 @@ func (h *Hub) moveMachine(ctx context.Context, mid, to string) (from string, err
 func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from string, err error) {
 	d := &h.devices
 	// hub.json's entry, or a kept one's as its manager last reported it (owner_required is kept: machines_kept.go).
-	if mc := h.knownEntry(mid); mc != nil && mc.OwnerRequired && to == devicesOwner {
+	if mc := h.knownEntry(mid); mc != nil && mc.OwnerRequired && to == h.devicesOwner() {
 		return h.entryOwner(mid), errors.New("a dedicated local machine requires an explicit non-carrier manager")
 	}
 	if err := h.readOwnersMoving(ctx); err != nil {
 		return h.machineOwner(mid), err
 	}
 	// Still in the roster (a removal does not run while this does: removingManager).
-	if to != devicesOwner && !h.knownManager(ctx, to) {
+	if to != h.devicesOwner() && !h.knownManager(ctx, to) {
 		return h.entryOwner(mid), fmt.Errorf("%w: %q", errUnknownManager, clip(to, 64))
 	}
 	from = h.entryOwner(mid)
@@ -151,7 +153,7 @@ func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from strin
 	for k, v := range d.assign {
 		next[k] = v
 	}
-	if to == devicesOwner {
+	if to == h.devicesOwner() {
 		delete(next, mid)
 	} else {
 		next[mid] = to
@@ -233,9 +235,12 @@ func (h *Hub) readOwnersMoving(ctx context.Context) error {
 // withdraws the other managers' cards on it, cuts the relays another manager has for it (Persona Link comes back to
 // to), tells the managers their mutes, and hands every manager its machines again.
 func (h *Hub) machineHandedOver(mid, to string) {
+	h.agentChanges.handedOver(mid, to) // the extensions' agent.changed still waiting for another manager's (agent_changed.go)
 	h.withdrawCardsOn(mid, to)
 	h.cutRelays("", mid)
 	defer h.mutesChanged()
+	defer h.pinsChanged()
+	defer h.deletedSessionsChanged()
 	if m := h.localMachine(mid); m != nil {
 		m.mu.Lock()
 		m.owner = to
@@ -256,7 +261,7 @@ func (h *Hub) releaseMachines(ctx context.Context, id string) {
 	d.moving.Lock() // the whole release: a move meanwhile is not undone by it, nor one of its machines missed
 	defer d.moving.Unlock()
 	if err := h.readOwnersMoving(ctx); err != nil { // owners not read yet would keep the removed one's machines
-		h.logf("managers: %s's machines back to %s: %v", id, devicesOwner, err)
+		h.logf("managers: %s's machines back to %s: %v", id, h.devicesOwner(), err)
 		return
 	}
 	d.mu.Lock()
@@ -282,7 +287,7 @@ func (h *Hub) releaseMachines(ctx context.Context, id string) {
 		reserved := d.assign[mid] != ""
 		d.mu.Unlock()
 		if reserved { // a dedicated machine's reservation goes with it (machines_owned_local.go)
-			if err := h.assignOwner(ctx, mid, devicesOwner); err != nil {
+			if err := h.assignOwner(ctx, mid, h.devicesOwner()); err != nil {
 				h.logf("managers: [%s] kept by %s, which was removed: its owner record: %v", mid, id, err)
 			}
 		}
@@ -294,7 +299,7 @@ func (h *Hub) releaseMachines(ctx context.Context, id string) {
 	for _, mid := range mine {
 		if k := h.keptBy(mid); k != "" && k != id && h.cfgEntry(mid) == nil {
 			// Kept by another manager now: a stale reservation of id's, dropped, never a move (machines_kept.go).
-			if err := h.assignOwner(ctx, mid, devicesOwner); err != nil {
+			if err := h.assignOwner(ctx, mid, h.devicesOwner()); err != nil {
 				h.logf("managers: [%s] kept by %s: %s's old reservation: %v", mid, k, id, err)
 			}
 			continue
@@ -305,8 +310,8 @@ func (h *Hub) releaseMachines(ctx context.Context, id string) {
 			}
 			continue
 		}
-		if _, err := h.moveMachineMoving(ctx, mid, devicesOwner); err != nil {
-			h.logf("managers: [%s] back to %s: %v", mid, devicesOwner, err)
+		if _, err := h.moveMachineMoving(ctx, mid, h.devicesOwner()); err != nil {
+			h.logf("managers: [%s] back to %s: %v", mid, h.devicesOwner(), err)
 		}
 	}
 }
@@ -323,19 +328,29 @@ func (h *Hub) withdrawCardsOn(mid, to string) {
 	}
 	f := &h.reported
 	f.mu.Lock()
-	var gone []string
+	var gone []proto.Interaction
+	withdrawn := map[string]bool{}
 	for id, ix := range f.interactions {
 		if cmp.Or(ix.Manager, assistantwire.AssistantID) == to {
 			continue
 		}
 		if ix.MachineID == mid || ix.MachineID == "" && ix.SessionID != "" && on[ix.SessionID] {
-			gone = append(gone, id)
+			gone = append(gone, ix)
+			withdrawn[id] = true
+			delete(f.interactions, id)
+		}
+	}
+	for id, ix := range f.interactions {
+		if withdrawn[ix.MirrorOf] {
+			// A display copy lives at Main's destination, not on the moved
+			// machine. It must end with its authoritative card nonetheless.
+			gone = append(gone, ix)
 			delete(f.interactions, id)
 		}
 	}
 	f.mu.Unlock()
-	for _, id := range gone {
-		h.broadcast(map[string]any{"type": "interaction_resolved", "id": id})
+	for _, ix := range gone {
+		h.broadcastInteractionResolved(ix, interactionResolvedEvent(ix))
 	}
 }
 

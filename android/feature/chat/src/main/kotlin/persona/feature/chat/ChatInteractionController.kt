@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.TrayDraft
 import android.content.res.Resources
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,9 +26,16 @@ import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.AppFeedback
+import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.Haptic
 import persona.core.designsystem.operationFeedback
+import persona.core.domain.tasks.isRecordedDeliveryRefusal
 import persona.core.domain.ChatTaps
+import persona.core.domain.answer.OutboundSenderRules
+import persona.core.domain.answer.hasEditableText
+import persona.core.domain.answer.hasSenderOptions
+import persona.core.domain.answer.hasVoiceGateMetadata
+import persona.core.domain.answer.hasVoiceLintHardBlocks
 
 /** The page's own message-delivery and request-answer operations, sharing its existing state objects. */
 @Stable
@@ -58,12 +66,15 @@ internal class ChatInteractionController(
     private val tasks: persona.core.domain.tasks.TasksStore?,
     private val timelineFollow: MutableState<(() -> Unit)?>,
     private val submittedContexts: MutableState<List<ChatLinkContext>>,
+    private val onUserSendStarted: ((clientMessageId: String, draft: ChatComposerDraft, contexts: List<ChatLinkContext>, wireText: String) -> Unit)? = null,
+    private val onUserSendCancelled: ((clientMessageId: String) -> Unit)? = null,
 ) {
     val notice = mutableStateOf<String?>(null)
     val commandInputErrors = androidx.compose.runtime.mutableStateMapOf<String, String>()
     val sending = mutableStateOf(false)
     val sendingId = mutableStateOf<String?>(null)
     val submittedDraft = mutableStateOf<Pair<String, ChatComposerDraft>?>(null)
+    val routeAttachmentPrompt = mutableStateOf<TaskRouteAttachmentPrompt?>(null)
 
     private fun notify(message: String) {
         notice.value = message
@@ -93,7 +104,7 @@ internal class ChatInteractionController(
 
     private suspend fun resolve(interaction: Interaction, resolution: Resolution, handoffCard: Boolean = false): ResolveOutcome {
         val phrase = resolution.ownerApprovalPhrase ?:
-            return interactions.resolveOutcome(interaction.id, resolution, handoffCard)
+            return interactions.resolveOccurrence(interaction, resolution, handoffCard)
         interactions.replyOwnerApproval(interaction, phrase)
         return ResolveOutcome()
     }
@@ -107,24 +118,41 @@ internal class ChatInteractionController(
                 val result = submitInteraction(keepUnconfirmedReason = interaction.isCommandInputPermission) { resolve(interaction, resolution,
                     handoffCard = (interaction.isSecretHandoff || interaction.secretRun?.delivery == "env") && resolution.allow == true) }
                 result.submission.haptic?.let(haptics)
+                if (result.submission == InteractionSubmission.CodexGone) {
+                    // The interaction center has closed this occurrence and sent the notice to the shell.
+                    if (feedback == null) interactionFeedback.value = result.notice(resources, interaction)
+                    return@launch
+                }
                 taps.value = taps.value.answered(interaction.id, result.card)
+                if (result.submission.awaitsDelivery) return@launch
                 if (result.withdraw) {
                     interactionFeedback.value = result.notice(resources, interaction, resolution)
                     if (result.offersNext(resolution)) answeredHere.value++
                 }
                 val failure = if (result.withdraw) null else result.notice(resources, interaction, resolution)
-                if (failure != null && interaction.isCommandInputPermission) {
+                val voiceGateFailure = result.submission == InteractionSubmission.Refused &&
+                    OutboundSenderRules.isVoiceGateError(result.status, result.code, result.reason)
+                if (failure != null && (interaction.isCommandInputPermission || interaction.hasSenderOptions ||
+                        interaction.hasEditableText || interaction.hasVoiceLintHardBlocks || interaction.hasVoiceGateMetadata || voiceGateFailure)) {
                     commandInputErrors[interaction.id] = failure
                     notice.value = null
                 } else {
                     notice.value = failure
                 }
                 if (result.submission == InteractionSubmission.PromptChanged || !result.withdraw) {
+                    var refreshed = false
                     try {
                         interactions.refresh()
+                        refreshed = true
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {}
+                    // As the Agents page's checkUnconfirmed: the hub's list decides. A command-input card still pending
+                    // after an unconfirmed answer may be answered again (resolve is idempotent), so it is not locked
+                    // for good. A deterministic refusal is already Refused and never waits for this.
+                    if (refreshed && result.submission == InteractionSubmission.Unknown && interaction.isCommandInputPermission) {
+                        taps.value = taps.value.rechecked(interaction.id)
+                    }
                 }
             } finally {
                 taps.value = taps.value.idle()
@@ -133,7 +161,7 @@ internal class ChatInteractionController(
     }
 
     fun discard(interaction: Interaction) {
-        if (taps.value.busy) return
+        if (taps.value.busy || interactions.pending.value.firstOrNull { it.id == interaction.id }?.answerLocked == true) return
         taps.value = taps.value.tapped(interaction.id)
         scope.launch {
             try {
@@ -191,24 +219,42 @@ internal class ChatInteractionController(
         paneId: String?,
         conversationLauncher: String?,
         conversationModel: String?,
-        glassAgent: Boolean,
+        agentChat: Boolean,
         onFailed: () -> Unit = {},
         onCleared: (List<ChatLinkContext>) -> Unit,
+        routeConflictAllowed: Boolean = false,
+        steer: Boolean? = null,
     ): Boolean {
         if (readOnly.value || !canSend.value) return false
         if (sending.value || submittedDraft.value != null) return false
         if (command == null && ((!hasContent && contexts.isEmpty()) || !ready)) return false
-        val applyingSwitch = command == null && switchesNext(switchSession, glassAgent)
+        val applyingSwitch = command == null && switchesNext(switchSession, agentChat)
         if (applyingSwitch && draft.attachments.isNotEmpty() &&
             switchSession?.let(persona.core.domain.models.AgentModelPanel::pendingEngine) != null) {
             notify(resources.getString(R.string.chat_engine_switch_text_only))
             return false
+        }
+        if (command == null && !routeConflictAllowed && draft.attachments.isNotEmpty()) {
+            val store = tasks
+            val todo = store?.let {
+                routedTask(store.routes.value, store.todos.value, key.sessionId)
+            }
+            if (todo != null && store != null) {
+                routeAttachmentPrompt.value = TaskRouteAttachmentPrompt(todo.id, todo.title) {
+                    routeAttachmentPrompt.value = null
+                    store.setRoute(key.sessionId, null)
+                    send(command, draft, contexts, hasContent, ready, wireText, paneId, conversationLauncher, conversationModel,
+                        agentChat, onFailed, onCleared, routeConflictAllowed = true, steer = steer)
+                }
+                return false
+            }
         }
         val refs = if (command == null) contexts else emptyList()
         val id = java.util.UUID.randomUUID().toString()
         if (command == null) {
             submittedDraft.value = id to draft
             submittedContexts.value = refs
+            onUserSendStarted?.invoke(id, draft, refs, wireText)
         }
         if (command == SlashCommand.CLEAR) clearingPane.value = paneId
         sendingId.value = id
@@ -217,15 +263,32 @@ internal class ChatInteractionController(
         scope.launch {
             try {
                 // A task route is consumed by its accepted response; otherwise the draft clears as an ordinary send.
-                val routed = command == null && tasks != null && refs.isEmpty() && draft.attachments.isEmpty() &&
-                    tasks.sendRouted(key.sessionId, draft.text.trim())
-                if (!routed) {
-                    // The user's own message carries a launcher switch waiting on Glass.
+                var recordedRefusal = false
+                val routed = if (command == null && tasks != null && refs.isEmpty() && draft.attachments.isEmpty()) {
+                    try {
+                        tasks.sendRouted(key.sessionId, draft.text.trim())
+                    } catch (error: Exception) {
+                        if (isRecordedDeliveryRefusal(error)) {
+                            recordedRefusal = true
+                            true
+                        } else {
+                            throw error
+                        }
+                    }
+                } else false
+                if (routed) {
+                    onUserSendCancelled?.invoke(id)
+                    if (recordedRefusal) {
+                        val notice = resources.getString(persona.core.designsystem.R.string.designsystem_recorded_answer_refused)
+                        if (feedback?.notice(notice, FeedbackStyle.Info) != true) notify(notice)
+                    }
+                } else {
+                    // The user's own message carries any waiting launcher or engine switch across every style.
                     if (applyingSwitch) {
                         sender.sendApplyingSwitch(key, wireText, id)
                         drawerSwitch.value = null
                     } else {
-                        sender.send(key, wireText, id, null, conversationLauncher, conversationModel)
+                        sender.send(key, wireText, id, null, conversationLauncher, conversationModel, null, emptyList(), steer)
                     }
                 }
                 if (command == null) {
@@ -237,6 +300,7 @@ internal class ChatInteractionController(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (command == null) onUserSendCancelled?.invoke(id)
                 submittedDraft.value = null
                 submittedContexts.value = emptyList()
                 if (command == SlashCommand.CLEAR) clearingPane.value = null
@@ -292,16 +356,19 @@ internal fun rememberChatInteractionController(
     tasks: persona.core.domain.tasks.TasksStore?,
     timelineFollow: MutableState<(() -> Unit)?>,
     submittedContexts: MutableState<List<ChatLinkContext>>,
+    onUserSendStarted: ((clientMessageId: String, draft: ChatComposerDraft, contexts: List<ChatLinkContext>, wireText: String) -> Unit)? = null,
+    onUserSendCancelled: ((clientMessageId: String) -> Unit)? = null,
 ): ChatInteractionController {
     val controller = remember(key, sender, interactions, sessions, composer, service, scope, resources, feedback, haptics,
         requests.taps, requests.interactionFeedback, requests.answeredHere, requests.offerNext,
         trays.trayApproving, trays.traySending, canSend, readOnly, statusSheet, deliveryActions,
-        clearingPane, drawerSwitch, switchSession, tasks, timelineFollow, submittedContexts) {
+        clearingPane, drawerSwitch, switchSession, tasks, timelineFollow, submittedContexts,
+        onUserSendStarted, onUserSendCancelled) {
         ChatInteractionController(key, sender, interactions, sessions, composer, service, scope, resources, feedback, haptics,
             requests.taps, requests.interactionFeedback, requests.answeredHere, requests.offerNext,
             trays.trayApproving, trays.traySending,
             canSend, readOnly, statusSheet, deliveryActions, clearingPane, drawerSwitch, switchSession, tasks, timelineFollow,
-            submittedContexts)
+            submittedContexts, onUserSendStarted, onUserSendCancelled)
     }
     LaunchedEffect(controller.notice.value) {
         controller.notice.value?.let { if (feedback?.notice(it) == true) controller.notice.value = null }

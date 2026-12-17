@@ -97,6 +97,10 @@ final class HubAddressBoard {
         answeredNow[group, default: []].formUnion(urls.map(HubRoute.key))
     }
 
+    func didAnswer(_ group: String, _ url: URL) -> Bool {
+        answeredNow[group]?.contains(HubRoute.key(url)) == true
+    }
+
     /// Whether the current attempt's own probe found `url` answering; asked once, when the socket failed there.
     func takeAnswered(_ group: String, _ url: URL) -> Bool {
         answeredNow[group]?.remove(HubRoute.key(url)) != nil
@@ -145,7 +149,7 @@ final class HubAddressBoard {
     }
 }
 
-extension HubOutcome {
+nonisolated extension HubOutcome {
     /// The word Connection Details shows for the outcome (#11390): one per outcome, the same set the tally writes
     /// (docs/operations/developing-persona.md). The address the socket is on shows In Use instead, as on Settings › hub
     /// › Addresses.
@@ -158,4 +162,8 @@ extension HubOutcome {
         case .unknown: String(localized: "Unknown [Hub Address]")
         }
     }
+}
+
+nonisolated extension PairProbeError: LocalizedError {
+    var errorDescription: String? { outcome.title }
 }

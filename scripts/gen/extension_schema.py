@@ -38,8 +38,9 @@ from wiregen.ts import gen_ts, ts_calls  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_DIR = ROOT / "schema" / "extension"
-SCHEMA_FILES = ["manifest.schema.json", "protocol.schema.json", "view.schema.json", "messaging.schema.json",
-                "connector.schema.json", "channel.schema.json", "kb.schema.json", "todos.schema.json", "leaders.schema.json", "models.schema.json", "assistant.schema.json", "assistant_data.schema.json", "machines.schema.json", "browser.schema.json", "storage.schema.json", "stream.schema.json", "transcription.schema.json", "repository.schema.json", "memory.schema.json", "offload.schema.json", "routine.schema.json"]
+SCHEMA_FILES = ["manifest.schema.json", "activity.schema.json", "protocol.schema.json", "view.schema.json", "messaging.schema.json", "workspace.schema.json", "workspace_data.schema.json",
+                "secrets.schema.json",
+                "connector.schema.json", "channel.schema.json", "kb.schema.json", "todos.schema.json", "leaders.schema.json", "models.schema.json", "model_channel.schema.json", "assistant.schema.json", "assistant_data.schema.json", "machines.schema.json", "browser.schema.json", "device_relay.schema.json", "storage.schema.json", "stream.schema.json", "transcription.schema.json", "repository.schema.json", "memory.schema.json", "offload.schema.json", "cloud.schema.json", "code_intelligence.schema.json", "routine.schema.json", "schedule.schema.json", "inbox_scope.schema.json", "mcp_tools.schema.json", "style.schema.json", "appointments.schema.json", "terminal.schema.json"]
 
 GO_OUT = ROOT / "sdk/go/wire/wire_gen.go"
 # The TypeScript SDK's types, and the web app's copy. A schema file marked "x-side": "plugin" (what only the hub and
@@ -72,6 +73,30 @@ def load_calls(defs: dict[str, Def]) -> list[Call]:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def web_bundle_limits() -> dict[str, int]:
+    manifest = json.loads((SCHEMA_DIR / "manifest.schema.json").read_text(encoding="utf-8"))["$defs"]
+    bundle = manifest["WebBundle"]
+    return {"file_bytes_most": manifest["WebBundleFile"]["properties"]["bytes"]["maximum"],
+            "files_most": bundle["properties"]["files"]["maxItems"], **bundle["x-limits"]}
+
+
+def stored_web_bundle_schema() -> str:
+    """Keep beta.4/5 declarations readable without relaxing the SDK's package schema."""
+    def qualify_refs(node: dict) -> dict:
+        if node.get("$ref", "").startswith("#/"):
+            node["$ref"] = "manifest.schema.json" + node["$ref"]
+        return node
+
+    manifest = json.loads((SCHEMA_DIR / "manifest.schema.json").read_text(encoding="utf-8"), object_hook=qualify_refs)["$defs"]
+    bundle = manifest["WebBundle"]
+    del bundle["x-limits"]
+    files = bundle["properties"]["files"]
+    del files["maxItems"]
+    files["items"] = manifest["WebBundleFile"]
+    del files["items"]["properties"]["bytes"]["maximum"]
+    return json.dumps({"$defs": {"StoredWebBundle": bundle}}, indent=2)
+
+
 def outputs(defs: dict[str, Def]) -> dict[Path, str]:
     apps = for_apps(defs)
     # The calls are what a program and the hub say to each other: the SDKs' only.
@@ -79,15 +104,27 @@ def outputs(defs: dict[str, Def]) -> dict[Path, str]:
     ts, ts_apps = gen_ts(defs, calls), gen_ts(apps)
     # Apple stream reduction validates original JSON before projecting permissive legacy native models.
     # Keep validation constraints generated from the same schemas as the wire types.
-    schema_docs = {f: json.loads((SCHEMA_DIR / f).read_text())
-                   for f in ("stream.schema.json", "view.schema.json", "protocol.schema.json")}
+    schema_docs = {f: json.loads((SCHEMA_DIR / f).read_text(encoding="utf-8"))
+                   for f in ("stream.schema.json", "view.schema.json", "protocol.schema.json", "workspace.schema.json")}
     schema_json = json.dumps(schema_docs, ensure_ascii=True, separators=(",", ":"))
     swift_schemas = '\npublic nonisolated enum ExtensionWireSchemas {\n    public static let json = ###"' + schema_json + '"###\n}\n'
-    out = {GO_OUT: gofmt(gen_go(defs, calls)), SWIFT_OUT: gen_swift(apps) + swift_schemas, KOTLIN_OUT: gen_kotlin(apps)}
+    limits = web_bundle_limits().items()
+    go_limits = "\nconst (\n" + "".join(f"WebBundle{camel(key)} = {value}\n" for key, value in limits) + ")\n"
+    ts_limits = "\n" + "".join(f"export const WEB_BUNDLE_{key.upper()} = {value};\n" for key, value in limits)
+    swift_limits = "\npublic nonisolated enum WebBundleLimits {\n" + "".join(
+        f"    public static let {lower_camel(key)} = {value}\n" for key, value in limits) + "}\n"
+    kotlin_limits = "\nobject WebBundleLimits {\n" + "".join(
+        f"    const val {key.upper()} = {value}\n" for key, value in limits) + "}\n"
+    out = {GO_OUT: gofmt(gen_go(defs, calls) + go_limits), SWIFT_OUT: gen_swift(apps) + swift_schemas + swift_limits,
+           KOTLIN_OUT: gen_kotlin(apps) + kotlin_limits}
     for p in TS_OUTS:
-        out[p] = ts if p == TS_SDK_OUT else ts_apps
+        out[p] = (ts if p == TS_SDK_OUT else ts_apps) + ts_limits
     for f in SCHEMA_FILES:
-        out[GO_SCHEMA_DIR / f] = (SCHEMA_DIR / f).read_text()
+        out[GO_SCHEMA_DIR / f] = (SCHEMA_DIR / f).read_text(encoding="utf-8")
+    out[GO_SCHEMA_DIR / "stored-web-bundle.schema.json"] = stored_web_bundle_schema()
+    # These HTTP projections are plugin-side SDK contracts, also consumed by the Web owner overview.
+    projection = {name: d for name, d in defs.items() if name.startswith(("SupervisorProjection", "SpaceSupervisorProjection", "ScopedSupervisorProjection"))}
+    out[ROOT / "web/src/lib/supervisor-projection-wire.ts"] = gen_ts(projection)
     out.update(wire_outputs())
     return {p: (s.rstrip("\n") + "\n") for p, s in out.items()}
 
@@ -101,35 +138,32 @@ def declared_package(out: Path, suffix: str, derived: str) -> str:
     for other in sorted(out.parent.glob("*" + suffix)):
         if other == out or other.name.endswith("_test.go"):
             continue
-        m = pattern.search(other.read_text())
+        m = pattern.search(other.read_text(encoding="utf-8"))
         if m and m.group(1) != derived:
             raise SchemaError(f"{out.parent.name}/{out.name}: {other.name} is package {m.group(1)}, not {derived}")
     return derived
 
 
-# The wire files whose x-id definitions every other wire schema may name in a property's x-id (#15397).
-SHARED_WIRE = ("ids.schema.json",)
-
-
 def shared_outputs(defs: dict[str, Def], target: str, out: Path):
-    """Where the shared files' IDs that defs use come from in target, for a file written to out: TypeScript and
-    ArkTS a relative module, Go an import path and package; Swift and Kotlin need the ID's file in the same module
-    or package, and nothing to import."""
+    """Where referenced wire types come from: TypeScript and ArkTS a relative module, Go an import path
+    when needed, Swift and Kotlin the same module or package."""
     files = sorted({d.external for d in defs.values() if d.external})
     found = {}
     for f in files:
-        theirs = json.loads((WIRE_DIR / f).read_text()).get("x-out", {}).get(target)
+        theirs = json.loads((WIRE_DIR / f).read_text(encoding="utf-8")).get("x-out", {}).get(target)
         if not theirs:
-            raise SchemaError(f"{out.name}: uses IDs of {f}, which generates no {target}")
+            raise SchemaError(f"{out.name}: uses types of {f}, which generates no {target}")
         theirs = ROOT / theirs
         if target in ("ts", "arkts"):
             rel = os.path.relpath(theirs.with_suffix(""), out.parent)
             found[f] = rel if rel.startswith(".") else "./" + rel
+        elif target == "go" and theirs.parent == out.parent:
+            found[f] = ("", theirs.parent.name)
         elif target == "go":
-            module = re.search(r"^module\s+(\S+)", (ROOT / "server/go.mod").read_text(), re.M).group(1)
+            module = re.search(r"^module\s+(\S+)", (ROOT / "server/go.mod").read_text(encoding="utf-8"), re.M).group(1)
             found[f] = (module + "/" + theirs.parent.relative_to(ROOT / "server").as_posix(), theirs.parent.name)
         elif target in ("swift", "kotlin") and theirs.parent != out.parent:
-            raise SchemaError(f"{out.name}: the {target} IDs of {f} are in {theirs.parent}, not beside it")
+            raise SchemaError(f"{out.name}: the {target} types of {f} are in {theirs.parent}, not beside it")
     return found
 
 
@@ -138,8 +172,9 @@ def wire_outputs() -> dict[Path, str]:
     kotlin, arkts, rust). Go and Kotlin take the package of the directory they are written to. Each file's defect hook
     (closed enums with x-unknown "count") is named after the schema: todo-view → TodoViewWire."""
     out: dict[Path, str] = {}
-    for path in sorted(WIRE_DIR.glob("*.schema.json")):
-        doc = json.loads(path.read_text())
+    schemas = sorted(WIRE_DIR.glob("*.schema.json"))
+    for path in schemas:
+        doc = json.loads(path.read_text(encoding="utf-8"))
         targets = doc.get("x-out", {})
         if not set(targets) <= set(WIRE_TARGETS) or not targets:
             raise SchemaError(f"{path.name}: x-out names output files for {', '.join(WIRE_TARGETS)} only")
@@ -148,7 +183,7 @@ def wire_outputs() -> dict[Path, str]:
         except_ = doc.get("x-typed-except", [])
         if not isinstance(except_, list) or not set(except_) <= set(targets):
             raise SchemaError(f"{path.name}: x-typed-except lists targets of its x-out")
-        shared = tuple(f for f in SHARED_WIRE if f != path.name)
+        shared = tuple(p.name for p in schemas if p != path)
         typed_defs = _model.load(WIRE_DIR, [path.name], shared=shared)
         open_defs = _model.load(WIRE_DIR, [path.name], shared=shared, typed=False) if except_ else typed_defs
 
@@ -202,12 +237,12 @@ def main() -> int:
     stale = []
     for path, text in files.items():
         if args.check:
-            if not path.exists() or path.read_text() != text:
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
                 stale.append(path.relative_to(ROOT))
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists() or path.read_text() != text:
-                path.write_text(text)
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
+                path.write_text(text, encoding="utf-8", newline="\n")
                 print(f"wrote {path.relative_to(ROOT)}")
     if not args.check:
         # sdk/ts/src/wire.ts is also in the bundle `personad extension new` writes extensions from.

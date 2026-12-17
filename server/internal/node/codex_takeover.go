@@ -61,11 +61,41 @@ func takeoverRefusal(key string) error {
 	return refusal("codex_takeover_"+key, i18n.Err("codex-takeover."+key).Error(), nil)
 }
 
+// probeCodexWriterLock is codexWriterLockHeldOS, indirected so tests can count OS flock probes.
+var probeCodexWriterLock = codexWriterLockHeldOS
+
 func (n *Node) codexWriterLockHeld(src codexSource) bool {
+	return n.codexWriterLockHeldIn(src, nil)
+}
+
+// codexWriterLockHeldIn is codexWriterLockHeld sharing a per-pass directory listing of
+// <home>/thread-writer-locks. When <thread>.lock is absent from the directory listing, the
+// thread cannot hold a writer lock, avoiding per-row os.Open syscalls on every 1s list pass.
+// Present lock files are still flock-probed once per pass; nil-pass callers always probe directly.
+func (n *Node) codexWriterLockHeldIn(src codexSource, pass *codexListPass) bool {
 	if n != nil && n.takeovers.lockHeld != nil {
 		return n.takeovers.lockHeld(src)
 	}
-	return codexWriterLockHeldOS(src)
+	if src.home == "" || src.thread == "" {
+		return false
+	}
+	if pass == nil {
+		return probeCodexWriterLock(src)
+	}
+	key := codexWriterLockKey{home: src.home, thread: src.thread}
+	if held, ok := pass.writerLocks[key]; ok {
+		return held
+	}
+	names, ok := pass.writerLockNames(src.home)
+	held := false
+	if !ok || names[src.thread+".lock"] {
+		held = probeCodexWriterLock(src)
+	}
+	if pass.writerLocks == nil {
+		pass.writerLocks = make(map[codexWriterLockKey]bool)
+	}
+	pass.writerLocks[key] = held
+	return held
 }
 
 // codexLiveCannotQuit reports whether discoverCodex saw the rollout's current holder as a process that cannot be
@@ -138,7 +168,7 @@ func (n *Node) takeoverSource(id string) (codexSource, bool) {
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
 		return codexSource{}, false
 	}
-	if o.cli && (src.path == "" || src.thread != id) {
+	if o.cli && (src.path == "" || !n.codices.matchesSourceID(id, src)) {
 		return codexSource{}, false
 	}
 	if o.desktop && src.path == "" {
@@ -174,17 +204,20 @@ func codexHomeArgv(argv []string, srcHome, defaultHome string) []string {
 	return append([]string{"CODEX_HOME=" + srcHome}, argv...)
 }
 
-// takeoverHost selects an enabled non-Orca terminal host.Launcher (herdr, herdr-core, tern, ...).
+// takeoverHost selects an enabled terminal host.Launcher (herdr, herdr-core, Orca, tern, ...): the start's host first,
+// then the engine set's. Orca resumes a Codex thread as herdr does since #17044 (resumeCodex: a new terminal in the
+// worktree holding the thread's directory); before that a takeover never went to Orca, and an Orca-only computer had no
+// terminal engine for it.
 func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 	if n == nil || n.hosts == nil {
 		return ctx, noEngineRefusal()
 	}
 	var candidates []string
-	if start := n.startKind(ctx); start != "" && start != host.Orca && !proto.RuntimeEngine(start) {
+	if start := n.startKind(ctx); start != "" && !proto.RuntimeEngine(start) {
 		candidates = append(candidates, start)
 	}
 	for _, kind := range n.engineChoice().Hosts {
-		if kind == "" || kind == host.Orca || proto.RuntimeEngine(kind) || slices.Contains(candidates, kind) {
+		if kind == "" || proto.RuntimeEngine(kind) || slices.Contains(candidates, kind) {
 			continue
 		}
 		candidates = append(candidates, kind)
@@ -236,11 +269,11 @@ func (n *Node) codexTakeoverRow(id string, src codexSource, m quickMeta, running
 }
 
 func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexListPass) *proto.CodexTakeover {
-	o := codexThreadOrigin(src)
+	o := codexThreadOriginIn(src, pass)
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
 		return nil
 	}
-	if o.cli && (src.thread != id || src.path == "") {
+	if o.cli && (src.path == "" || !n.codices.matchesSourceID(id, src)) {
 		return nil
 	}
 	desktop := o.desktopThread(src, pass)
@@ -249,16 +282,18 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 			return nil
 		}
 		if src.path == "" {
-			t, ok := codexAppThreadOf(src)
+			t, ok := codexAppThreadOfIn(src, pass)
 			if !ok || t.Cwd == "" || n.codexAppHistoryPath(src, pass) == "" {
 				return nil
 			}
-		} else if m.cwd == "" && metaOf(src.home, src.path).cwd == "" {
-			return nil
+		} else if m.cwd == "" {
+			if rm, ok := metaOfIn(src.home, src.path, pass); !ok || rm.cwd == "" {
+				return nil
+			}
 		}
 	}
 	_, hostErr := n.takeoverHost(context.Background())
-	hasShared := n.codexSharedRemote(src.home) != nil
+	hasShared := n.codexSharedRemoteIn(src.home, pass) != nil
 	canResumeTarget := hostErr == nil || hasShared
 	if !canResumeTarget && !n.canContinueCodex(context.Background()) {
 		return nil
@@ -283,10 +318,11 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 				state.CanResume, state.Reason = false, "unavailable"
 			}
 		}
-		if state.CanResume && (src.path == "" || src.thread != id || n.codexTurnRunning(src, m) || n.codexWriterLockHeld(src)) {
+		// App takeover, like ordinary terminal resume, is supported only in the legacy home.
+		if state.CanResume && (src.path == "" || src.thread != id || n.codexTurnRunning(src, m) || n.codexWriterLockHeldIn(src, pass)) {
 			state.CanResume, state.Reason = false, "unavailable"
 		}
-	case !running && n.codexWriterLockHeld(src):
+	case !running && n.codexWriterLockHeldIn(src, pass):
 		state.Running = true
 		state.CanResume, state.Reason = false, "unavailable"
 	case running && (runtime.GOOS == "windows" || n.codexLiveCannotQuit(id)):
@@ -380,7 +416,7 @@ func (n *Node) prepareCodexTakeover(ctx context.Context, id string) (*codexTakeo
 }
 
 func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confirm bool) (session *proto.Session, err error) {
-	defer n.typing.lock(id)()
+	defer n.execution().Writes().Take(id)()
 	defer func() {
 		if err != nil && encryptedCodexFailure(err.Error()) {
 			n.takeovers.mu.Lock()
@@ -414,7 +450,7 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 		return nil, takeoverRefusal("confirmation_required")
 	}
 	src, ok := n.takeoverSource(id)
-	if !ok || src != p.source || src.path == "" || src.thread != id {
+	if !ok || src != p.source || src.path == "" || !n.codices.matchesSourceID(id, src) {
 		return nil, takeoverRefusal("changed")
 	}
 	o := readCodexOrigin(src.path)
@@ -501,11 +537,17 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 	if n.codexWriterLockHeld(src) || desktopConflict() {
 		return nil, takeoverRefusal("writer_busy")
 	}
-	if err := settledCodexRollout(ctx, src.path); err != nil {
+	if err := settledTakeoverTranscript(ctx, src.path, takeoverRefusal("writer_busy")); err != nil {
 		return nil, err
 	}
 	if current, err = n.takeoverWriters(src); err != nil || len(current) != 0 || n.codexWriterLockHeld(src) || desktopConflict() {
 		return nil, takeoverRefusal("writer_busy")
+	}
+	if err := n.restoreArchivedCodex(ctx, id); err != nil {
+		return nil, err
+	}
+	if moved := n.codexPath(id); moved != "" {
+		src.path = moved
 	}
 	if hostErr != nil {
 		// No terminal engine launcher is available: cold-activate directly on the shared app-server.
@@ -651,9 +693,14 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexSource) ([]string, error) {
 	socket := filepath.Join(src.home, "app-server-control", "app-server-control.sock")
 	if _, err := codexSocketPath(socket); err != nil {
+		dir := n.codexDaemonDir()
+		if dir == "" {
+			return nil, takeoverRefusal("shared_unavailable")
+		}
 		start, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(start, "codex", "app-server", "daemon", "start")
+		cmd.Dir = dir
 		cmd.Env = append(withoutEnv(os.Environ(), []string{"CODEX_HOME"}), "CODEX_HOME="+src.home)
 		// Output may contain local account/configuration details; it must not reach the API.
 		if err := cmd.Run(); err != nil {
@@ -671,7 +718,7 @@ func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexSource) ([]stri
 	return argv, nil
 }
 
-func settledCodexRollout(ctx context.Context, path string) error {
+func settledTakeoverTranscript(ctx context.Context, path string, busy error) error {
 	first, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -685,8 +732,8 @@ func settledCodexRollout(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if first.Size() != second.Size() || !first.ModTime().Equal(second.ModTime()) {
-		return takeoverRefusal("writer_busy")
+	if !os.SameFile(first, second) || first.Size() != second.Size() || !first.ModTime().Equal(second.ModTime()) {
+		return busy
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -696,7 +743,7 @@ func settledCodexRollout(ctx context.Context, path string) error {
 	if second.Size() > 0 {
 		var last [1]byte
 		if _, err := f.ReadAt(last[:], second.Size()-1); err != nil || last[0] != '\n' {
-			return takeoverRefusal("writer_busy")
+			return busy
 		}
 	}
 	return nil

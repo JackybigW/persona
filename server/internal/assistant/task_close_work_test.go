@@ -1,7 +1,10 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,7 +46,26 @@ func closeTestTodo(t *testing.T) (*fleetTest, Todo, proto.Session) {
 	return e.fleetTest, todoNow(e.s, e.todo.ID), row
 }
 
-func TestTaskCloseWorkRefusesToolsAndDefersJudge(t *testing.T) {
+// ownerClosesActiveTask presses Done or Pass from an app on a task whose Agent still runs something (#25811): the press
+// closes it at once, with no card in the main chat and no wait, and the reply says what the Agent still runs.
+func ownerClosesActiveTask(t *testing.T, s *Service, todo Todo, method, path, payload, agentTitle string, kind string) *httptest.ResponseRecorder {
+	t.Helper()
+	res := httptest.NewRecorder()
+	s.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(payload)).WithContext(t.Context()))
+	var reply struct {
+		StillRunning *assistantwire.TodoStillRunning `json:"still_running"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &reply)
+	if res.Code >= 300 || todoNow(s, todo.ID).DoneAt == nil || len(s.pendingQuestions()) != 0 {
+		t.Fatalf("the press did not close it at once: status=%d questions=%d: %s", res.Code, len(s.pendingQuestions()), res.Body.String())
+	}
+	if r := reply.StillRunning; r == nil || r.Agent != agentTitle || len(r.Kinds) == 0 || r.Kinds[0] != kind {
+		t.Fatalf("the reply does not say what %q still runs: %s", agentTitle, res.Body.String())
+	}
+	return res
+}
+
+func TestTaskCloseWorkRefusesCloseAndAllowsReporting(t *testing.T) {
 	for _, kind := range []string{"cron", "wakeup"} {
 		t.Run(kind, func(t *testing.T) {
 			ft, todo, row := closeTestTodo(t)
@@ -59,30 +81,34 @@ func TestTaskCloseWorkRefusesToolsAndDefersJudge(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := json.RawMessage(fmt.Sprintf(`{"id":%q}`, todo.ID))
-			check := func(entry string, err error) {
+			check := func(entry string, err error, offerUserCheck bool) {
 				t.Helper()
 				if err == nil || !strings.Contains(err.Error(), "loop ("+kind+")") ||
 					!strings.Contains(err.Error(), quote) || strings.Contains(err.Error(), strings.Repeat("x", 200)) ||
 					!strings.Contains(err.Error(), "needs_user") {
 					t.Fatalf("%s did not report runtime work and a clipped owner excerpt: %v", entry, err)
 				}
+				if got := strings.Contains(err.Error(), "user_check"); got != offerUserCheck {
+					t.Fatalf("%s user_check guidance = %t, want %t: %v", entry, got, offerUserCheck, err)
+				}
 				t.Logf("%s blocked: %s", entry, strings.Split(err.Error(), "\n")[0])
 			}
 			_, err := s.toolTodoDone(ctx, "server", "conv1", "todo_complete", args)
-			check("todo_complete", err)
+			check("todo_complete", err, false)
 			for _, verdict := range []string{reviewAccepted, reviewCancelled} {
 				_, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": verdict})
-				check(verdict, err)
+				check(verdict, err, verdict == reviewAccepted)
 			}
 			if close, err := s.autoDoneTodo(ctx, todo.ID, "Done", time.Now()); close || err == nil || !strings.Contains(err.Error(), "loop ("+kind+")") || strings.Contains(err.Error(), quote) {
 				t.Fatalf("automatic close was not held without disclosing the excerpt in logs: %v %v", close, err)
 			}
+			clock := &fakeClock{now: time.Now().Add(taskUserIdle + time.Second)}
+			s.taskActivity.now = clock.Now
 			s.applyTaskDone(ctx, todo, time.Time{}, false, taskDoneCheck{Verdict: verdictDone}, nil)
 			after := todoNow(s, todo.ID)
-			if after.DoneAt != nil || after.Supervision.state(after) != todo.Supervision.state(todo) || len(s.pendingQuestions()) != 0 {
-				t.Fatalf("guard closed the task, recorded a review, or asked the owner: %+v", after)
+			if after.DoneAt != nil || after.Supervision.state(after) != reviewPending || len(s.pendingQuestions()) != 0 {
+				t.Fatalf("the result did not enter review with follow-up work still protected: %+v", after)
 			}
-			t.Logf("judge deferred: done=false, review=%q, confirmation cards=0", after.Supervision.state(after))
 		})
 	}
 }
@@ -93,13 +119,13 @@ func TestTaskCloseWorkSignals(t *testing.T) {
 	expired, future := now.Add(-time.Second), now.Add(time.Hour)
 	row.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: expired}
 	row.Background = []proto.BackgroundTask{{Kind: "monitor", ExpiresAt: &expired}}
-	row.Work = &proto.WorkState{WakeAt: &expired}
+	row.Work = &proto.WorkState{WakeAt: expired}
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got != nil {
 		t.Fatalf("expired work blocked closure: %+v", got)
 	}
 	row.Background = append(row.Background, proto.BackgroundTask{Kind: "monitor", ExpiresAt: &future}, proto.BackgroundTask{Kind: "shell"})
-	row.Work.WakeAt = &future
+	row.Work.WakeAt = future
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got == nil || got.items != "background work, monitor, scheduled wake" {
 		t.Fatalf("active work: %+v", got)
@@ -108,6 +134,24 @@ func TestTaskCloseWorkSignals(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got != nil {
 		t.Fatalf("offline session blocked closure: %+v", got)
+	}
+}
+
+func TestMainConversationAcceptRefusesUnfinishedBackgroundWork(t *testing.T) {
+	ft, todo, row := closeTestTodo(t)
+	row.Background = []proto.BackgroundTask{{Kind: "shell"}}
+	ft.d.setSessions("mac", []proto.Session{row})
+	setTaskViewer(t, ft.s, "mac", row.SessionID, true)
+
+	_, err := runJSON(t, ft.s, "conv1", "task_review", map[string]any{
+		"todo_id": todo.ID, "verdict": reviewAccepted, "checks": completeReviewChecks(todo),
+	})
+	var hold *taskCloseHoldError
+	if !errors.As(err, &hold) || hold.work == nil || hold.work.items != "background work" {
+		t.Fatalf("acceptance did not report unfinished background work: %v", err)
+	}
+	if after := todoNow(ft.s, todo.ID); after.DoneAt != nil || after.Supervision.state(after) != todo.Supervision.state(todo) {
+		t.Fatalf("refused acceptance changed the task: %+v", after)
 	}
 }
 
@@ -145,11 +189,11 @@ func TestTaskCloseDeclineSurvivesRestartUntilAgentTurn(t *testing.T) {
 	}
 }
 
-func TestTaskCloseOwnerAppConfirmation(t *testing.T) {
+func TestTaskCloseOwnerAppPressClosesAtOnce(t *testing.T) {
 	for _, action := range []string{"complete", "pass"} {
 		t.Run(action, func(t *testing.T) {
 			ft, todo, row := closeTestTodo(t)
-			s, ctx := ft.s, t.Context()
+			s := ft.s
 			path, method, payload := "/api/v1/todos/"+todo.ID, http.MethodPatch, `{"done":true}`
 			if action == "pass" {
 				_, err := runJSON(t, s, "conv1", "task_review", map[string]any{
@@ -166,48 +210,8 @@ func TestTaskCloseOwnerAppConfirmation(t *testing.T) {
 			}
 			row.Loop = closeTestLoop(t, time.Now(), "cron")
 			ft.d.setSessions("mac", []proto.Session{row})
-			for _, allow := range []bool{false, true} {
-				res := httptest.NewRecorder()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					s.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(payload)).WithContext(ctx))
-				}()
-				waitFor(t, "the second confirmation", func() bool { return len(s.pendingQuestions()) == 1 })
-				card := s.pendingQuestions()[0]
-				if got := todoNow(s, todo.ID); got.DoneAt != nil {
-					t.Fatal("first app press closed the to-do")
-				}
-				if !strings.Contains(card.Summary, row.Title) {
-					t.Fatalf("confirmation does not name the Agent: %s", card.Summary)
-				}
-				raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-				if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
-					t.Fatal(err)
-				}
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Fatal("confirmation did not finish the app request")
-				}
-				got := todoNow(s, todo.ID)
-				if (got.DoneAt != nil) != allow || (res.Code == http.StatusOK) != allow {
-					t.Fatalf("confirm=%v: status=%d done=%v: %s", allow, res.Code, got.DoneAt != nil, res.Body.String())
-				}
-				t.Logf("%s confirm=%v status=%d done=%v", action, allow, res.Code, got.DoneAt != nil)
-			}
+			ownerClosesActiveTask(t, s, todo, method, path, payload, row.Title, assistantwire.TodoStillRunningKindLoop)
 		})
-	}
-}
-
-func TestTaskCloseWaitingReport(t *testing.T) {
-	if got, _ := acceptGuardBlock("- Status: done\n- Waiting: merge of the change"); got != "closeout_waiting" {
-		t.Fatalf("Waiting was not recognized: %q", got)
-	}
-	for _, text := range []string{"- Waiting:\n- Verified: done", "- Waiting: none", "Waiting for the tests finished."} {
-		if got, _ := acceptGuardBlock(text); got != "" {
-			t.Fatalf("no waiting should be inferred from %q: %q", text, got)
-		}
 	}
 }
 
@@ -233,20 +237,20 @@ func TestTaskCloseWorkRefusesWithdrawal(t *testing.T) {
 }
 
 func TestTaskCloseWorkRefusesLeaderAndRehome(t *testing.T) {
-	s, f := newQuietService(t)
+	d := newFleetDevs()
+	d.add("box", "Box")
+	s, f := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	ctx := t.Context()
 	lead := startTaskLeader(t, s, f)
 	worker := planWorker(t, s, f, nil)
-	d := newFleetDevs()
-	d.add("box", "Box")
 	row := proto.Session{MachineID: "box", SessionID: worker.Agents[0].SessionID, Status: proto.StatusIdle,
 		Loop: closeTestLoop(t, time.Now(), "cron")}
 	d.setSessions("box", []proto.Session{row})
-	s.devs = d
 	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
 		raw, _ := json.Marshal(map[string]any{"todo_id": worker.ID, "verdict": verdict})
-		if _, err := s.leaderReview(ctx, lead.Agents[0], raw); err == nil || !strings.Contains(err.Error(), "loop (cron)") {
-			t.Fatalf("leader %s did not refuse active work: %v", verdict, err)
+		if _, err := s.leaderReview(ctx, lead.Agents[0], raw); err == nil || !strings.Contains(err.Error(), "loop (cron)") ||
+			!strings.Contains(err.Error(), "needs_user") || strings.Contains(err.Error(), "user_check") {
+			t.Fatalf("leader %s did not refuse active work with the leader-only recovery path: %v", verdict, err)
 		}
 	}
 	setSettings(t, s, func(v *Settings) { v.Main = "" })

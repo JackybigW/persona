@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ModuleID is the lark module's id (its module.json).
@@ -47,6 +48,17 @@ const (
 	ThreadTodoFailed    = assistantwire.ThreadTodoFailed
 )
 
+// ThreadClosing formats the existing done/failed topic event, with the same bounded one-line reason as before.
+func ThreadClosing(becameDone bool, startError, doneReason string) *ThreadEvent {
+	if !becameDone {
+		return nil
+	}
+	if startError != "" {
+		return &ThreadEvent{Kind: ThreadTodoFailed, Text: textfmt.Clip(textfmt.OneLine(startError), 80)}
+	}
+	return &ThreadEvent{Kind: ThreadTodoDone, Text: textfmt.Clip(textfmt.OneLine(doneReason), 80)}
+}
+
 // Outbound is the outbound channel port: how core code reaches the owner's chat. Status and Features say what the
 // channel supports now; Post, Note, Reply and UpdateCard send; ThreadPost queues a line for a to-do's chat thread (nothing
 // for a to-do bound to none).
@@ -66,6 +78,10 @@ type Outbound interface {
 
 // ErrNoChannel: this build has no chat channel (the lark module is left out).
 var ErrNoChannel = errors.New("no chat channel in this build")
+
+// ErrGuestGone: the node no longer has the guest conversation, so the caller starts a fresh one. The module matches
+// this error by its text (modules/lark/guest.go); it cannot import this package.
+var ErrGuestGone = errors.New("the guest conversation is gone")
 
 // None is Outbound without a channel: as a bot that is switched off.
 type None struct{}
@@ -91,7 +107,7 @@ type Turns interface {
 	// TurnFolded: o went into a later run; owner is that run's state (Host.RunState), nil when it has none.
 	TurnFolded(ctx context.Context, o *channel.Run, owner any)
 	TurnRecalled(ctx context.Context, m channel.Folded)
-	TurnAnswer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) error
+	TurnAnswer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End, strictTopic bool) (assistantwire.FeishuAnswerDelivery, error)
 	TurnProgressAfter(r *channel.Run) time.Duration
 	TurnProgressIdle() time.Duration
 	// Wait waits until the module's background work (the turns' workers, the chat's messages being handled) has
@@ -116,6 +132,10 @@ type Push interface {
 	AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool))
 	Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, turn assistantwire.LarkMirrorTurn)
 	MirrorPost(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, cards []*botcard.Card, fallbacks []string, key string, sent func())
+	// TaskDigestMirror coalesces a routine scheduled-task result turn (the feishutier Digest route,
+	// kill switch already honored by Core) into the per-conversation 30-minute digest window. The
+	// immediate routes and the kill-switch-off path keep calling Mirror.
+	TaskDigestMirror(ctx context.Context, to assistantwire.LarkMirror, turn assistantwire.LarkMirrorTurn)
 }
 
 // Asks is the interaction port: what the core tells the chat of what Persona and the agents ask (a question, a
@@ -137,7 +157,7 @@ type Asks interface {
 	AskBack(ix proto.Interaction, grace time.Duration)
 	// AsksCatchUp closes the cards whose interaction is over for good, as the hub's history says; pending are the
 	// interactions up now (after a reconnection).
-	AsksCatchUp(ctx context.Context, pending map[string]bool)
+	AsksCatchUp(ctx context.Context, pending map[string]proto.Interaction)
 }
 
 // Workbench is the Lark workbench (/home, /today, /inbox and their buttons, the home card).
@@ -182,6 +202,20 @@ type Handoffs interface {
 	HandoffTick(ctx context.Context)
 }
 
+// Guests is a non-owner's @bot the group access policy let through (modules/lark/guest.go). It runs as a guest
+// conversation, one per chat and thread, and never enters the owner's conversations.
+type Guests interface {
+	// Guest accepts a trigger the manager already kept. The call returns once it is kept; the run starts afterwards.
+	// The conversation still answering its last question returns an error with assistantwire.CodeGuestBusy.
+	Guest(ctx context.Context, p assistantwire.FeishuGuestTurn) error
+	// GuestToolCall runs the guest's reply tool. own is false for any other tool, which the caller runs itself.
+	GuestToolCall(ctx context.Context, key, session, name string, args json.RawMessage) (proto.ToolResult, bool)
+	// GuestToolStep records one sanitized step of an owner-listed tool. The returned func finishes the step.
+	GuestToolStep(ctx context.Context, key, name string) func(failed bool)
+	// GuestTick ends turns nobody answered. The core's minute sweep calls it, as HandoffTick.
+	GuestTick(ctx context.Context)
+}
+
 // Layer is what the core asks of the lark module: the outbound port, the Feishu turns, the cards of what is asked, the
 // workbench, the board, the chat, pushes and the proxy replies (#13404).
 type Layer interface {
@@ -194,6 +228,7 @@ type Layer interface {
 	Board
 	Chat
 	Handoffs
+	Guests
 }
 
 // Chat is the bot's chat: the hub's events it takes (the owner's messages and presses, pairing, recalls, what the
@@ -205,6 +240,8 @@ type Chat interface {
 	// (feishu.card_action, or a companion's), action being the owner's action for it; Owner is feishu.owner,
 	// Recalled feishu.recalled and View feishu.view.
 	Message(ctx context.Context, p assistantwire.FeishuMessage) error
+	// Menu takes the owner's press on the bot's menu (feishu.menu), in line with the messages.
+	Menu(ctx context.Context, p assistantwire.FeishuMenu) error
 	Action(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse
 	Owner(ctx context.Context, p assistantwire.FeishuOwner)
 	Recalled(p assistantwire.FeishuRecalled)
@@ -221,6 +258,9 @@ type Chat interface {
 	// SetTarget makes the chat's messages go to t; RememberThread binds a message the bot posted to a target.
 	SetTarget(t assistantwire.ChatTarget)
 	RememberThread(messageID string, t assistantwire.ChatTarget, title string)
+	// RememberTopicSession binds a group chat topic (chatID/threadID) to a conversation target so replies
+	// in that topic continue the bound conversation.
+	RememberTopicSession(ctx context.Context, chatID, threadID string, t assistantwire.ChatTarget, title string)
 	// Send passes a message of the chat on to its target and starts the run that answers it.
 	Send(ctx context.Context, ev *botcard.MessageEvent, content botcard.Content, t assistantwire.ChatTarget) error
 	// CardsWaiting is how many cards are open; CardNudged whether interaction id's card was nudged under.
@@ -249,6 +289,8 @@ type Host interface {
 	// What a to-do's topic lines (thread_posts.go) read of the core: the Feishu thread the to-do is bound to (ok
 	// false: none, or one of another channel), the to-do's web link, and the clock and timer the lines wait on.
 	ThreadOf(todoID string) (chatID, threadID string, ok bool)
+	// DeliverTopicLine records any outward commitment around the module's send.
+	DeliverTopicLine(ctx context.Context, todoID, chatID, threadID, anchor, key, text string, send func() error) error
 	TodoLink(web, todoID string) string
 	PostNow() time.Time
 	PostLater(d time.Duration, f func())
@@ -270,6 +312,7 @@ type Host interface {
 	OpenButton(ctx context.Context, machine, session string) botcard.Button
 	// Unreachable: the call did not reach the hub or did not come back; Offline: the hub is not connected.
 	Unreachable(err error) bool
+	AnswerDefinitelyRejected(err error) bool
 	Offline(err error) bool
 	// Answered reports a definitive hub refusal, so a status failure does not consume a push retry.
 	Answered(err error) bool
@@ -284,7 +327,6 @@ type Host interface {
 	SetRunExt(r *channel.Run, key, value string)
 	// SetLiveRunExt sets a value on the live run as well when r is a copy of it (an answer works on a copy).
 	SetLiveRunExt(r *channel.Run, key, value string)
-	RunTo(ext map[string]string) assistantwire.ChannelTarget
 	// RunState is the module's own state of live run id (made with make the first time); done closes when the run
 	// ends. False when the run is not live or, with kept, no longer among the channels' runs.
 	RunState(id string, kept bool, make func() any) (state any, done <-chan struct{}, ok bool)
@@ -300,15 +342,23 @@ type Host interface {
 	Location(ctx context.Context) *time.Location
 	ClipFallback(text string) string
 	WorkbenchAgents(ctx context.Context, now time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent)
-	WorkbenchInbox() []assistantwire.WorkbenchItem
+	// WorkbenchInbox returns the open non-noise Inbox in workbench order; projectLimit controls read-time
+	// task status projection (0 skips projection, >0 projects the first projectLimit items, <0 projects all).
+	WorkbenchInbox(ctx context.Context, l i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem
 	WorkbenchItem(id string) (assistantwire.WorkbenchItem, bool)
 	WorkbenchBoard(ctx context.Context, l i18n.Lang, web string, now time.Time) []assistantwire.WorkbenchBoardRow
 	NextMeeting(ctx context.Context, now time.Time) *assistantwire.WorkbenchMeeting
 	TodayBody(ctx context.Context) json.RawMessage
 	TasksOverview(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
+	DecisionGroupsCards(ctx context.Context) (cards []*botcard.Card, fallbacks []string)
 	// BoardCard is the waiting list as a card (the core's board_rows.go), drawn as of now; said is the card without its
 	// "updated at" note. FleetReady: the pending cards are read (before it a board would say nothing is waiting).
 	BoardCard(ctx context.Context, now time.Time) (card *botcard.Card, fallback, said string)
+	// OverviewDigest exposes the server-owned read-only projection; no module imports its builder.
+	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
+	FeishuCardChartsEnabled(ctx context.Context) bool
+	// SecondOpinion returns the card client for the installed review extension.
+	SecondOpinion() assistantwire.CardReview
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error
@@ -331,14 +381,18 @@ type Host interface {
 	// whether the bot's switches allow it, and the run that answers a message sent to it (StartRun: rt, t and the
 	// owner's message; ext the run's channel values besides the reaction).
 	ResolveTarget(ctx context.Context, t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
+	// SessionExists reads the named session. An empty machine uses the configured assistant machine.
+	SessionExists(ctx context.Context, machine, session string) bool
 	TargetLabel(ctx context.Context, t assistantwire.ChatTarget) string
 	Allowed(l i18n.Lang, f assistantwire.FeishuFeatures, t assistantwire.ChatTarget) error
-	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string) error
+	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error
 	Hello(ctx context.Context) assistantwire.Hello
 	// AnswerLanguage is the language a prompt asks the answer in, for the owner's locale ("" for the default).
 	AnswerLanguage(locale string) string
 	// ReminderTodo is the to-do a reply to its reminder carries (nil: gone, unreadable or kept private).
 	ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo
+	// ReportTodoRecipientInvalid records a permanent recipient failure attributed to this bound todo; it never closes it.
+	ReportTodoRecipientInvalid(ctx context.Context, todoID string, code int)
 
 	// What the owner's message may be besides a message to its target (message.go): "don't report back" for a
 	// to-do taken in the chat, an answer to a conclusion's question or a "Please verify" card, the exact approval of
@@ -358,7 +412,10 @@ type Host interface {
 	// model.
 	InterruptConversation(ctx context.Context, rt assistantwire.ChatResolved) (kind, message string)
 	TurnPending(machine, session string) bool
-	StopProgressCard(ctx context.Context, f assistantwire.FeishuFeatures, t assistantwire.ChatTarget, messageID string) (kind, message string)
+	// FindInterruptibleRun returns a guard if the first matching run is watched. The guard rechecks the same run
+	// and watcher after resolution. match may only read the run during the call, under the channel state lock.
+	// The guard calls interrupt with the progress lock alone and stores the returned last successful stop.
+	FindInterruptibleRun(match func(*channel.Run) bool) (guard func(session proto.Session, interrupt func(lastStop string) string))
 	Conversations(ctx context.Context) (list []proto.Session, main string)
 	ConversationName(sess proto.Session, main string) string
 	Devices(ctx context.Context) []assistantwire.Device
@@ -371,12 +428,10 @@ type Host interface {
 	FeishuRuns() int
 	VisiblePending() []proto.Interaction
 	PendingQuestion(ix proto.Interaction) string
-	// MainChat is the main conversation and the machine it runs on ("" without one); MainModel what it runs on now.
+	// MainChat is the main conversation and the machine it runs on ("" without one).
 	MainChat(ctx context.Context) (main, machine string)
-	MainModel(ctx context.Context, machine, main string, l i18n.Lang) (launcher, model, effort string, err error)
-	LauncherModels(ctx context.Context, machine, launcher string) (proto.LauncherModels, error)
-	ListsModel(res proto.LauncherModels, model string) bool
-	PickModel(ctx context.Context, main, machine string, pick proto.ModelPick, l i18n.Lang) error
+	SessionModelCatalog(context.Context, assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error)
+	SwitchSessionModel(context.Context, assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error)
 
 	// The cards' presses and typed answers (card_actions.go, text_answer.go): an interaction answered, closed or
 	// asked about, a card's words, a decision or acceptance pressed (kind is the toast's), a later question handled,
@@ -384,9 +439,12 @@ type Host interface {
 	EndedText(l i18n.Lang, status, fallback string) string
 	ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 	ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error)
+	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
 	ValidateClarifyQuestion(text string) error
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
+	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
 	AcceptAction(ctx context.Context, a *botcard.CardAction) (kind, text string)
+	BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
 	LaterHandled(ctx context.Context, id string) (bool, error)
 	TabName(ctx context.Context, prompt string) string
 	ApplyModel(ctx context.Context, kind string, params map[string]any) error
@@ -403,7 +461,11 @@ type Host interface {
 	AskView(ctx context.Context, ix proto.Interaction) assistantwire.AskView
 	AskRoute(ctx context.Context, ix proto.Interaction) assistantwire.AskRoute
 	AskSensitive(ctx context.Context, ix proto.Interaction) bool
+	// AskDirect admits an eligible owner-decision Assistant write approval independently of all_cards.
+	AskDirect(ctx context.Context, ix proto.Interaction) bool
 	AskState(id string) (ended, pending bool)
+	// AskStateFor binds the terminal marker and announcement to ix's exact occurrence.
+	AskStateFor(ix proto.Interaction) (ended, pending bool)
 	AskPending(id string) (proto.Interaction, bool)
 
 	// The nudges (nudge.go): a card's agent gone, a prepared card's deadline, the standing board told a card was
@@ -417,18 +479,16 @@ type Host interface {
 	SourceChannels() []string
 	EnsureTodosLoaded(ctx context.Context) error
 	TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo, bool)
-	ThreadNoReply(ctx context.Context, ev botcard.MessageEvent, todoID, chatID, threadID string)
-	// ThreadRoutes are who can get what was said in an open to-do's topic, best first; the error says why none.
-	ThreadRoutes(ctx context.Context, todoID string, f assistantwire.FeishuFeatures) ([]assistantwire.ChatTarget, error)
+	ThreadNoReply(ctx context.Context, messageID, todoID string, to assistantwire.ChannelTarget)
+	// ThreadRouteCandidates reads the to-do's active agent and opening or asking conversation, in that order.
+	ThreadRouteCandidates(ctx context.Context, todoID string) []assistantwire.ChatTarget
 	// TopicDecision notes a topic message as the to-do's decision (assistantwire.Decision*).
 	TopicDecision(ctx context.Context, todoID, question, text, messageID string) string
 	// TopicWake tells the to-do's supervisor what the owner said in its topic, when it waits for that.
 	TopicWake(ctx context.Context, todoID, label, text, key string)
 	AskTodoTopicAnswer(ctx context.Context, todoID, text string) (answer string, ok bool)
 	SettleAskClaim(ctx context.Context, todoID string, ok bool)
-	CloseAskTodo(ctx context.Context, todoID string)
-	// OpenTarget is who takes a to-do opened from the chat: the main conversation, origin its id; fail says why not.
-	OpenTarget(ctx context.Context, st assistantwire.FeishuStatus) (target assistantwire.ChatTarget, origin, fail string)
+	CloseAskTodo(ctx context.Context, todoID string) error
 	// TodoTitle is an opened to-do's title from the words (linkLabel: they are a link's label, kept as they are);
 	// retitle: it is named again later.
 	TodoTitle(ctx context.Context, words string, l i18n.Lang, linkLabel bool) (title string, retitle bool)
@@ -440,15 +500,26 @@ type Host interface {
 	StartHandoffGuest(ctx context.Context, handoff, text, launcher string) (machine, session string, err error)
 	RaiseHandoffDecision(ctx context.Context, handoff string, req assistantwire.OutsideDecisionRequest) (id string, err error)
 	WithdrawHandoffDecision(ctx context.Context, id string)
+	// What a group guest asks of the core (modules/lark/guest.go): start its conversation, and send a later question
+	// into the one it already has. A conversation the node no longer has comes back as ErrGuestGone.
+	StartGroupGuest(ctx context.Context, group, text, launcher string, tools []string) (machine, session string, err error)
+	SendGroupGuest(ctx context.Context, machine, session, turn, text string) error
 }
 
 // The Feishu turns without a channel: nothing is shown and an answer has nowhere to go (a run of the bot kept from a
 // build that had it ends).
+func (None) StartGroupGuest(context.Context, string, string, string, []string) (string, string, error) {
+	return "", "", ErrNoChannel
+}
+func (None) SendGroupGuest(context.Context, string, string, string, string) error {
+	return ErrNoChannel
+}
+
 func (None) TurnProgress(context.Context, *channel.Run, time.Duration, []string, string) {}
 func (None) TurnFolded(context.Context, *channel.Run, any)                               {}
 func (None) TurnRecalled(context.Context, channel.Folded)                                {}
-func (None) TurnAnswer(context.Context, *channel.Run, string, string, time.Duration, bool, bool, channel.End) error {
-	return nil
+func (None) TurnAnswer(context.Context, *channel.Run, string, string, time.Duration, bool, bool, channel.End, bool) (assistantwire.FeishuAnswerDelivery, error) {
+	return assistantwire.FeishuAnswerDelivery{}, nil
 }
 func (None) TurnProgressAfter(*channel.Run) time.Duration { return channel.ProgressAfter }
 func (None) TurnProgressIdle() time.Duration              { return channel.ProgressIdle }
@@ -468,6 +539,8 @@ func (None) Mirror(context.Context, assistantwire.LarkMirror, i18n.Lang, assista
 }
 func (None) MirrorPost(context.Context, assistantwire.LarkMirror, i18n.Lang, []*botcard.Card, []string, string, func()) {
 }
+func (None) TaskDigestMirror(context.Context, assistantwire.LarkMirror, assistantwire.LarkMirrorTurn) {
+}
 
 // No board without a channel: nothing is edited, no card carries the workbench button, no companion takes a notice.
 func (None) BoardChanged()                                                   {}
@@ -479,13 +552,13 @@ func (None) DivertNotices(_ context.Context, kind assistantwire.NoticeKind, _ []
 }
 
 // No cards for what is asked without a channel: none is wanted, none is posted.
-func (None) AskAnnounced(proto.Interaction)                    {}
-func (None) AskPost(context.Context, proto.Interaction)        {}
-func (None) AskWanted(context.Context, proto.Interaction) bool { return false }
-func (None) AskEnded(proto.Interaction, string, bool)          {}
-func (None) AskDetached([]string, time.Duration)               {}
-func (None) AskBack(proto.Interaction, time.Duration)          {}
-func (None) AsksCatchUp(context.Context, map[string]bool)      {}
+func (None) AskAnnounced(proto.Interaction)                            {}
+func (None) AskPost(context.Context, proto.Interaction)                {}
+func (None) AskWanted(context.Context, proto.Interaction) bool         { return false }
+func (None) AskEnded(proto.Interaction, string, bool)                  {}
+func (None) AskDetached([]string, time.Duration)                       {}
+func (None) AskBack(proto.Interaction, time.Duration)                  {}
+func (None) AsksCatchUp(context.Context, map[string]proto.Interaction) {}
 
 // The chat without a channel: a bot switched off. Nothing is taken or answered, nothing waits, no target is set, and
 // its records are empty: what is kept in them is dropped.
@@ -493,6 +566,7 @@ func (None) Message(context.Context, assistantwire.FeishuMessage) error { return
 func (None) DecideTopicTodo(context.Context, channel.Run, string, string) (string, error) {
 	return "", ErrNoChannel
 }
+func (None) Menu(context.Context, assistantwire.FeishuMenu) error { return nil }
 func (None) Action(context.Context, *botcard.CardAction, string) *botcard.CardResponse {
 	return nil
 }
@@ -509,6 +583,8 @@ func (None) Route(string, string) assistantwire.ChatTarget {
 }
 func (None) SetTarget(assistantwire.ChatTarget)                      {}
 func (None) RememberThread(string, assistantwire.ChatTarget, string) {}
+func (None) RememberTopicSession(context.Context, string, string, assistantwire.ChatTarget, string) {
+}
 func (None) Send(context.Context, *botcard.MessageEvent, botcard.Content, assistantwire.ChatTarget) error {
 	return ErrNoChannel
 }
@@ -527,6 +603,16 @@ func (None) HandoffToolCall(context.Context, string, string, json.RawMessage) pr
 }
 func (None) HandoffDecided(context.Context, string, string) {}
 func (None) HandoffTick(context.Context)                    {}
+
+// Group guests without a channel: nothing is taken, and a tool call is not the module's.
+func (None) Guest(context.Context, assistantwire.FeishuGuestTurn) error { return ErrNoChannel }
+func (None) GuestToolCall(context.Context, string, string, string, json.RawMessage) (proto.ToolResult, bool) {
+	return proto.ToolResult{}, false
+}
+func (None) GuestToolStep(context.Context, string, string) func(bool) {
+	return func(bool) {}
+}
+func (None) GuestTick(context.Context) {}
 
 // noBook is the records of a chat switched off: none, and nothing kept.
 type noBook struct{}

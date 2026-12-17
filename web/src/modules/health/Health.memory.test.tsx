@@ -27,7 +27,7 @@ vi.mock("../../lib/store", async (orig) => ({
 }));
 vi.mock("../../views/chat/ChatView", () => ({ ChatView: () => null }));
 
-import { Health } from "./Health";
+import { HealthWorkspace as Health } from "./HealthWorkspace";
 import { t } from "../../i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,14 +56,17 @@ describe("the health memory card", () => {
   it("reads again on the next hello after a read failed while the hub was away", async () => {
     act(() => root.render(<Health fresh onToggleSidebar={() => {}} />));
     await flush();
+    const disclosure = [...host.querySelectorAll<HTMLButtonElement>("button[aria-controls]")].find((b) => b.textContent === t("health.memory"))!;
+    await act(async () => disclosure.click());
+    await flush();
     expect(hub.memoryReads).toBe(1);
-    expect(host.textContent).toContain("没读到");
+    expect(host.textContent).toContain("加载失败");
 
     hub.memoryDown = false;
     await act(async () => hub.hello.forEach((l) => l()));
     await flush();
     expect(hub.memoryReads).toBe(2);
-    expect(host.textContent).not.toContain("没读到");
+    expect(host.textContent).not.toContain("加载失败");
     expect(host.textContent).toContain(t("health.memory_empty"));
   });
 });

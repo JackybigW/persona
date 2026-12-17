@@ -1,0 +1,12 @@
+{
+  "on_this_page": "このページ",
+  "assistant_proactive": "プロアクティブと通知",
+  "assistant_tasks_agents": "タスクとエージェント",
+  "assistant_models_permissions": "モデルと権限",
+  "assistant_outbound_auth": "送信と許可",
+  "assistant_meetings_recordings": "会議と録音",
+  "assistant_memory_repos": "メモリとリポジトリ",
+  "hub_updates": "バージョンと更新",
+  "hub_recovery_mirrors": "データ復旧",
+  "hub_sharing": "共有リンク"
+}
