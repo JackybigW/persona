@@ -89,6 +89,10 @@ type contextState struct {
 	at       time.Time
 	took     time.Duration // how long the read snap came from took
 	snapping chan struct{} // closed when the snapshot being taken is in
+	// usage: the merged usage accounts read with snap (usageKnown: there is a fleet to ask), turned into the model
+	// allowance line at each message's own time (context_quota.go), so its countdowns are never as old as the read.
+	usage      []proto.UsageAccount
+	usageKnown bool
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -102,7 +106,7 @@ type contextState struct {
 func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool) string {
 	cs := &s.live
 	cs.mu.Lock()
-	snap, at, took := cs.snap, cs.at, cs.took
+	snap, at, took, usage, usageKnown := cs.snap, cs.at, cs.took, cs.usage, cs.usageKnown
 	var wait chan struct{}
 	if snap == nil || time.Since(at) >= snapshotFresh {
 		if wait = cs.snapping; wait == nil {
@@ -128,7 +132,7 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 			}
 		}
 		cs.mu.Lock()
-		snap = cs.snap
+		snap, usage, usageKnown = cs.snap, cs.usage, cs.usageKnown
 		cs.mu.Unlock()
 	}
 	if snap == nil {
@@ -137,6 +141,7 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 	out := *snap
 	out.Now = time.Now().In(s.location(ctx))
 	out.ModelProfile = s.modelProfileContext(ctx)
+	out.Quota = snapshotQuota(usage, usageKnown, out.Now, out.Now.Location())
 	out = scopeSnapshot(out, scope)
 	if background {
 		out = backgroundSnapshot(out)
@@ -312,6 +317,15 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 		snap.Chats, snap.Calendar = snapshotChats(live), snapshotCalendar(live, now)
 		connectors = time.Since(t)
 	}()
+	var usage []proto.UsageAccount
+	usageKnown := s.devs != nil
+	if usageKnown {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			usage = s.snapshotUsage(ctx)
+		}()
+	}
 	for _, m := range devices {
 		snap.Machines = append(snap.Machines, prompts.SnapshotMachine{Name: m.Name, ID: m.ID, Online: m.Online})
 	}
@@ -344,6 +358,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	cs := &s.live
 	cs.mu.Lock()
 	cs.snap, cs.at, cs.took, cs.snapping = &snap, time.Now(), took, nil
+	cs.usage, cs.usageKnown = usage, usageKnown
 	cs.mu.Unlock()
 	close(done)
 }
