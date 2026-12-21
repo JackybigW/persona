@@ -569,11 +569,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		parkedQueue := supervisequeue.IdleParkedRuntimeQueue(c)
 		if !parkedQueue {
 			for j := range b.st.Queue[id] {
-				m := &b.st.Queue[id][j]
-				if m.DeliveryQueued && m.LookAfter.After(now) &&
-					supervisequeue.DeliveryQueuedExpired(supervisequeue.DeliveryQueuedSince(m.TriedAt, m.DoubtedAt, m.QueuedAt, m.At), now, relayDeliveryQueuedMaxWait) {
-					m.LookAfter = time.Time{}
-				}
+				supervisequeue.RecheckExpiredReceipt((*relayMessage)(&b.st.Queue[id][j]), now, relayDeliveryQueuedMaxWait)
 			}
 		}
 		i, wait := b.pickLocked(id, leads[id], now, cfg.UrgentRelay)
