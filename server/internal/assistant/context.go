@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -357,33 +356,14 @@ func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
 // toolfold.LegacyCoreTools first.
 var tierLookupTools = []string{"model_profiles_list", "model_profile_get"}
 
-// tierLookup is the tool the conversation session on machine can read the tiers of the profile in use with: the first
-// of tierLookupTools in its own tool list, "" when the list has neither. With one, its snapshot names the tiers and
-// points to the tool; without one it keeps what each tier runs on and is for, since the conversation still picks a
-// tier for task_plan by that and has nowhere else to read it (#16606). The list is the one its process is given
-// (ToolsFor: the registry less what the conversation's guard and visibility rules take out), and for the background
-// supervisor whose rounds start clean the round's (roundTools: the node starts a round with that narrower set,
-// supervise_round.go; where it could not and every tool is listed, the tiers' purposes cost only their characters).
-// So the answer follows the tool lists: a round that comes to list a lookup gets the short line with no change here.
 func (s *Service) tierLookup(ctx context.Context, machine, session string, background bool) string {
 	tools := s.ToolsFor(ctx, machine, session)
 	if background && !backgroundKeepsContext(s.settings(ctx)) {
 		tools = roundTools(tools)
 	}
-	for _, name := range tierLookupTools {
-		if slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name }) {
-			return name
-		}
-	}
-	return ""
+	return livesnapshot.PickTierLookupTool(tools, tierLookupTools)
 }
 
-// snapshotScope is whose tasks conversation id's snapshot lists (#8666): "" for every task in the main conversation,
-// the background supervisor that follows its tasks up (supervise_background.go), a scheduled task's own conversation
-// (a briefing goes over all of them) and while there is no main conversation; else id, for only the tasks it handed
-// out or supervises, as agent_control.go othersTask counts them. A leader is such a conversation. The design gives the
-// whole list to the main conversation (docs/assistant/todos.md); another conversation that got it took the user's
-// question for one of the others' tasks, which crowded its own out of the first rows.
 func (s *Service) snapshotScope(ctx context.Context, id string) string {
 	if id == "" || s.settings(ctx).Main == "" || s.isMain(ctx, id) || s.isBackgroundSession(ctx, id) || s.runsScheduledTask(ctx, id) {
 		return ""
@@ -559,54 +539,23 @@ func (s *Service) ProfileChanged(ctx context.Context) {
 	s.rescheduleSupervision()
 }
 
-type snapshotAgentGroupKind string
-
 const (
-	snapshotAgentOutside  snapshotAgentGroupKind = ""
-	snapshotAgentNeedsYou snapshotAgentGroupKind = "needs_you"
-	snapshotAgentWorking  snapshotAgentGroupKind = "working"
-	snapshotAgentAwaiting snapshotAgentGroupKind = "awaiting"
-	snapshotAgentWaiting  snapshotAgentGroupKind = "waiting"
-	snapshotAgentDone     snapshotAgentGroupKind = "done"
-	snapshotAgentUnread   snapshotAgentGroupKind = "unread"
+	snapshotAgentOutside  = livesnapshot.AgentOutside
+	snapshotAgentNeedsYou = livesnapshot.AgentNeedsYou
+	snapshotAgentWorking  = livesnapshot.AgentWorking
+	snapshotAgentAwaiting = livesnapshot.AgentAwaiting
+	snapshotAgentWaiting  = livesnapshot.AgentWaiting
+	snapshotAgentDone     = livesnapshot.AgentDone
+	snapshotAgentUnread   = livesnapshot.AgentUnread
 )
 
-// snapshotAgentGroup is the live snapshot category a session belongs in before muted sessions are separated. The
-// empty value means it is not in the snapshot; done and the time-limited categories use UpdatedAt, as the snapshot
-// always has (not Work.TurnAt).
-func snapshotAgentGroup(c proto.Session, now time.Time) snapshotAgentGroupKind {
-	recent := now.Sub(c.UpdatedAt) < 24*time.Hour
-	w := c.Work
-	switch {
-	case c.State == proto.StateNeedsYou, silentRow(c), upstreamRow(c):
-		return snapshotAgentNeedsYou // a turn with no output or a persistent upstream stall needs visibility (#10187, #13372)
-	case unverifiedAgyTurn(c):
-		return snapshotAgentOutside
-	case c.State == proto.StateWorking:
-		return snapshotAgentWorking
-	case c.AwaitsReply && c.State == proto.StateIdle && recent:
-		return snapshotAgentAwaiting // seen, its question unanswered (#5096)
-	// A decision with no card up (cards off, muted, "Not now") is not "Needs you": the lists, the badges and the Live
-	// Activity go by the state (docs/protocol/agent-states.md), so it stays "Unread" with what it waits for, or is seen.
-	case w != nil && w.Phase == proto.WorkBlocked && w.On != proto.WaitUser && c.State != proto.StateUnread && recent:
-		return snapshotAgentWaiting // the hub waits it out (an unread one is left for the user)
-	case w != nil && w.Phase == proto.WorkDone && recent:
-		return snapshotAgentDone
-	case c.State == proto.StateUnread && recent:
-		return snapshotAgentUnread
-	default:
-		return snapshotAgentOutside
-	}
+func snapshotAgentGroup(c proto.Session, now time.Time) string {
+	return livesnapshot.AgentGroup(c, now, silentRow(c), upstreamRow(c), unverifiedAgyTurn(c))
 }
 
-// snapshotAgents sorts the agents by what they need: the work state (agents_work.go, docs/assistant/agent-work.md) says what a stopped one
-// waits for or concluded. Each has its page in the web app at web ("" for none). The muted ones (the agent or its
-// space) are in none of the others: the Live Activity, the Agents badge and the inbox leave them out
-// (docs/apple/live-activity.md), so "Needs you" here does too; they are told apart, for when the user asks about them (#4562).
-func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web string) (needs, unread, awaiting, waiting, done, muted []prompts.SnapshotAgent,
-	working []prompts.SnapshotAgent) {
-	now := time.Now()
-	lang := s.lang(ctx)
+func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web string) (needs, unread, awaiting, waiting, done, muted []prompts.SnapshotAgent, working []prompts.SnapshotAgent) {
+	now, lang := time.Now(), s.lang(ctx)
+	var buckets livesnapshot.AgentBuckets
 	for _, m := range devices {
 		list, off, _ := s.sessionsMuted(ctx, m.ID)
 		for _, c := range list {
@@ -616,46 +565,20 @@ func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web stri
 			c.State = c.FoldedState()
 			a := prompts.SnapshotAgent{Space: runSpace(c), Label: agentLabel(c), Machine: m.ID, Session: short(c.SessionID),
 				Link: sessionLink(web, m.ID, c.SessionID, false), Ultracode: ultracodeState(c.Ultracode), Plan: snapshotPlan(c)}
-			w := c.Work
-			if w != nil && w.Phase != proto.WorkWorking {
-				a.Line, a.Closeout = w.Line, snapshotCloseout(w)
+			var closeout *prompts.SnapshotAgentCloseout
+			var upLine string
+			if c.Work != nil && c.Work.Phase != proto.WorkWorking {
+				closeout = snapshotCloseout(c.Work)
 			}
-			if a.Line == "" && c.AwaitsReply {
-				a.Line = c.Asks // what it asks (#5096)
+			silent, upstream := silentRow(c), upstreamRow(c)
+			if !silent && upstream {
+				upLine = s.upstreamSnapshotLine(lang, m.ID, c)
 			}
-			if silentRow(c) {
-				a.Line = c.TurnError // why it is the owner's: no output, or Persona's Stop (#10187)
-			} else if upstreamRow(c) {
-				a.Line = s.upstreamSnapshotLine(lang, m.ID, c) // persistent upstream 5xx / pool outage (#13372)
-			}
-			a.Line = clip(oneLine(a.Line), 160)
-			// An unread one stopped on the user's decision keeps its row among the unread (#16606).
-			a.AsksUser = c.AwaitsReply || w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitUser
-			group := snapshotAgentGroup(c, now)
-			if group == snapshotAgentOutside {
-				continue
-			}
-			if off[c.SessionID] {
-				muted = append(muted, a)
-				continue
-			}
-			switch group {
-			case snapshotAgentNeedsYou:
-				needs = append(needs, a)
-			case snapshotAgentWorking:
-				working = append(working, a)
-			case snapshotAgentAwaiting:
-				awaiting = append(awaiting, a)
-			case snapshotAgentWaiting:
-				waiting = append(waiting, a)
-			case snapshotAgentDone:
-				done = append(done, a)
-			case snapshotAgentUnread:
-				unread = append(unread, a)
-			}
+			a.Line, a.Closeout, a.AsksUser = livesnapshot.BuildAgentLine(c, closeout, upLine, silent, upstream)
+			buckets.AddAgent(a, snapshotAgentGroup(c, now), off[c.SessionID])
 		}
 	}
-	return needs, unread, awaiting, waiting, done, muted, working
+	return buckets.Lists()
 }
 
 // connectorSnapshots are the live states of the hub's signed-in connectors that keep one (connector.Snapshot: a chat
@@ -748,16 +671,7 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 	return out, total
 }
 
-// ultracodeState preserves unknown separately from a switch explicitly read back as off.
-func ultracodeState(v *bool) string {
-	if v == nil {
-		return ""
-	}
-	if *v {
-		return "on"
-	}
-	return "off"
-}
+func ultracodeState(v *bool) string { return livesnapshot.UltracodeState(v) }
 
 // Keep every supervisor for privacy checks even when only three titles are shown.
 func planSnapshotRow(p *TaskPlan, loc *time.Location) prompts.SnapshotPlan {

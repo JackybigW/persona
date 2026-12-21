@@ -458,3 +458,33 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedQueuedReceiptProtectsNewerOwnerTurn(t *testing.T) {
+	s, f := newQuietService(t)
+	yes := true
+	c := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
+		Queued: []string{"still waiting"}, Capabilities: &proto.SessionCapabilities{QueueSendNow: &yes}}
+	f.setSessions("server", c)
+	b := &s.relays
+	now := b.clock()
+	b.mu.Lock()
+	b.ownerSpokeLocked("conv1", now, "new")
+	b.mu.Unlock()
+	check := func(machine string, tried time.Time, want bool) {
+		t.Helper()
+		s.releaseStaleQueuedOwnerTurn(machine, "conv1", tried)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if _, ok := b.ownerTurns["conv1"]; ok != want {
+			t.Fatalf("owner turn present = %v, want %v for receipt at %v", ok, want, tried)
+		}
+	}
+	check("server", now.Add(-time.Second), true)
+	check("unknown", now.Add(time.Second), true)
+	c.Status = proto.StatusUnknown
+	f.setSessions("server", c)
+	check("server", now.Add(time.Second), true)
+	c.Status = proto.StatusIdle
+	f.setSessions("server", c)
+	check("server", now.Add(time.Second), false)
+}
