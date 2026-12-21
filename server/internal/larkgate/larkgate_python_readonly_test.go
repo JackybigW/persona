@@ -97,3 +97,36 @@ func TestReadOnlyLarkCLIPythonCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestPythonReadOnlyArgvBinding(t *testing.T) {
+	const literal = "cmd = ['lark-cli', 'sheets', '+cells-get']"
+	const use = "subprocess.run(cmd)"
+	for _, tc := range []struct {
+		name string
+		code string
+		read bool
+	}{
+		{"single", literal + " # cmd is a read\n" + use, true},
+		{"two_reads", literal + "\n" + use + "\n" + use, true},
+		{"duplicate", literal + "\n" + literal + "\n" + use, false},
+		{"rebound", literal + "\ncmd = tuple(other)\n" + use, false},
+		{"rebuilt", literal + "\ncmd = cmd.copy()\n" + use, false},
+		{"alias", literal + "\nother = cmd\n" + use, false},
+		{"loop_target", literal + "\nfor cmd in values:\n    " + use, false},
+		{"conditional_rhs", literal + " if flag else other\n" + use, false},
+		{"use_before_definition", use + "\n" + literal, false},
+		{"shadowed", literal + "\ndef reader(cmd):\n    " + use, false},
+		{"text_only", "note = \"\"\"\n" + literal + "\n\"\"\"\n" + use, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "python3 - <<'PY'\nimport subprocess\n" + tc.code + "\nPY"
+			v := ClassifyLarkAt(script, nil, "/tmp", func([]string) string { return "" }, nil, 0, false, true, LarkDownloadOpts{})
+			if !tc.read && !v.Unknown {
+				t.Fatalf("unverified binding must require review, got %+v", v)
+			}
+			if tc.read && (v.Unknown || len(v.Calls) == 0 || !v.Calls[0].CliRead()) {
+				t.Fatalf("expected verified read, got %+v", v)
+			}
+		})
+	}
+}

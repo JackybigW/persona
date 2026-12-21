@@ -16,7 +16,8 @@ var (
 	pyReadOnlyReachRe  = lazyre.New(`\b(?:os|posix|nt|modules|system|popen\w*|spawn\w*|exec\w*|fork\w*|eval|` +
 		`compile|getattr|setattr|delattr|attrgetter|itemgetter|methodcaller|vars|globals|locals|breakpoint|help|pty|ctypes|importlib|runpy|pickle|marshal|` +
 		`Formatter|get_field|get_value|posix_spawn\w*|environ|putenv|unsetenv|get_type_hints|ForwardRef|_eval_type|create_subprocess_shell)\b|(?:^|[^\w])_+[A-Za-z]`)
-	pyAssignListRe = lazyre.New(`(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[`)
+	pyAssignListRe = lazyre.New(`(?m)^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*\[`)
+	pyNameRe       = lazyre.New(`\b[A-Za-z_]\w*\b`)
 	pyIdentRe      = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
@@ -78,6 +79,7 @@ func ReadOnlyLarkCLIPythonCalls(words []string, gates []proto.CommandGate, risk 
 	if !ok {
 		return nil, false
 	}
+	sourceBare := bare
 	bare, ok = PythonOnlySafeOSPath(bare)
 	if !ok {
 		return nil, false
@@ -117,10 +119,10 @@ func ReadOnlyLarkCLIPythonCalls(words []string, gates []proto.CommandGate, risk 
 		return nil, false
 	}
 
-	// Collect immutable local list assignments: `var = [...]` at top-level or indented lines.
-	// If a variable is assigned more than once or mutated (append/extend/insert/+=), drop it so it cannot pass.
-	assignedLists := collectPythonListAssignments(code, bare)
-
+	// A named argv may occur only in its definition and verified first-argument
+	// positions. Account for every reference instead of guessing mutation syntax.
+	assignedLists := collectPythonListAssignments(code, sourceBare)
+	uses := make(map[string]int)
 	callMatches := pySubprocessCallRe.FindAllStringIndex(code, -1)
 	if len(callMatches) == 0 {
 		return nil, false
@@ -153,9 +155,10 @@ func ReadOnlyLarkCLIPythonCalls(words []string, gates []proto.CommandGate, risk 
 			span = [2]int{argOffset, argOffset + len(trimmed)}
 		case pyIdentRe.MatchString(trimmed):
 			entry, exists := assignedLists[trimmed]
-			if !exists {
+			if !exists || entry.span[1] > loc[0] {
 				return nil, false
 			}
+			uses[trimmed]++
 			listText = entry.text
 			span = entry.span
 		default:
@@ -168,8 +171,18 @@ func ReadOnlyLarkCLIPythonCalls(words []string, gates []proto.CommandGate, risk 
 		calls = append(calls, call)
 		coveredSpans = append(coveredSpans, span)
 	}
-	if len(calls) == 0 {
-		return nil, false
+	if len(uses) > 0 {
+		refs := make(map[string]int, len(uses))
+		for _, name := range pyNameRe.FindAllString(sourceBare, -1) {
+			if _, tracked := uses[name]; tracked {
+				refs[name]++
+			}
+		}
+		for name, calls := range uses {
+			if refs[name] != 1+calls { // one definition plus verified calls only
+				return nil, false
+			}
+		}
 	}
 
 	// Verify every non-comment occurrence of lark-cli in the script lives inside one of the verified list literals.
@@ -206,32 +219,32 @@ type pyListAssign struct {
 
 func collectPythonListAssignments(code, bare string) map[string]pyListAssign {
 	out := map[string]pyListAssign{}
-	poisoned := map[string]bool{}
-	for _, loc := range pyAssignListRe.FindAllStringSubmatchIndex(code, -1) {
+	// Only a complete, top-level literal assignment is supported. Cross-check
+	// against executable code so quoted examples cannot supply a definition.
+	raw := pyAssignListRe.FindAllStringSubmatchIndex(code, -1)
+	defs := pyAssignListRe.FindAllStringSubmatch(bare, -1)
+	if len(raw) != len(defs) {
+		return nil
+	}
+	for i, loc := range raw {
 		name := code[loc[2]:loc[3]]
+		if name != defs[i][1] {
+			return nil
+		}
 		openBracket := loc[1] - 1
 		closeBracket, ok := findMatchingPythonDelim(code, openBracket, '[', ']')
 		if !ok {
-			poisoned[name] = true
 			continue
 		}
-		if _, dup := out[name]; dup {
-			poisoned[name] = true
-			continue
-		}
-		// Reject any mutation or reassignment of this list variable anywhere in bare code.
-		mutRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*(?:\.\s*(?:append|extend|insert|pop|clear)|\[[^\]]*\]\s*=|\+=)`)
-		if mutRe.MatchString(bare) {
-			poisoned[name] = true
+		tail, _, _ := strings.Cut(code[closeBracket+1:], "\n")
+		tail = strings.TrimSpace(tail)
+		if tail != "" && !strings.HasPrefix(tail, "#") {
 			continue
 		}
 		out[name] = pyListAssign{
 			text: code[openBracket : closeBracket+1],
 			span: [2]int{openBracket, closeBracket + 1},
 		}
-	}
-	for name := range poisoned {
-		delete(out, name)
 	}
 	return out
 }
