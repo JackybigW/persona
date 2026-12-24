@@ -451,7 +451,8 @@ func ModelKey(id string) string { return ModelKeyPrefix + id }
 
 // The AI twin, Lark /agent and a task's own use were retired with category-only settings. A fresh namespace keeps
 // dormant records (model_config.inbox.agent, model_config.lark.agent, model_config.task.<id>) inert, including their
-// revisions. Only a new user save creates such a record.
+// revisions. Only a new user save creates such a record. Newer AgentsOverride purposes such as larkx.guest.agent
+// have no dormant records, so they use the ordinary model_config. prefix.
 func ModelRecordKey(id string) string {
 	if id == PurposeAgent || id == PurposeLarkAgent || IsTaskPurpose(id) {
 		return ModelOverrideKeyPrefix + id

@@ -60,6 +60,41 @@ func TestVisitorAgentDefaults(t *testing.T) {
 	}
 }
 
+func TestVisitorAgentSpaceModel(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	ctx := requestrole.WithVisitor(t.Context(), "full")
+	if err := c.SaveModelRecord(ctx, PurposeLarkxGuestAgent, 0, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "guest-model"}); err != nil {
+		t.Fatal(err)
+	}
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {Launcher: "codex", Model: "role-model"}})
+	for _, tc := range []struct {
+		name            string
+		roles           bool
+		space           assistantwire.LaunchDefaultsInput
+		launcher, model string
+	}{
+		{"automatic role", true, assistantwire.LaunchDefaultsInput{Model: "space-model"}, "claude", "guest-model"},
+		{"no roles", false, assistantwire.LaunchDefaultsInput{Model: "space-model"}, "claude", "guest-model"},
+		{"space binding", false, assistantwire.LaunchDefaultsInput{Launcher: "codex", Model: "space-model"}, "codex", "space-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.settings.collaborationRoles = tc.roles
+			req := LaunchResolveReq{
+				Draft:   assistantwire.LaunchDraftInput{Machine: "box", Workdir: "/code/app"},
+				DraftFn: launchadapt.DraftFromTaskPlan, EntryPoint: "task_plan", TaskDispatch: true, SpaceDefaults: &tc.space,
+			}
+			l, m, err := c.TaskStartCompatibilityModel(ctx, req, "box")
+			if err != nil || l != tc.launcher || m != tc.model {
+				t.Errorf("placement = %q/%q, %v; want %s/%s", l, m, err, tc.launcher, tc.model)
+			}
+			r, _, err := c.ResolveLaunch(ctx, req)
+			if err != nil || r.LegacyLauncher != tc.launcher || r.EffectiveModel() != tc.model {
+				t.Errorf("launch = %q/%q, %v; want %s/%s", r.LegacyLauncher, r.EffectiveModel(), err, tc.launcher, tc.model)
+			}
+		})
+	}
+}
+
 func TestVisitorAgentSetting(t *testing.T) {
 	const id = PurposeLarkxGuestAgent
 	c, _, now, _ := newLauncherBackupTestHub(t)

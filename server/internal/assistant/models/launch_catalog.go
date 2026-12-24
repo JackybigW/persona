@@ -1476,6 +1476,11 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	var modelDefs assistantwire.LaunchDefaultsInput
 	if guest != nil {
 		modelDefs = *guest
+		// A model alone from the space may belong to a different launcher.
+		// Keep the guest pair together for both placement and launch.
+		if guest.Launcher != "" && !hasLaunchSelection(spaceDefs.Launcher, spaceDefs.Runtime, spaceDefs.Channel) {
+			spaceDefs.Model = ""
+		}
 	} else if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
 	} else if req.TaskDispatch && req.EntryPoint == "task_plan" && !req.IgnorePresetPermission {
@@ -1519,7 +1524,7 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
 			// Constrain an automatic role to the guest binding without dropping the role's read-only policy.
 			if guest != nil && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
-				facts.Launcher, facts.Model = guest.Launcher, cmp.Or(spaceDefs.Model, guest.Model)
+				facts.Launcher, facts.Model = guest.Launcher, guest.Model
 			}
 		}
 		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
