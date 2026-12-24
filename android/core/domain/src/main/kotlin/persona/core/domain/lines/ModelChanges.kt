@@ -250,7 +250,7 @@ object ModelChanges {
                             marks += Mark(
                                 anchorId = anchorId,
                                 answered = answered,
-                                turnModel = item?.turnModel,
+                                turnModel = item.turnModel,
                                 switched = to,
                                 era = eras.lastIndex,
                                 fallback = fallbackTo != null,
