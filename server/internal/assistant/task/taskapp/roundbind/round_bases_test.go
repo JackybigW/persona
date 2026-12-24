@@ -1024,3 +1024,17 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 		}
 	})
 }
+
+func TestMissedTurnResumedBoundaries(t *testing.T) {
+	resume := time.Now()
+	slow, prior, park := resume.Add(-time.Minute), resume.Add(-time.Second), resume.Add(time.Second)
+	if MissedTurnPredatesRound(slow, &resume, &prior, nil, &resume) {
+		t.Fatal("a slow node clock must not suppress recovery across the resume")
+	}
+	if !MissedTurnPredatesRound(park, &resume, &prior, &park) {
+		t.Fatal("a turn ending at the supervisor park must not undo it")
+	}
+	if MissedTurnPredatesRound(park.Add(time.Nanosecond), &resume, &park) {
+		t.Fatal("a turn after the park should be recovered")
+	}
+}
