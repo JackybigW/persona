@@ -13,7 +13,7 @@ import (
 )
 
 // catalogPrompts is the modules' PromptPort as the assistant gives it (modules_ports.go): Translate is the core catalog.
-type catalogPrompts struct{}
+type catalogPrompts struct{ modapi.PromptPort }
 
 func (catalogPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
 	return name, modapi.ToolSchema(`{"type":"object"}`)

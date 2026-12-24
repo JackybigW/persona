@@ -58,7 +58,9 @@ if (process.argv.includes('--list-models')) {
     groups.get(key).push({
       sessionId: session.info.sessionId,
       source: session.info.source ?? 'v2',
-      title: session.info.title,
+      // Real Kiro keeps the title at the top of the session file; a process that holds the session writes
+      // its own copy back with every save.
+      title: session.title ?? session.info.title,
       updatedAt: session.info.updatedAt,
       messageCount: session.updates?.length ?? 0,
     })
@@ -84,7 +86,8 @@ async function acp() {
     for (const file of await readdir(join(home, '.kiro', 'agents'))) {
       if (!file.endsWith('.json')) continue
       const name = file.slice(0, -5)
-      if (name === agentName && process.env.KIRO_TEST_IGNORE_AGENT) continue
+      if (name === agentName && process.env.KIRO_TEST_IGNORE_AGENT &&
+          (process.env.KIRO_TEST_IGNORE_AGENT === '1' || name.startsWith(process.env.KIRO_TEST_IGNORE_AGENT))) continue
       try { agentConfigs.set(name, JSON.parse(await readFile(join(home, '.kiro', 'agents', file), 'utf8'))) } catch {}
     }
   } catch {}
@@ -97,6 +100,17 @@ async function acp() {
   const startAgent = agentName && agentConfigs.has(agentName) ? agentName : defaultAgent
   let modeId = startAgent
   const modes = () => ({ currentModeId: modeId, availableModes: knownModes.map((id) => ({ id, name: id })) })
+  // Tool tags the way Kiro's `tools` field names them; a missing field or '*' allows everything.
+  const toolAllowed = (call) => {
+    const tools = agentConfigs.get(modeId)?.tools
+    if (!Array.isArray(tools) || tools.includes('*')) return true
+    if (call.subagent) return tools.includes('subagent')
+    // A shell request whose tool_call never arrived is still Kiro's shell tool; `other` stands for a built-in such as use_aws.
+    if (call.untracked) return tools.includes('shell')
+    if (call.kind === 'other') return tools.includes('use_aws')
+    const tag = !call.kind ? '@' : { edit: 'write', write: 'write', patch: 'write', execute: 'shell', read: 'read', search: 'grep' }[call.kind] ?? call.kind
+    return tag === '@' ? tools.some((t) => t.startsWith('@')) : tools.includes(tag)
+  }
   const policyText = () => {
     const prompt = typeof agentConfigs.get(modeId)?.prompt === 'string' ? agentConfigs.get(modeId).prompt : ''
     const at = prompt.indexOf('# Persona supervision policy\n\n')
@@ -118,6 +132,12 @@ async function acp() {
     const kind = rest[0]
     const argument = rest.slice(1).join(' ')
     if (kind === 'edit') return { toolCallId: 'tool-1', title: 'Edit file', kind: 'edit', rawInput: { file_path: argument } }
+    // Real Kiro's file write: `path` (not `file_path`) and a `command`.
+    if (kind === 'kiro-write') return { toolCallId: 'tool-1', title: 'Creating file', kind: 'edit', rawInput: { command: 'create', path: argument, content: 'x' } }
+    // An MCP tool call: no kind, a `Running: @server/tool` title and only the purpose as input.
+    if (kind === 'mcp') return { toolCallId: 'tool-1', title: `Running: @${argument || 'srv/tool'}`, rawInput: { __tool_use_purpose: 'probe' } }
+    // Real Kiro's sub-agent spawn: no kind, a `Spawning agent crew` title (kiro-cli 3.14.0).
+    if (kind === 'subagent') return { toolCallId: 'tool-1', title: 'Spawning agent crew', subagent: true, rawInput: { task: argument } }
     if (kind === 'write') return { toolCallId: 'tool-1', title: 'Write file', kind: 'write', rawInput: { file_path: argument, content: 'x' } }
     if (kind === 'execute') return { toolCallId: 'tool-1', title: 'Run command', kind: 'execute', rawInput: { command: argument } }
     if (kind === 'read') return { toolCallId: 'tool-1', title: 'Read file', kind: 'read', rawInput: { path: argument } }
@@ -199,6 +219,11 @@ async function acp() {
       case 'session/new':
         // process.cwd() is resolved; a temporary folder can be behind a link (macOS /var -> /private/var).
         if (process.cwd() !== realpathSync(params.cwd)) throw new Error('wrong worker directory')
+        // KIRO_TEST_HOLD_NEW keeps session/new waiting while `new-hold` exists, so a start stays in flight.
+        if (process.env.KIRO_TEST_HOLD_NEW) {
+          await writeFile(join(root, 'new-started'), '')
+          while (await access(join(root, 'new-hold')).then(() => true, () => false)) await delay(15)
+        }
         session = { info: { sessionId: randomUUID(), cwd: params.cwd }, updates: [], model: 'auto' }
         modeId = startAgent
         await record({ type: 'new', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2) })
@@ -288,8 +313,15 @@ async function acp() {
           update(params.sessionId, agent('first ', 'one'))
           update(params.sessionId, agent('second', 'two'))
         } else if (text === 'permission' || text.startsWith('permission ')) {
+          // The agent's `tools` decide what the model can call at all (KIRO_TEST_IGNORE_TOOLS skips that, so a
+          // test can reach the companion's own refusal).
+          const wanted = permissionTool(text)
+          if (!toolAllowed(wanted) && !process.env.KIRO_TEST_IGNORE_TOOLS) {
+            await finish([agent('no tool')])
+            break
+          }
           active.permission = 'permission-' + ++permissionId
-          active.tool = permissionTool(text)
+          active.tool = wanted
           // Real Kiro streams the tool_call first, then asks with a toolCall that has no `kind`.
           const { kind: _kind, untracked, ...askedTool } = active.tool
           if (!untracked) update(params.sessionId, { sessionUpdate: 'tool_call', ...active.tool })
@@ -301,6 +333,8 @@ async function acp() {
           } })
         } else if (text === 'which agent') {
           await finish([agent('agent: ' + modeId)])
+        } else if (text.startsWith('which env ')) {
+          await finish([agent('env: ' + (process.env[text.slice('which env '.length)] ?? 'unset'))])
         } else if (text === 'which policy') {
           await finish([agent('policy: ' + policyText())])
         } else if (text === 'which engine') {
