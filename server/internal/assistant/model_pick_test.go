@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -1033,12 +1034,27 @@ func TestSupervisionRelayUsesDedicatedModelForOneTurn(t *testing.T) {
 	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	for _, tc := range []struct{ tool, want string }{{superviseTool, "opus"}, {superviseTool, "haiku"}, {noticeTool, "opus"}} {
+	for _, tc := range []struct{ tool, want, turnModel string }{
+		{superviseTool, "opus", ""},
+		{superviseTool, "haiku", "haiku"},
+		{noticeTool, "opus", ""},
+	} {
 		if tc.want == "haiku" {
 			setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
 		}
 		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tc.tool, Text: "review"}); err != nil || f.lastSend(t)["model"] != tc.want {
 			t.Fatalf("%s should use %s: err=%v got=%v", tc.tool, tc.want, err, f.lastSend(t)["model"])
+		}
+		text, _ := f.lastSend(t)["text"].(string)
+		src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
+		if src == nil || src.TurnModel != tc.turnModel {
+			t.Fatalf("source for %s on %s: %+v", tc.tool, tc.want, src)
+		}
+		if tc.want == "haiku" {
+			p, err := send(t, s, "main", map[string]any{})
+			if err != nil || p["model"] != "opus" {
+				t.Fatalf("next owner send: %v %v", p, err)
+			}
 		}
 	}
 }
