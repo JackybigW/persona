@@ -40,6 +40,9 @@ func TestDeadTerminalRefusal(t *testing.T) {
 			true,
 		},
 		{"terminal finished code alone", &rpc.Error{Code: "terminal_finished", Message: "send refused"}, true},
+		{"legacy directory gone code alone", &rpc.Error{Code: refusalCodeNotRunningDirectoryGone, Message: "folder no longer exists"}, true},
+		{"legacy agent exited code alone", &rpc.Error{Code: refusalCodeNotRunningAgentExited, Message: "agent process ended"}, true},
+		{"wrapped wire refusal with legacy directory gone code", fmt.Errorf("session.send: %w", testWireRefusal{code: refusalCodeNotRunningDirectoryGone}), true},
 		{
 			"wrapped wire refusal with agent exited reason",
 			fmt.Errorf("session.send: %w", testWireRefusal{code: refusalCodeNotRunning, data: json.RawMessage(`{"reason":"agent_exited"}`)}),

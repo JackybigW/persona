@@ -185,6 +185,8 @@ func TestWakeRefusalPermanentClassifiesDeadTerminalRefusals(t *testing.T) {
 		{"directory gone reason", &rpc.Error{Code: "not_running", Message: "working directory is gone", Data: json.RawMessage(`{"reason":"directory_gone"}`)}, true},
 		{"terminal finished reason", &rpc.Error{Code: "not_delivered", Message: "finished", Data: json.RawMessage(`{"reason":"terminal_finished"}`)}, true},
 		{"terminal finished code", &rpc.Error{Code: "terminal_finished", Message: "finished"}, true},
+		{"legacy directory gone code", &rpc.Error{Code: "not_running_directory_gone", Message: "folder no longer exists"}, true},
+		{"legacy agent exited code", &rpc.Error{Code: "not_running_agent_exited", Message: "agent process ended"}, true},
 		{"wrapped structured refusal", fmt.Errorf("session.send: %w", &rpc.Error{Code: "not_running", Message: "gone", Data: json.RawMessage(`{"reason":"agent_exited"}`)}), true},
 		{"wire error without rpc type", wireOnlyRefusal{code: "not_delivered", data: json.RawMessage(`{"reason":"terminal_finished"}`)}, true},
 		{"flattened agent exited text", errors.New("not_running_agent_exited"), true},

@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	refusalCodeNotRunning         = "not_running"
-	refusalReasonAgentExited      = "agent_exited"
-	refusalReasonDirectoryGone    = "directory_gone"
-	refusalReasonTerminalFinished = "terminal_finished"
+	refusalCodeNotRunning              = "not_running"
+	refusalCodeNotRunningAgentExited   = "not_running_agent_exited"
+	refusalCodeNotRunningDirectoryGone = "not_running_directory_gone"
+	refusalReasonAgentExited           = "agent_exited"
+	refusalReasonDirectoryGone         = "directory_gone"
+	refusalReasonTerminalFinished      = "terminal_finished"
 )
 
 type wireRefusalError interface {
@@ -20,8 +22,9 @@ type wireRefusalError interface {
 }
 
 // DeadTerminalRefusal reports whether wake delivery should stop because the session's
-// agent, working directory or terminal is gone. Only terminal_finished is permanent
-// by code alone. Otherwise, a nonempty data.reason takes precedence over text.
+// agent, working directory or terminal is gone. Terminal-finished and legacy
+// not_running_agent_exited / not_running_directory_gone codes are permanent by code
+// alone. Otherwise, a nonempty data.reason takes precedence over text.
 // Only agent_exited, directory_gone and terminal_finished are permanent reasons.
 // Bare not_running can also indicate a transient timeout.
 func DeadTerminalRefusal(err error) bool {
@@ -39,7 +42,7 @@ func DeadTerminalRefusal(err error) bool {
 		}
 	}
 	code = strings.ToLower(strings.TrimSpace(code))
-	if code == refusalReasonTerminalFinished {
+	if deadTerminalRefusalCode(code) {
 		return true
 	}
 	if len(data) > 0 {
@@ -56,6 +59,12 @@ func DeadTerminalRefusal(err error) bool {
 		}
 	}
 	return deadTerminalRefusalText(err.Error())
+}
+
+func deadTerminalRefusalCode(code string) bool {
+	return code == refusalReasonTerminalFinished ||
+		code == refusalCodeNotRunningAgentExited ||
+		code == refusalCodeNotRunningDirectoryGone
 }
 
 // deadTerminalRefusalText recognizes explicit markers from older peers,
