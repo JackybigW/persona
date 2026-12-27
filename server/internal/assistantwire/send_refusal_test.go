@@ -30,6 +30,11 @@ func TestDeadTerminalRefusal(t *testing.T) {
 			true,
 		},
 		{
+			"not running with directory gone reason",
+			&rpc.Error{Code: refusalCodeNotRunning, Message: "working directory is gone", Data: json.RawMessage(`{"reason":"directory_gone"}`)},
+			true,
+		},
+		{
 			"not delivered with terminal finished reason",
 			&rpc.Error{Code: "not_delivered", Message: "finished", Data: json.RawMessage(`{"reason":"terminal_finished"}`)},
 			true,
@@ -40,6 +45,13 @@ func TestDeadTerminalRefusal(t *testing.T) {
 			fmt.Errorf("session.send: %w", testWireRefusal{code: refusalCodeNotRunning, data: json.RawMessage(`{"reason":"agent_exited"}`)}),
 			true,
 		},
+		{
+			"wrapped wire refusal with directory gone reason",
+			fmt.Errorf("session.send: %w", testWireRefusal{code: refusalCodeNotRunning, data: json.RawMessage(`{"reason":"directory_gone"}`)}),
+			true,
+		},
+		{"flattened directory gone text", errors.New("session.send: not_running_directory_gone"), true},
+		{"directory gone text", errors.New("session.send: directory_gone"), true},
 		{"flattened agent exited text", errors.New("session.send: not_running_agent_exited"), true},
 		{"terminal finished text", errors.New("session.send: terminal_finished"), true},
 		{"nil", nil, false},
@@ -47,6 +59,19 @@ func TestDeadTerminalRefusal(t *testing.T) {
 			"resume timeout reason overrides text",
 			&rpc.Error{
 				Code: refusalCodeNotRunning, Message: "agent_exited marker in a retryable refusal",
+				Data: json.RawMessage(`{"reason":"resume_timeout"}`),
+			},
+			false,
+		},
+		{
+			"engine reason",
+			&rpc.Error{Code: refusalCodeNotRunning, Message: "not running in engine", Data: json.RawMessage(`{"reason":"engine"}`)},
+			false,
+		},
+		{
+			"resume timeout reason overrides directory gone text",
+			&rpc.Error{
+				Code: refusalCodeNotRunning, Message: "directory_gone text in retryable refusal",
 				Data: json.RawMessage(`{"reason":"resume_timeout"}`),
 			},
 			false,
