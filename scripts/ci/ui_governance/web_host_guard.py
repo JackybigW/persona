@@ -482,14 +482,15 @@ def verbatim_split_credit(lost, gained, read, merged, touched, parse):
     base = SplitSnapshot(read, parse, paths)
     head = SplitSnapshot(merged, parse, paths)
     callers = base.files.keys() & head.files.keys()
+    unclaimed = {}
     for new in sorted(targets - base.files.keys()):
         if new not in head.files:
             continue
         destination = head.module(new, "code")
         claimed = set()
-        for old in sorted(sources & callers):
+        for old in sorted(sources & base.files.keys()):
             original = base.module(old, "code")
-            kept = Counter(head.module(old, "code")["code"])
+            kept = Counter(head.module(old, "code")["code"]) if old in head.files else Counter()
             # Skip retained statements. All destination statements must occur in order,
             # not just share lines with the removed code.
             removed = []
@@ -501,18 +502,23 @@ def verbatim_split_credit(lost, gained, read, merged, touched, parse):
             remaining = iter(removed)
             if not all(statement in remaining for statement in destination["code"]):
                 continue
+            # A second destination cannot claim the same original filter again.
+            if old not in unclaimed:
+                unclaimed[old] = list(original["filters"])
             for index, site in enumerate(destination["filters"]):
                 value = site["value"]
                 if index in claimed or not gained[new, value] or credit[old, value] >= lost[old, value]:
                     continue
-                prior = next((item for item in original["filters"] if item["value"] == value
-                              and item["statement"] == site["statement"] and item["binding"] == site["binding"]), None)
+                prior = next((item for item in unclaimed[old] if item["value"] == value
+                              and item["statement"] == site["statement"] and item["binding"] == site["binding"]
+                              and item["occurrence"] == site["occurrence"]), None)
                 if prior is None:
                     continue
-                if head.reaches(old, new, site["names"]) or any(
+                if (old in head.files and head.reaches(old, new, site["names"])) or any(
                         base.reaches(caller, old, prior["names"]) and head.reaches(caller, new, site["names"])
                         for caller in callers - {old}):
                     claimed.add(index)
+                    unclaimed[old].remove(prior)
                     credit[old, value] += 1
                     gained[new, value] -= 1
     return credit

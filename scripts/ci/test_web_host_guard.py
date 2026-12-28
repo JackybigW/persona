@@ -131,12 +131,15 @@ class VerbatimSplitCreditTests(unittest.TestCase):
         cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
 
     def split(self, code=MOVED, *, moved=None, before=BEFORE, after=AFTER, link="", caller=CALLER,
-              destination=NEW, unchanged=None, expected=(), retained=KEPT):
+              destination=NEW, unchanged=None, expected=(), retained=KEPT, changes=None):
         base = {**(unchanged or {}), self.OLD: self.KEPT + code}
-        head = {**base, self.OLD: retained + link, destination: code if moved is None else moved}
-        if before is not None:
-            base[caller] = before
-        head[caller] = after
+        head = {**(unchanged or {}), destination: code if moved is None else moved}
+        if retained is not None:
+            head[self.OLD] = retained + link
+        for path, (prior, current) in {caller: (before, after), **(changes or {})}.items():
+            if prior is not None:
+                base[path] = prior
+            head[path] = current
         touched = {p for p in base.keys() | head.keys() if base.get(p) != head.get(p)}
 
         def blobs(tree, paths):
@@ -249,6 +252,30 @@ class VerbatimSplitCreditTests(unittest.TestCase):
         pair = "export const {a,b} = {a: () => actions.filter(Boolean), b: () => []};"
         self.split(pair)
         self.split(pair, after='import {b} from "./x"; b();', expected=[self.LOSS])
+
+    def test_identical_destructured_filters_follow_their_own_callers(self):
+        pair = "export const {a, b} = {a: () => actions.filter(Boolean), b: () => actions.filter(Boolean)};"
+        before = 'import {b} from "./old"; b();'
+        after = 'import {b} from "./x"; b();'
+        self.split(pair, before=before, after=after, expected=[self.LOSS])
+        self.split(pair, before=before, after=after, link='export {a} from "./x";')
+        self.split(pair, changes={"web/src/second.ts": (before, after)})
+        self.split(pair, changes={"web/src/second.ts": (before, "")}, expected=[self.LOSS])
+        self.split(pair, after=self.AFTER + ' import {a as other} from "./y"; other();',
+                   changes={"web/src/y.ts": (None, pair)}, expected=[self.LOSS])
+
+    def test_deleted_source_requires_an_existing_caller_to_migrate(self):
+        self.split(retained=None)
+        self.split(retained=None, after="", expected=[self.LOSS])
+        self.split(retained=None, before=None, expected=[self.LOSS])
+        self.split(retained=None, moved=self.MOVED + "run();", expected=[self.LOSS])
+
+    def test_deleted_source_split_between_two_new_modules(self):
+        other = self.MOVED.replace("a()", "b()")
+        self.split(self.MOVED + other, retained=None, moved=self.MOVED,
+                   before='import {a, b} from "./old"; a(); b();',
+                   after='import {a} from "./x"; import {b} from "./y"; a(); b();',
+                   changes={"web/src/y.ts": (None, other)})
 
     def test_abstract_class(self):
         self.split("export abstract class a { static run() { return actions.filter(Boolean); } }",

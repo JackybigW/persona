@@ -1863,7 +1863,7 @@ function splitFacts(source, config, withCode) {
     for (const node of seen) for (const parent of parents.get(node) ?? []) seen.add(parent);
     return [...exposed].filter(([, local]) => seen.has(definitions.get(local))).map(([name]) => name);
   }
-  const code = new Map(), filters = [];
+  const code = new Map(), filters = [], occurrences = new Map();
   for (const stmt of source.statements) {
     if (ts.isImportDeclaration(stmt) || (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier) ||
         (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression))) continue;
@@ -1876,6 +1876,9 @@ function splitFacts(source, config, withCode) {
     const stmt = owner.parent === source ? owner : owner.parent.parent;
     if (!code.has(stmt)) return;
     const binding = ts.isVariableStatement(stmt) ? stmt.declarationList.declarations.indexOf(owner) : 0;
+    // Identical statement tokens preserve traversal order within each declaration.
+    const occurrence = occurrences.get(owner) ?? 0;
+    occurrences.set(owner, occurrence + 1);
     // Only the matching property of an object literal supplies a destructured function.
     if (ts.isVariableDeclaration(owner) && ts.isObjectBindingPattern(owner.name) && owner.name.elements.length > 1) {
       const init = unwrap(owner.initializer);
@@ -1884,7 +1887,7 @@ function splitFacts(source, config, withCode) {
       owner = owner.name.elements.find(item => (item.propertyName ?? item.name).text === field.name.text);
       if (!owner) return;
     }
-    filters.push({ value, statement: code.get(stmt), binding, names: reachable(owner) });
+    filters.push({ value, statement: code.get(stmt), binding, occurrence, names: reachable(owner) });
   }
   discover(source, bindings(source).imports, () => 0, new Set(), config, { filter });
   return { ...result, code: [...code.values()], filters };
