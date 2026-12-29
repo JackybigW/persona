@@ -270,6 +270,7 @@
         "path": {"type": "string", "description": "Where it is on the manager's machine, for its own file tools."},
         "meta": {"description": "The entity's own fields (meta.json). For people, status is active, ignored or self; absent or empty means active. Status uses the same locked_fields and provenance as other corrected fields."},
         "summary": {"type": "string"},
+        "summary_policy": {"type": "string", "description": "Project summary update policy. Omitted for automatic updates."},
         "log": {"type": "array", "items": {"type": "string"}},
         "recent": {"type": "string"},
         "links": {"type": "array", "items": {"$ref": "#/$defs/KBEntry"}},

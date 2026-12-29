@@ -7121,11 +7121,52 @@ export interface ConnectorToolImage {
 }
 
 /**
+ * An ID: ConnectorPreviewTargetID.
+ */
+export type ConnectorPreviewTargetID = string & { readonly __brand: "ConnectorPreviewTargetID" };
+/** A ConnectorPreviewTargetID from its raw string. */
+export function connectorPreviewTargetID(raw: string): ConnectorPreviewTargetID {
+  return raw as ConnectorPreviewTargetID;
+}
+
+/**
+ * A label: ConnectorPreviewTargetKind. Free text, not a closed set.
+ */
+export type ConnectorPreviewTargetKind = string;
+
+/**
+ * The optional outbound message preview shown on an approval card.
+ */
+export interface ConnectorMessagePreview {
+  channel?: string;
+  operation?: string;
+  target_name?: string;
+  target_id?: ConnectorPreviewTargetID;
+  target_kind?: ConnectorPreviewTargetKind;
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
+  mentions?: string[];
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
+  body?: string;
+  body_sha256?: string;
+  editable?: boolean;
+  truncated?: boolean;
+  truncation_reason?: string;
+  original_runes?: number;
+}
+
+/**
  * A write as the card names it: visible says who will see it, and format how the card draws its text.
  */
 export interface ConnectorAction {
   name?: string;
   visible?: string;
+  preview?: ConnectorMessagePreview;
   /**
    * "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads).
    * Empty or any other value: the text as written.
@@ -7140,6 +7181,7 @@ export interface ConnectorAction {
 export interface ConnectorDescribeResult {
   action: ConnectorAction;
   summary: string;
+  preview?: ConnectorMessagePreview;
   /**
    * Optional short-lived single-use credential returned only when approval_protocol was negotiated and the
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
@@ -9623,6 +9665,8 @@ export interface KBDetail {
    */
   meta: unknown;
   summary?: string;
+  /** Project summary update policy. Omitted for automatic updates. */
+  summary_policy?: string;
   log?: string[];
   recent?: string;
   links?: KBEntry[];
