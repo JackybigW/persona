@@ -1,8 +1,14 @@
 # larkx changelog
 
-## 0.23.2 - 2026-12-29
+## 0.24.1 - 2026-12-29
 
 - Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.24.0 - 2026-12-29
+
+- Keep the resource key and Feishu metadata (name, size, MIME, duration and video cover) for inbound `FILE`, `AUDIO` and `MEDIA` messages in `normalize()`; pictures, stickers and rich-text post images are unchanged.
+- Serve file, voice and video media through `connector.thread.media` and `connector.archive.media` with the existing `m:<message>:<key>` refs and 4 MB / 20 MB caps, sniffing MIME from the bytes when needed. Resource keys stay out of logs and message parts.
+- Emit `file`, `audio` and `video` parts in Persona Messages (with name/size/ext, duration and a video poster where known), and let the message media route serve non-image bytes with a sensible MIME instead of 415; video posters are served with `?cover=1`.
 
 ## 0.23.1 - 2026-12-29
 
