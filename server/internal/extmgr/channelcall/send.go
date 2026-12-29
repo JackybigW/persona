@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -73,15 +74,15 @@ func Send(ctx context.Context, program Program, caps channel.Capabilities, p cha
 // Settle returns only the opaque receipt a program issued with a pending reply.
 // It cannot address another message or deliver a second answer.
 func Settle(ctx context.Context, program Program, params json.RawMessage) error {
-	var receipt channel.SettleParams
+	var receipt wire.ChannelSettleParams
 	if err := json.Unmarshal(params, &receipt); err != nil {
 		return err
 	}
 	if receipt.WorkReceipt == "" {
 		return errors.New("missing channel work receipt")
 	}
-	receipt.Contribution = "" // The host routes to the issuing channel.
-	return program(ctx, channel.MSettle, receipt, nil)
+	// Only the host may supply the contribution when targeting the program.
+	return program(ctx, channel.MSettle, map[string]string{"work_receipt": receipt.WorkReceipt}, nil)
 }
 
 // Edit replaces the text of a message sent before and takes its buttons off (channels.edit's params): again on a failure,

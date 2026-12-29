@@ -2101,6 +2101,9 @@ class Connector:
             me = self._account_id
             pending = self.store.pending_reaction(me, params.get("work_receipt") or "")
             if pending:
+                if pending["request"] is None:
+                    # The issuing account can settle this receipt after signing back in.
+                    raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
                 request = self.store.message(pending["request"])
                 if request and not request.get("recalled"):
                     self._react_done(request["id"])

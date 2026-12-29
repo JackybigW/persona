@@ -556,7 +556,9 @@ class Store:
                                     (account, request)).fetchone()["receipt"]
 
     def pending_reaction(self, account, receipt):
-        return self._one("SELECT request FROM pending_reactions WHERE account = ? AND receipt = ?", account, receipt)
+        """An absent row is settled. Hide the request when its account is signed out."""
+        return self._one("SELECT CASE WHEN account = ? THEN request END AS request "
+                         "FROM pending_reactions WHERE receipt = ?", account, receipt)
 
     def clear_reaction(self, account, request):
         self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)

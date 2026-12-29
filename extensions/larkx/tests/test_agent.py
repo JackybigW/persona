@@ -642,13 +642,29 @@ class AgentTest(unittest.TestCase):
         self.handed()
         reply = {"ref": "p", "text": "In progress", "kind": "answer", "reply_to": "m1"}
         receipt = self.c.channel_reply(dict(reply, work_pending=True))["work_receipt"]
-        with mock.patch.object(self.c, "_account_id", "other"):
+        with mock.patch.object(self.c, "_account_id", "other"), self.assertRaises(RpcError):
             self.c.channel_settle({"work_receipt": receipt})
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
         self.c.channel_reply(dict(reply, ref="final", text="Report ready"))
         self.assertIsNone(self.c.store.pending_reaction(ME, receipt))
         self.c.channel_settle({"work_receipt": receipt})
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+
+    def test_settlement_retries_when_the_issuing_account_returns(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        out = self.c.channel_send({"ref": "r", "text": "Started", "kind": "answer",
+                                   "reply_to": "m1", "work_pending": True})
+        params = {"work_receipt": out["work_receipt"]}
+        with mock.patch.object(self.c, "_account_id", "other"):
+            with self.assertRaises(RpcError):
+                self.c.channel_settle(params)
+            self.assertEqual(self.c.channel_settle({"work_receipt": "unknown"}), {})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.assertEqual(self.c.channel_settle(params), {})
+        self.assertEqual(self.c.channel_settle(params), {})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+        self.assertEqual(len(self.backend.sent), 1)
 
     def test_a_request_gets_on_it_then_done(self):
         self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent 总结"))

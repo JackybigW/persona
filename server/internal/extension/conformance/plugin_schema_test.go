@@ -123,7 +123,7 @@ var goTypes = map[string]any{
 	"ChannelStatusParams":  channel.StatusParams{},
 	"ChannelSendParams":    channel.SendParams{},
 	"ChannelSendResult":    channel.SendResult{},
-	"ChannelSettleParams":  channel.SettleParams{},
+	"ChannelSettleParams":  wire.ChannelSettleParams{},
 	"ChannelTypingParams":  channel.TypingParams{},
 	"ChannelEditParams":    channel.EditParams{},
 
