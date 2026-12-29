@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // LedgerInterruptedProof reports whether a persisted interrupted turn ledger entry matches c at
@@ -34,7 +35,6 @@ func ProveStoppedRound(
 	proofEpoch func(string) (uint64, time.Time),
 	openCached func(proto.Session, time.Time, uint64) bool,
 	readItems func(proto.Session) ([]proto.Item, bool),
-	turnClosed func(proto.Session, []proto.Item) bool,
 	noteOpen func(proto.Session, time.Time, uint64),
 	noteProof func(proto.Session, time.Time, uint64, bool, string),
 	markAndRelink func() RoundLink,
@@ -53,9 +53,9 @@ func ProveStoppedRound(
 		if !read {
 			continue
 		}
-		closed := turnClosed(c, items)
-		interrupted, end := closed && taskapp.TurnEndInterrupted(items), RoundEnd(items)
-		if !closed || interrupted && !p.Releasable(c) {
+		key, _ := transcript.LastTurnEndForSession(c, items)
+		interrupted, end := taskapp.TurnEndInterrupted(items), RoundEnd(items)
+		if key == "" || interrupted && !p.Releasable(c) {
 			noteOpen(c, conn, gen)
 			continue
 		}
@@ -75,7 +75,7 @@ func ProveStoppedRound(
 			if !read {
 				continue
 			}
-			if turnClosed(c, items) && taskapp.TurnEndInterrupted(items) {
+			if key, _ := transcript.LastTurnEndForSession(c, items); key != "" && taskapp.TurnEndInterrupted(items) {
 				end := RoundEnd(items)
 				noteProof(c, conn, gen, true, end)
 				p.Saw(c, true, end)
@@ -111,16 +111,26 @@ func SettledRoundAgents(
 	return curRaw, agents, proofs, gone, ok
 }
 
+// TurnEvent identifies a heard end. A sweep has no such event.
+func TurnEvent(machine, sid, unheard string) [2]string {
+	if unheard != "" {
+		return [2]string{}
+	}
+	return [2]string{machine, sid}
+}
+
 // SelectUninterruptedTurn advances past a live interrupted representative when another settled
 // worker has a clean non-earlier turn that can stand for the round (for example when cross-machine
-// clock skew makes an older idle interrupted session sort ahead of a newer clean worker). If no
-// peer qualifies, the original interrupted representative and its items are returned unchanged.
+// clock skew makes an older idle interrupted session sort ahead of a newer clean worker). When
+// only interruptions remain in the round, prefer the event's own session, or, on a sweep (no
+// event), the stopped worker whose end could not be heard. Neither outranks a clean turn.
 func SelectUninterruptedTurn(
 	agents []proto.Session,
 	proofs *RoundProofs,
 	last proto.Session,
 	items []proto.Item,
 	read, skip bool,
+	event [2]string,
 	provenStopped map[[2]string]bool,
 	proofEpoch func(string) (uint64, time.Time),
 	noteProof func(proto.Session, time.Time, uint64, bool, string),
@@ -130,7 +140,7 @@ func SelectUninterruptedTurn(
 	if skip || len(agents) <= 1 || !read || !taskapp.TurnEndInterrupted(items) || provenStopped[[2]string{last.MachineID, last.SessionID}] {
 		return last, items, read
 	}
-	origLast, origItems, origRead := last, items, read
+	origLast, origItems := last, items
 	origSub := proofs.IsSubagent(origLast)
 	origKey := [2]string{origLast.MachineID, origLast.SessionID}
 	seen := map[[2]string]bool{origKey: true}
@@ -147,7 +157,7 @@ func SelectUninterruptedTurn(
 		}
 		next, ok := SelectRankedSession(remaining, proofs.Rank)
 		if !ok {
-			return origLast, origItems, origRead
+			return last, items, read
 		}
 		nextKey := [2]string{next.MachineID, next.SessionID}
 		seen[nextKey] = true
@@ -165,6 +175,9 @@ func SelectUninterruptedTurn(
 				noteProof(next, c, g, true, nextEnd)
 				proofs.Saw(next, true, nextEnd)
 			}
+			if proofs.preferInterruption(origLast, endKey, next, nextEnd, event) && !taskapp.IsLateNativeAbortAfterTurnEnd(nextItems) {
+				last, items = next, nextItems
+			}
 			continue
 		}
 		if taskapp.TaskTurnAwaitingAnswer(nextItems) || nextEnd == "" && taskapp.RequiresNativeTurnEnd(next) || proofs.EarlierFor(next, nextEnd) {
@@ -172,6 +185,23 @@ func SelectUninterruptedTurn(
 		}
 		return next, nextItems, true
 	}
+}
+
+// preferInterruption compares native ends with their own round starts, never across node clocks.
+// A stopped row must still have the end that allowed it to settle.
+func (p RoundProofs) preferInterruption(idle proto.Session, end string, peer proto.Session, peerEnd string, event [2]string) bool {
+	if p.link == nil || p.clean {
+		return false
+	}
+	_, here := p.link(idle, end)
+	_, there := p.link(peer, peerEnd)
+	if !here.Counts() || !there.Counts() {
+		return false
+	}
+	if event[1] != "" {
+		return peer.MachineID == event[0] && proto.SessionNamesID(peer, event[1])
+	}
+	return p.Aborted(peer) && p.proofs[[2]string{peer.MachineID, peer.SessionID}].end == peerEnd
 }
 
 // EarlierTurnYields has a representative whose last turn closed an earlier round yield to a session that was
@@ -217,13 +247,14 @@ func SelectRoundTurn(
 	last proto.Session,
 	items []proto.Item,
 	read, skip bool,
+	event [2]string,
 	provenStopped map[[2]string]bool,
 	proofEpoch func(string) (uint64, time.Time),
 	noteProof func(proto.Session, time.Time, uint64, bool, string),
 	readItems func(proto.Session) ([]proto.Item, bool),
 	endKeyOf func(proto.Session, []proto.Item) string,
 ) (proto.Session, []proto.Item, bool, bool) {
-	last, items, read = SelectUninterruptedTurn(agents, proofs, last, items, read, skip, provenStopped, proofEpoch, noteProof, readItems, endKeyOf)
+	last, items, read = SelectUninterruptedTurn(agents, proofs, last, items, read, skip, event, provenStopped, proofEpoch, noteProof, readItems, endKeyOf)
 	return EarlierTurnYields(agents, proofs, last, items, read, skip, proofEpoch, noteProof, readItems)
 }
 

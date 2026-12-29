@@ -159,7 +159,7 @@ func TestSelectUninterruptedTurnAndLedgerProof(t *testing.T) {
 	}, func(proto.Session) (bool, bool, string) { return false, false, "" })
 	noted := 0
 	gotLast, gotItems, gotRead := SelectUninterruptedTurn(
-		[]proto.Session{w1, w2}, &p, w1, abortedItems, true, false, nil,
+		[]proto.Session{w1, w2}, &p, w1, abortedItems, true, false, [2]string{}, nil,
 		func(string) (uint64, time.Time) { return 1, now },
 		func(proto.Session, time.Time, uint64, bool, string) { noted++ },
 		func(c proto.Session) ([]proto.Item, bool) {
@@ -186,7 +186,7 @@ func TestSelectUninterruptedTurnAndLedgerProof(t *testing.T) {
 		return c.IsSubagent, RoundStart{end: end, base: "r1", known: true}
 	}, func(proto.Session) (bool, bool, string) { return false, false, "" })
 	gotLast, _, gotRead = SelectUninterruptedTurn(
-		[]proto.Session{parentIdle, childInt}, &pEarlier, childInt, abortedItems, true, false, nil,
+		[]proto.Session{parentIdle, childInt}, &pEarlier, childInt, abortedItems, true, false, [2]string{}, nil,
 		func(string) (uint64, time.Time) { return 1, now },
 		func(proto.Session, time.Time, uint64, bool, string) {},
 		func(c proto.Session) ([]proto.Item, bool) {
@@ -208,7 +208,7 @@ func TestSelectUninterruptedTurnAndLedgerProof(t *testing.T) {
 		return c.IsSubagent, RoundStart{end: end, base: "r1", known: true}
 	}, func(proto.Session) (bool, bool, string) { return false, false, "" })
 	gotLast, _, gotRead = SelectUninterruptedTurn(
-		[]proto.Session{mainInt, subClean}, &pSub, mainInt, abortedItems, true, false, nil,
+		[]proto.Session{mainInt, subClean}, &pSub, mainInt, abortedItems, true, false, [2]string{}, nil,
 		func(string) (uint64, time.Time) { return 1, now },
 		func(proto.Session, time.Time, uint64, bool, string) {},
 		func(c proto.Session) ([]proto.Item, bool) {
@@ -354,4 +354,115 @@ func TestRoundSettleStateMachineProperty(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRoundStoppedBesideInterruption(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	idle, stopped := liveRow("first", false, now), historyRow("second", false, now)
+	idle.Status = proto.StatusIdle
+	for _, tc := range []struct {
+		name, idleEnd, stoppedEnd string
+		sub, unknown, want        bool
+	}{
+		{"both in this round", "i", "k", false, false, true},
+		{"idle end before round", "before", "k", false, false, false},
+		{"stopped end before round", "i", "before", false, false, false},
+		{"unknown baseline", "i", "k", false, true, false},
+		{"no native end", "i", "", false, false, false},
+		{"subagent cannot release a main", "i", "k", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []proto.Session{idle, stopped}
+			p := NewRoundProofs(rows, func(c proto.Session, end string) (bool, RoundStart) {
+				return tc.sub && c.SessionID == idle.SessionID, RoundStart{end: end, base: "before", known: !tc.unknown}
+			}, func(c proto.Session) (bool, bool, string) {
+				if c.SessionID == idle.SessionID {
+					return false, true, tc.idleEnd
+				}
+				return false, false, ""
+			})
+			if p.StoppedBesideInterruption(stopped, tc.stoppedEnd) != tc.want || p.Proven(stopped) {
+				t.Fatal("a candidate must still prove its stopped turn")
+			}
+			p.Saw(stopped, true, tc.stoppedEnd)
+			if got := p.SettledRows(rows)[1].Status == proto.StatusIdle; got != tc.want || p.Clean() {
+				t.Fatalf("settled = %v, want %v, clean = %v", got, tc.want, p.Clean())
+			}
+		})
+	}
+}
+
+func TestRoundInterruptionSelectionProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		idle := liveRow("first", false, now)
+		idle.Status = proto.StatusIdle
+		peer := historyRow("second", false, now.Add(time.Duration(rapid.IntRange(-7200, 7200).Draw(rt, "seconds"))*time.Second))
+		if rapid.Bool().Draw(rt, "remote") {
+			peer.MachineID = "other"
+		}
+		stopped := rapid.Bool().Draw(rt, "stopped")
+		if !stopped {
+			peer.Status, peer.State = proto.StatusIdle, proto.StateIdle
+		}
+		rows := []proto.Session{idle, peer}
+		if rapid.Bool().Draw(rt, "reverse") {
+			rows[0], rows[1] = rows[1], rows[0]
+		}
+		p := NewRoundProofs(rows, func(c proto.Session, end string) (bool, RoundStart) {
+			return false, RoundStart{end: end, base: "before", known: true}
+		}, func(c proto.Session) (bool, bool, string) {
+			return false, true, c.SessionID
+		})
+		var event [2]string
+		want := peer
+		if rapid.Bool().Draw(rt, "heardFirst") {
+			want = idle
+			event = TurnEvent(idle.MachineID, idle.SessionID, "")
+		} else if !stopped {
+			event = TurnEvent(peer.MachineID, peer.SessionID, "")
+		}
+		items := func(c proto.Session) ([]proto.Item, bool) {
+			return []proto.Item{{ID: c.SessionID, Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: c.UpdatedAt}}, true
+		}
+		agents := p.SettledRows(rows)
+		last, _ := SelectRankedSession(agents, p.Rank)
+		its, _ := items(last)
+		got, transcriptItems, read, held := SelectRoundTurn(agents, &p, last, its, true, false, event,
+			map[[2]string]bool{{peer.MachineID, peer.SessionID}: stopped},
+			func(string) (uint64, time.Time) { return 1, now }, func(proto.Session, time.Time, uint64, bool, string) {}, items,
+			func(_ proto.Session, items []proto.Item) string { return RoundEnd(items) })
+		if held || !read || got.SessionID != want.SessionID || got.MachineID != want.MachineID || RoundEnd(transcriptItems) != want.SessionID {
+			rt.Fatalf("selected %s/%s with end %q, want %s/%s", got.MachineID, got.SessionID, RoundEnd(transcriptItems), want.MachineID, want.SessionID)
+		}
+	})
+}
+
+func TestRoundInterruptedReceiptRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	idle, peer := liveRow("first", false, now), historyRow("second", false, now.Add(time.Hour))
+	idle.Status, peer.MachineID = proto.StatusIdle, "other"
+	rows := []proto.Session{idle, peer}
+	p := NewRoundProofs(rows, func(_ proto.Session, end string) (bool, RoundStart) {
+		return false, RoundStart{end: end, base: "before", known: true}
+	}, func(c proto.Session) (bool, bool, string) {
+		return false, c.SessionID == idle.SessionID, "i"
+	})
+	for _, tc := range []struct {
+		name, receipt                   string
+		heard, resumed, covered, settle bool
+	}{
+		{"new start", "i", true, false, false, true},
+		{"start before restart", "i", false, true, false, true},
+		{"peer already covered", "i", false, false, true, false},
+		{"old receipt", "old", true, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proofs := p.WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, tc.receipt, tc.resumed)
+			covered, record, settle := proofs.RecoverInterruption(peer, "k", tc.heard)
+			if covered != tc.covered || settle != tc.settle || record != tc.settle {
+				t.Fatalf("covered=%v, record=%v, settle=%v", covered, record, settle)
+			}
+		})
+	}
 }

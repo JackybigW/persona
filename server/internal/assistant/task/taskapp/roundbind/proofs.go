@@ -23,6 +23,8 @@ import (
 // cannot tell closed within the round stands for nothing in it (RoundStart).
 type RoundProofs struct {
 	liveMain, liveSub, clean, cleanMain bool
+	idleInterruptedMain                 bool
+	receipt                             interruptedReceipt
 	link                                RoundLink
 	listed                              []proto.Session
 	proofs                              map[[2]string]rowProof // what was proven of each session's last turn
@@ -30,6 +32,20 @@ type RoundProofs struct {
 	interruptedLive                     map[[2]string]bool     // non-stopped sessions proven interrupted on their latest turn
 	rank                                map[[2]string]int
 	asked                               map[[2]string]bool // open sessions whose last turn EarlierEndYields read
+}
+
+type interruptedReceipt struct {
+	machine, session, end string
+	resumed               bool // the manager recorded another start after this receipt, even across restart
+}
+
+// WithInterruptedReceipt binds recovery to the interruption already reported by the ledger.
+// A changed transcript or a new round invalidates it (receiptedPeer).
+func (p RoundProofs) WithInterruptedReceipt(recorded bool, machine, session, end string, resumed bool) RoundProofs {
+	if recorded {
+		p.receipt = interruptedReceipt{machine, session, end, resumed}
+	}
+	return p
 }
 
 // rowProof is what was proven of a session's last turn on its computer's current connection: that it closed cleanly,
@@ -108,7 +124,7 @@ func NewRoundProofs(listed []proto.Session, link RoundLink, proven func(proto.Se
 
 // Relink is p with where its task's round starts read again (link): the same proofs, for the round as it is now.
 func (p RoundProofs) Relink(link RoundLink) RoundProofs {
-	out := RoundProofs{link: link, listed: p.listed, proofs: p.proofs, aborted: map[[2]string]string{}, rank: map[[2]string]int{}}
+	out := RoundProofs{link: link, receipt: p.receipt, listed: p.listed, proofs: p.proofs, aborted: map[[2]string]string{}, rank: map[[2]string]int{}}
 	var liveMainCur, liveSubCur bool
 	for _, c := range p.listed {
 		key := [2]string{c.MachineID, c.SessionID}
@@ -140,6 +156,9 @@ func (p RoundProofs) Relink(link RoundLink) RoundProofs {
 					out.interruptedLive = map[[2]string]bool{}
 				}
 				out.interruptedLive[key] = true
+				if !sub && c.Status == proto.StatusIdle && round.Counts() {
+					out.idleInterruptedMain = true
+				}
 				if liveMainCur || out.cleanMain || sub && (liveSubCur || out.clean) {
 					out.rank[key] = 4
 				}
@@ -189,7 +208,56 @@ func (p RoundProofs) Released(c proto.Session) bool { return p.released(c, p.cle
 
 func (p RoundProofs) released(c proto.Session, clean bool) bool {
 	sub, _ := p.link(c, "")
-	return taskapp.NonRunnableStoppedChild(c) && (p.liveMain || sub && (p.liveSub || clean))
+	return taskapp.NonRunnableStoppedChild(c) && (p.liveMain || sub && (p.liveSub || clean) ||
+		p.Aborted(c) && p.StoppedBesideInterruption(c, p.proofs[[2]string{c.MachineID, c.SessionID}].end))
+}
+
+// StoppedBesideInterruption permits an interrupted receipt for two main sessions that
+// stopped in the same round, one with its runtime gone. Neither supplies a clean end.
+func (p RoundProofs) StoppedBesideInterruption(c proto.Session, end string) bool {
+	if p.clean || !p.idleInterruptedMain || !taskapp.NonRunnableStoppedChild(c) {
+		return false
+	}
+	sub, round := p.link(c, end)
+	return !sub && round.Counts()
+}
+
+// receiptedPeer finds the other interruption already taken up for the round. The ledger
+// must still name that session's proven end. Row timestamps cannot order two machines' turns.
+func (p RoundProofs) receiptedPeer(rows []proto.Session, c proto.Session, end string) (proto.Session, bool) {
+	r := p.receipt
+	if r.end == "" || p.clean || p.link == nil || c.MachineID == r.machine && proto.SessionNamesID(c, r.session) {
+		return proto.Session{}, false
+	}
+	peer, ok := proto.UniqueSessionNamed(rows, r.machine, r.session)
+	if !ok || !p.Interrupted(peer) || p.proofs[[2]string{peer.MachineID, peer.SessionID}].end != r.end {
+		return proto.Session{}, false
+	}
+	_, here := p.link(c, end)
+	_, there := p.link(peer, r.end)
+	return peer, here.Counts() && there.Counts()
+}
+
+// RecoverySession keeps an interrupted round on its receipted turn when clock skew would
+// otherwise make recovery take up the other agent's already observed interruption.
+func (p RoundProofs) RecoverySession(rows []proto.Session) (proto.Session, bool) {
+	last, ok := SelectRankedSession(rows, p.Rank)
+	if ok && p.Interrupted(last) {
+		end := p.proofs[[2]string{last.MachineID, last.SessionID}].end
+		if peer, found := p.receiptedPeer(rows, last, end); found {
+			return peer, true
+		}
+	}
+	return last, ok
+}
+
+// RecoverInterruption distinguishes an already covered peer from a new stretch whose
+// last end only the sweep saw. A stopped sub-agent still needs its proof for a clean peer.
+func (p RoundProofs) RecoverInterruption(c proto.Session, end string, heard bool) (covered, record, settle bool) {
+	_, beside := p.receiptedPeer(p.listed, c, end)
+	heard = heard || p.receipt.resumed
+	settle = beside && heard && p.StoppedBesideInterruption(c, end)
+	return beside && !heard, settle || p.IsSubagent(c) && taskapp.NonRunnableStoppedChild(c), settle
 }
 
 // CleanFor reports whether c's last turn was proven to close cleanly within the round.

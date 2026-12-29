@@ -1277,7 +1277,8 @@ func (s *Service) roundProofs(ctx context.Context, t Todo, agents []proto.Sessio
 			}
 		}
 		return clean, aborted, end
-	})
+	}).WithInterruptedReceipt(e.State == turnInterrupted && e.Receipt, e.Machine, e.Session, e.Key,
+		b.doc.Started[t.ID].After(e.At) || t.Supervision != nil && t.Supervision.ResumedAt != nil && t.Supervision.ResumedAt.After(e.At))
 }
 
 // roundOpens lists times of creation, reopening, explicit reviews and owner waits, excluding automatic system reviews.
@@ -1377,25 +1378,16 @@ func (s *Service) proveStoppedRound(ctx context.Context, t Todo, listed []proto.
 			defer b.mu.Unlock()
 			return b.proofs.OpenCached(c, conn, gen, now)
 		},
-		s.roundPeerItems(ctx, t.ID),
-		func(c proto.Session, items []proto.Item) bool {
-			_, closed := turnEndForSession(c, items)
-			return closed
-		},
-		s.noteOpenRowEpoch, s.noteProofRowAt,
+		s.roundPeerItems(ctx, t.ID), s.noteOpenRowEpoch, s.noteProofRowAt,
 		func() roundbind.RoundLink { s.markRound(ctx, t.ID, time.Time{}); return s.roundLink(ctx, t) },
 		func(all []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, all, c) })
 }
 
-// watchTurn looks for a supervised task's unheard turn, or retries an unsupervised task's pending judgment. It
-// costs no call to a node unless the task's agents all look stopped and the last one's row moved since the sweep last
-// looked (once after a start of the manager); then one transcript read, at most turnRecoverMost going at a time. A
-// look that could not finish (the node did not answer, the judgment did not land) is tried again on the next tick and
-// then ever later while the row stays as it is (taskapp.TurnRetryBackoff). A usage limit that is waited out is not looked at until
-// the wait is over (its turn goes on then), nor an agent whose computer is not connected. An unchanged revision lets
-// the sweep replay a previous manager's untold signal from the ledger alone. Recorded recipients are recovered
-// independently of a working peer or another recipient's failed read. Reads remain serial within a task and bounded
-// by turnRecoverMost across tasks.
+// watchTurn recovers unheard turns and pending judgments. Once the agents rest, it checks changed
+// rows (once after restart), including peers of an interrupted representative. An unchanged revision
+// allows replay from the ledger alone. Failed reads and judgments back off (taskapp.TurnRetryBackoff).
+// Disconnected agents and usage-limit waits defer recovery. Recorded recipients are checked independently
+// of a working peer or a failed read. Reads are serial per task and bounded by turnRecoverMost across tasks.
 func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session) {
 	rawAgents, agentAt := agents, todoAgentAt(t)
 	gone := taskapp.SupersededAgentsWith(len(t.Agents), agentAt, rawAgents, s.machineFresh, nil)
@@ -1505,7 +1497,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			if skip || !s.machineFresh(row.MachineID) {
 				continue
 			}
-			looked := s.recoverTurn(recoveryCtx, t, row)
+			looked := s.recoverTurn(recoveryCtx, t, row, agents...)
 			if fallback && i == 0 && known && e.State == turnDone && !e.settled() && (e.Machine != row.MachineID || e.Session != row.SessionID) && (e.owed() || s.roundProofs(recoveryCtx, t, agents).Aborted(row)) {
 				// An aborted child stands for nothing: the agent whose turn the ledger has unjudged, or still owing, is looked at instead.
 				if j := slices.IndexFunc(agents, func(c proto.Session) bool { return c.MachineID == e.Machine && c.SessionID == e.Session }); j >= 0 {
@@ -1577,7 +1569,7 @@ func roundResumed(t Todo, started map[string]time.Time, born time.Time) time.Tim
 }
 
 // roundStarted keeps when supervised task t's first round was heard to start (Started), and a later start once a
-// recovery took that one up: a restart forgets the proofs of its links' ends, which only a recovery reads again. A
+// recovery or an interruption took that one up: a restart forgets which starts the manager heard. A
 // later start is kept as well when it took back the stop of a judgment that was put back for the earlier one: only
 // the next manager's recovery, which puts that judgment back, tells a stop nobody got (turnSignal.TakenBack).
 func (s *Service) roundStarted(ctx context.Context, t Todo) {
@@ -1587,7 +1579,8 @@ func (s *Service) roundStarted(ctx context.Context, t Todo) {
 	loaded := t.Supervision != nil && s.turnsLocked(ctx)
 	at, kept := b.doc.Started[t.ID]
 	e := b.doc.Turns[t.ID]
-	if loaded && (!kept || b.doc.ResumedRecovered[t.ID].Equal(at) || e.Signal != nil && e.Signal.TakenBack && !e.Work.Before(at)) {
+	if loaded && (!kept || b.doc.ResumedRecovered[t.ID].Equal(at) ||
+		e.State == turnInterrupted && e.Receipt && !at.After(e.At) || e.Signal != nil && e.Signal.TakenBack && !e.Work.Before(at)) {
 		roundbind.KeepLater(&b.doc.Started, t.ID, time.Now().UTC())
 		s.saveTurnsLocked(ctx)
 	}
@@ -1648,7 +1641,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	}
 	agents, proofs := s.proveStoppedRound(ctx, cur, curRaw)
 	now := time.Now()
-	target, ok := roundbind.SelectRankedSession(agents, proofs.Rank)
+	target, ok := proofs.RecoverySession(agents)
 	if !ok || !s.taskAgentsSettledCurrent(cur, agents, gone) || slices.ContainsFunc(agents, func(c proto.Session) bool { return sessionBlocksResumed(ctx, s, c, now) }) {
 		return
 	}
@@ -2091,7 +2084,7 @@ func (s *Service) missingPendingTurnAgent(ctx context.Context, t Todo, agents []
 // and the signal. A turn the ledger has but that is not judged yet is judged (resumeTurn); one it has with no name
 // gets its name (sameUnnamed). looked: the row needs no second look while it stays as it is; false has the sweep try
 // again, later each time (the node did not answer, the task's agents did not all stop, the judgment did not land).
-func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (looked bool) {
+func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session, agents ...proto.Session) (looked bool) {
 	gen, conn := s.machineProofEpoch(last.MachineID)
 	items, read := s.lastTurnItems(ctx, last.MachineID, last.SessionID)
 	if !read || s.tasks.turns.judging.Stopped() { // stopped for good while it was read: the next service looks
@@ -2099,8 +2092,15 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 	}
 	end, closed := turnEndForSession(last, items)
 	interrupted := closed && taskapp.TurnEndInterrupted(items)
-	if interrupted && s.roundProofs(ctx, t, []proto.Session{last}).Releasable(last) {
-		s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items)) // ranks it after a peer whose clean end can stand for the round
+	if interrupted {
+		heard, settling := s.turnStartHeard(t.ID)
+		covered, record, settle := s.roundProofs(ctx, t, agents).RecoverInterruption(last, end.Key, heard)
+		if record {
+			s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items))
+		}
+		if covered || settle {
+			return covered || !settling && s.settleTurn(ctx, last.MachineID, last.SessionID, t.ID) != settleLater
+		}
 	}
 	b := &s.tasks.turns
 	b.mu.Lock()
