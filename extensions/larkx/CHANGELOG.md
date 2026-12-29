@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.19.1 - 2026-12-29
+## 0.19.2 - 2026-12-29
 
 - Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.19.1 - 2026-12-29
+
+- Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
 
 ## 0.19.0 - 2026-12-29
 
