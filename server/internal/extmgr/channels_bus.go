@@ -514,8 +514,6 @@ func (h *Manager) channelsCall(ctx context.Context, method string, params json.R
 		return map[string]any{"channels": list, "target_overrides": overrides}, nil
 	case assistantwire.ChannelsSend:
 		return h.channelSendPiece(ctx, a.Channel, a.SendParams, a.ToneCard)
-	case assistantwire.ChannelsSettle:
-		return map[string]any{}, channelcall.Settle(ctx, h.channelProgram(a.Channel), params)
 	case assistantwire.ChannelsEdit:
 		pc, _ := h.extensionChannel(a.Channel)
 		return map[string]any{}, channelcall.Edit(ctx, h.channelProgram(a.Channel), pc.item.Capabilities, params)

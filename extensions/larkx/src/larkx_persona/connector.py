@@ -585,7 +585,7 @@ class Connector:
             "items.list": self.items_list, "items.doc_title": self.items_doc_title,
             "login.step": self.login_step, "logout": self.logout,
         }
-        self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "settle": self.channel_settle}
+        self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "edit": self.channel_edit}
 
     def forward_message(self, message_id, target_chat_id, *, thread_id=None, cid=None):
         """Forward one existing message through the backend's native single-message operation."""
@@ -2093,13 +2093,18 @@ class Connector:
                     self.store.clear_reaction(me, request["id"])
         return out
 
-    def channel_settle(self, params):
-        """Complete a prior answer's reaction only. The caller supplies no address or message text."""
+    def channel_edit(self, params):
+        """An issued receipt can only finish its original request's reaction."""
+        if "work_receipt" not in params:
+            raise RpcError("unknown method channel.edit", "unknown_method")
+        receipt = params["work_receipt"]
+        if not isinstance(receipt, str) or not receipt or params.keys() - {"contribution", "work_receipt"}:
+            raise RpcError("expected a receipt-only channel edit", "invalid_params")
         with self._session_lock:
             if not self._signed_in:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
             me = self._account_id
-            pending = self.store.pending_reaction(me, params.get("work_receipt") or "")
+            pending = self.store.pending_reaction(me, receipt)
             if pending:
                 if pending["request"] is None:
                     # The issuing account can settle this receipt after signing back in.

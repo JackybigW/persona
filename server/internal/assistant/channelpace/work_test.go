@@ -47,7 +47,7 @@ func TestSupervisedChannelReceipts(t *testing.T) {
 			}
 			sends++
 			out.(*channel.SendResult).WorkReceipt = "opaque"
-		case assistantwire.ChannelsSettle:
+		case assistantwire.ChannelsEdit:
 			p := params.(map[string]string)
 			if len(p) != 2 || p["work_receipt"] != "opaque" || p["channel"] != "example" || book.open {
 				t.Fatalf("settle: %+v", p)
@@ -170,7 +170,7 @@ func TestRapidWorkReceiptLifecycle(t *testing.T) {
 			want := outstanding != "" && !b.open
 			called := false
 			channelpace.SettleWork(ctx, b, func(_ context.Context, method string, params, _ any) error {
-				if !want || called || method != assistantwire.ChannelsSettle || params.(map[string]string)["work_receipt"] != outstanding {
+				if !want || called || method != assistantwire.ChannelsEdit || params.(map[string]string)["work_receipt"] != outstanding {
 					rt.Fatalf("unexpected settlement %s %v", method, params)
 				}
 				called = true

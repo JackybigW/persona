@@ -11,6 +11,7 @@ package channel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -481,7 +482,6 @@ const (
 	MPress   = "press"   // program → hub: wire.ChannelPressParams → wire.ChannelPressResult
 	MStatus  = "status"  // program → hub: StatusParams (a channel without a connector)
 	MSend    = "send"    // hub → program: SendParams → SendResult
-	MSettle  = "settle"  // experimental: settle a receipt returned for a pending answer, without another message
 	MTyping  = "typing"  // hub → program: TypingParams
 	MEdit    = "edit"    // hub → program: EditParams
 )
@@ -613,11 +613,32 @@ type (
 		On           bool   `json:"on"`
 	}
 	EditParams struct {
+		WorkReceipt  string `json:"work_receipt,omitempty"`
 		Contribution string `json:"contribution,omitempty"`
 		MessageID    string `json:"message_id"`
 		Text         string `json:"text"`
 	}
 )
+
+// ParseEdit keeps a receipt separate from an ordinary message edit. Check field
+// presence before decoding: even empty or null text must not accompany a receipt.
+func ParseEdit(raw json.RawMessage, target string) (EditParams, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return EditParams{}, err
+	}
+	var edit EditParams
+	if err := json.Unmarshal(raw, &edit); err != nil {
+		return EditParams{}, err
+	}
+	if _, present := fields["work_receipt"]; present || edit.WorkReceipt != "" {
+		delete(fields, target)
+		if len(fields) != 1 || !present || edit.WorkReceipt == "" {
+			return EditParams{}, errors.New("expected a receipt-only channel edit")
+		}
+	}
+	return edit, nil
+}
 
 // InPlugin is a method's name under the plugin protocol.
 func InPlugin(method string) string { return Namespace + "." + method }

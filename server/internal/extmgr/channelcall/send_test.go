@@ -142,7 +142,7 @@ func TestPendingAnswerAndSettlement(t *testing.T) {
 				t.Fatal("lost pending work")
 			}
 			result.(*channel.SendResult).WorkReceipt = "issued"
-		case channel.MSettle:
+		case channel.MEdit:
 			raw, _ := json.Marshal(params)
 			if string(raw) != `{"work_receipt":"issued"}` {
 				t.Fatalf("unexpected settlement data: %s", raw)
@@ -154,10 +154,20 @@ func TestPendingAnswerAndSettlement(t *testing.T) {
 	if err != nil || out.WorkReceipt != "issued" {
 		t.Fatalf("send: %+v, %v", out, err)
 	}
-	if err := Settle(t.Context(), program, json.RawMessage(`{"work_receipt":"issued","contribution":"other","reply_to":"other","text":"ignore"}`)); err != nil {
+	if err := Edit(t.Context(), program, channel.Capabilities{}, json.RawMessage(`{"channel":"example","work_receipt":"issued"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := Settle(t.Context(), program, json.RawMessage(`{}`)); err == nil || !slices.Equal(calls, []string{channel.MSend, channel.MSettle}) {
+	for _, raw := range []string{
+		`{"work_receipt":""}`, `{"work_receipt":null}`, `{"work_receipt":42}`,
+		`{"work_receipt":"issued","text":""}`, `{"work_receipt":"issued","message_id":null}`,
+		`{"work_receipt":"issued","reply_to":"other"}`, `{"work_receipt":"issued","contribution":"other"}`,
+		`{"work_receipt":"issued","message_id":"m","text":"edit"}`,
+	} {
+		if err := Edit(t.Context(), program, channel.Capabilities{}, json.RawMessage(raw)); err == nil {
+			t.Errorf("accepted mixed or invalid receipt: %s", raw)
+		}
+	}
+	if !slices.Equal(calls, []string{channel.MSend, channel.MEdit}) {
 		t.Fatalf("receipt validation: %v, calls %v", err, calls)
 	}
 }

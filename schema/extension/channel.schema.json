@@ -2,14 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "channel.schema.json",
   "title": "Channel protocol",
-  "description": "The channel extension point's calls (docs/extensions/channels.md \"4. Contributing a channel\", version 1): the program hands the hub the owner's messages (channel.receive) and their presses of a question's buttons (channel.press) and, without a connector, its own state (channel.status); the hub sends the answers, notes, questions and pushes back (channel.send), settles progress receipts (channel.settle), and shows typing (channel.typing) or edits a message it sent (channel.edit) when the channel's capabilities say it can. The program only talks to its chat app: following the turn, splitting the answer and asking are the pipeline's. Every params object carries contribution, the channel's id. Plugin-side: only the hub and the program speak it.",
+  "description": "The channel extension point's calls (docs/extensions/channels.md \"4. Contributing a channel\", version 1): the program hands the hub the owner's messages (channel.receive) and their presses of a question's buttons (channel.press) and, without a connector, its own state (channel.status); the hub sends the answers, notes, questions and pushes back (channel.send), and shows typing (channel.typing) or edits a message it sent (channel.edit) when the channel's capabilities say it can. The program only talks to its chat app: following the turn, splitting the answer and asking are the pipeline's. Every params object carries contribution, the channel's id. Plugin-side: only the hub and the program speak it.",
   "x-side": "plugin",
   "x-methods": {
     "channel.receive": {"from": "program", "params": "ChannelReceiveParams", "result": "Empty"},
     "channel.press": {"from": "program", "params": "ChannelPressParams", "result": "ChannelPressResult"},
     "channel.status": {"from": "program", "params": "ChannelStatusParams", "result": "Empty"},
     "channel.send": {"from": "hub", "params": "ChannelSendParams", "result": "ChannelSendResult"},
-    "channel.settle": {"from": "hub", "params": "ChannelSettleParams", "result": "Empty"},
     "channel.typing": {"from": "hub", "params": "ChannelTypingParams", "result": "Empty"},
     "channel.edit": {"from": "hub", "params": "ChannelEditParams", "result": "Empty"}
   },
@@ -170,18 +169,8 @@
       "type": "object",
       "properties": {
         "message_id": {"type": "string"},
-        "work_receipt": {"type": "string", "minLength": 1, "description": "Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into channel.settle. Reuse it for retries and split pieces of the same reply."}
+        "work_receipt": {"type": "string", "minLength": 1, "description": "Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only channel.edit. Reuse it for retries and split pieces of the same reply."}
       }
-    },
-    "ChannelSettleParams": {
-      "description": "Experimental channel.settle. Update the original request's status without sending another message. Repeated settlement of the same receipt is safe.",
-      "type": "object",
-      "properties": {
-        "contribution": {"type": "string"},
-        "work_receipt": {"type": "string", "minLength": 1, "description": "The receipt returned by this channel in ChannelSendResult."}
-      },
-      "required": ["contribution", "work_receipt"],
-      "additionalProperties": false
     },
     "ChannelPressStatus": {
       "description": "What became of a press. answered: it counted. processing: it was taken and its result is not known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and leave the text. refused: it did not count now; the buttons stay.",
@@ -222,14 +211,19 @@
       "required": ["contribution", "on"]
     },
     "ChannelEditParams": {
-      "description": "channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how it ended.",
+      "description": "channel.edit replaces the text of a previous message (progress or asks buttons) and removes any question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original indicator without changing message content.",
       "type": "object",
       "properties": {
         "contribution": {"type": "string"},
         "message_id": {"type": "string"},
-        "text": {"type": "string"}
+        "text": {"type": "string"},
+        "work_receipt": {"type": "string", "minLength": 1, "description": "Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect."}
       },
-      "required": ["contribution", "message_id", "text"]
+      "required": ["contribution"],
+      "anyOf": [
+        {"required": ["message_id", "text"], "not": {"required": ["work_receipt"]}},
+        {"required": ["work_receipt"], "properties": {"contribution": {}, "work_receipt": {}}, "additionalProperties": false}
+      ]
     }
   }
 }

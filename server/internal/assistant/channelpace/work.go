@@ -119,7 +119,7 @@ func SettleWork(ctx context.Context, p WorkPort, call channelroute.ChannelsCall)
 		if !valid {
 			continue
 		}
-		err := call(ctx, assistantwire.ChannelsSettle, map[string]string{"channel": r.Channel, "work_receipt": r.Receipt}, nil)
+		err := call(ctx, assistantwire.ChannelsEdit, map[string]string{"channel": r.Channel, "work_receipt": r.Receipt}, nil)
 		if err != nil {
 			continue
 		}

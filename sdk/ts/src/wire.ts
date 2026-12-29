@@ -9235,20 +9235,10 @@ export interface ChannelAsk {
 export interface ChannelSendResult {
   message_id?: string;
   /**
-   * Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into channel.settle. Reuse
-   * it for retries and split pieces of the same reply.
+   * Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+   * channel.edit. Reuse it for retries and split pieces of the same reply.
    */
   work_receipt?: string;
-}
-
-/**
- * Experimental channel.settle. Update the original request's status without sending another message. Repeated
- * settlement of the same receipt is safe.
- */
-export interface ChannelSettleParams {
-  contribution: string;
-  /** The receipt returned by this channel in ChannelSendResult. */
-  work_receipt: string;
 }
 
 /**
@@ -9322,13 +9312,16 @@ export interface ChannelTypingParams {
 }
 
 /**
- * channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a
- * message sent with ask it also removes the buttons: the question is over and text says how it ended.
+ * channel.edit replaces the text of a previous message (progress or asks buttons) and removes any question buttons. A
+ * program that issued a work receipt also accepts a receipt-only edit to finish the original indicator without
+ * changing message content.
  */
 export interface ChannelEditParams {
   contribution: string;
-  message_id: string;
-  text: string;
+  message_id?: string;
+  text?: string;
+  /** Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect. */
+  work_receipt?: string;
 }
 
 /**
@@ -17285,7 +17278,6 @@ export const CALLS: Record<string, Call> = {
   "channel.press": { from: "program", params: "ChannelPressParams", result: "ChannelPressResult" },
   "channel.status": { from: "program", params: "ChannelStatusParams", result: "Empty" },
   "channel.send": { from: "hub", params: "ChannelSendParams", result: "ChannelSendResult" },
-  "channel.settle": { from: "hub", params: "ChannelSettleParams", result: "Empty" },
   "channel.typing": { from: "hub", params: "ChannelTypingParams", result: "Empty" },
   "channel.edit": { from: "hub", params: "ChannelEditParams", result: "Empty" },
   "kb.list": { from: "program", params: "KBListParams", result: "KBListResult" },

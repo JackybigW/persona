@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -71,26 +70,16 @@ func Send(ctx context.Context, program Program, caps channel.Capabilities, p cha
 	return out, err
 }
 
-// Settle returns only the opaque receipt a program issued with a pending reply.
-// It cannot address another message or deliver a second answer.
-func Settle(ctx context.Context, program Program, params json.RawMessage) error {
-	var receipt wire.ChannelSettleParams
-	if err := json.Unmarshal(params, &receipt); err != nil {
-		return err
-	}
-	if receipt.WorkReceipt == "" {
-		return errors.New("missing channel work receipt")
-	}
-	// Only the host may supply the contribution when targeting the program.
-	return program(ctx, channel.MSettle, map[string]string{"work_receipt": receipt.WorkReceipt}, nil)
-}
-
 // Edit replaces the text of a message sent before and takes its buttons off (channels.edit's params): again on a failure,
 // since the same edit twice changes nothing.
 func Edit(ctx context.Context, program Program, caps channel.Capabilities, params json.RawMessage) error {
-	var p channel.EditParams
-	if err := json.Unmarshal(params, &p); err != nil {
+	p, err := channel.ParseEdit(params, "channel")
+	if err != nil {
 		return err
+	}
+	if p.WorkReceipt != "" {
+		// The host targets the program. Recovery retries failed receipts on its next tick.
+		return program(ctx, channel.MEdit, map[string]string{"work_receipt": p.WorkReceipt}, nil)
 	}
 	p.Contribution = ""
 	if caps.MaxText > 0 {

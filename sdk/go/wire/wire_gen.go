@@ -8881,17 +8881,9 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
-	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into channel.settle. Reuse it
-	// for retries and split pieces of the same reply.
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+	// channel.edit. Reuse it for retries and split pieces of the same reply.
 	WorkReceipt string `json:"work_receipt,omitempty"`
-}
-
-// ChannelSettleParams: experimental channel.settle. Update the original request's status without sending another
-// message. Repeated settlement of the same receipt is safe.
-type ChannelSettleParams struct {
-	Contribution string `json:"contribution"`
-	// The receipt returned by this channel in ChannelSendResult.
-	WorkReceipt string `json:"work_receipt"`
 }
 
 // ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
@@ -8957,13 +8949,15 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a
-// message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how
-// it ended.
+// ChannelEditParams: channel.edit replaces the text of a previous message (progress or asks buttons) and removes any
+// question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original
+// indicator without changing message content.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
+	MessageID    string `json:"message_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	// Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
@@ -17818,7 +17812,6 @@ var newDef = map[string]func() any{
 	"ChannelSendParams":                   func() any { return new(ChannelSendParams) },
 	"ChannelAsk":                          func() any { return new(ChannelAsk) },
 	"ChannelSendResult":                   func() any { return new(ChannelSendResult) },
-	"ChannelSettleParams":                 func() any { return new(ChannelSettleParams) },
 	"ChannelPressParams":                  func() any { return new(ChannelPressParams) },
 	"ChannelPressResult":                  func() any { return new(ChannelPressResult) },
 	"ChannelTypingParams":                 func() any { return new(ChannelTypingParams) },
@@ -18313,7 +18306,6 @@ var Calls = map[string]Call{
 	"channel.press":                    {Name: "channel.press", From: "program", Params: "ChannelPressParams", Result: "ChannelPressResult"},
 	"channel.status":                   {Name: "channel.status", From: "program", Params: "ChannelStatusParams", Result: "Empty"},
 	"channel.send":                     {Name: "channel.send", From: "hub", Params: "ChannelSendParams", Result: "ChannelSendResult"},
-	"channel.settle":                   {Name: "channel.settle", From: "hub", Params: "ChannelSettleParams", Result: "Empty"},
 	"channel.typing":                   {Name: "channel.typing", From: "hub", Params: "ChannelTypingParams", Result: "Empty"},
 	"channel.edit":                     {Name: "channel.edit", From: "hub", Params: "ChannelEditParams", Result: "Empty"},
 	"kb.list":                          {Name: "kb.list", From: "program", Params: "KBListParams", Result: "KBListResult"},
