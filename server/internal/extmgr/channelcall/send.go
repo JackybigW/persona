@@ -73,15 +73,14 @@ func Send(ctx context.Context, program Program, caps channel.Capabilities, p cha
 // Settle returns only the opaque receipt a program issued with a pending reply.
 // It cannot address another message or deliver a second answer.
 func Settle(ctx context.Context, program Program, params json.RawMessage) error {
-	var receipt struct {
-		WorkReceipt string `json:"work_receipt"`
-	}
+	var receipt channel.SettleParams
 	if err := json.Unmarshal(params, &receipt); err != nil {
 		return err
 	}
 	if receipt.WorkReceipt == "" {
 		return errors.New("missing channel work receipt")
 	}
+	receipt.Contribution = "" // The host routes to the issuing channel.
 	return program(ctx, channel.MSettle, receipt, nil)
 }
 

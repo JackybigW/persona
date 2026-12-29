@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { connect, type ConnectorTool, type ConnectorToolAccess, type Contributes, type Manifest } from "./index.ts";
-import { parseConnectorToolAccess } from "./wire.ts";
+import { CALLS, type ChannelSendParams, type ChannelSendResult, type ChannelSettleParams, parseConnectorToolAccess } from "./wire.ts";
 import { testFixtures } from "./test-fixtures.ts";
 
 const fixture = new URL("Manifest.custom-contributions.json", testFixtures);
@@ -69,4 +69,14 @@ test("SDK manifest and initialize retain custom contributions", async () => {
   } finally {
     connection.close();
   }
+});
+
+test("channel progress receipts settle through a status-only hub call", () => {
+  const send: ChannelSendParams = {
+    contribution: "example", ref: "progress", text: "Started", kind: "answer", reply_to: "request", work_pending: true,
+  };
+  const result = { work_receipt: "receipt" } satisfies ChannelSendResult;
+  const settle: ChannelSettleParams = { contribution: send.contribution, work_receipt: result.work_receipt };
+  expect(CALLS["channel.settle"]).toEqual({ from: "hub", params: "ChannelSettleParams", result: "Empty" });
+  expect(settle).toEqual({ contribution: "example", work_receipt: "receipt" });
 });

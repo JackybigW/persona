@@ -154,7 +154,7 @@ func TestPendingAnswerAndSettlement(t *testing.T) {
 	if err != nil || out.WorkReceipt != "issued" {
 		t.Fatalf("send: %+v, %v", out, err)
 	}
-	if err := Settle(t.Context(), program, json.RawMessage(`{"work_receipt":"issued","reply_to":"other","text":"ignore"}`)); err != nil {
+	if err := Settle(t.Context(), program, json.RawMessage(`{"work_receipt":"issued","contribution":"other","reply_to":"other","text":"ignore"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := Settle(t.Context(), program, json.RawMessage(`{}`)); err == nil || !slices.Equal(calls, []string{channel.MSend, channel.MSettle}) {

@@ -123,6 +123,7 @@ var goTypes = map[string]any{
 	"ChannelStatusParams":  channel.StatusParams{},
 	"ChannelSendParams":    channel.SendParams{},
 	"ChannelSendResult":    channel.SendResult{},
+	"ChannelSettleParams":  channel.SettleParams{},
 	"ChannelTypingParams":  channel.TypingParams{},
 	"ChannelEditParams":    channel.EditParams{},
 
@@ -422,7 +423,7 @@ var serverCalls = []string{
 // connector protocol's namespace.
 var sentCalls = []string{connector.MethodSentRecord}
 
-var channelCalls = []string{channel.MReceive, channel.MPress, channel.MStatus, channel.MSend, channel.MTyping, channel.MEdit}
+var channelCalls = []string{channel.MReceive, channel.MPress, channel.MStatus, channel.MSend, channel.MSettle, channel.MTyping, channel.MEdit}
 
 var kbCalls = []string{assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay,
 	assistantwire.MethodKBSearch, assistantwire.MethodKBUpdate, assistantwire.MethodKBOwner, assistantwire.MethodKBRecent,

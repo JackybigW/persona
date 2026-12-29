@@ -169,7 +169,7 @@ func (h *Hub) GhToken(ctx context.Context, p wire.ConnectorGhTokenParams) (strin
 }
 
 // ChannelNamespace is the channel extension point's (docs/extensions/channels.md "4. Contributing a channel"): the hub calls
-// channel.send, channel.typing and channel.edit; the program calls ChannelReceive, ChannelPress
+// channel.send, channel.settle (for issued receipts), channel.typing and channel.edit. The program calls ChannelReceive, ChannelPress
 // and ChannelStatus.
 const ChannelNamespace = "channel"
 

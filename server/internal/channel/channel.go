@@ -608,6 +608,11 @@ type (
 		WorkReceipt string `json:"work_receipt,omitempty"`
 		MessageID   string `json:"message_id,omitempty"`
 	}
+	// SettleParams returns an issued receipt to its channel without sending a message.
+	SettleParams struct {
+		Contribution string `json:"contribution,omitempty"`
+		WorkReceipt  string `json:"work_receipt"`
+	}
 	TypingParams struct {
 		Contribution string `json:"contribution,omitempty"`
 		On           bool   `json:"on"`

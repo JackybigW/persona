@@ -9162,6 +9162,8 @@ export interface ChannelSendParams {
   kind: ChannelSendKind;
   /** The owner's message it answers (ChannelMessage.id). */
   reply_to?: string;
+  /** Experimental. This answer reports progress while the conversation still supervises open work. */
+  work_pending?: boolean;
   /**
    * Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
@@ -9190,6 +9192,21 @@ export interface ChannelAsk {
  */
 export interface ChannelSendResult {
   message_id?: string;
+  /**
+   * Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into channel.settle. Reuse
+   * it for retries and split pieces of the same reply.
+   */
+  work_receipt?: string;
+}
+
+/**
+ * Experimental channel.settle. Update the original request's status without sending another message. Repeated
+ * settlement of the same receipt is safe.
+ */
+export interface ChannelSettleParams {
+  contribution: string;
+  /** The receipt returned by this channel in ChannelSendResult. */
+  work_receipt: string;
 }
 
 /**
@@ -17224,6 +17241,7 @@ export const CALLS: Record<string, Call> = {
   "channel.press": { from: "program", params: "ChannelPressParams", result: "ChannelPressResult" },
   "channel.status": { from: "program", params: "ChannelStatusParams", result: "Empty" },
   "channel.send": { from: "hub", params: "ChannelSendParams", result: "ChannelSendResult" },
+  "channel.settle": { from: "hub", params: "ChannelSettleParams", result: "Empty" },
   "channel.typing": { from: "hub", params: "ChannelTypingParams", result: "Empty" },
   "channel.edit": { from: "hub", params: "ChannelEditParams", result: "Empty" },
   "kb.list": { from: "program", params: "KBListParams", result: "KBListResult" },

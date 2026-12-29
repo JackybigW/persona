@@ -208,3 +208,42 @@ func TestValidateAssistantEvent(t *testing.T) {
 		t.Error("an unknown delivery holds")
 	}
 }
+
+func TestChannelWorkReceipt(t *testing.T) {
+	const method = "channel.settle"
+	if call := Calls[method]; call.From != "hub" || call.Params != "ChannelSettleParams" || call.Result != "Empty" {
+		t.Fatalf("unexpected settlement contract: %+v", call)
+	}
+	send := ChannelSendParams{Contribution: "example", Ref: "progress", Text: "Started", Kind: ChannelSendKindAnswer, ReplyTo: "request", WorkPending: true}
+	result := ChannelSendResult{WorkReceipt: "receipt"}
+	settle := ChannelSettleParams{Contribution: send.Contribution, WorkReceipt: result.WorkReceipt}
+	for _, tc := range []struct {
+		method   string
+		value    any
+		validate func(string, json.RawMessage) error
+	}{
+		{"channel.send", send, ValidateParams},
+		{"channel.send", result, ValidateResult},
+		{"channel.send", ChannelSendResult{}, ValidateResult},
+		{method, settle, ValidateParams},
+		{method, Empty{}, ValidateResult},
+	} {
+		raw, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.validate(tc.method, raw); err != nil {
+			t.Errorf("%s %s: %v", tc.method, raw, err)
+		}
+	}
+	for _, raw := range []string{
+		`{"contribution":"example"}`,
+		`{"work_receipt":"receipt"}`,
+		`{"contribution":"example","work_receipt":""}`,
+		`{"contribution":"example","work_receipt":"receipt","text":"second answer"}`,
+	} {
+		if err := ValidateParams(method, json.RawMessage(raw)); err == nil {
+			t.Errorf("accepted invalid settlement %s", raw)
+		}
+	}
+}

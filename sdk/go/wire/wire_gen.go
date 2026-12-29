@@ -8823,6 +8823,8 @@ type ChannelSendParams struct {
 	Kind         string `json:"kind"`
 	// The owner's message it answers (ChannelMessage.id).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// Experimental. This answer reports progress while the conversation still supervises open work.
+	WorkPending bool `json:"work_pending,omitempty"`
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
@@ -8843,6 +8845,17 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into channel.settle. Reuse it
+	// for retries and split pieces of the same reply.
+	WorkReceipt string `json:"work_receipt,omitempty"`
+}
+
+// ChannelSettleParams: experimental channel.settle. Update the original request's status without sending another
+// message. Repeated settlement of the same receipt is safe.
+type ChannelSettleParams struct {
+	Contribution string `json:"contribution"`
+	// The receipt returned by this channel in ChannelSendResult.
+	WorkReceipt string `json:"work_receipt"`
 }
 
 // ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
@@ -17766,6 +17779,7 @@ var newDef = map[string]func() any{
 	"ChannelSendParams":                   func() any { return new(ChannelSendParams) },
 	"ChannelAsk":                          func() any { return new(ChannelAsk) },
 	"ChannelSendResult":                   func() any { return new(ChannelSendResult) },
+	"ChannelSettleParams":                 func() any { return new(ChannelSettleParams) },
 	"ChannelPressParams":                  func() any { return new(ChannelPressParams) },
 	"ChannelPressResult":                  func() any { return new(ChannelPressResult) },
 	"ChannelTypingParams":                 func() any { return new(ChannelTypingParams) },
@@ -18260,6 +18274,7 @@ var Calls = map[string]Call{
 	"channel.press":                    {Name: "channel.press", From: "program", Params: "ChannelPressParams", Result: "ChannelPressResult"},
 	"channel.status":                   {Name: "channel.status", From: "program", Params: "ChannelStatusParams", Result: "Empty"},
 	"channel.send":                     {Name: "channel.send", From: "hub", Params: "ChannelSendParams", Result: "ChannelSendResult"},
+	"channel.settle":                   {Name: "channel.settle", From: "hub", Params: "ChannelSettleParams", Result: "Empty"},
 	"channel.typing":                   {Name: "channel.typing", From: "hub", Params: "ChannelTypingParams", Result: "Empty"},
 	"channel.edit":                     {Name: "channel.edit", From: "hub", Params: "ChannelEditParams", Result: "Empty"},
 	"kb.list":                          {Name: "kb.list", From: "program", Params: "KBListParams", Result: "KBListResult"},
