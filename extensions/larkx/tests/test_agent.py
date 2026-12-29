@@ -622,6 +622,34 @@ class AgentTest(unittest.TestCase):
                          {"message_id": "m_new"})
         self.assertEqual(len(self.backend.sent), 1)
 
+    def test_delegated_progress_waits_for_settlement(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        params = {"ref": "r1", "text": "Work started", "kind": "answer", "reply_to": "m1", "work_pending": True}
+        out = self.c.channel_send(params)
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.assertEqual(self.c.channel_reply(params), out)
+        self.assertEqual(len(self.backend.sent), 1)
+        self.c.channel_settle({"work_receipt": "unknown"})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        for _ in range(2):
+            self.c.channel_settle({"work_receipt": out["work_receipt"]})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+        self.assertEqual(len(self.backend.sent), 1)
+
+    def test_pending_reaction_is_account_scoped_and_a_final_reply_consumes_it(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        reply = {"ref": "p", "text": "In progress", "kind": "answer", "reply_to": "m1"}
+        receipt = self.c.channel_reply(dict(reply, work_pending=True))["work_receipt"]
+        with mock.patch.object(self.c, "_account_id", "other"):
+            self.c.channel_settle({"work_receipt": receipt})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.c.channel_reply(dict(reply, ref="final", text="Report ready"))
+        self.assertIsNone(self.c.store.pending_reaction(ME, receipt))
+        self.c.channel_settle({"work_receipt": receipt})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+
     def test_a_request_gets_on_it_then_done(self):
         self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent 总结"))
         self.handed()

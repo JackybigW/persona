@@ -131,3 +131,33 @@ func TestFailure(t *testing.T) {
 		t.Error("no failure became one")
 	}
 }
+
+func TestPendingAnswerAndSettlement(t *testing.T) {
+	var calls []string
+	program := func(_ context.Context, method string, params, result any) error {
+		calls = append(calls, method)
+		switch method {
+		case channel.MSend:
+			if !params.(channel.SendParams).WorkPending {
+				t.Fatal("lost pending work")
+			}
+			result.(*channel.SendResult).WorkReceipt = "issued"
+		case channel.MSettle:
+			raw, _ := json.Marshal(params)
+			if string(raw) != `{"work_receipt":"issued"}` {
+				t.Fatalf("unexpected settlement data: %s", raw)
+			}
+		}
+		return nil
+	}
+	out, err := Send(t.Context(), program, channel.Capabilities{}, channel.SendParams{Kind: channel.OutAnswer, WorkPending: true, Text: "Started"})
+	if err != nil || out.WorkReceipt != "issued" {
+		t.Fatalf("send: %+v, %v", out, err)
+	}
+	if err := Settle(t.Context(), program, json.RawMessage(`{"work_receipt":"issued","reply_to":"other","text":"ignore"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Settle(t.Context(), program, json.RawMessage(`{}`)); err == nil || !slices.Equal(calls, []string{channel.MSend, channel.MSettle}) {
+		t.Fatalf("receipt validation: %v, calls %v", err, calls)
+	}
+}

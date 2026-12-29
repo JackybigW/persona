@@ -481,6 +481,7 @@ const (
 	MPress   = "press"   // program → hub: wire.ChannelPressParams → wire.ChannelPressResult
 	MStatus  = "status"  // program → hub: StatusParams (a channel without a connector)
 	MSend    = "send"    // hub → program: SendParams → SendResult
+	MSettle  = "settle"  // experimental: settle a receipt returned for a pending answer, without another message
 	MTyping  = "typing"  // hub → program: TypingParams
 	MEdit    = "edit"    // hub → program: EditParams
 )
@@ -595,13 +596,17 @@ type (
 		Text    string `json:"text"`
 		Kind    string `json:"kind"`
 		ReplyTo string `json:"reply_to,omitempty"`
+		// WorkPending is experimental. The answer is progress, even though this turn has ended.
+		WorkPending bool `json:"work_pending,omitempty"`
 		// Images are sent after Text, only to a channel with ImagesOut.
 		Images []Blob `json:"images,omitempty"`
 		// Ask is a question's buttons, only to a channel with asks: buttons.
 		Ask *wire.ChannelAsk `json:"ask,omitempty"`
 	}
 	SendResult struct {
-		MessageID string `json:"message_id,omitempty"`
+		// WorkReceipt opts into a later status-only callback. Only the issuing channel can interpret it.
+		WorkReceipt string `json:"work_receipt,omitempty"`
+		MessageID   string `json:"message_id,omitempty"`
 	}
 	TypingParams struct {
 		Contribution string `json:"contribution,omitempty"`
