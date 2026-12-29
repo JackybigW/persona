@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.24.1 - 2026-12-29
+## 0.24.2 - 2026-12-30
 
 - Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.24.1 - 2026-12-29
+
+- Restrict thread-page media refs to pictures and static stickers: file and voice entries are description-only (name, size, mime, duration) and a video keeps only its cover `thumb`, matching the connector thread-media contract (archive media refs are unchanged).
 
 ## 0.24.0 - 2026-12-29
 
