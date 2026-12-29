@@ -7074,60 +7074,86 @@ type ConnectorToolImage struct {
 	Caption string `json:"caption,omitempty"`
 }
 
-// ConnectorPreviewTargetID is an ID.
-type ConnectorPreviewTargetID string
-
-// String returns the ID as it is on the wire.
-func (v ConnectorPreviewTargetID) String() string { return string(v) }
-
-// ConnectorPreviewTargetKind is a label.
-// It is free text, not a closed set of values.
-type ConnectorPreviewTargetKind string
-
-// ConnectorMessagePreview: the optional outbound message preview shown on an approval card.
-type ConnectorMessagePreview struct {
-	Channel          string                     `json:"channel,omitempty"`
-	Operation        string                     `json:"operation,omitempty"`
-	TargetName       string                     `json:"target_name,omitempty"`
-	TargetID         ConnectorPreviewTargetID   `json:"target_id,omitempty"`
-	TargetKind       ConnectorPreviewTargetKind `json:"target_kind,omitempty"`
-	Subject          string                     `json:"subject,omitempty"`
-	ReplyTo          string                     `json:"reply_to,omitempty"`
-	ReplyPreview     string                     `json:"reply_preview,omitempty"`
-	Mentions         []string                   `json:"mentions,omitempty"`
-	Attachments      []string                   `json:"attachments,omitempty"`
-	SenderKey        string                     `json:"sender_key,omitempty"`
-	SenderLabel      string                     `json:"sender_label,omitempty"`
-	SenderIdentity   string                     `json:"sender_identity,omitempty"`
-	BodyFormat       string                     `json:"body_format,omitempty"`
-	Body             string                     `json:"body,omitempty"`
-	BodySha256       string                     `json:"body_sha256,omitempty"`
-	Editable         bool                       `json:"editable,omitempty"`
-	Truncated        bool                       `json:"truncated,omitempty"`
-	TruncationReason string                     `json:"truncation_reason,omitempty"`
-	OriginalRunes    int                        `json:"original_runes,omitempty"`
-}
-
 // ConnectorAction: A write as the card names it: visible says who will see it, and format how the card draws its
 // text.
 type ConnectorAction struct {
-	Name    string                   `json:"name,omitempty"`
-	Visible string                   `json:"visible,omitempty"`
-	Preview *ConnectorMessagePreview `json:"preview,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Visible string `json:"visible,omitempty"`
 	// "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty
 	// or any other value: the text as written.
 	Format string `json:"format,omitempty"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
 // call before the user is asked.
 type ConnectorDescribeResult struct {
-	Action  ConnectorAction          `json:"action"`
-	Summary string                   `json:"summary"`
-	Preview *ConnectorMessagePreview `json:"preview,omitempty"`
+	Action  ConnectorAction `json:"action"`
+	Summary string          `json:"summary"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+}
+
+// ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an
+// older hub ignores them.
+type ApprovalMessagePreview struct {
+	Channel   string `json:"channel,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	// Resolved chat, group or DM name when available.
+	TargetName   string                    `json:"target_name,omitempty"`
+	TargetID     ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind   ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Subject      string                    `json:"subject,omitempty"`
+	ReplyTo      string                    `json:"reply_to,omitempty"`
+	ReplyPreview string                    `json:"reply_preview,omitempty"`
+	Mentions     []string                  `json:"mentions,omitempty"`
+	// Attachment names when present.
+	Attachments    []string `json:"attachments,omitempty"`
+	SenderKey      string   `json:"sender_key,omitempty"`
+	SenderLabel    string   `json:"sender_label,omitempty"`
+	SenderIdentity string   `json:"sender_identity,omitempty"`
+	BodyFormat     string   `json:"body_format,omitempty"`
+	// Message body preserving newlines.
+	Body       string `json:"body,omitempty"`
+	BodySha256 string `json:"body_sha256,omitempty"`
+	Editable   bool   `json:"editable,omitempty"`
+	// True only if body exceeded the transport cap.
+	Truncated        bool   `json:"truncated,omitempty"`
+	TruncationReason string `json:"truncation_reason,omitempty"`
+	OriginalRunes    int    `json:"original_runes,omitempty"`
+}
+
+// ApprovalMessageTargetID: the chat an outward approval message goes to: a conversation_id or a receive_id.
+type ApprovalMessageTargetID string
+
+// String returns the ID as it is on the wire.
+func (v ApprovalMessageTargetID) String() string { return string(v) }
+
+// ApprovalMessageTargetKind: what kind of chat an outward approval message goes to. Empty or unrecognized values
+// decode as unknown and never reject the whole preview.
+// A value this side does not know keeps its raw string and is not Valid.
+type ApprovalMessageTargetKind string
+
+const (
+	ApprovalMessageTargetKindGroup ApprovalMessageTargetKind = "group"
+	ApprovalMessageTargetKindDm    ApprovalMessageTargetKind = "dm"
+	ApprovalMessageTargetKindTopic ApprovalMessageTargetKind = "topic"
+)
+
+// ApprovalMessageTargetKinds are the values of ApprovalMessageTargetKind, in order.
+var ApprovalMessageTargetKinds = []ApprovalMessageTargetKind{ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic}
+
+// Valid reports whether v is one of ApprovalMessageTargetKinds.
+func (v ApprovalMessageTargetKind) Valid() bool {
+	switch v {
+	case ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic:
+		return true
+	}
+	return false
 }
 
 // ConnectorDoParams: actions.do, only once the hub's gate let the write through: the very args of the card, and the
@@ -9280,11 +9306,9 @@ type KBDetail struct {
 	// Status uses the same locked_fields and provenance as other corrected fields.
 	Meta    json.RawMessage `json:"meta"`
 	Summary string          `json:"summary,omitempty"`
-	// Project summary update policy. Omitted for automatic updates.
-	SummaryPolicy string    `json:"summary_policy,omitempty"`
-	Log           []string  `json:"log,omitempty"`
-	Recent        string    `json:"recent,omitempty"`
-	Links         []KBEntry `json:"links,omitempty"`
+	Log     []string        `json:"log,omitempty"`
+	Recent  string          `json:"recent,omitempty"`
+	Links   []KBEntry       `json:"links,omitempty"`
 	// The links the user removed by hand (meta's excluded), named as links are; automatic organizing and extensions
 	// leave them out until the user links them again (docs/assistant/knowledge.md "Removed links").
 	Removed  []KBEntry            `json:"removed,omitempty"`
@@ -9314,6 +9338,8 @@ type KBDetail struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
+	// How project summaries update; omitted when they update automatically.
+	SummaryPolicy string `json:"summary_policy,omitempty"`
 }
 
 // KBSpeakerState: speaker separation state of a hub-transcribed meeting.
@@ -17680,9 +17706,9 @@ var newDef = map[string]func() any{
 	"ConnectorCallParams":                 func() any { return new(ConnectorCallParams) },
 	"ConnectorCallResult":                 func() any { return new(ConnectorCallResult) },
 	"ConnectorToolImage":                  func() any { return new(ConnectorToolImage) },
-	"ConnectorMessagePreview":             func() any { return new(ConnectorMessagePreview) },
 	"ConnectorAction":                     func() any { return new(ConnectorAction) },
 	"ConnectorDescribeResult":             func() any { return new(ConnectorDescribeResult) },
+	"ApprovalMessagePreview":              func() any { return new(ApprovalMessagePreview) },
 	"ConnectorDoParams":                   func() any { return new(ConnectorDoParams) },
 	"ConnectorRecallParams":               func() any { return new(ConnectorRecallParams) },
 	"ConnectorRecallResult":               func() any { return new(ConnectorRecallResult) },
