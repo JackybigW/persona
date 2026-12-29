@@ -80,3 +80,18 @@ test("channel progress receipts settle through a receipt-only edit", () => {
   expect(CALLS["channel.edit"]).toEqual({ from: "hub", params: "ChannelEditParams", result: "Empty" });
   expect(settle).toEqual({ contribution: "example", work_receipt: "receipt" });
 });
+
+test("channel edits require one complete form", () => {
+  const edit = { contribution: "example", message_id: "m", text: "" } satisfies ChannelEditParams;
+  const receipt = { contribution: "example", work_receipt: "receipt" } satisfies ChannelEditParams;
+  expect(edit.text).toBe("");
+  expect(receipt.work_receipt).toBe("receipt");
+  // @ts-expect-error An edit must say what to change.
+  const missing: ChannelEditParams = { contribution: "example" };
+  // @ts-expect-error A message edit needs replacement text.
+  const incomplete: ChannelEditParams = { contribution: "example", message_id: "m" };
+  // @ts-expect-error A receipt must not address a message.
+  const mixed: ChannelEditParams = { ...edit, ...receipt };
+  // @ts-expect-error A receipt must not carry even an empty replacement.
+  const extra: ChannelEditParams = { ...receipt, text: "" };
+});

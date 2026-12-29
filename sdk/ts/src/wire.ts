@@ -9303,13 +9303,12 @@ export interface ChannelTypingParams {
  * program that issued a work receipt also accepts a receipt-only edit to finish the original indicator without
  * changing message content.
  */
-export interface ChannelEditParams {
+export type ChannelEditParams = {
   contribution: string;
-  message_id?: string;
-  text?: string;
-  /** Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect. */
-  work_receipt?: string;
-}
+} & (
+  | { message_id: string; text: string; work_receipt?: never }
+  | { message_id?: never; text?: never; work_receipt: string }
+);
 
 /**
  * The host selects the provider, source, account and chat for this import.

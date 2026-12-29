@@ -220,9 +220,13 @@
         "work_receipt": {"type": "string", "minLength": 1, "description": "Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect."}
       },
       "required": ["contribution"],
+      "oneOf": [
+        {"required": ["message_id", "text"]},
+        {"required": ["work_receipt"]}
+      ],
       "anyOf": [
-        {"required": ["message_id", "text"], "not": {"required": ["work_receipt"]}},
-        {"required": ["work_receipt"], "properties": {"contribution": {}, "work_receipt": {}}, "additionalProperties": false}
+        {"not": {"required": ["work_receipt"]}},
+        {"properties": {"contribution": {}, "work_receipt": {}}, "additionalProperties": false}
       ]
     }
   }

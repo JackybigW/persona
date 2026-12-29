@@ -264,14 +264,15 @@ func streamOriginTotals(now time.Time, todos TodoSource) (originWork, time.Time)
 	var validUntil time.Time
 	todos(func(supervisor, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
 		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, heldUntil time.Time) {
-		// A worker can report phase done before its supervisor reviews it. Only closure releases the supervisor.
-		if supervisor != "" && doneAt == nil && cancelledAt == nil && doneBy != "cancelled" && startError == "" &&
+		// A worker report still needs review. A failed launch stores done_at but
+		// stays with the supervisor for remedy or cancellation (Todo.closedForGood).
+		if supervisor != "" && (doneAt == nil || startError != "") && cancelledAt == nil && doneBy != "cancelled" &&
 			supervision != "cancelled" && supervision != "accepted" {
 			if byOrigin == nil {
 				byOrigin = originWork{}
 			}
 			w := byOrigin[supervisor]
-			if phase == assistantwire.TaskPhaseWaiting || supervision == "parked" || supervision == "needs_user" || supervision == "user_check" {
+			if startError != "" || phase == assistantwire.TaskPhaseWaiting || supervision == "parked" || supervision == "needs_user" || supervision == "user_check" {
 				if w.supervised == "" {
 					w.supervised = proto.WorkBlocked
 				}

@@ -17,6 +17,7 @@ func TestSupervisedConversationTurn(t *testing.T) {
 	var cache convworkapply.Cache
 	run := channel.Run{Channel: "example", ReplyTo: "request", MachineID: "host", SessionID: "parent", Seen: true}
 	active := fact{origin: "parent", supervisor: "parent", phase: assistantwire.TaskPhaseWorking}
+	failed := fact{origin: "parent", supervisor: "parent", doneAt: &now, startError: "failed"}
 	canceled := fact{origin: "parent", supervisor: "parent", doneAt: &now, cancelledAt: &now, startError: "failed"}
 	completed := fact{origin: "parent", supervisor: "parent", doneAt: &now, phase: assistantwire.TaskPhaseDone}
 	for i, tc := range []struct {
@@ -27,6 +28,14 @@ func TestSupervisedConversationTurn(t *testing.T) {
 	}{
 		{"ordinary", nil, "done", false},
 		{"dispatched", []fact{active}, "working", false},
+		{"failed launch awaiting remedy", []fact{failed}, "working", true},
+		{"failure and canceled sibling", []fact{failed, canceled}, "working", true},
+		{"active wins over failed launch", []fact{active, failed}, "working", false},
+		{"failure before active launch", []fact{failed, active}, "working", false},
+		{"failed launch canceled by review", []fact{{supervisor: "parent", doneAt: &now, startError: "failed", supervision: "cancelled"}}, "done", false},
+		{"failed launch accepted", []fact{{supervisor: "parent", doneAt: &now, startError: "failed", supervision: "accepted"}}, "done", false},
+		{"failed launch canceled by marker", []fact{{supervisor: "parent", doneAt: &now, startError: "failed", doneBy: "cancelled"}}, "done", false},
+		{"unsupervised failure", []fact{{origin: "parent", doneAt: &now, startError: "failed"}}, "done", false},
 		{"failed attempt canceled", []fact{canceled, active}, "working", false},
 		{"cancellation after live task", []fact{active, canceled}, "working", false},
 		{"preparing", []fact{{origin: "parent", supervisor: "parent", phase: assistantwire.TaskPhasePreparing}}, "working", false},
