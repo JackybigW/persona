@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.19.2 - 2026-12-29
+## 0.20.1 - 2026-12-29
 
 - Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.20.0 - 2026-12-29
+
+- Add an optional boolean `reply_in_thread` to `larkx_send`. Omitting it keeps today's native topic reply behavior; `false` sends a quoted reply in the main chat stream instead, with `image` and `file` following the same placement. Non-boolean values are rejected as `invalid_params`.
 
 ## 0.19.1 - 2026-12-29
 
