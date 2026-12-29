@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.23.1 - 2026-12-29
+## 0.23.2 - 2026-12-29
 
 - Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.23.1 - 2026-12-29
+
+- Replace hardcoded light-mode inline-code RGB colors (`#eff0f1` / `#1f2329`) in `@mention` and rich-text `POST` rendering with native `CODE` (`tag=30`, `CodeProperty`) elements wrapping `TEXT(1)` children, keep code-formatted links on theme-safe `A(6)` elements, emit native `QUOTE` (`tag=29`, `QuoteProperty`) blocks for `@mention` quote lines, and decode `CODE(30)` child text on Markdown read-back.
 
 ## 0.23.0 - 2026-12-29
 
