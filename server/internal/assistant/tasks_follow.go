@@ -930,7 +930,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	if cut.SessionID != "" {
 		s.forgetStop(last.MachineID, last.SessionID, stop)
-		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted); again {
+		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted, proofs.InterruptedEnds(last, named, end.Key)...); again {
 			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
 			}
@@ -980,7 +980,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleRefused
 		}
 		s.forgetStop(last.MachineID, last.SessionID, stop)
-		e, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted)
+		e, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted, proofs.InterruptedEnds(last, named, end.Key)...)
 		if again && (e.Receipt || e.Signal != nil) {
 			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
@@ -1030,7 +1030,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		}
 		s.forgetStop(last.MachineID, last.SessionID, stop)
 		// The ledger keeps the verdict with the turn, for a manager started again (silent_turns.go).
-		if e, again := s.takeTurnAs(cctx, t, last, items, end, named, since, turnInterrupted, quiet, ""); again {
+		if e, again := s.takeTurnAs(cctx, t, last, items, end, named, since, turnInterrupted, quiet, "", proofs.InterruptedEnds(last, named, end.Key)...); again {
 			// This very turn was taken up before: no second receipt. Its verdict is on the row all the same, where the
 			// ledger has it (just put there for a turn taken without it) and the row does not show it yet.
 			if m, ok := s.quietMarks(last.MachineID)[last.SessionID]; e.Silent != "" && (!ok || !m.holds(last)) {

@@ -449,20 +449,105 @@ func TestRoundInterruptedReceiptRecovery(t *testing.T) {
 		return false, c.SessionID == idle.SessionID, "i"
 	})
 	for _, tc := range []struct {
-		name, receipt                   string
-		heard, resumed, covered, settle bool
+		name, receipt string
+		target        proto.Session
+		end           string
+		coveredEnds   [][3]string
+		covered       bool
+		settle        bool
 	}{
-		{"new start", "i", true, false, false, true},
-		{"start before restart", "i", false, true, false, true},
-		{"peer already covered", "i", false, false, true, false},
-		{"old receipt", "old", true, false, false, false},
+		{"uncovered stopped peer", "i", peer, "k", [][3]string{{idle.MachineID, idle.SessionID, "i"}}, false, true},
+		{"missed later start after prior covered peer end", "i", peer, "k2", [][3]string{{idle.MachineID, idle.SessionID, "i"}, {peer.MachineID, peer.SessionID, "k1"}}, false, true},
+		{"peer already covered", "i", peer, "k", [][3]string{{idle.MachineID, idle.SessionID, "i"}, {peer.MachineID, peer.SessionID, "k"}}, true, false},
+		{"receipted session itself stays recoverable for replay", "i", idle, "i", [][3]string{{idle.MachineID, idle.SessionID, "i"}}, false, false},
+		{"old receipt", "old", peer, "k", [][3]string{{idle.MachineID, idle.SessionID, "old"}}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proofs := p.WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, tc.receipt, tc.resumed)
-			covered, record, settle := proofs.RecoverInterruption(peer, "k", tc.heard)
+			proofs := p.WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, tc.receipt, tc.coveredEnds)
+			covered, record, settle := proofs.RecoverInterruption(tc.target, tc.end)
 			if covered != tc.covered || settle != tc.settle || record != tc.settle {
 				t.Fatalf("covered=%v, record=%v, settle=%v", covered, record, settle)
 			}
 		})
+	}
+}
+
+func TestSelectUninterruptedTurnPrefersUncoveredOverCovered(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	idle := liveRow("first", false, now.Add(time.Hour))
+	idle.Status = proto.StatusIdle
+	stopped := historyRow("second", false, now)
+	stopped.MachineID = "other"
+	idlePeer := liveRow("second", false, now)
+	idlePeer.Status, idlePeer.MachineID = proto.StatusIdle, "other"
+	itemsBy := func(ends map[string]string) func(proto.Session) ([]proto.Item, bool) {
+		return func(c proto.Session) ([]proto.Item, bool) {
+			return []proto.Item{{ID: ends[c.SessionID], Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: c.UpdatedAt}}, true
+		}
+	}
+	link := func(_ proto.Session, end string) (bool, RoundStart) {
+		return false, RoundStart{end: end, base: "before", known: true}
+	}
+	run := func(rows []proto.Session, proven map[string]string, receipt proto.Session, receiptEnd string, covered [][3]string, ends map[string]string, stoppedPeer bool) proto.Session {
+		p := NewRoundProofs(rows, link, func(c proto.Session) (bool, bool, string) {
+			end, ok := proven[c.SessionID]
+			return false, ok, end
+		}).WithInterruptedReceipt(receiptEnd != "", receipt.MachineID, receipt.SessionID, receiptEnd, covered)
+		agents := p.SettledRows(rows)
+		last, _ := SelectRankedSession(agents, p.Rank)
+		items := itemsBy(ends)
+		its, _ := items(last)
+		got, _, read, held := SelectRoundTurn(agents, &p, last, its, true, false, [2]string{},
+			map[[2]string]bool{{stopped.MachineID, stopped.SessionID}: stoppedPeer},
+			func(string) (uint64, time.Time) { return 1, now }, func(proto.Session, time.Time, uint64, bool, string) {}, items,
+			func(_ proto.Session, its []proto.Item) string { return RoundEnd(its) })
+		if held || !read {
+			t.Fatalf("held=%v read=%v", held, read)
+		}
+		return got
+	}
+
+	// P1: B (stopped, k1) already receipted; A has a new unheard interruption i2 -> keep A.
+	got := run([]proto.Session{idle, stopped}, map[string]string{stopped.SessionID: "k1"},
+		stopped, "k1", [][3]string{{idle.MachineID, idle.SessionID, "i1"}, {stopped.MachineID, stopped.SessionID, "k1"}},
+		map[string]string{idle.SessionID: "i2", stopped.SessionID: "k1"}, true)
+	if got.SessionID != idle.SessionID {
+		t.Fatalf("P1 receipted stopped peer stole sweep: got %s, want %s", got.SessionID, idle.SessionID)
+	}
+
+	// P1 follow-up: A later receipted i2 while B stayed covered at k1; A gets unheard i3 -> keep A.
+	got = run([]proto.Session{idle, stopped}, map[string]string{stopped.SessionID: "k1"},
+		idle, "i2", [][3]string{{idle.MachineID, idle.SessionID, "i2"}, {stopped.MachineID, stopped.SessionID, "k1"}},
+		map[string]string{idle.SessionID: "i3", stopped.SessionID: "k1"}, true)
+	if got.SessionID != idle.SessionID {
+		t.Fatalf("P1 already-covered stopped peer stole sweep: got %s, want %s", got.SessionID, idle.SessionID)
+	}
+
+	// P2 + clock skew: A (i1, clock +1h) already receipted; idle peer B has uncovered missed-start j1 -> pick B.
+	got = run([]proto.Session{idle, idlePeer}, map[string]string{idle.SessionID: "i1"},
+		idle, "i1", [][3]string{{idle.MachineID, idle.SessionID, "i1"}},
+		map[string]string{idle.SessionID: "i1", idlePeer.SessionID: "j1"}, false)
+	if got.SessionID != idlePeer.SessionID {
+		t.Fatalf("P2 missed-start idle peer did not beat covered representative: got %s, want %s", got.SessionID, idlePeer.SessionID)
+	}
+
+	// Both covered: sweep converges to the ledger's receipted turn so takeTurn stays idempotent.
+	got = run([]proto.Session{idle, stopped}, map[string]string{idle.SessionID: "i1", stopped.SessionID: "k1"},
+		stopped, "k1", [][3]string{{idle.MachineID, idle.SessionID, "i1"}, {stopped.MachineID, stopped.SessionID, "k1"}},
+		map[string]string{idle.SessionID: "i1", stopped.SessionID: "k1"}, true)
+	if got.SessionID != stopped.SessionID {
+		t.Fatalf("both-covered sweep did not converge to receipted peer: got %s, want %s", got.SessionID, stopped.SessionID)
+	}
+
+	// RecoverySession keeps an uncovered interruption instead of switching back to the receipted peer.
+	pUncovered := NewRoundProofs([]proto.Session{idle, stopped}, link, func(c proto.Session) (bool, bool, string) {
+		if c.SessionID == idle.SessionID {
+			return false, true, "i2"
+		}
+		return false, true, "k1"
+	}).WithInterruptedReceipt(true, stopped.MachineID, stopped.SessionID, "k1",
+		[][3]string{{idle.MachineID, idle.SessionID, "i1"}, {stopped.MachineID, stopped.SessionID, "k1"}})
+	if rec, ok := pUncovered.RecoverySession(pUncovered.SettledRows([]proto.Session{idle, stopped})); !ok || rec.SessionID != idle.SessionID {
+		t.Fatalf("RecoverySession = (%s, %v), want uncovered %s", rec.SessionID, ok, idle.SessionID)
 	}
 }

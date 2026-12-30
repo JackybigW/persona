@@ -146,6 +146,7 @@ func SelectUninterruptedTurn(
 	seen := map[[2]string]bool{origKey: true}
 	gen, conn := proofEpoch(origLast.MachineID)
 	endKey := endKeyOf(origLast, origItems)
+	lastEnd := endKey
 	noteProof(origLast, conn, gen, true, endKey)
 	proofs.Saw(origLast, true, endKey)
 	for {
@@ -175,8 +176,8 @@ func SelectUninterruptedTurn(
 				noteProof(next, c, g, true, nextEnd)
 				proofs.Saw(next, true, nextEnd)
 			}
-			if proofs.preferInterruption(origLast, endKey, next, nextEnd, event) && !taskapp.IsLateNativeAbortAfterTurnEnd(nextItems) {
-				last, items = next, nextItems
+			if proofs.preferInterruption(last, lastEnd, next, nextEnd, event) && !taskapp.IsLateNativeAbortAfterTurnEnd(nextItems) {
+				last, items, lastEnd = next, nextItems, nextEnd
 			}
 			continue
 		}
@@ -188,12 +189,14 @@ func SelectUninterruptedTurn(
 }
 
 // preferInterruption compares native ends with their own round starts, never across node clocks.
-// A stopped row must still have the end that allowed it to settle.
-func (p RoundProofs) preferInterruption(idle proto.Session, end string, peer proto.Session, peerEnd string, event [2]string) bool {
+// On a heard event, prefer the event's own session. On a sweep, never switch to an already-covered
+// interruption unless both ends are covered and peer is the ledger's receipted turn; prefer an
+// uncovered peer over a covered representative, or an uncovered stopped peer whose end was unheard.
+func (p RoundProofs) preferInterruption(cur proto.Session, curEnd string, peer proto.Session, peerEnd string, event [2]string) bool {
 	if p.link == nil || p.clean {
 		return false
 	}
-	_, here := p.link(idle, end)
+	_, here := p.link(cur, curEnd)
 	_, there := p.link(peer, peerEnd)
 	if !here.Counts() || !there.Counts() {
 		return false
@@ -201,7 +204,15 @@ func (p RoundProofs) preferInterruption(idle proto.Session, end string, peer pro
 	if event[1] != "" {
 		return peer.MachineID == event[0] && proto.SessionNamesID(peer, event[1])
 	}
-	return p.Aborted(peer) && p.proofs[[2]string{peer.MachineID, peer.SessionID}].end == peerEnd
+	abortedEnd := p.Aborted(peer) && p.proofs[[2]string{peer.MachineID, peer.SessionID}].end == peerEnd
+	peerCovered := p.coveredInterruption(peer, peerEnd)
+	if !p.coveredInterruption(cur, curEnd) {
+		return !peerCovered && abortedEnd
+	}
+	if peerCovered {
+		return p.receiptMatches(peer, peerEnd)
+	}
+	return !p.Aborted(peer) || abortedEnd
 }
 
 // EarlierTurnYields has a representative whose last turn closed an earlier round yield to a session that was

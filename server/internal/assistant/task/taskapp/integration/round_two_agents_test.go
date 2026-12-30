@@ -597,6 +597,8 @@ func TestARoundIsJudgedOnlyByWorkFromThatRoundKnownSequences(t *testing.T) {
 		{"ai", "the first agent itself is interrupted in the next round"},
 		{"aibB", "and the second agent finishes it"},
 		{"aibkx", "a restart after both interruptions does not repeat either message"},
+		{"abikx", "a restart after a stopped interruption beside an earlier idle one does not repeat either"},
+		{"abkix", "a restart after a heard interruption beside an earlier stopped one does not repeat either"},
 		{"aibxk", "the second agent stops after the manager restarts"},
 		{"abjibxk", "the second agent works again before restart and stops afterwards"},
 		{"baijbxk", "restart does not repeat an interruption already told for the second agent"},
@@ -650,6 +652,137 @@ func TestWhatIsToldOfAnInterruptionInTheKnownGaps(t *testing.T) {
 					if receipts != tc.receipts {
 						t.Fatalf("interrupted receipts by agent = %v, want %v", receipts, tc.receipts)
 					}
+				})
+			}
+		}
+	}
+}
+
+// TestUnheardAndMissedStartInterruptionsBesideCoveredPeer verifies two edge cases beside an
+// already-receipted interruption in the same round:
+//   - when a stopped peer's interruption is already receipted, a later unheard interruption on the
+//     open agent is recorded and told rather than diverted back to the stopped peer;
+//   - when one agent's interruption is receipted and the peer later runs a turn whose start was
+//     never observed (missed start) and ends interrupted, that turn is still recovered and told.
+func TestUnheardAndMissedStartInterruptionsBesideCoveredPeer(t *testing.T) {
+	roundTimings(t)
+	judge := newRoundJudge(t)
+	for _, tc := range []struct {
+		name     string
+		setup    func(*roundWorld)
+		step     func(*roundWorld)
+		wantSaid string
+		wantRec  [2]int
+		skews    []time.Duration
+	}{
+		{
+			name: "unheard first agent after receipted stopped peer",
+			setup: func(w *roundWorld) {
+				w.starts(0)
+				w.spend(roundStep)
+				w.starts(1)
+				w.spend(roundStep)
+				w.ends(0, false, false, true)
+				w.spend(roundStep)
+				w.ends(1, false, true, false)
+				w.sweeps()
+			},
+			step: func(w *roundWorld) {
+				w.starts(0)
+				w.spend(roundStep)
+				w.ends(0, false, false, false) // unheard interruption on A after B is receipted
+				w.sweeps()
+			},
+			wantSaid: "ba",
+			wantRec:  [2]int{1, 1},
+			skews:    []time.Duration{0, -time.Hour, time.Hour},
+		},
+		{
+			name: "repeated unheard first agent does not resurrect covered stopped peer",
+			setup: func(w *roundWorld) {
+				w.starts(0)
+				w.spend(roundStep)
+				w.ends(0, false, false, true)
+				w.spend(roundStep)
+				w.starts(1)
+				w.spend(roundStep)
+				w.ends(1, false, true, false)
+				w.sweeps()
+				w.starts(0)
+				w.spend(roundStep)
+				w.ends(0, false, false, false)
+				w.sweeps()
+			},
+			step: func(w *roundWorld) {
+				w.ends(0, false, false, false) // missed start + unheard interruption on A
+				w.sweeps()
+			},
+			wantSaid: "ab",
+			wantRec:  [2]int{3, 1},
+			skews:    []time.Duration{0, -time.Hour, time.Hour},
+		},
+		{
+			name: "missed start idle peer after receipted interruption",
+			setup: func(w *roundWorld) {
+				w.starts(0)
+				w.spend(roundStep)
+				w.starts(1)
+				w.spend(roundStep)
+				w.ends(1, false, false, true)
+				w.spend(roundStep)
+				w.sweeps() // advance past linkedAt so a behind-clock peer's later turn stays after linkedAt
+				w.ends(0, false, false, true)
+				w.spend(roundStep)
+			},
+			step: func(w *roundWorld) {
+				w.ends(1, false, false, false) // missed start + unheard idle interruption on B
+				w.sweeps()
+			},
+			wantSaid: "ab",
+			wantRec:  [2]int{1, 1},
+			skews:    []time.Duration{0, -20 * time.Second, time.Hour},
+		},
+		{
+			name: "missed start stopped peer after receipted interruption",
+			setup: func(w *roundWorld) {
+				w.starts(0)
+				w.spend(roundStep)
+				w.starts(1)
+				w.spend(roundStep)
+				w.ends(1, false, false, true)
+				w.spend(roundStep)
+				w.ends(0, false, false, true)
+				w.spend(roundStep)
+				w.sweeps()
+			},
+			step: func(w *roundWorld) {
+				w.ends(1, false, true, false) // missed start + unheard stopped interruption on B
+				w.sweeps()
+			},
+			wantSaid: "ab",
+			wantRec:  [2]int{1, 1},
+			skews:    []time.Duration{0, -time.Hour, time.Hour},
+		},
+	} {
+		for _, machine := range []string{"box", "box2"} {
+			skews := []time.Duration{0}
+			if machine == "box2" {
+				skews = tc.skews
+			}
+			for _, skew := range skews {
+				t.Run(fmt.Sprintf("%s/%s/%s", tc.name, machine, skew), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						w := newRoundWorld(t, judge, newResumeFakeStore(), machine, skew)
+						defer func() { w.end() }()
+						tc.setup(w)
+						tc.step(w)
+						if got := w.toldInterrupted(); got != tc.wantSaid {
+							t.Fatalf("told interruptions = %q, want %q", got, tc.wantSaid)
+						}
+						if got := w.interruptedReceipts(); got != tc.wantRec {
+							t.Fatalf("interrupted receipts = %v, want %v", got, tc.wantRec)
+						}
+					})
 				})
 			}
 		}

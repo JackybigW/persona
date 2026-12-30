@@ -36,16 +36,24 @@ type RoundProofs struct {
 
 type interruptedReceipt struct {
 	machine, session, end string
-	resumed               bool // the manager recorded another start after this receipt, even across restart
+	covered               [][3]string // [machine, session, end] tuples already covered by this receipt
 }
 
-// WithInterruptedReceipt binds recovery to the interruption already reported by the ledger.
-// A changed transcript or a new round invalidates it (receiptedPeer).
-func (p RoundProofs) WithInterruptedReceipt(recorded bool, machine, session, end string, resumed bool) RoundProofs {
+// WithInterruptedReceipt binds recovery to the interruption already reported by the ledger and the
+// peer interrupted ends it covered. A changed transcript or a new round invalidates an entry.
+func (p RoundProofs) WithInterruptedReceipt(recorded bool, machine, session, end string, covered [][3]string) RoundProofs {
 	if recorded {
-		p.receipt = interruptedReceipt{machine, session, end, resumed}
+		p.receipt = interruptedReceipt{machine: machine, session: session, end: end, covered: slices.Clone(covered)}
 	}
 	return p
+}
+
+// MergeCovered returns a copy of next when keep and next are non-empty, otherwise cur.
+func MergeCovered(cur [][3]string, keep bool, next [][3]string) [][3]string {
+	if keep && len(next) > 0 {
+		return slices.Clone(next)
+	}
+	return cur
 }
 
 // rowProof is what was proven of a session's last turn on its computer's current connection: that it closed cleanly,
@@ -238,26 +246,148 @@ func (p RoundProofs) receiptedPeer(rows []proto.Session, c proto.Session, end st
 	return peer, here.Counts() && there.Counts()
 }
 
+func (p RoundProofs) receiptMatches(c proto.Session, end string) bool {
+	r := p.receipt
+	return end != "" && r.end != "" && r.end == end && c.MachineID == r.machine && proto.SessionNamesID(c, r.session)
+}
+
+func (p RoundProofs) coveredInterruption(c proto.Session, end string) bool {
+	if end == "" || p.receipt.end == "" {
+		return false
+	}
+	if p.receiptMatches(c, end) {
+		return true
+	}
+	return slices.ContainsFunc(p.receipt.covered, func(e [3]string) bool {
+		return e[2] == end && e[0] == c.MachineID && proto.SessionNamesID(c, e[1])
+	})
+}
+
+// CoveredPeer reports whether c's interrupted native end is a non-receipted peer end that was
+// already covered by the ledger's current interrupted receipt within this round.
+func (p RoundProofs) CoveredPeer(c proto.Session, end string) bool {
+	r := p.receipt
+	if r.end == "" || p.clean || p.link == nil || c.MachineID == r.machine && proto.SessionNamesID(c, r.session) {
+		return false
+	}
+	if !p.coveredInterruption(c, end) {
+		return false
+	}
+	_, here := p.link(c, end)
+	return here.Counts()
+}
+
+// HandleCoveredPeer notes and suppresses recovery when target's closed interruption is an
+// already-covered peer end from the current round.
+func (p RoundProofs) HandleCoveredPeer(target proto.Session, end string, interrupted, forAccept bool, noteProof, markLooked, markRec func()) bool {
+	if !interrupted || !p.CoveredPeer(target, end) {
+		return false
+	}
+	if !taskapp.ProvenStoppedRow(target) {
+		noteProof()
+	}
+	if !forAccept {
+		markLooked()
+		markRec()
+	}
+	return true
+}
+
+// InterruptedEnds returns every session's proven interrupted native end within the current round,
+// including (last, end) when named and any still-counting ends covered by the prior receipt.
+func (p RoundProofs) InterruptedEnds(last proto.Session, named bool, end string) [][3]string {
+	var out [][3]string
+	add := func(machine, session, key string) {
+		if machine == "" || session == "" || key == "" {
+			return
+		}
+		for i, cur := range out {
+			if cur[0] == machine && cur[1] == session {
+				out[i][2] = key
+				return
+			}
+		}
+		out = append(out, [3]string{machine, session, key})
+	}
+	for _, c := range p.listed {
+		proof := p.proofs[[2]string{c.MachineID, c.SessionID}]
+		if !proof.interrupted || proof.end == "" {
+			continue
+		}
+		if p.link != nil {
+			if _, round := p.link(c, proof.end); !round.Counts() {
+				continue
+			}
+		}
+		add(c.MachineID, c.SessionID, proof.end)
+	}
+	for _, prev := range p.receipt.covered {
+		if prev[2] == "" {
+			continue
+		}
+		c, ok := proto.UniqueSessionNamed(p.listed, prev[0], prev[1])
+		if !ok {
+			continue
+		}
+		if proof := p.proofs[[2]string{c.MachineID, c.SessionID}]; proof.clean || proof.interrupted {
+			continue
+		}
+		if p.link != nil {
+			if _, round := p.link(c, prev[2]); !round.Counts() {
+				continue
+			}
+		}
+		add(c.MachineID, c.SessionID, prev[2])
+	}
+	if named && end != "" {
+		add(last.MachineID, last.SessionID, end)
+	}
+	slices.SortFunc(out, func(a, b [3]string) int {
+		if c := cmp.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a[1], b[1])
+	})
+	return out
+}
+
 // RecoverySession keeps an interrupted round on its receipted turn when clock skew would
-// otherwise make recovery take up the other agent's already observed interruption.
+// otherwise make recovery take up the other agent's already covered interruption.
 func (p RoundProofs) RecoverySession(rows []proto.Session) (proto.Session, bool) {
 	last, ok := SelectRankedSession(rows, p.Rank)
 	if ok && p.Interrupted(last) {
 		end := p.proofs[[2]string{last.MachineID, last.SessionID}].end
-		if peer, found := p.receiptedPeer(rows, last, end); found {
-			return peer, true
+		if p.coveredInterruption(last, end) {
+			if peer, found := p.receiptedPeer(rows, last, end); found {
+				return peer, true
+			}
 		}
 	}
 	return last, ok
 }
 
-// RecoverInterruption distinguishes an already covered peer from a new stretch whose
-// last end only the sweep saw. A stopped sub-agent still needs its proof for a clean peer.
-func (p RoundProofs) RecoverInterruption(c proto.Session, end string, heard bool) (covered, record, settle bool) {
+// RecoverInterruption distinguishes an already covered peer from a new interruption whose
+// end only the sweep saw. A stopped sub-agent still needs its proof for a clean peer.
+func (p RoundProofs) RecoverInterruption(c proto.Session, end string) (covered, record, settle bool) {
+	if p.CoveredPeer(c, end) {
+		return true, false, false
+	}
 	_, beside := p.receiptedPeer(p.listed, c, end)
-	heard = heard || p.receipt.resumed
-	settle = beside && heard && p.StoppedBesideInterruption(c, end)
-	return beside && !heard, settle || p.IsSubagent(c) && taskapp.NonRunnableStoppedChild(c), settle
+	settle = beside && p.StoppedBesideInterruption(c, end)
+	return false, settle || p.IsSubagent(c) && taskapp.NonRunnableStoppedChild(c), settle
+}
+
+// HandleRecoveredInterruption applies RecoverInterruption during sweep recovery, recording any
+// needed proof and settling an uncovered stopped peer beside a receipted interruption.
+func (p RoundProofs) HandleRecoveredInterruption(c proto.Session, end string, settling bool, noteProof func(), settleTurn func() bool) (handled, looked bool) {
+	covered, record, settle := p.RecoverInterruption(c, end)
+	if record || covered && !taskapp.ProvenStoppedRow(c) {
+		noteProof()
+	}
+	if !covered && !settle {
+		return false, false
+	}
+	return true, covered || !settling && settleTurn()
 }
 
 // CleanFor reports whether c's last turn was proven to close cleanly within the round.
