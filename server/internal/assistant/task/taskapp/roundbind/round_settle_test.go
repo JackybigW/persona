@@ -551,3 +551,63 @@ func TestSelectUninterruptedTurnPrefersUncoveredOverCovered(t *testing.T) {
 		t.Fatalf("RecoverySession = (%s, %v), want uncovered %s", rec.SessionID, ok, idle.SessionID)
 	}
 }
+
+func TestInterruptedEndsAndInboxRecipientRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	idle := liveRow("first", false, now)
+	idle.Status = proto.StatusIdle
+	stopped := historyRow("second", false, now)
+	stopped.MachineID = "other"
+	idlePeer := liveRow("second", false, now)
+	idlePeer.Status, idlePeer.MachineID = proto.StatusIdle, "other"
+	third := historyRow("third", false, now)
+	third.MachineID = "box3"
+	link := func(_ proto.Session, end string) (bool, RoundStart) {
+		return false, RoundStart{end: end, base: "before", known: true}
+	}
+
+	// coverPeers=false keeps prior covered ends and last, without marking an unhandled peer covered.
+	p := NewRoundProofs([]proto.Session{idle, stopped, third}, link, func(c proto.Session) (bool, bool, string) {
+		switch c.SessionID {
+		case idle.SessionID:
+			return false, true, "i1"
+		case stopped.SessionID:
+			return false, true, "k1"
+		case third.SessionID:
+			return false, true, "k3"
+		}
+		return false, false, ""
+	}).WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, "i1",
+		[][3]string{{idle.MachineID, idle.SessionID, "i1"}})
+	gotNoPeers := p.InterruptedEnds(stopped, true, "k1", false)
+	wantNoPeers := [][3]string{{idle.MachineID, idle.SessionID, "i1"}, {stopped.MachineID, stopped.SessionID, "k1"}}
+	if len(gotNoPeers) != len(wantNoPeers) || gotNoPeers[0] != wantNoPeers[0] || gotNoPeers[1] != wantNoPeers[1] {
+		t.Fatalf("InterruptedEnds(coverPeers=false) = %v, want %v", gotNoPeers, wantNoPeers)
+	}
+	gotWithPeers := p.InterruptedEnds(stopped, true, "k1", true)
+	if len(gotWithPeers) != 3 {
+		t.Fatalf("InterruptedEnds(coverPeers=true) = %v, want 3 covered ends", gotWithPeers)
+	}
+
+	// HandleRecoveredInterruption must not suppress an Inbox recipient via CoveredPeer:
+	// an idle recipient falls through to recoverTurn, and a stopped recipient settles.
+	pIdleCovered := NewRoundProofs([]proto.Session{idle, idlePeer}, link, func(c proto.Session) (bool, bool, string) {
+		return false, true, map[string]string{idle.SessionID: "i1", idlePeer.SessionID: "j1"}[c.SessionID]
+	}).WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, "i1",
+		[][3]string{{idle.MachineID, idle.SessionID, "i1"}, {idlePeer.MachineID, idlePeer.SessionID, "j1"}})
+	if handled, looked := pIdleCovered.HandleRecoveredInterruption(idlePeer, "j1", false, true, func() {}, func() bool { return true }); handled || looked {
+		t.Fatalf("idle inbox recipient suppressed: handled=%v looked=%v, want false, false", handled, looked)
+	}
+	if handled, looked := pIdleCovered.HandleRecoveredInterruption(idlePeer, "j1", false, false, func() {}, func() bool { return true }); !handled || !looked {
+		t.Fatalf("idle non-inbox covered peer not suppressed: handled=%v looked=%v, want true, true", handled, looked)
+	}
+
+	pStoppedCovered := NewRoundProofs([]proto.Session{idle, stopped}, link, func(c proto.Session) (bool, bool, string) {
+		return false, true, map[string]string{idle.SessionID: "i1", stopped.SessionID: "k1"}[c.SessionID]
+	}).WithInterruptedReceipt(true, idle.MachineID, idle.SessionID, "i1",
+		[][3]string{{idle.MachineID, idle.SessionID, "i1"}, {stopped.MachineID, stopped.SessionID, "k1"}})
+	settled := false
+	if handled, looked := pStoppedCovered.HandleRecoveredInterruption(stopped, "k1", false, true, func() {}, func() bool { settled = true; return true }); !handled || !looked || !settled {
+		t.Fatalf("stopped inbox recipient not settled: handled=%v looked=%v settled=%v", handled, looked, settled)
+	}
+}

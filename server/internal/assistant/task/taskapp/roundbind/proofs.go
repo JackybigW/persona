@@ -277,13 +277,13 @@ func (p RoundProofs) CoveredPeer(c proto.Session, end string) bool {
 	return here.Counts()
 }
 
-// HandleCoveredPeer notes and suppresses recovery when target's closed interruption is an
-// already-covered peer end from the current round.
-func (p RoundProofs) HandleCoveredPeer(target proto.Session, end string, interrupted, forAccept bool, noteProof, markLooked, markRec func()) bool {
-	if !interrupted || !p.CoveredPeer(target, end) {
+// HandleCoveredPeer notes and suppresses recovery when target's closed end is an
+// already-covered peer interruption from the current round.
+func (p RoundProofs) HandleCoveredPeer(target proto.Session, end string, closed, interrupted, forAccept bool, noteProof, markLooked, markRec func()) bool {
+	if !closed || !p.CoveredPeer(target, end) {
 		return false
 	}
-	if !taskapp.ProvenStoppedRow(target) {
+	if interrupted && !taskapp.ProvenStoppedRow(target) {
 		noteProof()
 	}
 	if !forAccept {
@@ -293,9 +293,12 @@ func (p RoundProofs) HandleCoveredPeer(target proto.Session, end string, interru
 	return true
 }
 
-// InterruptedEnds returns every session's proven interrupted native end within the current round,
-// including (last, end) when named and any still-counting ends covered by the prior receipt.
-func (p RoundProofs) InterruptedEnds(last proto.Session, named bool, end string) [][3]string {
+// InterruptedEnds returns the interrupted native ends covered by this settlement within the
+// current round: (last, end) when named, any still-counting ends covered by the prior receipt,
+// and—when coverPeers is true—other peers already proven interrupted in the round. Callers that
+// bypass round representative selection (such as a recipient-pinned Inbox settlement) or suppress
+// the round's interruption notice pass coverPeers=false so unhandled peers remain recoverable.
+func (p RoundProofs) InterruptedEnds(last proto.Session, named bool, end string, coverPeers bool) [][3]string {
 	var out [][3]string
 	add := func(machine, session, key string) {
 		if machine == "" || session == "" || key == "" {
@@ -309,17 +312,19 @@ func (p RoundProofs) InterruptedEnds(last proto.Session, named bool, end string)
 		}
 		out = append(out, [3]string{machine, session, key})
 	}
-	for _, c := range p.listed {
-		proof := p.proofs[[2]string{c.MachineID, c.SessionID}]
-		if !proof.interrupted || proof.end == "" {
-			continue
-		}
-		if p.link != nil {
-			if _, round := p.link(c, proof.end); !round.Counts() {
+	if coverPeers {
+		for _, c := range p.listed {
+			proof := p.proofs[[2]string{c.MachineID, c.SessionID}]
+			if !proof.interrupted || proof.end == "" {
 				continue
 			}
+			if p.link != nil {
+				if _, round := p.link(c, proof.end); !round.Counts() {
+					continue
+				}
+			}
+			add(c.MachineID, c.SessionID, proof.end)
 		}
-		add(c.MachineID, c.SessionID, proof.end)
 	}
 	for _, prev := range p.receipt.covered {
 		if prev[2] == "" {
@@ -329,7 +334,7 @@ func (p RoundProofs) InterruptedEnds(last proto.Session, named bool, end string)
 		if !ok {
 			continue
 		}
-		if proof := p.proofs[[2]string{c.MachineID, c.SessionID}]; proof.clean || proof.interrupted {
+		if proof := p.proofs[[2]string{c.MachineID, c.SessionID}]; proof.clean || proof.interrupted && (coverPeers || proof.end != prev[2]) {
 			continue
 		}
 		if p.link != nil {
@@ -379,10 +384,18 @@ func (p RoundProofs) RecoverInterruption(c proto.Session, end string) (covered, 
 
 // HandleRecoveredInterruption applies RecoverInterruption during sweep recovery, recording any
 // needed proof and settling an uncovered stopped peer beside a receipted interruption.
-func (p RoundProofs) HandleRecoveredInterruption(c proto.Session, end string, settling bool, noteProof func(), settleTurn func() bool) (handled, looked bool) {
+// An Inbox recipient is never suppressed by peer coverage so its pending event can still be
+// acknowledged or retried through settleTurn.
+func (p RoundProofs) HandleRecoveredInterruption(c proto.Session, end string, settling, inboxRecipient bool, noteProof func(), settleTurn func() bool) (handled, looked bool) {
 	covered, record, settle := p.RecoverInterruption(c, end)
 	if record || covered && !taskapp.ProvenStoppedRow(c) {
 		noteProof()
+	}
+	if inboxRecipient {
+		if !taskapp.ProvenStoppedRow(c) {
+			return false, false
+		}
+		return true, !settling && settleTurn()
 	}
 	if !covered && !settle {
 		return false, false

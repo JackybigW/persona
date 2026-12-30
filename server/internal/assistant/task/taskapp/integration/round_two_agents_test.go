@@ -789,6 +789,149 @@ func TestUnheardAndMissedStartInterruptionsBesideCoveredPeer(t *testing.T) {
 	}
 }
 
+type inboxSeedStore struct {
+	*resumeFakeStore
+	armMu  sync.Mutex
+	events map[string]any
+}
+
+func (s *inboxSeedStore) PutSetting(ctx context.Context, key string, v any) error {
+	if key == "assistant.task_turns" {
+		s.armMu.Lock()
+		events := s.events
+		s.events = nil
+		s.armMu.Unlock()
+		if events != nil {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(b, &doc); err != nil {
+				return err
+			}
+			doc["inbox_events"] = events
+			if err := s.resumeFakeStore.PutSetting(ctx, key, doc); err != nil {
+				return err
+			}
+			return fmt.Errorf("reload turn ledger with seeded inbox events")
+		}
+	}
+	return s.resumeFakeStore.PutSetting(ctx, key, v)
+}
+
+// TestCoveredPeerInboxEventStillReconciles verifies that an Inbox-pinned no-output settlement
+// does not mark an unhandled stopped peer covered and suppress that peer's unheard interruption
+// report, and that an idle peer with a pending Inbox event still reconciles beside a receipted
+// interruption.
+func TestCoveredPeerInboxEventStillReconciles(t *testing.T) {
+	roundTimings(t)
+	judge := newRoundJudge(t)
+	seedInboxEvent := func(t *testing.T, st *inboxSeedStore, w *roundWorld, eventID string, agentIdx int, prompt string) {
+		t.Helper()
+		ref := w.ref(agentIdx)
+		st.armMu.Lock()
+		st.events = map[string]any{
+			eventID: map[string]any{
+				"id":      eventID,
+				"key":     "pr-review-" + eventID,
+				"todo":    w.todoID,
+				"machine": ref.MachineID,
+				"session": ref.SessionID,
+				"prompt":  prompt,
+				"inbox": map[string]any{
+					"item":    "item-" + eventID,
+					"summary": "Review update " + eventID,
+				},
+			},
+		}
+		st.armMu.Unlock()
+		// A rework review records a turn directive in assistant.task_turns, triggering the one-shot reload.
+		if _, err := runToolOn(t, w.s, "server", "main0001", "task_review", map[string]any{
+			"todo_id": w.todoID, "verdict": "rework", "note": "Handle incoming review",
+		}); err != nil {
+			t.Fatalf("task_review rework: %v", err)
+		}
+		w.spend(roundStep)
+	}
+	endSilentClosed := func(w *roundWorld, i int, prompt string, heard bool) {
+		a := w.agents[i]
+		w.turns++
+		w.tick(i, proto.StatusIdle, proto.StateIdle)
+		id := fmt.Sprintf("silent-%d", w.turns)
+		a.items = append(a.items,
+			proto.Item{ID: "u-" + id, Role: "user", Kind: proto.KindText, Text: prompt, TS: a.at.Add(-2 * time.Second)},
+			proto.Item{ID: "d-" + id, Role: "system", Kind: "turn_duration", TS: a.at,
+				TurnDuration: &proto.TurnDuration{DurationMS: 1200, Source: "codex_task_complete", TurnID: id}},
+		)
+		w.hub.setItems(a.row.SessionID, a.items...)
+		w.publish()
+		if heard {
+			w.s.TurnEnded(w.t.Context(), w.ref(i))
+		}
+	}
+	sentToSession := func(w *roundWorld, sid, substr string) int {
+		w.hub.resumeFakeHub.mu.Lock()
+		defer w.hub.resumeFakeHub.mu.Unlock()
+		n := 0
+		for _, m := range w.hub.resumeFakeHub.sends {
+			if m["session_id"] == sid && strings.Contains(fmt.Sprint(m["text"]), substr) {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("inbox-pinned no-output settlement does not suppress unhandled stopped peer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := &inboxSeedStore{resumeFakeStore: newResumeFakeStore()}
+			w := newRoundWorld(t, judge, st, "box", 0)
+			defer func() { w.end() }()
+			prompt := "Handle review comment ev-first"
+			seedInboxEvent(t, st, w, "ev-first", 0, prompt)
+			w.starts(0)
+			w.spend(roundStep)
+			w.starts(1)
+			w.spend(roundStep)
+			w.ends(1, false, true, false)       // unheard stopped abort on B
+			endSilentClosed(w, 0, prompt, true) // heard no-output inbox settlement on A (retries A, sends no interruption notice)
+			w.spend(roundStep)
+			w.sweeps()
+			w.sweeps()
+			if got := sentToSession(w, w.ref(0).SessionID, prompt); got != 1 {
+				t.Fatalf("redeliveries to inbox recipient A = %d, want 1", got)
+			}
+			if got := w.toldInterrupted(); got != "b" {
+				t.Fatalf("told interruptions = %q, want %q", got, "b")
+			}
+			if got := w.interruptedReceipts(); got != [2]int{1, 1} {
+				t.Fatalf("interrupted receipts = %v, want [1 1]", got)
+			}
+		})
+	})
+
+	t.Run("idle peer with pending inbox event reconciles beside receipted interruption", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			st := &inboxSeedStore{resumeFakeStore: newResumeFakeStore()}
+			w := newRoundWorld(t, judge, st, "box", 0)
+			defer func() { w.end() }()
+			prompt := "Handle review comment ev-idle"
+			seedInboxEvent(t, st, w, "ev-idle", 1, prompt)
+			w.starts(0)
+			w.spend(roundStep)
+			w.starts(1)
+			w.spend(roundStep)
+			endSilentClosed(w, 1, prompt, false) // unheard no-output turn on B
+			w.ends(0, false, false, true)        // heard interruption on A
+			w.spend(roundStep)
+			w.sweeps()
+			if got := sentToSession(w, w.ref(1).SessionID, prompt); got != 1 {
+				t.Fatalf("redeliveries to inbox recipient B = %d, want 1", got)
+			}
+		})
+	})
+}
+
 // Which round an end belongs to is not read from a clock: with the second agent's computer an hour behind or ahead of
 // the manager, the first agent's earlier turn still does not end the round the second agent was interrupted in.
 func TestAnInterruptedRoundStaysOpenWhateverTheOtherComputersClockSays(t *testing.T) {

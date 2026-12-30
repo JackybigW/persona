@@ -1414,7 +1414,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 	for i, c := range agents {
 		retry, retrying := b.retry[turnRecoveryKey{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID}]
 		// A closed row can still need its settlement read retried.
-		if p.Proven(c) && (!retrying || retry.look != lookOf(c)) || !s.taskAgentSettledIn(t, probe, probe[i]) || limitwait.LimitTakenUp(c, now) {
+		if p.Proven(c) && !p.Aborted(c) && (!retrying || retry.look != lookOf(c)) || !s.taskAgentSettledIn(t, probe, probe[i]) || limitwait.LimitTakenUp(c, now) {
 			continue
 		}
 		for _, e := range b.doc.InboxEvents {
@@ -1433,14 +1433,15 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 	}
 	confirmed := known && e.Signal != nil && e.Signal.Told != nil || slices.ContainsFunc(agents, func(c proto.Session) bool { return c.Status != proto.StatusOffline && c.CreationID() == t.ID })
 	startUnknown := known && e.Signal != nil && e.Signal.Kind == sigUnjudged && e.Signal.Key == "start-unknown@"+t.ID && confirmed
+	settled := !waiting && s.taskAgentsSettledCurrent(t, probe, gone)
 	fallback := len(candidates) == 0 // the representative, picked before a stopped row's last turn was read
-	if fallback {
-		if waiting || !s.taskAgentsSettledCurrent(t, probe, gone) {
-			b.mu.Unlock()
-			flushWatchTurnSignals(ctx, s, t, startUnknown, tell)
-			return // one works, waits, or is not listed: its end comes later
-		}
-		candidates = taskapp.WatchFallbackCandidates(last, agents, p.Interrupted(last) || known && e.State == turnInterrupted)
+	if fallback && !settled {
+		b.mu.Unlock()
+		flushWatchTurnSignals(ctx, s, t, startUnknown, tell)
+		return // one works, waits, or is not listed: its end comes later
+	}
+	if fallback || settled && (p.Interrupted(last) || known && e.State == turnInterrupted) {
+		candidates = roundbind.AppendWatchCandidates(candidates, taskapp.WatchFallbackCandidates(last, agents, p.Interrupted(last) || known && e.State == turnInterrupted))
 	}
 	if tell == nil && known && e.Signal != nil && e.Signal.Told == nil && slices.ContainsFunc(candidates, func(row proto.Session) bool {
 		return e.Machine == row.MachineID && e.Session == row.SessionID && e.Rev == row.Rev
@@ -1683,7 +1684,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	resumeOrSeen := func(todo Todo, turn taskTurn) {
 		roundbind.ResumeOrSupersede(roundbind.TurnPredatesRound(end.At, roundOpens(todo, turn.Work)...), func() bool { return s.turnSeen(ctx, todo.ID, target, end, &turn) }, markLooked, func() { s.resumeTurn(ctx, todo, turn) })
 	}
-	if proofs.HandleCoveredPeer(target, end.Key, closed && taskapp.TurnEndInterrupted(items), forAccept, func() { s.noteProofRowAt(target, conn, gen, true, roundbind.RoundEnd(items)) }, markLooked, markRec) {
+	if proofs.HandleCoveredPeer(target, end.Key, closed, closed && taskapp.TurnEndInterrupted(items), forAccept, func() { s.noteProofRowAt(target, conn, gen, true, roundbind.RoundEnd(items)) }, markLooked, markRec) {
 		return
 	}
 	if peer, yields := roundbind.EarlierEndYields(agents, &proofs, target, roundbind.RoundEnd(items), closed && matches && e.At.Before(resumedAt), s.machineProofEpoch, s.noteProofRowAt, s.roundPeerItems(ctx, t.ID)); closed && yields {
@@ -2096,7 +2097,7 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session, a
 	interrupted := closed && taskapp.TurnEndInterrupted(items)
 	if interrupted {
 		_, settling := s.turnStartHeard(t.ID)
-		if done, ok := s.roundProofs(ctx, t, agents).HandleRecoveredInterruption(last, end.Key, settling, func() { s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items)) }, func() bool { return s.settleTurn(ctx, last.MachineID, last.SessionID, t.ID) != settleLater }); done {
+		if done, ok := s.roundProofs(ctx, t, agents).HandleRecoveredInterruption(last, end.Key, settling, s.taskInboxRecipient(ctx, t.ID, last.MachineID, last.SessionID), func() { s.noteProofRowAt(last, conn, gen, true, roundbind.RoundEnd(items)) }, func() bool { return s.settleTurn(ctx, last.MachineID, last.SessionID, t.ID) != settleLater }); done {
 			return ok
 		}
 	}

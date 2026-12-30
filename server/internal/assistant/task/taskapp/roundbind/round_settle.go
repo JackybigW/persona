@@ -137,7 +137,7 @@ func SelectUninterruptedTurn(
 	readItems func(proto.Session) ([]proto.Item, bool),
 	endKeyOf func(proto.Session, []proto.Item) string,
 ) (proto.Session, []proto.Item, bool) {
-	if skip || len(agents) <= 1 || !read || !taskapp.TurnEndInterrupted(items) || provenStopped[[2]string{last.MachineID, last.SessionID}] {
+	if skip || len(agents) <= 1 || !read || !(taskapp.TurnEndInterrupted(items) || proofs.Interrupted(last)) || provenStopped[[2]string{last.MachineID, last.SessionID}] {
 		return last, items, read
 	}
 	origLast, origItems := last, items
@@ -147,8 +147,10 @@ func SelectUninterruptedTurn(
 	gen, conn := proofEpoch(origLast.MachineID)
 	endKey := endKeyOf(origLast, origItems)
 	lastEnd := endKey
-	noteProof(origLast, conn, gen, true, endKey)
-	proofs.Saw(origLast, true, endKey)
+	if taskapp.TurnEndInterrupted(origItems) {
+		noteProof(origLast, conn, gen, true, endKey)
+		proofs.Saw(origLast, true, endKey)
+	}
 	for {
 		var remaining []proto.Session
 		for _, c := range agents {
@@ -339,6 +341,23 @@ func WatchProbeAgents(
 		waiting = waiting || limitWaiting(c)
 	}
 	return agents, probe, outGone, allFresh, waiting
+}
+
+// AppendWatchCandidates appends sessions from extra not already present in base.
+func AppendWatchCandidates(base, extra []proto.Session) []proto.Session {
+	for _, c := range extra {
+		dup := false
+		for _, cur := range base {
+			if cur.MachineID == c.MachineID && cur.SessionID == c.SessionID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			base = append(base, c)
+		}
+	}
+	return base
 }
 
 // MissingPendingTurnAgent returns a synthetic read-only session descriptor for an active linked
