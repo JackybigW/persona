@@ -39,6 +39,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.JsonCodec
@@ -116,7 +117,7 @@ class UxInvariantsU1UiTest {
         override suspend fun mainConversation(): String? = null
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
 
-        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview {
+        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview {
             previewCalls++
             return fresh
         }
@@ -128,6 +129,7 @@ class UxInvariantsU1UiTest {
             permissions: List<TaskPermissionPreview>,
             startReadyOnly: Boolean,
             confirmUnverified: List<Int>,
+            selection: PlanOverlapSelection,
         ): TaskPlan {
             startCalls++
             submitted += permissions

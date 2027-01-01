@@ -19,6 +19,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.JsonCodec
@@ -55,6 +56,7 @@ class UxInvariantsU1PermissionTest {
         override val message: String,
         override val status: Int?,
         override val code: String?,
+        override val rawBody: String? = null,
     ) : Exception(message), HubCodedFailure
 
     private val connection = object : HubConnection {
@@ -205,6 +207,7 @@ class UxInvariantsU1PermissionTest {
     ) : TasksApi {
         var fresh: PlanPermissionReview = initial
         val previewCalls = mutableListOf<PlanPermissionReview>()
+        val previewSelections = mutableListOf<PlanOverlapSelection>()
         val submitted = mutableListOf<List<TaskPermissionPreview>>()
         val confirmSubmitted = mutableListOf<List<Int>>()
         var startCalls = 0
@@ -228,7 +231,8 @@ class UxInvariantsU1PermissionTest {
         override suspend fun mainConversation(): String? = null
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
 
-        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview {
+        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview {
+            previewSelections += selection
             previewCalls += fresh
             return fresh
         }
@@ -240,6 +244,7 @@ class UxInvariantsU1PermissionTest {
             permissions: List<TaskPermissionPreview>,
             startReadyOnly: Boolean,
             confirmUnverified: List<Int>,
+            selection: PlanOverlapSelection,
         ): TaskPlan {
             startCalls++
             submitted += permissions
@@ -481,6 +486,41 @@ class UxInvariantsU1PermissionTest {
         assertFalse(isPermissionPreviewChanged(IllegalStateException("changed")))
     }
 
+    @Test fun singleRuntimeOverlapRequiresFreshChoiceAndPermissionPreview() = runTest {
+        val ready = PlanPermissionReview(permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r1")), readyCount = 1)
+        val errors = mutableListOf<Throwable>()
+        val starts = mutableListOf<PlanOverlapSelection>()
+        val api = object : FailClosedPlanApi(ready) {
+            override suspend fun startPlanWithPermissions(
+                id: String, remember: Boolean, tasks: List<PlanTask>?, permissions: List<TaskPermissionPreview>,
+                startReadyOnly: Boolean, confirmUnverified: List<Int>, selection: PlanOverlapSelection,
+            ): TaskPlan {
+                starts += selection
+                if (starts.size == 1) throw CodedError("Review", 409, "plan_overlap",
+                    """{"conflicts":[{"task_index":0,"certainty":"suspected","todo_id":"research"}]}""")
+                return planFor(ready).copy(state = "started")
+            }
+        }
+        val controller = PlanPermissionController(planFor(ready), hostFor(TasksStore(api, connection, backgroundScope), errors))
+        controller.loadPreview()
+        controller.start(false, false)
+        runCurrent()
+        assertEquals(1, errors.size)
+        assertTrue(controller.overlaps.active.isEmpty())
+        controller.loadPreview()
+        assertEquals(1, api.previewCalls.size)
+        controller.setOverlapAllowed(0, separate = true)
+        controller.start(false, false)
+        runCurrent()
+        assertEquals(1, starts.size)
+        controller.loadPreview()
+        controller.start(false, false)
+        runCurrent()
+        val expected = listOf(PlanOverlapSelection(), PlanOverlapSelection(allowOverlapIndices = listOf(0)))
+        assertEquals(expected, api.previewSelections)
+        assertEquals(expected, starts)
+    }
+
     @Test fun nonPreviewStartFailureIsSurfacedWithoutRecheckOrRetry() = runTest {
         val ready = PlanPermissionReview(
             permissions = listOf(TaskPermissionPreview(requested = "auto", effective = "auto", source = "agent", revision = "rev-1")),
@@ -496,6 +536,7 @@ class UxInvariantsU1PermissionTest {
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
                 confirmUnverified: List<Int>,
+                selection: PlanOverlapSelection,
             ): TaskPlan {
                 startCalls++
                 throw CodedError("Execution permission changed", 409, CODE_EXECUTION_PERMISSION_CHANGED)

@@ -6,6 +6,7 @@
   "x-out": {
     "go": "server/internal/assistantwire/plan_start_gen.go",
     "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/PlanStartWire.swift",
+    "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/PlanStartWire.kt",
     "ts": "web/src/lib/plan-start-wire.ts"
   },
   "$defs": {
