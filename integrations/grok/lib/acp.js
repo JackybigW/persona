@@ -4,9 +4,10 @@ import { createInterface } from 'node:readline'
 
 // Grok uses ACP over newline-delimited JSON. Requests from a former process must never be answered on its successor.
 export class GrokAcp extends EventEmitter {
-  constructor({ bin = 'grok', args = ['agent', '--no-leader', 'stdio'], env = process.env, log = () => {}, request, killGraceMs = 3000 } = {}) {
+  constructor({ bin = 'grok', args = ['agent', '--no-leader', 'stdio'], env = process.env, log = () => {}, request, processGroup = false, killGraceMs = 3000 } = {}) {
     super()
     Object.assign(this, { bin, args, env, log, request, killGraceMs })
+    this.processGroup = processGroup && process.platform !== 'win32'
     this.pending = new Map()
     this.retiring = new Map()
     this.nextId = 0
@@ -16,7 +17,7 @@ export class GrokAcp extends EventEmitter {
   async ready() {
     if (this.stopped) throw new Error('Grok runtime is stopped')
     if (this.starting) return this.starting
-    const child = spawn(this.bin, this.args, { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(this.bin, this.args, { env: this.env, detached: this.processGroup, stdio: ['pipe', 'pipe', 'pipe'] })
     this.child = child
     this.generation++
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -44,7 +45,12 @@ export class GrokAcp extends EventEmitter {
     lines.on('error', (error) => { void this._retire(child, error) })
     child.on('error', (error) => this.lost(child, error))
     child.stdin.on('error', (error) => { void this._retire(child, error) })
-    child.on('exit', (code, signal) => this.lost(child, new Error(`Grok exited (${signal || code})`)))
+    child.on('exit', (code, signal) => {
+      if (this.processGroup && child.pid > 1) {
+        try { process.kill(-child.pid, 'SIGKILL') } catch {}
+      }
+      this.lost(child, new Error(`Grok exited (${signal || code})`))
+    })
     const starting = this.raw('initialize', {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'persona', version: '0.1.0' },
     }, 30_000).then((value) => {
@@ -72,6 +78,12 @@ export class GrokAcp extends EventEmitter {
     if (!child || !child.pid || child.exitCode !== null || child.signalCode) return Promise.resolve()
     const existing = this.retiring.get(child)
     if (existing) return existing
+    const signal = (name) => {
+      if (this.processGroup && child.pid > 1) {
+        try { process.kill(-child.pid, name); return true } catch {}
+      }
+      return child.kill(name)
+    }
     let settled = false
     const donePromise = new Promise((resolve) => {
       let timer = null
@@ -89,10 +101,10 @@ export class GrokAcp extends EventEmitter {
       if (child.exitCode !== null || child.signalCode) { finish(); return }
       timer = setTimeout(() => {
         if (child.exitCode !== null || child.signalCode) { finish(); return }
-        try { if (!child.kill('SIGKILL')) finish() } catch { finish() }
+        try { if (!signal('SIGKILL')) finish() } catch { finish() }
       }, this.killGraceMs)
       timer.unref?.()
-      try { if (!child.kill('SIGTERM')) finish() } catch { finish() }
+      try { if (!signal('SIGTERM')) finish() } catch { finish() }
     })
     if (!settled) this.retiring.set(child, donePromise)
     return donePromise
