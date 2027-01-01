@@ -31,6 +31,25 @@ class PlanOverlapReviewTest {
         assertEquals(initial.selection, all.setAllowed(1, false).setAllowed(0, false).selection)
     }
 
+    @Test fun unknownCertaintyRequiresAChoiceOnBothPreviewAndRefusal() {
+        val initial = PlanOverlapReview(JsonCodec.decodeFromString<TaskPlan>("""
+            {"id":"plan","state":"open","tasks":[{}],"start":{"overlaps":[{"task_index":0,"certainty":"future"}]}}
+        """.trimIndent()))
+        assertTrue(initial.active.isEmpty())
+        assertTrue(initial.canChoose(0))
+        val allowed = initial.setAllowed(0, true)
+        assertEquals(listOf(0), allowed.selection.allowOverlapIndices)
+        val refusal = object : Exception(), HubCodedFailure {
+            override val status = 409
+            override val code = "plan_overlap"
+            override val rawBody = """{"conflicts":[{"task_index":0,"certainty":"newer"}]}"""
+        }
+        val refreshed = requireNotNull(allowed.afterRefusal(refusal))
+        assertTrue(refreshed.matches[0]?.certainty is PlanOverlapCertainty.Unknown)
+        assertEquals(PlanOverlapSelection(skipIndices = listOf(0)), refreshed.selection)
+        assertTrue(refreshed.canChoose(0))
+    }
+
     @Test fun confirmedSettledAndAlreadyStartedRowsCannotBeOverridden() {
         val partial = plan.copy(state = "started", tasks = listOf(
             PlanTask(todoId = "existing"), PlanTask(permissionDeferred = true),

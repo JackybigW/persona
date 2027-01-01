@@ -23,7 +23,7 @@ internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, en
 
     val title = (covered?.todoTitle ?: match?.todoTitle)?.takeIf(String::isNotBlank)
     val target = (covered?.todoId ?: match?.todoId)?.raw?.takeIf(String::isNotBlank)
-    val selected = index in controller.overlaps.selection.allowOverlapIndices
+    val selected = index in controller.overlaps.active
     val status = when {
         covered != null || match?.certainty == PlanOverlapCertainty.Confirmed -> R.string.chat_plan_overlap_covered
         selected -> R.string.chat_plan_overlap_separate

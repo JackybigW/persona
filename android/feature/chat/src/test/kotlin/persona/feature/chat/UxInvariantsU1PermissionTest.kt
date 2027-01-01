@@ -33,6 +33,9 @@ import persona.core.contracts.api.HubCodedFailure
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanOverlapCertainty
+import persona.core.contracts.generated.PlanStartView
+import persona.core.contracts.generated.PlanTaskOverlap
 import persona.core.contracts.generated.PlanUnverifiedCause
 import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.domain.tasks.CODE_EXECUTION_PERMISSION_CHANGED
@@ -486,6 +489,28 @@ class UxInvariantsU1PermissionTest {
         assertFalse(isPermissionPreviewChanged(IllegalStateException("changed")))
     }
 
+    @Test fun editedSuspectedRowIsRecheckedWithoutGrantingAnOverride() = runTest {
+        val ready = PlanPermissionReview(permissions = List(3) { TaskPermissionPreview(effective = "auto", revision = "r$it") })
+        val api = FailClosedPlanApi(ready)
+        val plan = planFor(ready).copy(start = PlanStartView(overlaps = listOf(
+            PlanTaskOverlap(0, PlanOverlapCertainty.Suspected),
+            PlanTaskOverlap(1, PlanOverlapCertainty.Suspected),
+            PlanTaskOverlap(2, PlanOverlapCertainty.Confirmed),
+        )))
+        val controller = PlanPermissionController(plan, hostFor(TasksStore(api, connection, backgroundScope), mutableListOf()))
+        val edits = plan.tasks.mapIndexed { i, task -> if (i == 0) task else task.copy(prompt = "Revised scope") }
+        controller.applyEdits(edits)
+        assertEquals(listOf(1), controller.overlaps.active)
+        controller.loadPreview()
+        assertEquals(PlanOverlapSelection(skipIndices = listOf(0, 2)), api.previewSelections.single())
+        controller.setOverlapAllowed(0, true)
+        assertEquals(PlanOverlapSelection(listOf(2), listOf(0)), controller.overlaps.selection)
+        controller.setOverlapAllowed(1, false)
+        assertEquals(PlanOverlapSelection(listOf(1, 2), listOf(0)), controller.overlaps.selection)
+        controller.applyEdits(plan.tasks)
+        assertTrue(controller.overlaps.active.isEmpty())
+    }
+
     @Test fun singleRuntimeOverlapRequiresFreshChoiceAndPermissionPreview() = runTest {
         val ready = PlanPermissionReview(permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r1")), readyCount = 1)
         val errors = mutableListOf<Throwable>()
@@ -510,10 +535,12 @@ class UxInvariantsU1PermissionTest {
         controller.loadPreview()
         assertEquals(1, api.previewCalls.size)
         controller.setOverlapAllowed(0, separate = true)
+        assertFalse(controller.canStart)
         controller.start(false, false)
         runCurrent()
-        assertEquals(1, starts.size)
+        assertEquals("Only the original, refused request was sent before reloading", listOf(PlanOverlapSelection()), starts)
         controller.loadPreview()
+        assertTrue(controller.canStart)
         controller.start(false, false)
         runCurrent()
         val expected = listOf(PlanOverlapSelection(), PlanOverlapSelection(allowOverlapIndices = listOf(0)))

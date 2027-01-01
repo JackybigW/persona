@@ -203,15 +203,14 @@ internal class PlanPermissionController(
     fun applyEdits(nextEdits: List<PlanTask>) {
         edits = nextEdits
         overrides.clear()
-        updateOverlaps(PlanOverlapReview(plan, overlaps.matches.values.toList()))
+        val edited = plan.tasks.indices.filterTo(mutableSetOf()) { nextEdits[it] != plan.tasks[it] }
+        updateOverlaps(PlanOverlapReview(plan, overlaps.matches.values.toList(), edited = edited))
     }
 
     fun recheck() {
         edits = null
-        changedNotice = false
         overrides.clear()
-        ownerConfirmed.clear()
-        reloadTick++
+        updateOverlaps(PlanOverlapReview(plan, overlaps.matches.values.toList()))
     }
 
     suspend fun loadPreview() {

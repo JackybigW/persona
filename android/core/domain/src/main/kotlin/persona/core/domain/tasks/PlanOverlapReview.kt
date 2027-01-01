@@ -13,22 +13,26 @@ class PlanOverlapReview(
     private val plan: TaskPlan,
     findings: List<PlanTaskOverlap> = plan.start?.overlaps.orEmpty(),
     allowed: Set<Int> = emptySet(),
+    private val edited: Set<Int> = emptySet(),
 ) {
     private val pending = plan.tasks.indices.filter { i ->
         val task = plan.tasks[i]
         (plan.state == "open" || task.permissionDeferred == true) && task.skipped != true && task.coveredBy == null
     }
     val matches = findings.filter { it.taskIndex in pending }.associateBy { it.taskIndex }
-    fun canChoose(index: Int): Boolean = matches[index]?.certainty == PlanOverlapCertainty.Suspected
+    // The wire contract treats unknown certainty values as suspected.
+    fun canChoose(index: Int): Boolean = index in matches && matches[index]?.certainty != PlanOverlapCertainty.Confirmed
 
     private val allow = pending.filter { it in allowed && canChoose(it) }
-    val selection = PlanOverlapSelection(pending.filter { it in matches && it !in allow }, allow)
+    // Recheck a changed task against the hub without treating the edit as owner consent.
+    private val skip = pending.filter { it in matches && it !in allow && !(it in edited && canChoose(it)) }
+    val selection = PlanOverlapSelection(skip, allow)
     val active = pending - selection.skipIndices.toSet()
 
     fun setAllowed(index: Int, separate: Boolean): PlanOverlapReview {
         if (!canChoose(index)) return this
         val next = if (separate) allow.toSet() + index else allow.toSet() - index
-        return PlanOverlapReview(plan, matches.values.toList(), next)
+        return PlanOverlapReview(plan, matches.values.toList(), next, edited - index)
     }
 
     /** A rejected attempt can include unsaved edits. Read only its findings and require fresh consent. */
