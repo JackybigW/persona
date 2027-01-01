@@ -35,6 +35,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     return reply(id, { sessionId })
   }
+  if (method === 'session/set_config_option' && params.value === 'fail-and-break-rollback') {
+    writeFileSync(join(home, 'wrong-acp'), '')
+    return reply(id, {})
+  }
   if (method === 'session/prompt') {
     appendFileSync(join(home, 'calls'), JSON.stringify({ pid: process.pid, ...params }) + '\n')
     if (params.prompt[0].text === 'hold') { pending = id; return }

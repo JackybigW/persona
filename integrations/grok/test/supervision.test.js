@@ -195,6 +195,24 @@ test('demotion checks the base again at dispatch and after a cold restart', posi
   assert.deepEqual((await f.calls()).map((c) => c.prompt[0].text), ['hold', 'ordinary'])
 })
 
+test('a failed promotion and failed rollback cannot authorize the candidate on restart', posix, async (t) => {
+  const f = await fixture(t)
+  const id = await f.start('POLICY_A')
+  await f.send(id, 'clear', '')
+  await f.runtime.sessions.get(id).tail
+  const base = await readHead(f.dir(id))
+  await assert.rejects(f.node.peer.call('session.send', {
+    session_id: id, supervision_instructions: 'POLICY_B', text: 'never', model: 'fail-and-break-rollback',
+  }), refused)
+  // The candidate reached Grok, but its settings failed and the recovery worker could not initialize.
+  assert.equal(splitHead(await readHead(f.dir(id))).text, 'POLICY_B')
+  await rm(join(f.grokHome, 'wrong-acp'))
+  await f.restart()
+  await assert.rejects(f.send(id, 'no implicit promotion'), refused)
+  assert.equal(JSON.parse(await readFile(join(f.dir(id), 'persona-runtime.json'))).system_hash, fingerprint(base))
+  assert.deepEqual((await f.calls()).map((c) => c.prompt[0].text), ['clear'])
+})
+
 test('hub reconnect never publishes an initializing successor before it finishes loading', posix, async (t) => {
   const f = await fixture(t)
   const id = await f.start('POLICY_A')
@@ -278,6 +296,8 @@ test('bounded seeded supervision transitions keep the committed head and worker 
         if (action === 'queue') {
           await f.send(id, 'hold', policy)
           expected.push('hold')
+          // Pipe completion precedes the worker's read. Do not kill it until it has recorded the held turn.
+          await until(label, async () => (await f.calls()).length === expected.length)
           assert.equal((await f.send(id, label, policy)).queued, true)
           await assert.rejects(f.send(id, 'busy change', next), { code: 'busy' })
           expected.push(label)

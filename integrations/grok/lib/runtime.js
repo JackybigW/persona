@@ -724,9 +724,15 @@ export function createGrokRuntime(options = {}) {
 
   function busy() { return new RpcError('Wait for Grok to finish before changing instructions.', 'busy', { delivered: 'none' }) }
 
-  async function replaceHead(s, head) {
+  async function replaceHead(s, head, settings, epoch) {
     await retire(s)
     await loaded(s, head)
+    // Leave the committed digest on disk until the candidate and its settings
+    // both pass. Recovery can itself fail or be interrupted by process loss.
+    if (settings) {
+      await apply(s, settings)
+      if (await readHead(sessionDir(s)) !== head || epoch !== s.epoch || stopped) throw refusal()
+    }
     // The cleared base is also an expected system message. Keep its digest through
     // queued turns, worker loss and companion restarts, just as on rollback.
     s.headHash = fingerprint(head)
@@ -762,14 +768,18 @@ export function createGrokRuntime(options = {}) {
     const previous = render(base, text)
     const settings = { model: s.model, effort: s.effort, mode: s.mode }
     try {
-      const next = render(base, policy)
-      await replaceHead(s, next)
-      await apply(s, { model: params.model || settings.model, effort: params.effort || settings.effort,
-        mode: params.mode || params.permission_mode || settings.mode })
-      if (await readHead(sessionDir(s)) !== next || epoch !== s.epoch || stopped) throw refusal()
+      await replaceHead(s, render(base, policy), {
+        model: params.model || settings.model, effort: params.effort || settings.effort,
+        mode: params.mode || params.permission_mode || settings.mode,
+      }, epoch)
+      if (epoch !== s.epoch || stopped) throw refusal()
     } catch {
       try { await replaceHead(s, previous); await apply(s, settings) }
-      catch { await retire(s); s.headHash = fingerprint(previous) }
+      catch {
+        await retire(s)
+        s.headHash = fingerprint(previous)
+        await saveMetadata(s).catch(() => { throw refusal() })
+      }
       throw refusal()
     } finally { s.changing = false; report(s) }
   }
