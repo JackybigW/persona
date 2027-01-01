@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.generated.PlanOverlapCertainty
@@ -13,6 +14,9 @@ import persona.core.designsystem.JButtonSize
 import persona.core.designsystem.JNotice
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
+import persona.core.navigation.HubLinks
+import persona.core.navigation.HubPage
+import persona.core.navigation.TodoDetailRoute
 
 @Composable
 internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, enabled: Boolean) {
@@ -22,7 +26,15 @@ internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, en
     if (match == null && covered == null && task.skipped != true) return
 
     val title = (covered?.todoTitle ?: match?.todoTitle)?.takeIf(String::isNotBlank)
-    val target = (covered?.todoId ?: match?.todoId)?.raw?.takeIf(String::isNotBlank)
+    val url = (covered?.todoUrl ?: match?.todoUrl)?.trim().orEmpty()
+    val target = (covered?.todoId ?: match?.todoId)?.raw?.trim()?.takeIf(String::isNotEmpty)
+        ?: localTaskId(url)
+    val uri = LocalUriHandler.current
+    val open: (() -> Unit)? = when {
+        target != null -> { { controller.host.sheet.value = TaskSheet.Task(target) } }
+        ChatLinks.webUrl(url) != null -> { { uri.openUri(url) } }
+        else -> null
+    }
     val selected = index in controller.overlaps.active
     val status = when {
         covered != null || match?.certainty == PlanOverlapCertainty.Confirmed -> R.string.chat_plan_overlap_covered
@@ -34,8 +46,8 @@ internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, en
             text = stringResource(status),
             title = title?.let { stringResource(R.string.chat_plan_overlap_match, it) },
             status = if (controller.overlaps.canChoose(index)) Status.NeedsYou else Status.Unknown,
-            actionLabel = target?.let { stringResource(R.string.chat_tasks_open_task) },
-            onAction = target?.let { { controller.host.sheet.value = TaskSheet.Task(it) } },
+            actionLabel = open?.let { stringResource(R.string.chat_tasks_open_task) },
+            onAction = open,
             inlineAction = true,
             modifier = Modifier.testTag("plan-overlap-notice-$index"),
         )
@@ -49,4 +61,11 @@ internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, en
             )
         }
     }
+}
+
+/** Only resolve local task routes here. The chat link handler knows which web addresses belong to paired hubs. */
+private fun localTaskId(url: String): String? {
+    val link = if (url.startsWith("/")) "persona://open$url" else url
+    val screen = HubLinks.page(link, emptyList()) as? HubPage.Screen
+    return (screen?.key as? TodoDetailRoute)?.todoId
 }

@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanTaskOverlap
 import persona.core.contracts.generated.PlanUnverifiedCause
 import persona.core.contracts.PlanTask
 import persona.core.contracts.generated.TaskPermissionPreview
@@ -87,6 +88,19 @@ internal class PlanPermissionController(
 
     fun setOverlapAllowed(index: Int, separate: Boolean) {
         updateOverlaps(overlaps.setAllowed(index, separate))
+    }
+
+    fun refreshOverlaps(findings: List<PlanTaskOverlap>) {
+        val next = overlaps.refreshed(findings)
+        if (next.matches == overlaps.matches) return
+        if (next.selection != overlaps.selection) {
+            // Keep unaffected confirmations only while the new preview still has the same revision.
+            ownerConfirmed.keys.retainAll(next.active.toSet())
+            review = null
+            loadError = false
+            reloadTick++
+        }
+        overlaps = next
     }
 
     private fun startFailed(error: Throwable) {
@@ -268,8 +282,11 @@ internal class PlanPermissionController(
 
 @Composable
 internal fun rememberPlanPermissionController(plan: TaskPlan, host: AssistantTaskHost): PlanPermissionController {
-    val controller = remember(plan.id, plan.state, plan.tasks, plan.start?.overlaps, host.tasks.supportsPlanPermissionPreview) {
+    val controller = remember(plan.id, plan.state, plan.tasks, host.tasks, host.tasks.supportsPlanPermissionPreview) {
         PlanPermissionController(plan, host)
+    }
+    LaunchedEffect(controller, plan.start?.overlaps) {
+        controller.refreshOverlaps(plan.start?.overlaps.orEmpty())
     }
     LaunchedEffect(controller, controller.key) {
         if (controller.enabled) controller.loadPreview()

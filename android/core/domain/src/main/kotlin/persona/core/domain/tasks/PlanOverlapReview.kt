@@ -35,6 +35,18 @@ class PlanOverlapReview(
         return PlanOverlapReview(plan, matches.values.toList(), next, edited - index)
     }
 
+    /** A background scan can change the title or state without changing the task the owner reviewed. */
+    fun refreshed(findings: List<PlanTaskOverlap>): PlanOverlapReview {
+        val incoming = findings.associateBy { it.taskIndex }
+        val unchanged = matches.keys.filterTo(mutableSetOf()) { index ->
+            val old = matches.getValue(index)
+            val new = incoming[index] ?: return@filterTo false
+            old == new || (old.certainty == new.certainty && old.todoId == new.todoId &&
+                (!old.todoId?.raw.isNullOrBlank() || (!old.todoUrl.isNullOrBlank() && old.todoUrl == new.todoUrl)))
+        }
+        return PlanOverlapReview(plan, findings, allow.intersect(unchanged), edited.intersect(unchanged))
+    }
+
     /** A rejected attempt can include unsaved edits. Read only its findings and require fresh consent. */
     fun afterRefusal(error: Throwable): PlanOverlapReview? {
         val failure = hubCodedFailure(error)?.takeIf { it.status == 409 && it.code == "plan_overlap" } ?: return null
