@@ -640,7 +640,7 @@ struct PlanCard: View {
         }
         .sheet(isPresented: $picked.editing) {
             PlanEditSheet(plan: plan, initialTasks: picked.edits, ultracode: Ultracode.choices(plan, card: picked.ultra),
-                          applyOnly: previewEnabled) { edits in
+                          applyOnly: previewEnabled, settledIndices: overlap.settledIndices) { edits in
                 picked.editing = false
                 if previewEnabled {
                     picked.applyPreviewEdits(edits)
@@ -1272,6 +1272,7 @@ struct PlanEditSheet: View {
     var ultracode: [Bool] = []
     /// When true, saves edits back to the card so permission preview re-runs before launching.
     var applyOnly = false
+    var settledIndices: [Int] = []
     var start: ([PlanTask]) -> Void
     @State private var tasks: [PlanTask] = []
     /// What the sheet opened with: anything else is unsaved.
@@ -1279,10 +1280,14 @@ struct PlanEditSheet: View {
     @State private var showSecondOpinion = false
     @Environment(\.dismiss) private var dismiss
 
+    private var editableIndices: [Int] {
+        tasks.indices.filter { !settledIndices.contains($0) }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                ForEach(tasks.indices, id: \.self) { i in
+                ForEach(editableIndices, id: \.self) { i in
                     Section(tasks.count > 1 ? String(localized: "Task \(i + 1)") : String(localized: "Tasks")) {
                         TextField(String(localized: "Title"), text: $tasks[i].title)
                         Picker("Computers", selection: $tasks[i].machine) {
@@ -1318,6 +1323,7 @@ struct PlanEditSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(applyOnly ? String(localized: "Apply changes [Agent Permissions]") : String(localized: "Start")) { start(tasks) }.bold()
+                        .disabled(editableIndices.isEmpty)
                 }
             }
         }

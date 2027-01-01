@@ -21,6 +21,7 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
     var activeIndices: [Int]
     var skipIndices: [Int]
     var allowOverlapIndices: [Int]
+    /// Not editable on this card. A hard match is still suspected, not covered.
     var settledIndices: [Int]
 
     var startCount: Int { activeIndices.count }
@@ -75,7 +76,7 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
             )
             rows.append(state)
             if willStart { active.append(index) }
-            if confirmed || alreadyStarted { settled.append(index) }
+            if confirmed || alreadyStarted || suspected?.hardIdentity == true { settled.append(index) }
             if task.skipped != true && (overlap?.certainty == .confirmed || preSkipped) {
                 skip.append(index)
             }
