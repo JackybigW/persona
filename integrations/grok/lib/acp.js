@@ -29,14 +29,7 @@ export class GrokAcp extends EventEmitter {
       if (msg.method) {
         if (msg.id === undefined) this.emit('notification', msg.method, msg.params)
         else void this.answer(child, msg)
-      } else if (msg.id !== undefined) {
-        const pending = this.pending.get(msg.id)
-        if (!pending) return
-        this.pending.delete(msg.id)
-        clearTimeout(pending.timer)
-        if (msg.error) pending.reject(Object.assign(new Error(msg.error.message || 'Grok ACP request failed'), { code: msg.error.code }))
-        else pending.resolve(msg.result)
-      }
+      } else if (msg.id !== undefined) this._reply(msg)
     })
     // stderr can contain provider credentials or user content. Keep it drained; failures name the protocol operation.
     child.stderr.on('error', (error) => this.log(`Grok stderr error: ${error?.message ?? error}`))
@@ -149,9 +142,24 @@ export class GrokAcp extends EventEmitter {
     }
   }
 
-  raw(method, params, timeout = 30_000) {
+  _reply(msg) {
+    const pending = this.pending.get(msg.id)
+    if (!pending) return
+    // A fast response must not settle a prompt ahead of its write callback.
+    if (pending.writing) { pending.reply = msg; return }
+    this.pending.delete(msg.id)
+    clearTimeout(pending.timer)
+    if (msg.error) pending.reject(Object.assign(new Error(msg.error.message || 'Grok ACP request failed'), { code: msg.error.code }))
+    else pending.resolve(msg.result)
+  }
+
+  raw(method, params, timeout = 30_000, onWritten) {
     const child = this.child
-    if (!this._stdinWritable(child)) return Promise.reject(new Error('Grok is not connected'))
+    if (!this._stdinWritable(child)) {
+      const error = new Error('Grok is not connected')
+      if (child) void this._retire(child, error)
+      return Promise.reject(error)
+    }
     const id = ++this.nextId
     let payload
     try {
@@ -165,9 +173,16 @@ export class GrokAcp extends EventEmitter {
         reject(new Error(`Grok ${method} timed out`))
       }, timeout) : null
       timer?.unref?.()
-      this.pending.set(id, { resolve, reject, timer })
+      const pending = { resolve, reject, timer, writing: Boolean(onWritten) }
+      this.pending.set(id, pending)
       try {
-        child.stdin.write(payload)
+        child.stdin.write(payload, (error) => {
+          if (error) { void this._retire(child, error); return }
+          if (!pending.writing || this.pending.get(id) !== pending) return
+          pending.writing = false
+          onWritten()
+          if (pending.reply) this._reply(pending.reply)
+        })
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(id)

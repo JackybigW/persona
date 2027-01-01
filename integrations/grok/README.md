@@ -67,8 +67,8 @@ Private context is sent before the prompt and removed from displayed native hist
 phone's existing permission cards; plan mode denies writes, and shell commands belonging to Persona's command gates
 must use their corresponding Persona tools even in bypass mode. Native Grok transcripts remain the durable source.
 An atomic, owner-only `persona-runtime.json` beside each native transcript keeps the companion's permission mode,
-assistant ownership, whether a terminal held the conversation (`terminal`), a digest of the supervised system
-message when applicable, and the last turn's error with a prompt fingerprint. Its presence is what makes a
+assistant ownership, whether a terminal held the conversation (`terminal`), a digest of the expected system message
+for chats that have received a policy, and the last turn's error with a prompt fingerprint. Its presence is what makes a
 conversation outside the assistant's directories the companion's to list. It contains no prompt text or credentials
 and is removed with the native session. This is provider-owned runtime metadata; Persona server state remains in Postgres.
 Conversations from an older companion without metadata use default approval until their persisted Persona mode is
@@ -93,8 +93,10 @@ The pinned CLI appends `session/new`'s `_meta.rules` at system level, including 
 `rules` on load has no effect. An idle change therefore stops the worker and cold-loads the **same** native
 session with `_meta.systemPromptOverride`, keeping the exact native base and replacing only the companion's suffix.
 The model keeps its history, so no native rotation or context reset is advertised. Busy changes return `busy`.
-An explicit empty string or session close restores the base. The companion verifies the stored system message before
-sending and refuses a missing or mismatched policy. Policy never enters the user prompt or Persona metadata.
+An explicit empty string or session close restores the base. The companion keeps its digest after demotion to
+detect stale rules on queued turns and restarts. A replacement worker gets its PID binding only after verified load.
+An idle send is acknowledged and displayed after the prompt write succeeds. A queued receipt confirms queueing only.
+Before dispatch the companion refuses a missing or mismatched system message. Policy never enters the user prompt or Persona metadata.
 Grok owns the native transcript and any historical compaction checkpoints. Clearing changes the active system
 message and does not erase historical records.
 

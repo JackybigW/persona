@@ -97,7 +97,9 @@ export function createGrokRuntime(options = {}) {
     return s.worker ??= dedicated()
   }
   function report(s) {
-    if (s.worker?.child?.pid && !s.closed) rt.assistantPid(s.id, s.worker.child.pid)
+    const worker = s.worker
+    if (!worker?.child?.pid || !s.loaded || s.loaded !== worker.generation) return
+    if (!s.closed && !s.closing && !s.admitting && !s.changing) rt.assistantPid(s.id, worker.child.pid)
   }
   async function retire(s) {
     const worker = s.worker
@@ -640,8 +642,12 @@ export function createGrokRuntime(options = {}) {
           const request = { sessionId: s.raw, cwd: s.cwd, mcpServers, _meta: meta }
           configuration(s, await (s.worker ? acp.raw('session/load', request) : acp.call('session/load', request)))
           if (s.closed) return
-          if (acp.generation === gen) { s.loaded = gen; report(s) }
+          if (override) await confirmed(sessionDir(s), (head) => head === override)
+          else if (s.headHash) await currentHead(s)
           await readTranscript(s)
+          if (s.closed) return
+          if (s.worker && (s.worker !== acp || !acp.child || acp.generation !== gen)) throw refusal()
+          if (acp.generation === gen) { s.loaded = gen; report(s) }
         } finally {
           if (s.closed || s.loaded !== acp.generation) mcp.release(s)
           s.loading = false
@@ -702,7 +708,7 @@ export function createGrokRuntime(options = {}) {
         rt.sessionsChanged()
       }
       throw policy ? refusal() : error
-    } finally { s.admitting = false }
+    } finally { s.admitting = false; report(s) }
     rt.sessionsChanged()
     if (params.prompt || hasImages) await send({ ...params, session_id: s.id, text: params.prompt || '' })
     return { session: row(s) }
@@ -721,8 +727,9 @@ export function createGrokRuntime(options = {}) {
   async function replaceHead(s, head) {
     await retire(s)
     await loaded(s, head)
-    await confirmed(sessionDir(s), (value) => value === head)
-    s.headHash = splitHead(head).text ? fingerprint(head) : undefined
+    // The cleared base is also an expected system message. Keep its digest through
+    // queued turns, worker loss and companion restarts, just as on rollback.
+    s.headHash = fingerprint(head)
     await saveMetadata(s)
   }
 
@@ -764,7 +771,7 @@ export function createGrokRuntime(options = {}) {
       try { await replaceHead(s, previous); await apply(s, settings) }
       catch { await retire(s); s.headHash = fingerprint(previous) }
       throw refusal()
-    } finally { s.changing = false }
+    } finally { s.changing = false; report(s) }
   }
 
   async function send(params) {
@@ -790,9 +797,10 @@ export function createGrokRuntime(options = {}) {
     } finally { s.admissions-- }
     const wasBusy = s.running || s.queued > 0
     const epoch = s.epoch
-    // An idle policy delivery is acknowledged only after the final pre-write check.
-    // A queued turn already has its receipt and must recheck its worker when dequeued.
-    const dispatch = !wasBusy && (s.headHash || (policy !== undefined && enabled)) ? Promise.withResolvers() : null
+    // Idle sends wait for the pipe write, not the model response. A queued receipt
+    // promises only a place in the queue. Recheck the worker when dequeuing.
+    const native = clientFor(s) instanceof GrokAcp
+    const dispatch = !wasBusy && native ? Promise.withResolvers() : null
     s.queued++
     s.tail = s.tail.catch(() => {}).then(async () => {
       s.queued--
@@ -830,19 +838,26 @@ export function createGrokRuntime(options = {}) {
         const acp = clientFor(s)
         if (s.headHash) await currentHead(s)
         if (aborted()) { if (msgId) s.seen.delete(msgId); return }
-        if (s.worker && (!s.loaded || s.loaded !== acp.generation)) throw refusal()
-        echoUser()
+        if (native && (!s.loaded || s.loaded !== acp.generation)) throw refusal()
         const context = params.context ? (contextWrapped(params.context) ? params.context + '\n\n' : `<persona-context>\n${params.context}\n</persona-context>\n\n`) : ''
         const prompt = [{ type: 'text', text: context + (params.text || '') }, ...(params.images || []).filter((i) => i.data).map((i) => ({ type: 'image', data: i.data, mimeType: i.media_type || i.mime || 'image/png' }))]
         // Do not let call() silently start a successor between verification and the write.
         const input = { sessionId: s.raw, prompt }
-        const result = s.worker ? acp.raw('session/prompt', input, 0) : acp.call('session/prompt', input, 0)
-        dispatch?.resolve()
-        await result
+        if (native) {
+          await acp.raw('session/prompt', input, 0, () => {
+            echoUser()
+            dispatch?.resolve()
+          })
+        } else {
+          echoUser()
+          await acp.call('session/prompt', input, 0)
+        }
       } catch (error) {
-        if (dispatch && !echoed) {
+        if (!echoed && native) {
           if (msgId) s.seen.delete(msgId)
-          dispatch.reject(aborted() ? busy() : refusal())
+          const failure = s.headHash ? refusal() : error
+          if (dispatch) dispatch.reject(aborted() ? busy() : failure)
+          else if (!aborted()) { s.failure = failure.message; s.failureKey = inputKey(s) }
         } else if (!aborted()) { echoUser(); s.failure = error.message; s.failureKey = inputKey(s) }
         else if (!echoed && msgId) s.seen.delete(msgId)
       } finally {
