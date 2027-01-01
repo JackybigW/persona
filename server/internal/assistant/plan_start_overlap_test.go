@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -519,6 +520,56 @@ func TestReconcileOpenPlansOnLinkTodoAgentAutoDismissAndPartialCollapse(t *testi
 			t.Fatalf("Start.Remember = %+v, want [1 2]", presented.Start)
 		}
 	})
+}
+
+func TestHTTPPlanStartReadonlyInboxIdentity(t *testing.T) {
+	ctx := t.Context()
+	s, f := newTaskService(t)
+	f.inbox = newFakeInbox()
+	item := taskInboxItem(t, s, "example:test", "box", "conv1")
+	old, err := s.createTaskTodoAs(ctx, "todo_open", "Research", "", "conv1", "", "", item.ID, "", "")
+	mustDo(t, err)
+	setStage(s, old.ID, stages.TodoStage{Readonly: true})
+	var args struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	mustDo(t, json.Unmarshal(taskInboxArgs(item.ID), &args))
+	args.Tasks[0]["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "Independent scope"}}
+	args.Tasks[0]["owner_step"] = "irreversible"
+	b, err := json.Marshal(args)
+	mustDo(t, err)
+	_, err = s.toolTaskPlanFrom(ctx, "box", "conv1", b)
+	mustDo(t, err)
+	p := planOf(t, s, "conv1")
+	if p.State != planOpen || p.Tasks[0].InboxItem != item.ID || p.Tasks[0].Readonly {
+		t.Fatal("expected open writable follow-up for the same item")
+	}
+	check := func(rows []assistantwire.PlanTaskOverlap) {
+		t.Helper()
+		if len(rows) != 1 || rows[0].TaskIndex != 0 || string(rows[0].TodoID) != old.ID || rows[0].Certainty != assistantwire.PlanOverlapCertaintySuspected || !rows[0].HardIdentity {
+			t.Fatalf("expected a non-overridable suspected overlap, got %+v", rows)
+		}
+	}
+	for _, body := range []string{"{}", `{"allow_overlap_indices":[0]}`} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/task-plans/"+p.ID+"/start", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		var out struct {
+			Code      string
+			Conflicts []assistantwire.PlanTaskOverlap
+		}
+		mustDo(t, json.Unmarshal(w.Body.Bytes(), &out))
+		if w.Code != http.StatusConflict || out.Code != "plan_overlap" {
+			t.Fatalf("unexpected Start result %d %q", w.Code, out.Code)
+		}
+		check(out.Conflicts)
+		current, err := s.loadPlan(ctx, p.ID)
+		mustDo(t, err)
+		if current.State != planOpen || current.Tasks[0].Skipped || current.Tasks[0].TodoID != "" {
+			t.Fatal("refusal settled the follow-up")
+		}
+		check(s.planOverlaps(ctx, current))
+	}
 }
 
 func TestHTTPPlanStartSkipAndAllowOverlapIndices(t *testing.T) {

@@ -229,12 +229,13 @@ func (s *Service) overlapCandidateTodos(ctx context.Context) []Todo {
 func (s *Service) makeOverlapMatch(ctx context.Context, taskIndex int, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool, todo Todo) *planOverlapMatch {
 	return &planOverlapMatch{
 		overlap: assistantwire.PlanTaskOverlap{
-			TaskIndex: taskIndex,
-			Certainty: certainty,
-			TodoID:    wireids.TodoID(todo.ID),
-			TodoTitle: strings.TrimSpace(todo.Title),
-			TodoURL:   s.planOverlapTodoURL(ctx, todo.ID),
-			TodoState: s.todoOverlapState(ctx, todo),
+			TaskIndex:    taskIndex,
+			Certainty:    certainty,
+			TodoID:       wireids.TodoID(todo.ID),
+			TodoTitle:    strings.TrimSpace(todo.Title),
+			TodoURL:      s.planOverlapTodoURL(ctx, todo.ID),
+			TodoState:    s.todoOverlapState(ctx, todo),
+			HardIdentity: hardIdentity,
 		},
 		hardIdentity: hardIdentity,
 		todo:         todo,
@@ -525,12 +526,13 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 				var ov dispatchOverlap
 				if errors.As(err, &ov) && ov.todoID != "" {
 					suspected = append(suspected, assistantwire.PlanTaskOverlap{
-						TaskIndex: i,
-						Certainty: ov.certaintyOrDefault(),
-						TodoID:    wireids.TodoID(ov.todoID),
-						TodoTitle: strings.TrimSpace(ov.todoTitle),
-						TodoURL:   s.planOverlapTodoURL(ctx, ov.todoID),
-						TodoState: ov.todoState,
+						TaskIndex:    i,
+						Certainty:    ov.certaintyOrDefault(),
+						TodoID:       wireids.TodoID(ov.todoID),
+						TodoTitle:    strings.TrimSpace(ov.todoTitle),
+						TodoURL:      s.planOverlapTodoURL(ctx, ov.todoID),
+						TodoState:    ov.todoState,
+						HardIdentity: ov.hardIdentity,
 					})
 				}
 			}
@@ -555,12 +557,13 @@ func (s *Service) planConflictsToOverlaps(ctx context.Context, conflicts []planO
 			u = s.planOverlapTodoURL(ctx, string(c.todo))
 		}
 		out = append(out, assistantwire.PlanTaskOverlap{
-			TaskIndex: c.taskIndex,
-			Certainty: c.certainty,
-			TodoID:    c.todo,
-			TodoTitle: strings.TrimSpace(c.todoTitle),
-			TodoURL:   u,
-			TodoState: c.todoState,
+			TaskIndex:    c.taskIndex,
+			Certainty:    c.certainty,
+			TodoID:       c.todo,
+			TodoTitle:    strings.TrimSpace(c.todoTitle),
+			TodoURL:      u,
+			TodoState:    c.todoState,
+			HardIdentity: c.hardIdentity,
 		})
 	}
 	return dispatchmatch.SortedOverlaps(out)

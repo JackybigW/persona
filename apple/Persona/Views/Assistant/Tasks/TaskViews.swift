@@ -1006,6 +1006,9 @@ private struct PlanSuspectedOverlapRow: View {
     }
 
     private var message: String {
+        if overlap.hardIdentity == true {
+            return String(localized: "Cannot start separately [Plan Card]")
+        }
         let title = overlap.todoTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return title.isEmpty
             ? String(localized: "This work may already be covered by an existing task [Plan Card]")
@@ -1032,13 +1035,15 @@ private struct PlanSuspectedOverlapRow: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("plan.overlap.suspected.open.\(index)")
                 }
-                Button(preSkipped
-                       ? String(localized: "Start anyway [Plan Card]")
-                       : String(localized: "Skip this task [Plan Card]"), action: toggle)
-                    .font(Theme.Font.labelStrong)
-                    .buttonStyle(.plain)
-                    .disabled(busy)
-                    .accessibilityIdentifier("plan.overlap.toggle.\(index)")
+                if overlap.hardIdentity != true {
+                    Button(preSkipped
+                           ? String(localized: "Start anyway [Plan Card]")
+                           : String(localized: "Skip this task [Plan Card]"), action: toggle)
+                        .font(Theme.Font.labelStrong)
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityIdentifier("plan.overlap.toggle.\(index)")
+                }
             }
         }
         .foregroundStyle(Theme.caution)

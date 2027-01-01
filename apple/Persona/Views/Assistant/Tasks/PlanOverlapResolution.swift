@@ -26,7 +26,7 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
     var startCount: Int { activeIndices.count }
     var hasAnySkipped: Bool { startCount < rows.count }
     var singleSuspected: Bool {
-        rows.count == 1 && startCount == 0 && rows.first?.suspected != nil
+        rows.count == 1 && startCount == 0 && rows.first?.suspected != nil && rows.first?.suspected?.hardIdentity != true
     }
 
     func row(_ index: Int) -> PlanTaskOverlapState? {
@@ -41,9 +41,12 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
         for overlap in plan.start?.overlaps ?? [] where overlap.taskIndex >= 0 && overlap.taskIndex < plan.tasks.count {
             if overlapsByIndex[overlap.taskIndex] == nil { overlapsByIndex[overlap.taskIndex] = overlap }
         }
-        // The plan projection is authoritative for a duplicate index; runtime findings only fill missing indices.
+        // Keep the projection unless a refusal adds a hard restriction to a suspected row.
         for overlap in runtimeConflicts where overlap.taskIndex >= 0 && overlap.taskIndex < plan.tasks.count {
-            if overlapsByIndex[overlap.taskIndex] == nil { overlapsByIndex[overlap.taskIndex] = overlap }
+            let current = overlapsByIndex[overlap.taskIndex]
+            if current == nil || (overlap.hardIdentity == true && current?.certainty != .confirmed) {
+                overlapsByIndex[overlap.taskIndex] = overlap
+            }
         }
 
         let partial = plan.hasDeferredTasks
@@ -59,7 +62,7 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
             let confirmed = task.skipped == true || task.coveredBy != nil || overlap?.certainty == .confirmed
             let suspected = !confirmed ? overlap : nil
             let selectedStartAnyway = overrides[index] ?? editedIndices.contains(index)
-            let preSkipped = suspected != nil && !selectedStartAnyway
+            let preSkipped = suspected != nil && (suspected?.hardIdentity == true || !selectedStartAnyway)
             let willStart = !alreadyStarted && !confirmed && !preSkipped
             let state = PlanTaskOverlapState(
                 index: index,
@@ -76,7 +79,7 @@ nonisolated struct PlanOverlapResolution: Equatable, Sendable {
             if task.skipped != true && (overlap?.certainty == .confirmed || preSkipped) {
                 skip.append(index)
             }
-            if suspected != nil && overrides[index] == true {
+            if willStart && suspected != nil && overrides[index] == true {
                 allow.append(index)
             }
         }
