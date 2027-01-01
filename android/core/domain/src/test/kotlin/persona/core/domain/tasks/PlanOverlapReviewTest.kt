@@ -50,6 +50,23 @@ class PlanOverlapReviewTest {
         assertTrue(refreshed.canChoose(0))
     }
 
+    @Test fun hardIdentityIsNotOverridableByConsentOrEdits() {
+        val findings = requireNotNull(plan.start?.overlaps)
+        val hard = findings[0].copy(hardIdentity = true)
+        val review = PlanOverlapReview(plan, listOf(hard, findings[1]), allowed = setOf(0, 1), edited = setOf(0))
+        assertEquals(PlanOverlapSelection(listOf(0), listOf(1)), review.selection)
+        assertFalse(review.canChoose(0))
+        assertSame(review, review.setAllowed(0, true))
+        val refusal = object : Exception(), HubCodedFailure {
+            override val status = 409
+            override val code = "plan_overlap"
+            override val rawBody = """{"conflicts":[{"task_index":0,"certainty":"suspected","hard_identity":true}]}"""
+        }
+        val fresh = requireNotNull(PlanOverlapReview(plan).setAllowed(0, true).afterRefusal(refusal))
+        assertFalse(fresh.canChoose(0))
+        assertTrue(fresh.selection.allowOverlapIndices.isEmpty())
+    }
+
     @Test fun confirmedSettledAndAlreadyStartedRowsCannotBeOverridden() {
         val partial = plan.copy(state = "started", tasks = listOf(
             PlanTask(todoId = "existing"), PlanTask(permissionDeferred = true),

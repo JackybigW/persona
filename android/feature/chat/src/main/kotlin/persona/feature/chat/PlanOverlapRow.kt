@@ -38,6 +38,7 @@ internal fun PlanOverlapRow(controller: PlanPermissionController, index: Int, en
     val selected = index in controller.overlaps.active
     val status = when {
         covered != null || match?.certainty == PlanOverlapCertainty.Confirmed -> R.string.chat_plan_overlap_covered
+        match?.hardIdentity == true -> R.string.chat_plan_overlap_cannot_start
         selected -> R.string.chat_plan_overlap_separate
         else -> R.string.chat_plan_overlap_skipped
     }

@@ -21,7 +21,9 @@ class PlanOverlapReview(
     }
     val matches = findings.filter { it.taskIndex in pending }.associateBy { it.taskIndex }
     // The wire contract treats unknown certainty values as suspected.
-    fun canChoose(index: Int): Boolean = index in matches && matches[index]?.certainty != PlanOverlapCertainty.Confirmed
+    fun canChoose(index: Int): Boolean = matches[index]?.let {
+        it.certainty != PlanOverlapCertainty.Confirmed && it.hardIdentity != true
+    } ?: false
 
     private val allow = pending.filter { it in allowed && canChoose(it) }
     // Recheck a changed task against the hub without treating the edit as owner consent.
@@ -41,7 +43,7 @@ class PlanOverlapReview(
         val unchanged = matches.keys.filterTo(mutableSetOf()) { index ->
             val old = matches.getValue(index)
             val new = incoming[index] ?: return@filterTo false
-            old == new || (old.certainty == new.certainty && old.todoId == new.todoId &&
+            old == new || (old.certainty == new.certainty && old.hardIdentity == new.hardIdentity && old.todoId == new.todoId &&
                 (!old.todoId?.raw.isNullOrBlank() || (!old.todoUrl.isNullOrBlank() && old.todoUrl == new.todoUrl)))
         }
         return PlanOverlapReview(plan, findings, allow.intersect(unchanged), edited.intersect(unchanged))
@@ -52,7 +54,8 @@ class PlanOverlapReview(
         val failure = hubCodedFailure(error)?.takeIf { it.status == 409 && it.code == "plan_overlap" } ?: return null
         val response = failure.rawBody?.let { runCatching { JsonCodec.decodeFromString<PlanOverlapResponse>(it) }.getOrNull() }
         val refreshed = response?.plan?.takeIf { it.id == plan.id }?.start?.overlaps.orEmpty()
-        val findings = matches.values + response?.conflicts.orEmpty() + refreshed
+        val conflicts = response?.conflicts.orEmpty()
+        val findings = matches.values + conflicts + refreshed + conflicts.filter { it.hardIdentity == true }
         return PlanOverlapReview(plan, findings)
     }
 }

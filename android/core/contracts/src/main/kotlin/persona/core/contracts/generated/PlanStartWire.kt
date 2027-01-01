@@ -186,6 +186,11 @@ data class PlanTaskOverlap(
      * Current semantic state of the existing to-do.
      */
     @SerialName("todo_state") val todoState: PlanOverlapTodoState? = null,
+    /**
+     * True when the hub forbids a separate start for this match. A suspected match with this flag must stay skipped,
+     * with the original task accessible. Absence preserves ordinary overlap behavior.
+     */
+    @SerialName("hard_identity") val hardIdentity: Boolean? = null,
 )
 
 /**
